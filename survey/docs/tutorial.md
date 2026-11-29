@@ -95,7 +95,7 @@ loki-survey run demo
 running it again after an interruption carries on. The output, shortened:
 
 ```text
-survey 'tutorial': science 8e22424931b6, analysis 81f58c1a8571
+survey 'tutorial': science 0ee6ed0991e5, analysis 60d74c0d9165
   1 regions, 2 boxes
   wrote demo/resolved.json
 prep: tutorial_DM00.00.dat
