@@ -47,6 +47,9 @@ LOKI_DEFAULT_DUCY_MAX = 0.2
 LOKI_DEFAULT_MIN_PD = 0.1
 LOKI_DEFAULT_M_C_MAX = 10.0
 LOKI_DEFAULT_M_P_MIN = 1.2
+# loki's floor on an EP search's tree_capacity_factor, which is also its default:
+# EPSearchConfig::with_tree_capacity_factor throws below it.
+LOKI_MIN_TREE_CAPACITY_FACTOR = 1.0
 # loki's EP candidate path takes Taylor searches of 2 to 5 parameters; the
 # five-parameter (crackle) search is the circular-orbit one.
 EP_ORDERS = ("accel", "jerk", "snap", "crackle")
@@ -92,6 +95,9 @@ class Box:
     segments: int | None
     bseg_brute: int | None
     ref_segs: tuple[int, ...] | None
+    # EP: each chunk's tree holds this multiple of loki's leaf forecast (loki's
+    # tree_capacity_factor); None keeps loki's default.
+    tree_capacity_factor: float | None = None
 
     @property
     def nparams(self) -> int:
@@ -367,6 +373,7 @@ def _parse_box(raw: dict[str, Any], region_names: list[str], where: str) -> Box:
             "segments",
             "bseg_brute",
             "ref_segs",
+            "tree_capacity_factor",
         },
         where,
     )
@@ -395,9 +402,26 @@ def _parse_box(raw: dict[str, Any], region_names: list[str], where: str) -> Box:
         segments=_optional_int(raw, "segments", where),
         bseg_brute=_optional_int(raw, "bseg_brute", where),
         ref_segs=tuple(raw["ref_segs"]) if "ref_segs" in raw else None,
+        tree_capacity_factor=(
+            float(
+                _positive(raw["tree_capacity_factor"], f"{where}.tree_capacity_factor"),
+            )
+            if "tree_capacity_factor" in raw
+            else None
+        ),
     )
     if kind != "ep" and (box.segments is not None or box.ref_segs is not None):
         msg = f"{where}: 'segments' and 'ref_segs' are EP settings"
+        raise ConfigError(msg)
+    factor = box.tree_capacity_factor
+    if kind != "ep" and factor is not None:
+        msg = f"{where}: 'tree_capacity_factor' is an EP setting"
+        raise ConfigError(msg)
+    if factor is not None and factor < LOKI_MIN_TREE_CAPACITY_FACTOR:
+        msg = (
+            f"{where}.tree_capacity_factor: loki needs at least "
+            f"{LOKI_MIN_TREE_CAPACITY_FACTOR:g}, got {factor:g}"
+        )
         raise ConfigError(msg)
     if box.segments is not None and box.segments & (box.segments - 1):
         msg = f"{where}.segments: loki needs a power of two, got {box.segments}"
@@ -920,7 +944,13 @@ def load_toml(path: Path) -> dict[str, Any]:
 
 
 def science_dict(survey: Survey) -> dict[str, Any]:
-    return {"schema_version": SCHEMA_VERSION, **asdict(survey)}
+    science = {"schema_version": SCHEMA_VERSION, **asdict(survey)}
+    # A box that leaves tree_capacity_factor to loki is recorded and hashed as
+    # before the setting existed, so older run directories still match.
+    for box in science["boxes"]:
+        if box["tree_capacity_factor"] is None:
+            del box["tree_capacity_factor"]
+    return science
 
 
 def science_sha256(survey: Survey) -> str:

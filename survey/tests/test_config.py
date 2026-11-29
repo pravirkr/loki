@@ -17,6 +17,7 @@ from loki_survey.config import (
     parse_survey,
     resolve,
     resolved_dict,
+    science_dict,
     science_sha256,
 )
 from loki_survey.plan import (
@@ -87,6 +88,13 @@ def test_hash_ignores_formatting_but_not_science() -> None:
         ('order = "jerk"', 'order = "freq"', "EP boxes support"),
         ('kind = "ep"', 'kind = "ep"\nsegments = 6', "power of two"),
         ('kind = "ep"', 'kind = "ffa"\nsegments = 8', "EP settings"),
+        (
+            'kind = "ep"',
+            'kind = "ep"\ntree_capacity_factor = 0.5',
+            "loki needs at least 1",
+        ),
+        ('kind = "ep"', 'kind = "ep"\ntree_capacity_factor = "2"', "positive number"),
+        ('kind = "ep"', 'kind = "ffa"\ntree_capacity_factor = 2.0', "is an EP setting"),
         ("jerk = [-1.0, 1.0], ", "", "'jerk' is required"),
         ("snr_min = 7.0", "snr_min = 7.0\nsnr_mn = 6.0", "unknown keys"),
         ('name = "t"', 'name = "t"\n[candidates]\nmemory_gb = 2.0', "set by loki"),
@@ -95,6 +103,28 @@ def test_hash_ignores_formatting_but_not_science() -> None:
 def test_invalid_survey(old: str, new: str, message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         survey(SURVEY.replace(old, new))
+
+
+def test_tree_capacity_factor_is_recorded_only_when_given(tmp_path: Path) -> None:
+    given_text = SURVEY.replace(
+        'kind = "ep"',
+        'kind = "ep"\ntree_capacity_factor = 2.0',
+    )
+    plain, given = survey(), survey(given_text)
+    assert plain.box("jerk").tree_capacity_factor is None
+    assert given.box("jerk").tree_capacity_factor == 2.0
+    # Left to loki, the box is recorded and hashed as before the setting existed.
+    assert "tree_capacity_factor" not in science_dict(plain)["boxes"][0]
+    assert science_dict(given)["boxes"][0]["tree_capacity_factor"] == 2.0
+    assert science_sha256(plain) != science_sha256(given)
+
+    run = RunDir.at(tmp_path)
+    (tmp_path / "survey.toml").write_text(given_text)
+    site = resources.files("loki_survey.templates").joinpath("site.toml").read_text()
+    (tmp_path / "site.toml").write_text(site)
+    resolved = resolve(run)
+    atomic_write_json(run.resolved_json, resolved_dict(resolved, {}))
+    assert load_resolved(run).survey.box("jerk").tree_capacity_factor == 2.0
 
 
 def test_limits_or_orbit_not_both() -> None:
