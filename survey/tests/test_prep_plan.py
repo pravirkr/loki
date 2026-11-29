@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 import math
+from importlib import resources
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-from loki_survey.config import Box, Orbit, Region
-from loki_survey.plan import Unit, band_edges, check_nyquist, param_limits
+from loki_survey.config import Box, Orbit, Region, resolve
+from loki_survey.plan import (
+    Unit,
+    band_edges,
+    check_nyquist,
+    load_planned_units,
+    param_limits,
+    plan_key,
+    search_config,
+    write_units,
+)
 from loki_survey.prep import downsample, inf_off_ranges, truncated_length
+from loki_survey.rundir import RunDir
 from loki_survey.unit import keeps_raw
 
 if TYPE_CHECKING:
@@ -101,6 +112,53 @@ def test_nyquist_check() -> None:
     )
     with pytest.raises(ValueError, match="sampling interval"):
         check_nyquist(unit)
+
+
+def ep_unit(**kw: object) -> Unit:
+    base = {
+        "id": "u",
+        "series": "s",
+        "region": "r",
+        "band": 0,
+        "box": "b",
+        "kind": "ep",
+        "order": "jerk",
+        "downsample": 1,
+        "nsamps": 4096,
+        "tsamp": 1e-3,
+        "f_min": 10.0,
+        "f_max": 100.0,
+        "nbins": 32,
+        "ducy_max": 0.2,
+        "param_limits": [[-1.0, 1.0], [-5.0, 5.0], [10.0, 100.0]],
+        "use_fourier": None,
+        "segments": None,
+        "bseg_brute": None,
+        "ref_segs": None,
+        "orbit": None,
+        "plan_key": None,
+    }
+    return Unit(**{**base, **kw})
+
+
+def test_tree_capacity_factor_reaches_loki_and_the_plan_key(tmp_path: Path) -> None:
+    files = resources.files("loki_survey.templates")
+    for name in ("survey.toml", "site.toml"):
+        (tmp_path / name).write_text(files.joinpath(name).read_text())
+    run = RunDir.at(tmp_path)
+    resolved = resolve(run)
+    plain, given = ep_unit(), ep_unit(tree_capacity_factor=2.0)
+    assert search_config(resolved, plain).tree_capacity_factor == 1.0
+    assert search_config(resolved, given).tree_capacity_factor == 2.0
+    assert plan_key(resolved, plain) != plan_key(resolved, given)
+
+    # units.jsonl stores the factor only when set, so a list planned before the
+    # setting existed reads back unchanged; both read back as written.
+    write_units(run, [plain, given])
+    lines = run.units_jsonl.read_text().splitlines()
+    assert "tree_capacity_factor" not in lines[0]
+    assert '"tree_capacity_factor":2.0' in lines[1].replace(" ", "")
+    assert load_planned_units(run) == [plain, given]
 
 
 def test_downsample_keeps_the_sufficient_statistics() -> None:

@@ -56,6 +56,9 @@ limits = { accel = [-50.0, 50.0] }   # m/s^2
 #                     # a power of two; loki's default is 128
 # bseg_brute = 1024   # samples per brute-force segment
 # ref_segs = [4]      # reference segments the tree grows from
+# tree_capacity_factor = 2.0  # each chunk's tree holds this multiple of loki's
+#                             # leaf forecast (at least 1; loki's default is 1);
+#                             # more memory per chunk, so narrower chunks
 
 # ...or as circular-orbit priors, from which loki derives the limits per band.
 # With order "crackle", EP propagates each leaf as an orbit where its terms are

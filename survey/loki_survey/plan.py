@@ -55,6 +55,7 @@ class Unit:
     ref_segs: list[int] | None
     orbit: dict[str, float] | None
     plan_key: str | None
+    tree_capacity_factor: float | None = None
 
 
 def band_edges(region: Region) -> list[tuple[float, float]]:
@@ -105,6 +106,9 @@ def plan_key(resolved: Resolved, unit: Unit) -> str:
         "candidate_memory_gb": site.candidate_memory_gb,
         "backend": site.backend,
     }
+    # Only when set, so units that leave it to loki keep their plan keys.
+    if unit.tree_capacity_factor is not None:
+        geometry["tree_capacity_factor"] = unit.tree_capacity_factor
     return sha256_text(canonical_json(geometry))[:16]
 
 
@@ -140,6 +144,7 @@ def make_units(resolved: Resolved, manifests: list[dict[str, Any]]) -> list[Unit
                         ref_segs=list(box.ref_segs) if box.ref_segs else None,
                         orbit=asdict(box.orbit) if box.orbit else None,
                         plan_key=None,
+                        tree_capacity_factor=box.tree_capacity_factor,
                     )
                     check_nyquist(unit)
                     if box.kind == "ep":
@@ -190,6 +195,8 @@ def search_config(resolved: Resolved, unit: Unit) -> Any:  # noqa: ANN401
             kwargs["p_orb_min"] = unit.orbit["p_orb_min"]
             kwargs["m_c_max"] = unit.orbit["m_c_max"]
             kwargs["m_p_min"] = unit.orbit["m_p_min"]
+        if unit.tree_capacity_factor is not None:
+            kwargs["tree_capacity_factor"] = unit.tree_capacity_factor
         return libloki.configs.PulsarSearchConfig(**kwargs)
     return libloki.configs.FFASearchConfig(**kwargs)
 
@@ -315,7 +322,7 @@ def build_ep_plan(run: RunDir, resolved: Resolved, unit: Unit) -> dict[str, Any]
 
 def write_units(run: RunDir, units: list[Unit]) -> None:
     """Write the unit list, refusing to replace a different list once units ran."""
-    text = "".join(canonical_json(asdict(u)) + "\n" for u in units)
+    text = "".join(canonical_json(_unit_record(u)) + "\n" for u in units)
     if run.units_jsonl.is_file():
         old = run.units_jsonl.read_text()
         if old != text and any(run.out_dir.glob("*.json")):
@@ -325,6 +332,17 @@ def write_units(run: RunDir, units: list[Unit]) -> None:
             )
             raise RuntimeError(msg)
     atomic_write_text(run.units_jsonl, text)
+
+
+def _unit_record(unit: Unit) -> dict[str, Any]:
+    """Return a unit as units.jsonl stores it: tree_capacity_factor only when set.
+
+    So a unit list planned before the setting existed reads back unchanged.
+    """
+    record = asdict(unit)
+    if record["tree_capacity_factor"] is None:
+        del record["tree_capacity_factor"]
+    return record
 
 
 def load_planned_units(run: RunDir) -> list[Unit]:
