@@ -444,6 +444,11 @@ void PruneStatsCollection::update_circular(const CircularStageCounts& counts) {
 }
 void PruneStatsCollection::update_injection_trace(
     const algorithms::InjectionLevelTrace& trace) {
+    if (!m_injection_trace.empty() &&
+        m_injection_trace.back().level == trace.level) {
+        m_injection_trace.back() = trace;
+        return;
+    }
     m_injection_trace.push_back(trace);
 }
 std::optional<PruneStats>

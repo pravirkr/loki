@@ -460,6 +460,14 @@ public:
             chunk_grp.createAttribute("fold_size", chunk.fold_size);
             chunk_grp.createAttribute("held_final_leaves",
                                       chunk.held_final_leaves);
+            if (i < m_stats.get_chunk_stats().size()) {
+                chunk_grp.createAttribute(
+                    "forecast_leaves",
+                    m_stats.get_chunk_stats()[i].forecast_leaves);
+                chunk_grp.createAttribute(
+                    "estimated_search_s",
+                    m_stats.get_chunk_stats()[i].estimated_search_s);
+            }
             // Empty for one slice.
             chunk_grp.createDataSet("seed_slice_edges", chunk.seed_slice_edges);
 
@@ -868,28 +876,40 @@ public:
             const double overlap_fraction =
                 (actual_width - nominal_width) / actual_width;
 
+            double forecast_leaves    = 0.0;
+            double estimated_search_s = 0.0;
+            if (chunk_grp.hasAttribute("forecast_leaves")) {
+                chunk_grp.getAttribute("forecast_leaves").read(forecast_leaves);
+            }
+            if (chunk_grp.hasAttribute("estimated_search_s")) {
+                chunk_grp.getAttribute("estimated_search_s")
+                    .read(estimated_search_s);
+            }
+
             chunk_stats.push_back(EPChunkStats{
-                .chunk_id         = i,
-                .nominal_f_start  = nominal_f_start,
-                .nominal_f_end    = nominal_f_end,
-                .actual_f_start   = actual_f_start,
-                .actual_f_end     = actual_f_end,
-                .nominal_width    = nominal_width,
-                .actual_width     = actual_width,
-                .nbins            = nbins,
-                .eta              = eta,
-                .ncoords          = ncoords,
-                .max_sugg         = max_sugg,
-                .branch_max       = branch_max,
-                .batch_size       = batch_size,
-                .predicted_peak   = predicted_peak,
-                .predicted_live   = predicted_live,
-                .peak_complexity  = peak_complexity,
-                .pd               = pd,
-                .pd_se            = pd_se,
-                .memory_gb        = chunk_memory_gb,
-                .overlap_fraction = overlap_fraction,
-                .n_seed_slices    = n_seed_slices,
+                .chunk_id           = i,
+                .nominal_f_start    = nominal_f_start,
+                .nominal_f_end      = nominal_f_end,
+                .actual_f_start     = actual_f_start,
+                .actual_f_end       = actual_f_end,
+                .nominal_width      = nominal_width,
+                .actual_width       = actual_width,
+                .nbins              = nbins,
+                .eta                = eta,
+                .ncoords            = ncoords,
+                .max_sugg           = max_sugg,
+                .branch_max         = branch_max,
+                .batch_size         = batch_size,
+                .predicted_peak     = predicted_peak,
+                .predicted_live     = predicted_live,
+                .peak_complexity    = peak_complexity,
+                .pd                 = pd,
+                .pd_se              = pd_se,
+                .memory_gb          = chunk_memory_gb,
+                .overlap_fraction   = overlap_fraction,
+                .n_seed_slices      = n_seed_slices,
+                .forecast_leaves    = forecast_leaves,
+                .estimated_search_s = estimated_search_s,
             });
 
             max_sugg_all        = std::max(max_sugg_all, max_sugg);
@@ -1024,9 +1044,11 @@ private:
         m_stats.set_memory_limit_gb(m_memory_limit_gb);
 
         spdlog::info(
-            "EPRegionPlanner complete: {} chunks planned, max_sugg={}, "
-            "max_mem={:.2f} GB (limit: {:.2f} GB, n_workers={})",
-            m_chunk_cfgs.size(), utils::format_pow2(m_stats.get_max_sugg()),
+            "EPRegionPlanner complete: {} chunks planned, target_snr={:.2f}, "
+            "min_pd={:.3f}, max_sugg={}, max_mem={:.2f} GB (limit: {:.2f} GB, "
+            "n_workers={})",
+            m_chunk_cfgs.size(), m_base_cfg.get_target_snr(), m_min_pd,
+            utils::format_pow2(m_stats.get_max_sugg()),
             m_stats.get_max_memory_gb(), max_memory_gb, m_memory.n_workers);
     }
 

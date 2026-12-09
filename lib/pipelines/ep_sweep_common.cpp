@@ -49,6 +49,7 @@ void initialize_ep_results(
     main_h5.createAttribute("tsamp", base_cfg.get_tsamp());
     main_h5.createAttribute("nsamps", base_cfg.get_nsamps());
     main_h5.createAttribute("snr_min", base_cfg.get_snr_min());
+    main_h5.createAttribute("target_snr", base_cfg.get_target_snr());
     main_h5.createAttribute("min_pd", min_pd);
     main_h5.createAttribute("poly_basis", std::string(poly_basis));
     main_h5.createAttribute("ref_ducy", ref_ducy);
@@ -78,6 +79,8 @@ void initialize_ep_results(
         chunk_group.createAttribute("max_sugg", chunk.max_sugg);
         chunk_group.createAttribute("branch_max", chunk.branch_max);
         chunk_group.createAttribute("peak_complexity", chunk.peak_complexity);
+        chunk_group.createAttribute("pd", chunk.pd);
+        chunk_group.createAttribute("pd_se", chunk.pd_se);
         chunk_group.createAttribute("chunk_memory_gb", chunk.chunk_memory_gb);
         chunk_group.createAttribute("nsegments", chunk.nsegments);
 

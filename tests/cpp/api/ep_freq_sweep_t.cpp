@@ -214,6 +214,12 @@ TEST_CASE("EPRegionPlanner HDF5 cache round-trip and validation",
     REQUIRE(reloaded.get_nchunks() == planner.get_nchunks());
     CHECK(reloaded.get_stats().get_max_memory_gb() ==
           planner.get_stats().get_max_memory_gb());
+    CHECK(planner.get_stats().get_total_forecast_leaves() > 0.0);
+    CHECK(planner.get_stats().get_estimated_search_s() > 0.0);
+    CHECK(std::abs(reloaded.get_stats().get_total_forecast_leaves() -
+                   planner.get_stats().get_total_forecast_leaves()) <= 1e-6);
+    CHECK(std::abs(reloaded.get_stats().get_estimated_search_s() -
+                   planner.get_stats().get_estimated_search_s()) <= 1e-9);
     const auto& loaded_chunks = reloaded.get_chunk_cfgs();
 
     for (SizeType i = 0; i < orig_chunks.size(); ++i) {
@@ -463,6 +469,9 @@ TEST_CASE("EPFreqSweep executes sweep and writes unified results file",
     REQUIRE(h5.hasAttribute("backend"));
     CHECK(h5.getAttribute("backend").read<std::string>() == "cpu");
     REQUIRE(h5.hasAttribute("nchunks"));
+    REQUIRE(h5.hasAttribute("target_snr"));
+    CHECK(h5.getAttribute("target_snr").read<double>() ==
+          Catch::Approx(cfg.get_target_snr()));
     REQUIRE(h5.hasAttribute("total_runtime"));
     REQUIRE(h5.hasAttribute("total_pruning_gflops"));
 
@@ -482,6 +491,9 @@ TEST_CASE("EPFreqSweep executes sweep and writes unified results file",
         CHECK(chunk_grp.hasAttribute("nominal_f_start"));
         CHECK(chunk_grp.hasAttribute("nominal_f_end"));
         CHECK(chunk_grp.hasAttribute("max_sugg"));
+        CHECK(chunk_grp.hasAttribute("pd"));
+        CHECK(chunk_grp.hasAttribute("pd_se"));
+        CHECK(chunk_grp.getAttribute("pd").read<double>() > 0.0);
         CHECK(chunk_grp.exist("threshold_scheme"));
         CHECK(chunk_grp.exist("branching_pattern"));
         CHECK(chunk_grp.exist("runs"));

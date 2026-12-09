@@ -193,7 +193,7 @@ void bind_configs(py::module_& m) {
                     bool use_boxcar_kadane, std::optional<double> target_snr,
                     double overflow_keep_fraction,
                     std::optional<double> p_orb_max,
-                    double tree_capacity_factor) {
+                    double tree_capacity_factor, SizeType late_archive_top_k) {
                      if (param_limits.ndim() != 2 ||
                          param_limits.shape(1) != 2) {
                          throw std::invalid_argument(
@@ -223,7 +223,8 @@ void bind_configs(py::module_& m) {
                              use_conservative_tile, use_boxcar_kadane,
                              target_snr, overflow_keep_fraction)
                              .with_p_orb_max(p_orb_max)
-                             .with_tree_capacity_factor(tree_capacity_factor));
+                             .with_tree_capacity_factor(tree_capacity_factor)
+                             .with_late_archive_top_k(late_archive_top_k));
                  }),
              py::arg("nsamps"), py::arg("tsamp"), py::arg("nbins"),
              py::arg("eta"), py::arg("param_limits"), py::arg("ducy_max") = 0.2,
@@ -243,7 +244,8 @@ void bind_configs(py::module_& m) {
              py::arg("target_snr")              = std::nullopt,
              py::arg("overflow_keep_fraction")  = 0.5,
              py::arg("p_orb_max")               = std::nullopt,
-             py::arg("tree_capacity_factor")    = 1.0)
+             py::arg("tree_capacity_factor")    = 1.0,
+             py::arg("late_archive_top_k")      = 64)
         .def_property_readonly(
             "target_snr", &PulsarSearchConfig::get_target_snr,
             "EP entropic information limit; None selects the parameter-count "
@@ -275,6 +277,12 @@ void bind_configs(py::module_& m) {
             "for; the planner narrows chunks to keep the memory limit.")
         .def("with_tree_capacity_factor",
              &PulsarSearchConfig::with_tree_capacity_factor, py::arg("factor"))
+        .def_property_readonly(
+            "late_archive_top_k", &PulsarSearchConfig::get_late_archive_top_k,
+            "Per-level top-K leaves archived from level nsegments / 2 for "
+            "greedy end-of-run extension (0 disables).")
+        .def("with_late_archive_top_k",
+             &PulsarSearchConfig::with_late_archive_top_k, py::arg("top_k"))
         .def("with_ep_default_nsegments",
              &PulsarSearchConfig::with_ep_default_nsegments,
              py::arg("target_n_segs") = PulsarSearchConfig::kDefaultEPSegments)
@@ -399,6 +407,7 @@ void bind_configs(py::module_& m) {
         .def_readwrite("use_conservative_tile", &ETC::use_conservative_tile)
         .def_readwrite("overflow_keep_fraction", &ETC::overflow_keep_fraction)
         .def_readwrite("tree_capacity_factor", &ETC::tree_capacity_factor)
+        .def_readwrite("late_archive_top_k", &ETC::late_archive_top_k)
         .def_readwrite("plan_cache", &ETC::plan_cache)
         .def_readwrite("use_plan_cache", &ETC::use_plan_cache)
         .def_readwrite("rfi", &ETC::rfi)

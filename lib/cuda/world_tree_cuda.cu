@@ -714,6 +714,79 @@ void WorldTreeCUDA<FoldTypeCUDA>::commit_direct_write(SizeType n) {
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
+SizeType WorldTreeCUDA<FoldTypeCUDA>::append_ascended(
+    cuda::std::span<const double> leaves_batch,
+    cuda::std::span<const FoldTypeCUDA> folds_batch,
+    cuda::std::span<const float> scores_batch,
+    cuda::std::span<const float> scores_ep_batch,
+    SizeType count,
+    cudaStream_t stream) {
+    error_check::check(
+        !m_is_updating,
+        "WorldTreeCUDA: append_ascended requires finalized tree");
+    const auto avail  = m_capacity > m_size ? m_capacity - m_size : SizeType{0};
+    const auto to_add = std::min(count, avail);
+    if (to_add == 0) {
+        return 0;
+    }
+    const auto start = get_circular_index(m_size, m_head, m_capacity);
+    const auto n1    = std::min(to_add, m_capacity - start);
+    const auto n2    = to_add - n1;
+
+    auto* const dst_leaves    = thrust::raw_pointer_cast(m_leaves.data());
+    auto* const dst_folds     = m_folds.data();
+    auto* const dst_scores    = thrust::raw_pointer_cast(m_scores.data());
+    auto* const dst_scores_ep = thrust::raw_pointer_cast(m_scores_ep.data());
+
+    cuda_utils::check_cuda_call(
+        cudaMemcpyAsync(dst_leaves + (start * m_leaves_stride),
+                        leaves_batch.data(),
+                        n1 * m_leaves_stride * sizeof(double),
+                        cudaMemcpyDeviceToDevice, stream),
+        "WorldTreeCUDA::append_ascended leaves n1 failed");
+    cuda_utils::check_cuda_call(
+        cudaMemcpyAsync(dst_folds + (start * m_folds_stride),
+                        folds_batch.data(),
+                        n1 * m_folds_stride * sizeof(FoldTypeCUDA),
+                        cudaMemcpyDeviceToDevice, stream),
+        "WorldTreeCUDA::append_ascended folds n1 failed");
+    cuda_utils::check_cuda_call(
+        cudaMemcpyAsync(dst_scores + start, scores_batch.data(),
+                        n1 * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+        "WorldTreeCUDA::append_ascended scores n1 failed");
+    cuda_utils::check_cuda_call(
+        cudaMemcpyAsync(dst_scores_ep + start, scores_ep_batch.data(),
+                        n1 * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+        "WorldTreeCUDA::append_ascended scores_ep n1 failed");
+    if (n2 > 0) {
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(dst_leaves,
+                            leaves_batch.data() + (n1 * m_leaves_stride),
+                            n2 * m_leaves_stride * sizeof(double),
+                            cudaMemcpyDeviceToDevice, stream),
+            "WorldTreeCUDA::append_ascended leaves n2 failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(dst_folds,
+                            folds_batch.data() + (n1 * m_folds_stride),
+                            n2 * m_folds_stride * sizeof(FoldTypeCUDA),
+                            cudaMemcpyDeviceToDevice, stream),
+            "WorldTreeCUDA::append_ascended folds n2 failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(dst_scores, scores_batch.data() + n1,
+                            n2 * sizeof(float), cudaMemcpyDeviceToDevice,
+                            stream),
+            "WorldTreeCUDA::append_ascended scores n2 failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(dst_scores_ep, scores_ep_batch.data() + n1,
+                            n2 * sizeof(float), cudaMemcpyDeviceToDevice,
+                            stream),
+            "WorldTreeCUDA::append_ascended scores_ep n2 failed");
+    }
+    m_size += to_add;
+    return to_add;
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType WorldTreeCUDA<FoldTypeCUDA>::commit_direct_write_filtered(
     SizeType n,
     cuda::std::span<const uint8_t> keep_flags,

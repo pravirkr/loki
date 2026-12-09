@@ -188,3 +188,25 @@ TEST_CASE("FFAPlan preserves use_conservative_tile without slicing",
     REQUIRE(cons_plan.get_branching_pattern("taylor", 0U) ==
             flat_plan.get_branching_pattern("taylor", 0U));
 }
+
+TEST_CASE("Circular branching forecast does not halve on the first snap split",
+          "[ep_branching]") {
+    const ParamLimit freq{.min = 500.0, .max = 520.0};
+    const ParamLimit accel{.min = -500.0, .max = 500.0};
+    const ParamLimit jerk{.min = -2.0, .max = 2.0};
+    const ParamLimit snap{.min = -0.01, .max = 0.01};
+    const ParamLimit crackle{.min = -3e-3, .max = 3e-3};
+    const loki::plans::FFAPlan<loki::ComplexType> poly4_plan(
+        make_cfg({snap, jerk, accel, freq}));
+    const loki::plans::FFAPlan<loki::ComplexType> circ5_plan(
+        make_cfg({crackle, snap, jerk, accel, freq}));
+    const auto poly4 = poly4_plan.forecast_branching("taylor", 0U);
+    const auto circ5 = circ5_plan.forecast_branching("taylor", 0U);
+    REQUIRE(circ5.mean.size() == poly4.mean.size());
+    for (SizeType i = 0; i < poly4.mean.size(); ++i) {
+        CHECK(circ5.mean[i] >= 1.0);
+        CHECK(std::abs(circ5.mean[i] - poly4.mean[i]) <= 1e-12);
+    }
+    // Hole expansion still increases the circular worst-leaf bound.
+    CHECK(circ5.max_children >= poly4.max_children);
+}

@@ -788,7 +788,8 @@ SizeType PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::validate(
         leaves_branch, validation_mask, n_leaves, this->m_cfg.get_p_orb_min(),
         circ_omega_min_sq(this->m_cfg.get_p_orb_max()),
         this->m_cfg.get_x_mass_const(),
-        this->m_cfg.get_validation_significance(), scratch_ws, stream);
+        this->m_cfg.get_validation_significance(), scratch_ws, stream,
+        this->m_cfg.get_propagator_significance());
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -803,7 +804,8 @@ void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::validate_async(
         leaves_branch, validation_mask, n_leaves, this->m_cfg.get_p_orb_min(),
         circ_omega_min_sq(this->m_cfg.get_p_orb_max()),
         this->m_cfg.get_x_mass_const(),
-        this->m_cfg.get_validation_significance(), stream);
+        this->m_cfg.get_validation_significance(), stream,
+        this->m_cfg.get_propagator_significance());
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>

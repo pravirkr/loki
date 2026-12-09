@@ -41,6 +41,7 @@
 #include "lib/detail/utils.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
+#include "lib/search/late_archive.hpp"
 #include "lib/search/prune_mask.hpp"
 #include "lib/search/slice_scratch.hpp"
 #include "lib/utils/workspace_impl.hpp"
@@ -179,10 +180,14 @@ public:
         }
 
         initialize_run(ffa_fold, ref_seg);
+        const SizeType archive_top_k = m_cfg.get_late_archive_top_k();
         if (n_slices == 1) {
             initialize(ffa_fold, ref_seg, actual_log_file, std::nullopt);
             prune_seeds(ffa_fold, ascend_levels, actual_log_file, bar.get(),
                         /*progress_offset=*/0);
+            if (archive_top_k > 0 && !m_late_archive.empty()) {
+                apply_late_archive_single(ffa_fold, m_late_archive);
+            }
             // Write results (after transforming to middle of the data)
             report_survivors(actual_result_file, run_name);
         } else {
@@ -194,6 +199,7 @@ public:
             SliceResults merged;
             merged.scratch_stem = search::detail::slice_scratch_stem(
                 actual_result_file, run_name);
+            search::detail::LateArchive<FoldType> run_archive;
             for (SizeType s = 0; s < n_slices; ++s) {
                 std::ofstream slice_log(actual_log_file, std::ios::app);
                 slice_log << fmt::format("Seed slice {} of {}\n", s + 1,
@@ -204,7 +210,14 @@ public:
                                              .f_end   = m_seed_edges[s + 1]});
                 prune_seeds(ffa_fold, ascend_levels, actual_log_file, bar.get(),
                             s * (nsegments - 1));
+                if (archive_top_k > 0 && !m_late_archive.empty()) {
+                    run_archive.merge_slice(m_late_archive, archive_top_k);
+                    m_late_archive.clear();
+                }
                 collect_slice(merged);
+            }
+            if (archive_top_k > 0 && !run_archive.empty()) {
+                apply_late_archive_merged(ffa_fold, run_archive, merged);
             }
             report_merged(actual_result_file, run_name, merged);
         }
@@ -255,6 +268,7 @@ private:
     search::HarvestBuffer<FoldType> m_harvest;
     SizeType m_n_harvested_total{}; ///< Includes harvests beyond the cap
     std::vector<double> m_leaf_scratch;
+    search::detail::LateArchive<FoldType> m_late_archive;
 
     [[nodiscard]] memory::EPWorkspaceCPU<FoldType>& get_workspace() noexcept {
         return *m_workspace_ptr;
@@ -402,6 +416,13 @@ private:
 
         m_prune_level    = 0;
         m_prune_complete = false;
+        if (m_cfg.get_late_archive_top_k() > 0) {
+            m_late_archive.reset(m_ffa_plan.get_nsegments_active(),
+                                 world_tree.get_leaves_stride(),
+                                 world_tree.get_folds_stride());
+        } else {
+            m_late_archive.clear();
+        }
 
         // Initialize the world tree with the first segment (seeded once per
         // run by initialize_run)
@@ -914,6 +935,9 @@ private:
         log.close();
         m_pstats.update_stats(pstats_cur, stats.batch_timers);
         record_injection_trace(m_prune_level, seg_idx_cur, threshold);
+        if (m_cfg.get_late_archive_top_k() > 0) {
+            record_late_archive(m_prune_level);
+        }
         if (circular) {
             m_pstats.update_circular(search::CircularStageCounts{
                 .level            = m_prune_level,
@@ -1297,6 +1321,440 @@ private:
                              m_prune_level, score, f, a, t_ref);
             }
         }
+    }
+
+    void record_late_archive(SizeType level) {
+        const SizeType top_k = m_cfg.get_late_archive_top_k();
+        const SizeType nsegs = m_ffa_plan.get_nsegments_active();
+        if (top_k == 0 || level < m_late_archive.start_level ||
+            level + 1 >= nsegs) {
+            return;
+        }
+        const auto& world_tree = get_workspace().world_tree;
+        if (world_tree.get_size() == 0) {
+            return;
+        }
+        const auto scores_cv    = world_tree.get_scores_circular_view();
+        const auto leaves_cv    = world_tree.get_leaves_circular_view();
+        const auto folds_cv     = world_tree.get_folds_circular_view();
+        const SizeType l_stride = world_tree.get_leaves_stride();
+        const SizeType f_stride = world_tree.get_folds_stride();
+        const auto top_idx      = search::detail::select_top_k_indices(
+            scores_cv.first, scores_cv.second, top_k, leaves_cv.first,
+            leaves_cv.second, l_stride);
+        if (top_idx.empty()) {
+            return;
+        }
+        const SizeType n1 = scores_cv.first.size();
+        auto& bucket      = m_late_archive.buckets[level];
+        bucket.count      = top_idx.size();
+        bucket.leaves.resize(bucket.count * l_stride);
+        bucket.folds.resize(bucket.count * f_stride);
+        bucket.scores.resize(bucket.count);
+        for (SizeType i = 0; i < bucket.count; ++i) {
+            const SizeType idx = top_idx[i];
+            if (idx < n1) {
+                std::copy_n(leaves_cv.first.data() + (idx * l_stride), l_stride,
+                            bucket.leaves.data() + (i * l_stride));
+                std::copy_n(folds_cv.first.data() + (idx * f_stride), f_stride,
+                            bucket.folds.data() + (i * f_stride));
+                bucket.scores[i] = scores_cv.first[idx];
+            } else {
+                const SizeType j = idx - n1;
+                std::copy_n(leaves_cv.second.data() + (j * l_stride), l_stride,
+                            bucket.leaves.data() + (i * l_stride));
+                std::copy_n(folds_cv.second.data() + (j * f_stride), f_stride,
+                            bucket.folds.data() + (i * f_stride));
+                bucket.scores[i] = scores_cv.second[j];
+            }
+        }
+    }
+
+    struct RescuedLeaves {
+        std::vector<double> leaves;
+        std::vector<FoldType> folds;
+        std::vector<float> scores;
+        std::vector<float> scores_ep;
+        SizeType count{0};
+    };
+
+    RescuedLeaves
+    extend_late_archive(std::span<const FoldType> ffa_fold,
+                        search::detail::LateArchive<FoldType>& archive) {
+        RescuedLeaves out;
+        const SizeType nsegments = m_ffa_plan.get_nsegments_active();
+        if (nsegments < 2 || archive.empty()) {
+            return out;
+        }
+        auto& ws                = get_workspace();
+        auto& world_tree        = ws.world_tree;
+        auto& prune_ws          = ws.prune;
+        auto& branch_ws         = ws.branch;
+        const SizeType l_stride = world_tree.get_leaves_stride();
+        const SizeType f_stride = world_tree.get_folds_stride();
+        const auto coord_init   = m_snail_scheme.get_coord(0);
+
+        std::vector<double> front_leaves;
+        std::vector<FoldType> front_folds;
+        std::vector<float> front_ep_scores;
+        SizeType front_count = 0;
+        std::vector<double> next_leaves;
+        std::vector<FoldType> next_folds;
+        std::vector<float> next_ep_scores;
+        std::vector<SizeType> pass_idx;
+
+        for (SizeType lvl = archive.start_level + 1; lvl < nsegments; ++lvl) {
+            loki::check_interrupt();
+            auto& bucket = archive.buckets[lvl - 1];
+            if (bucket.count > 0) {
+                front_leaves.insert(front_leaves.end(), bucket.leaves.begin(),
+                                    bucket.leaves.end());
+                front_folds.insert(front_folds.end(), bucket.folds.begin(),
+                                   bucket.folds.end());
+                front_ep_scores.insert(front_ep_scores.end(), bucket.count,
+                                       0.0F);
+                front_count += bucket.count;
+                std::vector<double>().swap(bucket.leaves);
+                std::vector<FoldType>().swap(bucket.folds);
+                std::vector<float>().swap(bucket.scores);
+                bucket.count = 0;
+            }
+            if (front_count == 0) {
+                continue;
+            }
+            const auto coord_prev = m_snail_scheme.get_coord(lvl - 1);
+            const auto coord_cur  = m_snail_scheme.get_current_coord(lvl);
+            const auto coord_next = m_snail_scheme.get_coord(lvl);
+            const auto coord_add  = m_snail_scheme.get_segment_coord(lvl);
+            const auto seg_idx    = m_snail_scheme.get_segment_idx(lvl);
+            const auto ffa_seg = m_prune_funcs->load_segment(ffa_fold, seg_idx);
+
+            next_leaves.clear();
+            next_folds.clear();
+            next_ep_scores.clear();
+            SizeType next_count = 0;
+            const SizeType batch_cap =
+                std::max<SizeType>(1, std::min(m_batch_size, front_count));
+            for (SizeType off = 0; off < front_count; off += batch_cap) {
+                const SizeType n_in = std::min(batch_cap, front_count - off);
+                auto batch_leaves =
+                    std::span<double>(front_leaves)
+                        .subspan(off * l_stride, n_in * l_stride);
+                auto batch_folds =
+                    std::span<const FoldType>(front_folds)
+                        .subspan(off * f_stride, n_in * f_stride);
+
+                const SizeType n_branch = m_prune_funcs->branch(
+                    batch_leaves, prune_ws.branched_leaves,
+                    prune_ws.branched_indices, coord_cur, coord_prev, n_in,
+                    branch_ws);
+                if (n_branch == 0) {
+                    continue;
+                }
+                const SizeType n_val = m_prune_funcs->validate(
+                    prune_ws.branched_leaves, prune_ws.branched_indices,
+                    coord_cur, n_branch);
+                if (n_val == 0) {
+                    continue;
+                }
+                m_prune_funcs->resolve(prune_ws.branched_leaves,
+                                       prune_ws.branched_param_idx,
+                                       prune_ws.branched_phase_shift, coord_add,
+                                       coord_cur, coord_init, n_val);
+                SizeType n_act = n_val;
+                if (!m_mask.empty()) {
+                    n_act = m_mask.filter_resolved(
+                        prune_ws.branched_leaves, prune_ws.branched_indices,
+                        prune_ws.branched_param_idx,
+                        prune_ws.branched_phase_shift, l_stride, n_val);
+                    if (n_act == 0) {
+                        continue;
+                    }
+                }
+                m_prune_funcs->shift_add(
+                    batch_folds, prune_ws.branched_indices, ffa_seg,
+                    prune_ws.branched_param_idx, prune_ws.branched_phase_shift,
+                    prune_ws.branched_folds, n_act, 0, n_in);
+                pass_idx.resize(n_act);
+                (void)m_prune_funcs->score_and_filter(prune_ws.branched_folds,
+                                                      prune_ws.branched_scores,
+                                                      pass_idx, -1e30F, n_act);
+
+                auto winners = search::detail::select_greedy_winners(
+                    std::span<const SizeType>(prune_ws.branched_indices)
+                        .first(n_act),
+                    std::span<const float>(prune_ws.branched_scores)
+                        .first(n_act),
+                    {}, n_in, n_act);
+                if (winners.empty()) {
+                    continue;
+                }
+                m_prune_funcs->transform(prune_ws.branched_leaves, winners,
+                                         coord_next, coord_cur, winners.size());
+                const SizeType old_l = next_leaves.size();
+                const SizeType old_f = next_folds.size();
+                next_leaves.resize(old_l + (winners.size() * l_stride));
+                next_folds.resize(old_f + (winners.size() * f_stride));
+                for (SizeType i = 0; i < winners.size(); ++i) {
+                    const SizeType c = winners[i];
+                    std::copy_n(
+                        prune_ws.branched_leaves.data() + (c * l_stride),
+                        l_stride, next_leaves.data() + old_l + (i * l_stride));
+                    std::copy_n(prune_ws.branched_folds.data() + (c * f_stride),
+                                f_stride,
+                                next_folds.data() + old_f + (i * f_stride));
+                    next_ep_scores.push_back(prune_ws.branched_scores[c]);
+                }
+                next_count += winners.size();
+            }
+            front_leaves.swap(next_leaves);
+            front_folds.swap(next_folds);
+            front_ep_scores.swap(next_ep_scores);
+            front_count = next_count;
+        }
+        archive.clear();
+        if (front_count == 0) {
+            return out;
+        }
+
+        // Deduplicate converged trajectories before final ascend.
+        const auto uniq = search::detail::deduplicate_leaves(
+            front_leaves, front_count, l_stride);
+        if (uniq.size() < front_count) {
+            std::vector<double> dedup_l(uniq.size() * l_stride);
+            std::vector<FoldType> dedup_f(uniq.size() * f_stride);
+            std::vector<float> dedup_s(uniq.size());
+            for (SizeType i = 0; i < uniq.size(); ++i) {
+                std::copy_n(front_leaves.data() + (uniq[i] * l_stride),
+                            l_stride, dedup_l.data() + (i * l_stride));
+                std::copy_n(front_folds.data() + (uniq[i] * f_stride), f_stride,
+                            dedup_f.data() + (i * f_stride));
+                dedup_s[i] = front_ep_scores[uniq[i]];
+            }
+            front_leaves.swap(dedup_l);
+            front_folds.swap(dedup_f);
+            front_ep_scores.swap(dedup_s);
+            front_count = uniq.size();
+        }
+
+        const SizeType final_lvl = nsegments - 1;
+        const auto coord_mid     = m_snail_scheme.get_coord(final_lvl);
+        const auto seg_coords =
+            m_snail_scheme.get_segment_coords_so_far(final_lvl);
+        std::vector<float> front_scores = std::move(front_ep_scores);
+        std::vector<float> front_scores_ep(front_count, 0.0F);
+        const SizeType ascend_cap =
+            std::max<SizeType>(1, std::min(m_batch_size, front_count));
+        for (SizeType off = 0; off < front_count; off += ascend_cap) {
+            const SizeType chunk = std::min(ascend_cap, front_count - off);
+            m_prune_funcs->ascend(
+                ffa_fold,
+                std::span<const double>(front_leaves)
+                    .subspan(off * l_stride, chunk * l_stride),
+                std::span<FoldType>(front_folds)
+                    .subspan(off * f_stride, chunk * f_stride),
+                std::span<float>(front_scores).subspan(off, chunk),
+                std::span<float>(front_scores_ep).subspan(off, chunk),
+                seg_coords.first, seg_coords.second, coord_mid,
+                prune_ws.branched_param_idx, prune_ws.branched_phase_shift,
+                chunk);
+        }
+
+        const float final_thresh = m_threshold_scheme.empty()
+                                       ? static_cast<float>(m_cfg.get_snr_min())
+                                       : m_threshold_scheme.back();
+        std::vector<SizeType> kept;
+        kept.reserve(front_count);
+        for (SizeType i = 0; i < front_count; ++i) {
+            if (front_scores[i] >= final_thresh) {
+                kept.push_back(i);
+            }
+        }
+        if (kept.empty()) {
+            return out;
+        }
+        std::sort(kept.begin(), kept.end(), [&](SizeType a, SizeType b) {
+            if (front_scores[a] != front_scores[b]) {
+                return front_scores[a] > front_scores[b];
+            }
+            return search::detail::leaf_bytes_less(
+                front_leaves.data() + (a * l_stride),
+                front_leaves.data() + (b * l_stride), l_stride);
+        });
+
+        out.count = kept.size();
+        out.leaves.resize(out.count * l_stride);
+        out.folds.resize(out.count * f_stride);
+        out.scores.resize(out.count);
+        out.scores_ep.resize(out.count);
+        for (SizeType i = 0; i < out.count; ++i) {
+            const SizeType k = kept[i];
+            std::copy_n(front_leaves.data() + (k * l_stride), l_stride,
+                        out.leaves.data() + (i * l_stride));
+            std::copy_n(front_folds.data() + (k * f_stride), f_stride,
+                        out.folds.data() + (i * f_stride));
+            out.scores[i]    = front_scores[k];
+            out.scores_ep[i] = front_scores_ep[k];
+        }
+        return out;
+    }
+
+    void
+    apply_late_archive_single(std::span<const FoldType> ffa_fold,
+                              search::detail::LateArchive<FoldType>& archive) {
+        auto rescued = extend_late_archive(ffa_fold, archive);
+        if (rescued.count == 0) {
+            return;
+        }
+        auto& world_tree         = get_workspace().world_tree;
+        const SizeType l_stride  = world_tree.get_leaves_stride();
+        const SizeType f_stride  = world_tree.get_folds_stride();
+        const SizeType final_lvl = m_ffa_plan.get_nsegments_active() - 1;
+        const float final_thresh = m_threshold_scheme.empty()
+                                       ? static_cast<float>(m_cfg.get_snr_min())
+                                       : m_threshold_scheme.back();
+
+        if (!m_prune_complete && world_tree.get_size() > 0) {
+            const auto existing = world_tree.get_leaves_circular_view();
+            const auto novel    = search::detail::filter_out_existing_leaves(
+                rescued.leaves, rescued.count, existing.first, existing.second,
+                l_stride);
+            if (novel.empty()) {
+                return;
+            }
+            if (novel.size() < rescued.count) {
+                RescuedLeaves filtered;
+                filtered.count = novel.size();
+                filtered.leaves.resize(filtered.count * l_stride);
+                filtered.folds.resize(filtered.count * f_stride);
+                filtered.scores.resize(filtered.count);
+                filtered.scores_ep.resize(filtered.count);
+                for (SizeType i = 0; i < filtered.count; ++i) {
+                    const SizeType k = novel[i];
+                    std::copy_n(rescued.leaves.data() + (k * l_stride),
+                                l_stride,
+                                filtered.leaves.data() + (i * l_stride));
+                    std::copy_n(rescued.folds.data() + (k * f_stride), f_stride,
+                                filtered.folds.data() + (i * f_stride));
+                    filtered.scores[i]    = rescued.scores[k];
+                    filtered.scores_ep[i] = rescued.scores_ep[k];
+                }
+                rescued = std::move(filtered);
+            }
+        } else {
+            world_tree.reset();
+            m_prune_level    = final_lvl;
+            m_prune_complete = false;
+        }
+        const SizeType added = world_tree.append_ascended(
+            rescued.leaves, rescued.folds, rescued.scores, rescued.scores_ep,
+            rescued.count);
+        if (added > 0) {
+            spdlog::debug(
+                "Late archive: rescued {} leaf/leaves above threshold {:.2f} "
+                "(max S/N {:.2f})",
+                added, final_thresh, rescued.scores[0]);
+            if (m_truth != nullptr) {
+                search::PruneStatsCollection rescued_stats;
+                rescued_stats.update_injection_trace(
+                    search::detail::trace_rescued_leaves(
+                        *m_truth, rescued.leaves, rescued.scores_ep, added,
+                        m_cfg.get_nparams(), l_stride, final_lvl,
+                        m_snail_scheme.get_segment_idx(final_lvl),
+                        m_snail_scheme.get_coord(final_lvl).first,
+                        final_thresh));
+                m_pstats.merge_slice(rescued_stats, /*sum_resolved=*/false);
+            }
+        }
+    }
+
+    void
+    apply_late_archive_merged(std::span<const FoldType> ffa_fold,
+                              search::detail::LateArchive<FoldType>& archive,
+                              SliceResults& merged) {
+        auto rescued = extend_late_archive(ffa_fold, archive);
+        if (rescued.count == 0) {
+            return;
+        }
+        auto& world_tree         = get_workspace().world_tree;
+        const SizeType l_stride  = world_tree.get_leaves_stride();
+        const SizeType final_lvl = m_ffa_plan.get_nsegments_active() - 1;
+        const float final_thresh = m_threshold_scheme.empty()
+                                       ? static_cast<float>(m_cfg.get_snr_min())
+                                       : m_threshold_scheme.back();
+
+        // Compute final widths and transform rescued leaves to the midpoint,
+        // matching finalize_survivors() on the main tree.
+        std::vector<std::uint32_t> widths;
+        if (m_poly_basis == "taylor") {
+            widths.resize(rescued.count);
+            m_prune_funcs->final_widths(rescued.folds, widths);
+        }
+        const auto coord_mid = m_snail_scheme.get_coord(final_lvl);
+        search::detail::check_report_epoch(m_cfg, coord_mid.first,
+                                           "EPMultiPass::report");
+        m_prune_funcs->report(rescued.leaves, coord_mid, rescued.count);
+
+        const auto novel =
+            merged.scratch ? merged.scratch->filter_new_leaves(rescued.leaves,
+                                                               rescued.count)
+                           : search::detail::filter_out_existing_leaves(
+                                 rescued.leaves, rescued.count, merged.leaves,
+                                 {}, l_stride);
+        if (novel.empty()) {
+            return;
+        }
+        std::vector<double> new_leaves(novel.size() * l_stride);
+        std::vector<float> new_scores(novel.size());
+        std::vector<float> new_scores_ep(novel.size());
+        std::vector<std::uint32_t> new_widths;
+        if (!widths.empty()) {
+            new_widths.resize(novel.size());
+        }
+        for (SizeType i = 0; i < novel.size(); ++i) {
+            const SizeType k = novel[i];
+            std::copy_n(rescued.leaves.data() + (k * l_stride), l_stride,
+                        new_leaves.data() + (i * l_stride));
+            new_scores[i]    = rescued.scores[k];
+            new_scores_ep[i] = rescued.scores_ep[k];
+            if (!widths.empty()) {
+                new_widths[i] = widths[k];
+            }
+        }
+
+        if (!merged.scratch &&
+            merged.scores.size() + novel.size() <= m_spill_rows) {
+            merged.leaves.insert(merged.leaves.end(), new_leaves.begin(),
+                                 new_leaves.end());
+            merged.scores.insert(merged.scores.end(), new_scores.begin(),
+                                 new_scores.end());
+            merged.scores_ep.insert(merged.scores_ep.end(),
+                                    new_scores_ep.begin(), new_scores_ep.end());
+            merged.widths.insert(merged.widths.end(), new_widths.begin(),
+                                 new_widths.end());
+        } else {
+            if (!merged.scratch) {
+                merged.scratch = std::make_unique<search::detail::SliceScratch>(
+                    merged.scratch_stem, l_stride);
+                merged.scratch->append_leaves(merged.leaves);
+                merged.scratch->append_scores(merged.scores);
+                merged.scratch->append_scores_ep(merged.scores_ep);
+                merged.scratch->append_widths(merged.widths);
+                std::vector<double>().swap(merged.leaves);
+                std::vector<float>().swap(merged.scores);
+                std::vector<float>().swap(merged.scores_ep);
+                std::vector<std::uint32_t>().swap(merged.widths);
+            }
+            merged.scratch->append_leaves(new_leaves);
+            merged.scratch->append_scores(new_scores);
+            merged.scratch->append_scores_ep(new_scores_ep);
+            merged.scratch->append_widths(new_widths);
+        }
+        merged.prune_level = std::max(merged.prune_level, final_lvl);
+        spdlog::debug(
+            "Late archive: rescued {} leaf/leaves across slices above "
+            "threshold {:.2f} (max S/N {:.2f})",
+            novel.size(), final_thresh, new_scores[0]);
     }
 }; // End Prune::Impl definition
 

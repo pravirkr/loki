@@ -370,6 +370,30 @@ TEST_CASE("EP tree capacity factor is read, validated and kept",
     }
 }
 
+TEST_CASE("EP late archive top-K is read, preserved and can be disabled",
+          "[config][ep]") {
+    const auto defaults = loki::search::EPTomlConfig::from_string(make_doc())
+                              .to_ep_search_config();
+    REQUIRE(defaults.get_late_archive_top_k() == 64);
+    const auto disabled = loki::search::EPTomlConfig::from_string(
+                              make_doc("late_archive_top_k = 0\n"))
+                              .to_ep_search_config();
+    REQUIRE(disabled.get_late_archive_top_k() == 0);
+    const auto custom = loki::search::EPTomlConfig::from_string(
+                            make_doc("late_archive_top_k = 128\n"))
+                            .to_ep_search_config();
+    REQUIRE(custom.get_late_archive_top_k() == 128);
+    REQUIRE(custom.get_updated_ep_config(64, 1.0, 140.0, 141.0)
+                .get_late_archive_top_k() == 128);
+    const std::vector<loki::ParamLimit> limits{{.min = -10.0, .max = 10.0},
+                                               {.min = 140.0, .max = 141.0}};
+    REQUIRE(custom.get_updated_ep_config(64, 1.0, limits)
+                .get_late_archive_top_k() == 128);
+    REQUIRE(custom.with_ep_default_nsegments().get_late_archive_top_k() == 128);
+    REQUIRE(defaults.with_late_archive_top_k(0).get_late_archive_top_k() == 0);
+    REQUIRE(defaults.get_late_archive_top_k() == 64);
+}
+
 TEST_CASE("EP target SNR defaults follow the search parameter count",
           "[config][ep]") {
     const std::vector<double> expected{8.5, 8.5, 9.2, 9.8, 10.0};

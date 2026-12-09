@@ -232,6 +232,14 @@ public:
                            std::span<const FoldType> fold,
                            float score);
 
+    /// Append up to @p count already-ascended leaves into the finalized tree
+    /// (outside an in-place update), capping at remaining capacity.
+    SizeType append_ascended(std::span<const double> leaves_batch,
+                             std::span<const FoldType> folds_batch,
+                             std::span<const float> scores_batch,
+                             std::span<const float> scores_ep_batch,
+                             SizeType count);
+
     /**
      * @brief Add batch during update with threshold filtering, scattered.
      *

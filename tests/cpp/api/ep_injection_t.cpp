@@ -16,6 +16,7 @@
 #include <highfive/highfive.hpp>
 
 #include "loki/algorithms/injection_truth.hpp"
+#include "loki/algorithms/prune.hpp"
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
 #include "loki/pipelines/ep_freq_sweep.hpp"
@@ -280,4 +281,80 @@ TEST_CASE("loki inject CLI reports recovery JSON and writes injection_trace",
     const auto trace = read_run_trace(dir / "cli_ep_results.h5", "004_00");
     REQUIRE(trace.size() == 8);
     CHECK(trace.back().n_in_box >= 1);
+}
+
+TEST_CASE("Greedy top-K late archive rescues late-pruned signals on CPU and "
+          "CUDA and turns off cleanly at 0",
+          "[ep][late_archive]") {
+    constexpr SizeType kNsamps = 65536;
+    constexpr double kTsamp    = 64e-6;
+    constexpr double kTref     = 0.5 * static_cast<double>(kNsamps) * kTsamp;
+    constexpr double kFreq     = 142.3;
+    constexpr double kAcc      = 4.0;
+    constexpr double kSnr      = 18.0;
+
+    std::mt19937 rng(77);
+    std::normal_distribution<float> norm(0.0F, 1.0F);
+    std::vector<float> ts_e(kNsamps);
+    std::vector<float> ts_v(kNsamps, 1.0F);
+    for (float& x : ts_e) {
+        x = norm(rng);
+    }
+    loki::simulation::ModulatorParams mod;
+    mod.acc = kAcc;
+    loki::simulation::PulseSignalConfig pcfg(1.0 / kFreq, kTsamp, kNsamps, kSnr,
+                                             0.1, "derivative", mod, kTref, 77);
+    (void)pcfg.inject(ts_e, ts_v, 32);
+
+    const std::vector<loki::ParamLimit> limits{{.min = -10.0, .max = 10.0},
+                                               {.min = 140.0, .max = 145.0}};
+    const loki::search::PulsarSearchConfig base_cfg(
+        kNsamps, kTsamp, 32, 1.0, limits, 0.3, 1.5, false, 1, 4.0, 1.5, 1024,
+        64, SizeType{1024}, SizeType{8}, 7.0, 1U << 20U, 2);
+
+    // Threshold spike at level 6 (after L_start = 4) prunes EVERY leaf in the
+    // main tree, while the final level threshold (level 7) is normal (7.0).
+    const std::vector<float> spike_thresh{1.0F, 1.0F,  1.0F, 1.0F,
+                                          1.0F, 99.0F, 7.0F};
+    const std::vector<SizeType> ref_segs{4U};
+
+    auto run_one = [&](SizeType top_k, loki::Exec exec) {
+        const auto cfg = base_cfg.with_late_archive_top_k(top_k);
+        const loki::test::TempDir dir("loki-late-archive");
+        loki::algorithms::EPMultiPass<float> ep(cfg, spike_thresh, std::nullopt,
+                                                ref_segs, {}, 1U << 14U, 1024,
+                                                "taylor", false, {}, exec);
+        ep.execute(ts_e, ts_v, dir.path(), "la");
+        const auto h5_path = dir / "la_pruning_nstages_8_results.h5";
+        const HighFive::File file(h5_path.string(), HighFive::File::ReadOnly);
+        const auto run = file.getGroup("runs/004_00");
+        std::vector<float> scores;
+        run.getDataSet("scores").read(scores);
+        float max_s = 0.0F;
+        for (float s : scores) {
+            max_s = std::max(max_s, s);
+        }
+        return std::pair{scores.size(), max_s};
+    };
+
+    // Disabled (0): spike kills everything -> 0 final leaves.
+    const auto [n_off_cpu, max_off_cpu] = run_one(0, loki::Exec::cpu());
+    CHECK(n_off_cpu == 0);
+    CHECK(max_off_cpu == 0.0F);
+
+    // Enabled (16): late archive extends top-16 from levels 4..5 across the
+    // spike and rescues the injected pulsar cleanly.
+    const auto [n_on_cpu, max_on_cpu] = run_one(16, loki::Exec::cpu());
+    CHECK(n_on_cpu > 0);
+    CHECK(max_on_cpu > 12.0F);
+
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        const auto [n_off_gpu, max_off_gpu] = run_one(0, loki::Exec::cuda(0));
+        CHECK(n_off_gpu == 0);
+        CHECK(max_off_gpu == 0.0F);
+
+        const auto [n_on_gpu, max_on_gpu] = run_one(16, loki::Exec::cuda(0));
+        CHECK(n_on_gpu == n_on_cpu);
+        CHECK(max_on_gpu == Catch::Approx(max_on_cpu).margin(1e-3));
+    }
 }

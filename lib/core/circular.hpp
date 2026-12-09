@@ -74,7 +74,8 @@ SizeType circ_taylor_validate_batch(std::span<double> leaves_branch,
                                     double p_orb_min,
                                     double omega_min_sq,
                                     double x_mass_const,
-                                    double validation_significance);
+                                    double validation_significance,
+                                    double propagator_significance = 2.0);
 
 /// omega_min^2 = (2 pi / p_orb_max)^2 of the validation, 0 without a limit.
 [[nodiscard]] inline double

@@ -119,7 +119,9 @@ void bind_prune(py::module_& m) {
                       "Memory (GB) of this chunk run alone: its workers, its "
                       "own shared FFA buffers and the input series.")
         .def_readonly("overlap_fraction", &EPChunkStats::overlap_fraction)
-        .def_readonly("n_seed_slices", &EPChunkStats::n_seed_slices);
+        .def_readonly("n_seed_slices", &EPChunkStats::n_seed_slices)
+        .def_readonly("forecast_leaves", &EPChunkStats::forecast_leaves)
+        .def_readonly("estimated_search_s", &EPChunkStats::estimated_search_s);
 
     py::class_<EPRegionStats>(m_prune, "EPRegionStats")
         .def_property_readonly("max_sugg", &EPRegionStats::get_max_sugg)
@@ -144,7 +146,11 @@ void bind_prune(py::module_& m) {
         .def_property_readonly("max_fold_size",
                                &EPRegionStats::get_max_fold_size)
         .def_property_readonly("nchunks", &EPRegionStats::get_nchunks)
-        .def_property_readonly("chunk_stats", &EPRegionStats::get_chunk_stats);
+        .def_property_readonly("chunk_stats", &EPRegionStats::get_chunk_stats)
+        .def_property_readonly("total_forecast_leaves",
+                               &EPRegionStats::get_total_forecast_leaves)
+        .def_property_readonly("estimated_search_s",
+                               &EPRegionStats::get_estimated_search_s);
 
     bind_ep_region_planner<float>(m_prune, "EPRegionPlannerTime");
     bind_ep_region_planner<ComplexType>(m_prune, "EPRegionPlannerFourier");

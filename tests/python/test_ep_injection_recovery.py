@@ -115,6 +115,62 @@ def test_ep_injection_harness_accel_band(
         assert tr[-1]["in_box_score"] > 10.0
 
 
+@pytest.mark.parametrize("backend", ["cpu", "cuda"])
+def test_late_archive_top_k_config_and_rescue(tmp_path: Path, backend: str) -> None:
+    """Greedy top-K late archive rescues late-pruned signals and disables at 0."""
+    if backend == "cuda" and not _cuda_built():
+        pytest.skip("CUDA backend not built")
+    ts_e, ts_v = _white_noise(seed=77)
+    mod = libloki.simulation.ModulatorParams()
+    mod.acc = 4.0
+    pcfg = libloki.simulation.PulseSignalConfig(
+        1.0 / 142.3, DT, NSAMPS, 18.0, 0.1, "derivative", mod, T_REF, 77
+    )
+    pcfg.inject(ts_e, ts_v, nbins=32)
+
+    limits = np.array([[-10.0, 10.0], [140.0, 145.0]], dtype=np.float64)
+    base_cfg = libloki.configs.PulsarSearchConfig(
+        nsamps=NSAMPS,
+        tsamp=DT,
+        nbins=32,
+        eta=1.0,
+        param_limits=limits,
+        ducy_max=0.3,
+        use_fourier=False,
+        nthreads=1,
+        max_process_memory_gb=4.0,
+        bseg_brute=1024,
+        nsegments=8,
+        prune_poly_order=2,
+    )
+    assert base_cfg.late_archive_top_k == 64
+    assert base_cfg.with_late_archive_top_k(0).late_archive_top_k == 0
+
+    spike = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 99.0, 7.0], dtype=np.float32)
+
+    def _run(top_k: int) -> np.ndarray:
+        cfg = base_cfg.with_late_archive_top_k(top_k)
+        out = tmp_path / f"{backend}_k{top_k}"
+        out.mkdir()
+        ep = libloki.prune.EPMultiPassTime(
+            cfg,
+            spike,
+            ref_segs=[4],
+            max_sugg=1 << 14,
+            batch_size=1024,
+            show_progress=False,
+            backend=backend,
+        )
+        ep.execute(ts_e, ts_v, str(out), "la")
+        with h5py.File(out / "la_pruning_nstages_8_results.h5", "r") as h:
+            return h["runs/004_00/scores"][:]
+
+    assert len(_run(0)) == 0
+    rescued = _run(16)
+    assert len(rescued) > 0
+    assert float(rescued.max()) > 12.0
+
+
 @pytest.mark.parametrize("freq", [141.5, 144.1])
 def test_ep_injection_harness_circular_band(tmp_path: Path, freq: float) -> None:
     """Tracks a 5-parameter circular-band injection at two frequencies (1 thread)."""

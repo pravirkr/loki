@@ -456,6 +456,8 @@ const toml_utils::Schema<EPTomlConfig>& ep_schema() {
                      [](auto& c) -> auto& { return c.overflow_keep_fraction; }),
             field<E>("ep", "tree_capacity_factor",
                      [](auto& c) -> auto& { return c.tree_capacity_factor; }),
+            field<E>("ep", "late_archive_top_k",
+                     [](auto& c) -> auto& { return c.late_archive_top_k; }),
             toml_utils::sub_table<E>(
                 "ep", "rfi", [](auto& c) -> auto& { return c.rfi; },
                 rfi_schema()),
@@ -2019,6 +2021,7 @@ public:
     double m_target_snr;
     double m_overflow_keep_fraction;
     double m_tree_capacity_factor{1.0};
+    SizeType m_late_archive_top_k{64};
 
     double get_x_mass_const() const noexcept {
         constexpr double kSafety = 1.1;
@@ -2160,6 +2163,9 @@ double EPSearchConfig::get_overflow_keep_fraction() const noexcept {
 double EPSearchConfig::get_tree_capacity_factor() const noexcept {
     return m_ep_impl->m_tree_capacity_factor;
 }
+SizeType EPSearchConfig::get_late_archive_top_k() const noexcept {
+    return m_ep_impl->m_late_archive_top_k;
+}
 
 EPSearchConfig EPSearchConfig::get_updated_ep_config(
     SizeType nbins,
@@ -2175,6 +2181,7 @@ EPSearchConfig EPSearchConfig::get_updated_ep_config(
         m_ep_impl->m_overflow_keep_fraction);
     out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
     out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
+    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
     return out;
 }
 
@@ -2192,6 +2199,7 @@ EPSearchConfig EPSearchConfig::get_updated_ep_config(SizeType nbins,
         m_ep_impl->m_overflow_keep_fraction);
     out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
     out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
+    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
     return out;
 }
 
@@ -2207,6 +2215,7 @@ EPSearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
         m_ep_impl->m_overflow_keep_fraction);
     out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
     out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
+    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
     return out;
 }
 
@@ -2239,6 +2248,12 @@ EPSearchConfig EPSearchConfig::with_tree_capacity_factor(double factor) const {
     }
     auto out                              = *this;
     out.m_ep_impl->m_tree_capacity_factor = factor;
+    return out;
+}
+
+EPSearchConfig EPSearchConfig::with_late_archive_top_k(SizeType top_k) const {
+    auto out                            = *this;
+    out.m_ep_impl->m_late_archive_top_k = top_k;
     return out;
 }
 
@@ -2528,6 +2543,11 @@ overflow_keep_fraction = 0.5
 # memory limit (docs/memory.md, "Ring capacity").
 tree_capacity_factor = 1.0
 
+# Per-level top-K leaves archived from level nsegments / 2 onward and extended
+# greedily (best child per parent, no threshold pruning) at the end of each
+# run. Set to 0 to disable completely.
+late_archive_top_k = 64
+
 # RFI control of the pruning (impulsive_veto: CPU only). Omit the table for
 # none.
 # pulsar_mask: frequency windows [f_lo, f_hi] in Hz, masked at every
@@ -2753,7 +2773,8 @@ EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
                           validation_significance, use_conservative_tile,
                           target_snr, overflow_keep_fraction)
         .with_p_orb_max(p_orb_max)
-        .with_tree_capacity_factor(tree_capacity_factor);
+        .with_tree_capacity_factor(tree_capacity_factor)
+        .with_late_archive_top_k(late_archive_top_k);
 }
 
 void EPRFIOptions::validate() const {

@@ -1364,3 +1364,47 @@ Do not retry:
 | More host threads for the descent | Only the block deltas run in parallel; the forward and backward passes are sequential over stages, and idle threads spinning between the parallel loops slow them. |
 | Smooth-min differentiable genealogy (log-sum-exp survival margin on the noise genealogy and signal sample, optimised with L-BFGS-B and augmented Lagrangian) | C 1.108 of the block coordinate descent on the 127-stage production pattern (6.8 s on CPU against 0.08 s for the host moves): per-element exp/log evaluations and flat gradients on sparse late-stage survivor trees lose both time and cost to exact finite-step block counts. |
 | Strided outer-trial OpenMP transpose and OpenMP `pin_shift` / `prepare_pass` with early break in `SignalSample` | Reading `stage_major[s * n + t]` with `n = 2^15` (128 KB stride) caused L1/TLB set-aliasing (+35-45 ms), the inner `if (m <= -1.0F) break` prevented AVX vectorisation, and short OpenMP regions slowed 16-64 bin solves by 40-50 % (0.21-0.27 s against 0.13-0.17 s with a 64 × 32 cache-blocked serial transpose and vectorised active-trial `pin_shift`). |
+
+### Circular crackle–jerk validation and greedy late archive
+
+In `circ_taylor_validate_batch` (CPU and CUDA), validating the `(crackle, jerk)`
+pair in the crackle hole (sign, `p_orb_min`, `p_orb_max`, and companion mass
+`|jerk| <= x_mass * (omega^2)^(7/6)`) mirrors the `(snap, accel)` checks and
+removes unphysical high-omega crackle leaves before they propagate into later
+levels. The check is gated on `is_in_hole(..., propagator_significance)` so
+outside the hole, where `crackle` is unbranched until `transform()`, stale
+crackle values never kill physical snap/accel leaves.
+
+The insulated greedy top-K late archive (`late_archive_top_k`, default `64`,
+`0` disables with zero allocations) records the top-K surviving leaves per level
+from `M/2` onwards, merges exact global top-K across seed slices, and greedily
+extends archived leaves once at the end of each run.
+
+Measured 2026-12-07 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+12.4, Release build) against `0ace43c` on 2^26-sample circular crackle searches
+(`nbins = 16`, `eta = 1.5`, `P_orb >= 1 T_obs`, `m_c <= 10`):
+
+| Workload | `0ace43c` | Crackle–jerk validation (`k = 0`) | With late archive (`k = 64`) |
+|---|---|---|---|
+| 773–783 Hz, 4 runs, 1 slice (`S/N = 32` circular `P_orb = 9000 s`) | 39.34 s (9564 GFLOPs) | 37.21 s (8979 GFLOPs, -5.4 %) | 37.36 s (+0.15 s, +0.4 %) |
+| 685–810 Hz, 2 runs, 6 slices | 77.98 s (21822 GFLOPs, 4 trims) | 74.32 s (20538 GFLOPs, -4.7 %, 3 trims) | 74.58 s (+0.26 s, +0.35 %) |
+
+### Circular branching forecast and tree capacity
+
+`generate_bp_circ_taylor()` (`lib/cpu/circular_cpu.cpp`) previously multiplied
+`n_branches[i]` by `0.5` on each frequency's first `snap` split (`L = 11–12`),
+assuming `circ_taylor_validate_batch` immediately rejects half the leaves.
+Because validation only kills unphysical `snap` once `|snap| > k * dsnap`
+(`k = 5`, roughly 9–10 levels later), the forecast underestimated the live tree
+by `~2x` across the tree's peak (`L = 11–20`), causing pure-noise trims in
+circular searches. Removing the premature `0.5x` makes the forecast conservative
+through the peak and absorbs the early crackle-hole bump as well.
+
+Measured 2026-12-08 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+12.4, Release build) on `2^26`-sample white noise (`eta = 1.5`, 44 GB limit,
+`P_orb >= 1 T_obs`, `m_c <= 10`):
+
+| Band | Before (`defa072` / `5216ccf`) | After |
+|---|---|---|
+| 685–1000 Hz (`nbins = 16`, 2 runs) | 2 chunks (13 + 5 slices), peak 97.7 % / 124.5 % of `max_sugg`, 231.0 s | 2 chunks (34 + 9 slices), 0 overloads, peak 38.9 % / 51.3 %, 232.7 s (+0.7 %) |
+| 515–685 Hz (`nbins = 24`, per run) | 2 chunks (35 + 26 slices), 4–6 overloads/run at L11 (147/32 runs), 325.8 s/run | 3 chunks (64 + 58 + 21 slices), 0 overloads, peak 38.5–42.2 %, 326.7 s/run (+0.3 %) |

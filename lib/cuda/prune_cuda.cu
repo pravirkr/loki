@@ -45,6 +45,7 @@
 #include "lib/detail/utils.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
+#include "lib/search/late_archive.hpp"
 #include "lib/search/prune_mask.hpp"
 #include "lib/search/slice_scratch.hpp"
 
@@ -209,6 +210,139 @@ struct ExecutionStream {
 
     [[nodiscard]] cudaStream_t get() const noexcept { return stream; }
 };
+
+struct LateScoreEntry {
+    float score;
+    uint32_t idx;
+};
+static_assert(sizeof(LateScoreEntry) == 8);
+
+__global__ void kernel_late_archive_hist(const float* __restrict__ scores1,
+                                         SizeType n1,
+                                         const float* __restrict__ scores2,
+                                         SizeType n2,
+                                         float s_min,
+                                         float inv_span,
+                                         uint32_t* __restrict__ hist) {
+    __shared__ uint32_t sh[256];
+    sh[threadIdx.x] = 0U;
+    __syncthreads();
+
+    const SizeType total  = n1 + n2;
+    const SizeType stride = static_cast<SizeType>(gridDim.x) * blockDim.x;
+    for (SizeType i =
+             (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         i < total; i += stride) {
+        const float s = (i < n1) ? scores1[i] : scores2[i - n1];
+        int bin       = static_cast<int>((s - s_min) * inv_span * 256.0F);
+        bin           = bin < 0 ? 0 : (bin > 255 ? 255 : bin);
+        atomicAdd(&sh[bin], 1U);
+    }
+    __syncthreads();
+    if (sh[threadIdx.x] > 0U) {
+        atomicAdd(&hist[threadIdx.x], sh[threadIdx.x]);
+    }
+}
+
+__global__ void
+kernel_late_archive_collect(const float* __restrict__ scores1,
+                            SizeType n1,
+                            const float* __restrict__ scores2,
+                            SizeType n2,
+                            float cutoff,
+                            LateScoreEntry* __restrict__ strict_out,
+                            uint32_t strict_cap,
+                            uint32_t* __restrict__ strict_cnt,
+                            LateScoreEntry* __restrict__ eq_out,
+                            uint32_t eq_cap,
+                            uint32_t* __restrict__ eq_cnt) {
+    const SizeType total  = n1 + n2;
+    const SizeType stride = static_cast<SizeType>(gridDim.x) * blockDim.x;
+    for (SizeType i =
+             (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         i < total; i += stride) {
+        const float s = (i < n1) ? scores1[i] : scores2[i - n1];
+        if (s > cutoff) {
+            const uint32_t pos = atomicAdd(strict_cnt, 1U);
+            if (pos < strict_cap) {
+                strict_out[pos] = {.score = s, .idx = static_cast<uint32_t>(i)};
+            }
+        } else if (s == cutoff) {
+            const uint32_t pos = atomicAdd(eq_cnt, 1U);
+            if (pos < eq_cap) {
+                eq_out[pos] = {.score = s, .idx = static_cast<uint32_t>(i)};
+            }
+        }
+    }
+}
+
+template <typename FoldTypeCUDA>
+__global__ void
+kernel_late_archive_gather_tree(const double* __restrict__ leaves1,
+                                const FoldTypeCUDA* __restrict__ folds1,
+                                const float* __restrict__ scores1,
+                                SizeType n1,
+                                const double* __restrict__ leaves2,
+                                const FoldTypeCUDA* __restrict__ folds2,
+                                const float* __restrict__ scores2,
+                                SizeType l_stride,
+                                SizeType f_stride,
+                                const uint32_t* __restrict__ idx_list,
+                                SizeType count,
+                                double* __restrict__ dst_leaves,
+                                FoldTypeCUDA* __restrict__ dst_folds,
+                                float* __restrict__ dst_scores) {
+    const SizeType out_i = blockIdx.x;
+    if (out_i >= count) {
+        return;
+    }
+    const SizeType src_i   = idx_list[out_i];
+    const bool in_first    = src_i < n1;
+    const SizeType local_i = in_first ? src_i : (src_i - n1);
+    const double* src_l = (in_first ? leaves1 : leaves2) + (local_i * l_stride);
+    const FoldTypeCUDA* src_f =
+        (in_first ? folds1 : folds2) + (local_i * f_stride);
+    double* out_l       = dst_leaves + (out_i * l_stride);
+    FoldTypeCUDA* out_f = dst_folds + (out_i * f_stride);
+    for (SizeType j = threadIdx.x; j < l_stride; j += blockDim.x) {
+        out_l[j] = src_l[j];
+    }
+    for (SizeType j = threadIdx.x; j < f_stride; j += blockDim.x) {
+        out_f[j] = src_f[j];
+    }
+    if (threadIdx.x == 0) {
+        dst_scores[out_i] = in_first ? scores1[local_i] : scores2[local_i];
+    }
+}
+
+__global__ void
+kernel_late_archive_gather_winners(const double* __restrict__ src_leaves,
+                                   const uint32_t* __restrict__ src_origins,
+                                   const uint32_t* __restrict__ src_param_idx,
+                                   const float* __restrict__ src_phase_shift,
+                                   SizeType l_stride,
+                                   const uint32_t* __restrict__ win_idx,
+                                   SizeType n_win,
+                                   double* __restrict__ dst_leaves,
+                                   uint32_t* __restrict__ dst_origins,
+                                   uint32_t* __restrict__ dst_param_idx,
+                                   float* __restrict__ dst_phase_shift) {
+    const SizeType out_i = blockIdx.x;
+    if (out_i >= n_win) {
+        return;
+    }
+    const SizeType c  = win_idx[out_i];
+    const double* src = src_leaves + (c * l_stride);
+    double* dst       = dst_leaves + (out_i * l_stride);
+    for (SizeType j = threadIdx.x; j < l_stride; j += blockDim.x) {
+        dst[j] = src[j];
+    }
+    if (threadIdx.x == 0) {
+        dst_origins[out_i]     = src_origins[c];
+        dst_param_idx[out_i]   = src_param_idx[c];
+        dst_phase_shift[out_i] = src_phase_shift[c];
+    }
+}
 
 __global__ void kernel_cached_score_mask(const float* scores,
                                          const uint8_t* valid,
@@ -439,9 +573,10 @@ public:
         const auto n_slices = get_n_seed_slices();
         // The tree restarts with every slice: its largest live count and its
         // overload trims over the run.
-        const auto& world_tree = get_workspace().world_tree;
-        SizeType peak_live     = 0;
-        SizeType n_overloads   = 0;
+        const auto& world_tree       = get_workspace().world_tree;
+        SizeType peak_live           = 0;
+        SizeType n_overloads         = 0;
+        const SizeType archive_top_k = m_cfg.get_late_archive_top_k();
         if (n_slices == 1) {
             initialize(ffa_fold, ref_seg, m_stream, std::nullopt);
             spdlog::debug("Pruning run {:03d}: initialized", ref_seg);
@@ -451,6 +586,11 @@ public:
             // Write results (after transforming to middle of the data)
             RunResults results;
             collect_survivors(results);
+            if (archive_top_k > 0 && !m_late_archive.empty()) {
+                apply_late_archive_results(ffa_fold, m_late_archive, results,
+                                           actual_result_file, run_name,
+                                           m_stream);
+            }
             report_survivors(actual_result_file, run_name, results);
         } else {
             // Prune the seeds slice by slice over the same FFA output and
@@ -460,12 +600,17 @@ public:
             // beside the result file, in batch-sized pieces, so the host
             // never holds a large slice.
             RunResults results;
+            search::detail::LateArchive<HostFoldT> run_archive;
             SizeType prune_level = 0;
             for (SizeType s = 0; s < n_slices; ++s) {
                 initialize(ffa_fold, ref_seg, m_stream,
                            search::SeedSlice{.f_begin = m_seed_edges[s],
                                              .f_end   = m_seed_edges[s + 1]});
                 prune_seeds(ffa_fold, ascend_levels);
+                if (archive_top_k > 0 && !m_late_archive.empty()) {
+                    run_archive.merge_slice(m_late_archive, archive_top_k);
+                    m_late_archive.clear();
+                }
                 peak_live = std::max(peak_live, world_tree.peak_live());
                 n_overloads += world_tree.overload_count();
                 collect_slice(results, actual_result_file, run_name);
@@ -476,6 +621,11 @@ public:
             // The run's stats and depth, as one prune of all seeds has them.
             m_pstats      = std::move(results.stats);
             m_prune_level = prune_level;
+            if (archive_top_k > 0 && !run_archive.empty()) {
+                apply_late_archive_results(ffa_fold, run_archive, results,
+                                           actual_result_file, run_name,
+                                           m_stream);
+            }
             report_survivors(actual_result_file, run_name, results);
         }
 
@@ -559,6 +709,7 @@ private:
     thrust::device_vector<FoldTypeCUDA> m_harvest_folds_d;
     const InjectionTruth* m_truth{nullptr};
     thrust::device_vector<DeviceTraceBlock> m_trace_blocks_d;
+    search::detail::LateArchive<HostFoldT> m_late_archive;
 
     void record_injection_trace(SizeType level,
                                 SizeType seg_idx,
@@ -991,6 +1142,13 @@ private:
 
         m_prune_level    = 0;
         m_prune_complete = false;
+        if (m_cfg.get_late_archive_top_k() > 0) {
+            m_late_archive.reset(m_ffa_plan.get_nsegments_active(),
+                                 world_tree.get_leaves_stride(),
+                                 world_tree.get_folds_stride());
+        } else {
+            m_late_archive.clear();
+        }
 
         // Initialize the world tree with the first segment (seeded once per
         // run by initialize_run)
@@ -1700,11 +1858,785 @@ private:
         };
         m_pstats.update_stats(pstats_cur);
         record_injection_trace(m_prune_level, seg_idx_cur, threshold, stream);
+        if (m_cfg.get_late_archive_top_k() > 0) {
+            record_late_archive(m_prune_level, stats.score_min, stats.score_max,
+                                stream);
+        }
 
         // Check if no survivors
         if (world_tree.get_size() == 0) {
             m_prune_complete = true;
             return;
+        }
+    }
+
+    void record_late_archive(SizeType level,
+                             float score_min,
+                             float score_max,
+                             cudaStream_t stream) {
+        const SizeType top_k = m_cfg.get_late_archive_top_k();
+        const SizeType nsegs = m_ffa_plan.get_nsegments_active();
+        if (top_k == 0 || level < m_late_archive.start_level ||
+            level + 1 >= nsegs) {
+            return;
+        }
+        const auto& world_tree = get_workspace().world_tree;
+        const SizeType total   = world_tree.get_size();
+        if (total == 0) {
+            return;
+        }
+        const auto scores_cv = world_tree.get_scores_circular_view();
+        const auto leaves_cv = world_tree.get_leaves_circular_view();
+        const auto folds_cv  = world_tree.get_folds_circular_view();
+        const SizeType n1    = scores_cv.first.size();
+        const SizeType n2    = scores_cv.second.size();
+        const SizeType keep  = std::min(top_k, total);
+
+        std::vector<uint32_t> top_idx;
+        if (total <= std::max<SizeType>(top_k * 8, 4096)) {
+            std::vector<float> scores_h(total);
+            if (n1 > 0) {
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(scores_h.data(), scores_cv.first.data(),
+                                    n1 * sizeof(float), cudaMemcpyDeviceToHost,
+                                    stream),
+                    "late archive small scores1 copy failed");
+            }
+            if (n2 > 0) {
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(scores_h.data() + n1,
+                                    scores_cv.second.data(), n2 * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "late archive small scores2 copy failed");
+            }
+            cuda_utils::check_cuda_call(
+                cudaStreamSynchronize(stream),
+                "late archive small scores sync failed");
+            const auto sel = search::detail::select_top_k_indices(
+                std::span<const float>(scores_h), {}, keep);
+            top_idx.assign(sel.begin(), sel.end());
+        } else if (score_max <= score_min + 1e-6F) {
+            top_idx.resize(keep);
+            for (SizeType i = 0; i < keep; ++i) {
+                top_idx[i] = static_cast<uint32_t>(i);
+            }
+        } else {
+            thrust::device_vector<uint32_t> hist_d(256, 0U);
+            const uint32_t cap =
+                static_cast<uint32_t>(std::max<SizeType>(top_k * 8, 8192));
+            thrust::device_vector<LateScoreEntry> strict_d(cap);
+            thrust::device_vector<LateScoreEntry> eq_d(keep);
+            thrust::device_vector<uint32_t> cnts_d(2, 0U);
+
+            float lo       = score_min;
+            float hi       = score_max;
+            bool collected = false;
+            std::vector<LateScoreEntry> cands;
+            const int blocks =
+                static_cast<int>(std::min<SizeType>((total + 255) / 256, 256));
+
+            for (int attempt = 0; attempt < 4 && !collected; ++attempt) {
+                const float span = hi - lo;
+                if (!(span > 1e-6F)) {
+                    break;
+                }
+                cuda_utils::check_cuda_call(
+                    cudaMemsetAsync(thrust::raw_pointer_cast(hist_d.data()), 0,
+                                    256 * sizeof(uint32_t), stream),
+                    "late archive hist reset failed");
+                kernel_late_archive_hist<<<blocks, 256, 0, stream>>>(
+                    scores_cv.first.data(), n1, scores_cv.second.data(), n2, lo,
+                    1.0F / span, thrust::raw_pointer_cast(hist_d.data()));
+                cuda_utils::check_last_cuda_error(
+                    "kernel_late_archive_hist failed");
+                std::array<uint32_t, 256> hist_h{};
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(
+                        hist_h.data(), thrust::raw_pointer_cast(hist_d.data()),
+                        256 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
+                    "late archive hist copy failed");
+                cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                            "late archive hist sync failed");
+                uint64_t cum = 0;
+                int b_cut    = 0;
+                for (int b = 255; b >= 0; --b) {
+                    cum += hist_h[static_cast<SizeType>(b)];
+                    if (cum >= keep) {
+                        b_cut = b;
+                        break;
+                    }
+                }
+                const float bin_w = span / 256.0F;
+                const float cutoff =
+                    (b_cut == 0) ? (lo - 1e-5F * span)
+                                 : (lo + (static_cast<float>(b_cut) * bin_w) -
+                                    (1e-5F * span));
+
+                cuda_utils::check_cuda_call(
+                    cudaMemsetAsync(thrust::raw_pointer_cast(cnts_d.data()), 0,
+                                    2 * sizeof(uint32_t), stream),
+                    "late archive cnts reset failed");
+                kernel_late_archive_collect<<<blocks, 256, 0, stream>>>(
+                    scores_cv.first.data(), n1, scores_cv.second.data(), n2,
+                    cutoff, thrust::raw_pointer_cast(strict_d.data()), cap,
+                    thrust::raw_pointer_cast(cnts_d.data()),
+                    thrust::raw_pointer_cast(eq_d.data()),
+                    static_cast<uint32_t>(keep),
+                    thrust::raw_pointer_cast(cnts_d.data()) + 1);
+                cuda_utils::check_last_cuda_error(
+                    "kernel_late_archive_collect failed");
+                std::array<uint32_t, 2> cnts_h{};
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(
+                        cnts_h.data(), thrust::raw_pointer_cast(cnts_d.data()),
+                        2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
+                    "late archive cnts copy failed");
+                cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                            "late archive cnts sync failed");
+                if (cnts_h[0] <= cap) {
+                    const uint32_t n_strict = cnts_h[0];
+                    const uint32_t n_eq =
+                        std::min(cnts_h[1], static_cast<uint32_t>(keep));
+                    cands.resize(n_strict + n_eq);
+                    if (n_strict > 0) {
+                        cuda_utils::check_cuda_call(
+                            cudaMemcpyAsync(
+                                cands.data(),
+                                thrust::raw_pointer_cast(strict_d.data()),
+                                n_strict * sizeof(LateScoreEntry),
+                                cudaMemcpyDeviceToHost, stream),
+                            "late archive strict copy failed");
+                    }
+                    if (n_eq > 0) {
+                        cuda_utils::check_cuda_call(
+                            cudaMemcpyAsync(
+                                cands.data() + n_strict,
+                                thrust::raw_pointer_cast(eq_d.data()),
+                                n_eq * sizeof(LateScoreEntry),
+                                cudaMemcpyDeviceToHost, stream),
+                            "late archive eq copy failed");
+                    }
+                    cuda_utils::check_cuda_call(
+                        cudaStreamSynchronize(stream),
+                        "late archive collect sync failed");
+                    collected = true;
+                } else {
+                    lo = cutoff;
+                }
+            }
+            if (!collected || cands.size() < keep) {
+                std::vector<float> scores_h(total);
+                if (n1 > 0) {
+                    cuda_utils::check_cuda_call(
+                        cudaMemcpyAsync(scores_h.data(), scores_cv.first.data(),
+                                        n1 * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "late archive fallback scores1 copy failed");
+                }
+                if (n2 > 0) {
+                    cuda_utils::check_cuda_call(
+                        cudaMemcpyAsync(
+                            scores_h.data() + n1, scores_cv.second.data(),
+                            n2 * sizeof(float), cudaMemcpyDeviceToHost, stream),
+                        "late archive fallback scores2 copy failed");
+                }
+                cuda_utils::check_cuda_call(
+                    cudaStreamSynchronize(stream),
+                    "late archive fallback scores sync failed");
+                const auto sel = search::detail::select_top_k_indices(
+                    std::span<const float>(scores_h), {}, keep);
+                top_idx.assign(sel.begin(), sel.end());
+            } else {
+                std::sort(cands.begin(), cands.end(),
+                          [](const LateScoreEntry& a, const LateScoreEntry& b) {
+                              if (a.score != b.score) {
+                                  return a.score > b.score;
+                              }
+                              return a.idx < b.idx;
+                          });
+                top_idx.resize(keep);
+                for (SizeType i = 0; i < keep; ++i) {
+                    top_idx[i] = cands[i].idx;
+                }
+            }
+        }
+
+        if (top_idx.empty()) {
+            return;
+        }
+        const SizeType l_stride = world_tree.get_leaves_stride();
+        const SizeType f_stride = world_tree.get_folds_stride();
+        thrust::device_vector<uint32_t> idx_d(top_idx.size());
+        thrust::device_vector<double> dst_leaves_d(top_idx.size() * l_stride);
+        thrust::device_vector<FoldTypeCUDA> dst_folds_d(top_idx.size() *
+                                                        f_stride);
+        thrust::device_vector<float> dst_scores_d(top_idx.size());
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(idx_d.data()),
+                            top_idx.data(), top_idx.size() * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive idx H2D failed");
+        kernel_late_archive_gather_tree<<<
+            static_cast<unsigned int>(top_idx.size()), 256, 0, stream>>>(
+            leaves_cv.first.data(), folds_cv.first.data(),
+            scores_cv.first.data(), n1, leaves_cv.second.data(),
+            folds_cv.second.data(), scores_cv.second.data(), l_stride, f_stride,
+            thrust::raw_pointer_cast(idx_d.data()), top_idx.size(),
+            thrust::raw_pointer_cast(dst_leaves_d.data()),
+            thrust::raw_pointer_cast(dst_folds_d.data()),
+            thrust::raw_pointer_cast(dst_scores_d.data()));
+        cuda_utils::check_last_cuda_error(
+            "kernel_late_archive_gather_tree failed");
+
+        auto& bucket = m_late_archive.buckets[level];
+        bucket.count = top_idx.size();
+        bucket.leaves.resize(bucket.count * l_stride);
+        bucket.folds.resize(bucket.count * f_stride);
+        bucket.scores.resize(bucket.count);
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(bucket.leaves.data(),
+                            thrust::raw_pointer_cast(dst_leaves_d.data()),
+                            bucket.leaves.size() * sizeof(double),
+                            cudaMemcpyDeviceToHost, stream),
+            "late archive leaves D2H failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(bucket.folds.data(),
+                            thrust::raw_pointer_cast(dst_folds_d.data()),
+                            bucket.folds.size() * sizeof(FoldTypeCUDA),
+                            cudaMemcpyDeviceToHost, stream),
+            "late archive folds D2H failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(bucket.scores.data(),
+                            thrust::raw_pointer_cast(dst_scores_d.data()),
+                            bucket.scores.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream),
+            "late archive scores D2H failed");
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "late archive gather sync failed");
+    }
+
+    void
+    apply_late_archive_results(cuda::std::span<const FoldTypeCUDA> ffa_fold,
+                               search::detail::LateArchive<HostFoldT>& archive,
+                               RunResults& results,
+                               const std::filesystem::path& result_file,
+                               std::string_view run_name,
+                               cudaStream_t stream) {
+        const SizeType nsegments = m_ffa_plan.get_nsegments_active();
+        if (nsegments < 2 || archive.empty()) {
+            return;
+        }
+        auto& ws                = get_workspace();
+        auto& world_tree        = ws.world_tree;
+        auto& prune_ws          = ws.prune;
+        auto& scratch_ws        = ws.scratch;
+        const auto branch_ws    = ws.branch.get_view();
+        const SizeType l_stride = world_tree.get_leaves_stride();
+        const SizeType f_stride = world_tree.get_folds_stride();
+        const auto coord_init   = m_snail_scheme.get_coord(0);
+
+        std::vector<double> front_leaves;
+        std::vector<HostFoldT> front_folds;
+        std::vector<float> front_ep_scores;
+        SizeType front_count = 0;
+        std::vector<double> next_leaves;
+        std::vector<HostFoldT> next_folds;
+        std::vector<float> next_ep_scores;
+
+        thrust::device_vector<double> batch_leaves_d;
+        thrust::device_vector<FoldTypeCUDA> batch_folds_d;
+        thrust::device_vector<uint32_t> win_idx_d;
+        thrust::device_vector<double> win_leaves_d;
+        thrust::device_vector<FoldTypeCUDA> win_folds_d;
+        thrust::device_vector<uint32_t> win_origins_d;
+        thrust::device_vector<uint32_t> win_param_idx_d;
+        thrust::device_vector<float> win_phase_shift_d;
+        thrust::device_vector<uint8_t> win_valid_d;
+        std::vector<uint32_t> origins_h;
+        std::vector<float> scores_h;
+        std::vector<uint8_t> valid_h;
+
+        for (SizeType lvl = archive.start_level + 1; lvl < nsegments; ++lvl) {
+            loki::interrupt::check(stream);
+            auto& bucket = archive.buckets[lvl - 1];
+            if (bucket.count > 0) {
+                front_leaves.insert(front_leaves.end(), bucket.leaves.begin(),
+                                    bucket.leaves.end());
+                front_folds.insert(front_folds.end(), bucket.folds.begin(),
+                                   bucket.folds.end());
+                front_ep_scores.insert(front_ep_scores.end(), bucket.count,
+                                       0.0F);
+                front_count += bucket.count;
+                std::vector<double>().swap(bucket.leaves);
+                std::vector<HostFoldT>().swap(bucket.folds);
+                std::vector<float>().swap(bucket.scores);
+                bucket.count = 0;
+            }
+            if (front_count == 0) {
+                continue;
+            }
+            const auto coord_prev = m_snail_scheme.get_coord(lvl - 1);
+            const auto coord_cur  = m_snail_scheme.get_current_coord(lvl);
+            const auto coord_next = m_snail_scheme.get_coord(lvl);
+            const auto coord_add  = m_snail_scheme.get_segment_coord(lvl);
+            const auto seg_idx    = m_snail_scheme.get_segment_idx(lvl);
+            const auto ffa_seg = m_prune_funcs->load_segment(ffa_fold, seg_idx);
+
+            next_leaves.clear();
+            next_folds.clear();
+            next_ep_scores.clear();
+            SizeType next_count      = 0;
+            const SizeType batch_cap = std::max<SizeType>(
+                1, std::min<SizeType>({m_batch_size, front_count, 4096}));
+            for (SizeType off = 0; off < front_count; off += batch_cap) {
+                const SizeType n_in = std::min(batch_cap, front_count - off);
+                batch_leaves_d.resize(n_in * l_stride);
+                batch_folds_d.resize(n_in * f_stride);
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(
+                        thrust::raw_pointer_cast(batch_leaves_d.data()),
+                        front_leaves.data() + (off * l_stride),
+                        n_in * l_stride * sizeof(double),
+                        cudaMemcpyHostToDevice, stream),
+                    "late archive batch leaves H2D failed");
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(
+                        thrust::raw_pointer_cast(batch_folds_d.data()),
+                        front_folds.data() + (off * f_stride),
+                        n_in * f_stride * sizeof(FoldTypeCUDA),
+                        cudaMemcpyHostToDevice, stream),
+                    "late archive batch folds H2D failed");
+
+                const SizeType n_branch = m_prune_funcs->branch(
+                    cuda_utils::as_span(batch_leaves_d),
+                    cuda_utils::as_span(prune_ws.branched_leaves_d),
+                    cuda_utils::as_span(prune_ws.branched_indices_d),
+                    cuda_utils::as_span(prune_ws.validation_mask_d), coord_cur,
+                    coord_prev, n_in, branch_ws, scratch_ws, stream);
+                if (n_branch == 0) {
+                    continue;
+                }
+                const SizeType n_val = m_prune_funcs->validate(
+                    cuda_utils::as_span(prune_ws.branched_leaves_d),
+                    cuda_utils::as_span(prune_ws.branched_indices_d),
+                    cuda_utils::as_span(prune_ws.validation_mask_d), coord_cur,
+                    n_branch, scratch_ws, stream);
+                if (n_val == 0) {
+                    continue;
+                }
+                m_prune_funcs->resolve(
+                    cuda_utils::as_span(prune_ws.branched_leaves_d),
+                    cuda_utils::as_span(prune_ws.validation_mask_d),
+                    cuda_utils::as_span(prune_ws.branched_param_idx_d),
+                    cuda_utils::as_span(prune_ws.branched_phase_shift_d),
+                    coord_add, coord_cur, coord_init, n_branch, stream);
+                if (m_mask_on_device) {
+                    const auto grid =
+                        static_cast<unsigned int>((n_branch + 255) / 256);
+                    kernel_mask_resolved<<<grid, 256, 0, stream>>>(
+                        thrust::raw_pointer_cast(
+                            prune_ws.branched_param_idx_d.data()),
+                        thrust::raw_pointer_cast(
+                            prune_ws.validation_mask_d.data()),
+                        thrust::raw_pointer_cast(m_mask_d.data()),
+                        m_mask.get_n_cells(), n_branch, nullptr);
+                    cuda_utils::check_last_cuda_error(
+                        "late archive kernel_mask_resolved failed");
+                }
+                (void)m_prune_funcs->shift_add_score(
+                    cuda_utils::as_span(batch_folds_d),
+                    cuda_utils::as_span(prune_ws.branched_indices_d),
+                    cuda_utils::as_span(prune_ws.validation_mask_d), ffa_seg,
+                    cuda_utils::as_span(prune_ws.branched_param_idx_d),
+                    cuda_utils::as_span(prune_ws.branched_phase_shift_d),
+                    cuda::std::span<FoldTypeCUDA>{},
+                    cuda_utils::as_span(prune_ws.branched_scores_d),
+                    cuda_utils::as_span(prune_ws.filtered_mask_d), -1e30F,
+                    n_branch, 0, n_in, scratch_ws, stream, nullptr);
+
+                origins_h.resize(n_branch);
+                scores_h.resize(n_branch);
+                valid_h.resize(n_branch);
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(origins_h.data(),
+                                    thrust::raw_pointer_cast(
+                                        prune_ws.branched_indices_d.data()),
+                                    n_branch * sizeof(uint32_t),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "late archive origins D2H failed");
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(scores_h.data(),
+                                    thrust::raw_pointer_cast(
+                                        prune_ws.branched_scores_d.data()),
+                                    n_branch * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "late archive scores D2H failed");
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(valid_h.data(),
+                                    thrust::raw_pointer_cast(
+                                        prune_ws.validation_mask_d.data()),
+                                    n_branch * sizeof(uint8_t),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "late archive valid D2H failed");
+                cuda_utils::check_cuda_call(
+                    cudaStreamSynchronize(stream),
+                    "late archive batch D2H sync failed");
+
+                const auto winners = search::detail::select_greedy_winners(
+                    std::span<const uint32_t>(origins_h),
+                    std::span<const float>(scores_h),
+                    std::span<const uint8_t>(valid_h), n_in, n_branch);
+                if (winners.empty()) {
+                    continue;
+                }
+                const SizeType n_win = winners.size();
+                std::vector<uint32_t> win_u32(n_win);
+                for (SizeType i = 0; i < n_win; ++i) {
+                    win_u32[i] = static_cast<uint32_t>(winners[i]);
+                    next_ep_scores.push_back(scores_h[winners[i]]);
+                }
+                win_idx_d.resize(n_win);
+                win_leaves_d.resize(n_win * l_stride);
+                win_folds_d.resize(n_win * f_stride);
+                win_origins_d.resize(n_win);
+                win_param_idx_d.resize(n_win);
+                win_phase_shift_d.resize(n_win);
+                win_valid_d.assign(n_win, 1U);
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(thrust::raw_pointer_cast(win_idx_d.data()),
+                                    win_u32.data(), n_win * sizeof(uint32_t),
+                                    cudaMemcpyHostToDevice, stream),
+                    "late archive win_idx H2D failed");
+                kernel_late_archive_gather_winners<<<
+                    static_cast<unsigned int>(n_win), 256, 0, stream>>>(
+                    thrust::raw_pointer_cast(prune_ws.branched_leaves_d.data()),
+                    thrust::raw_pointer_cast(
+                        prune_ws.branched_indices_d.data()),
+                    thrust::raw_pointer_cast(
+                        prune_ws.branched_param_idx_d.data()),
+                    thrust::raw_pointer_cast(
+                        prune_ws.branched_phase_shift_d.data()),
+                    l_stride, thrust::raw_pointer_cast(win_idx_d.data()), n_win,
+                    thrust::raw_pointer_cast(win_leaves_d.data()),
+                    thrust::raw_pointer_cast(win_origins_d.data()),
+                    thrust::raw_pointer_cast(win_param_idx_d.data()),
+                    thrust::raw_pointer_cast(win_phase_shift_d.data()));
+                cuda_utils::check_last_cuda_error(
+                    "kernel_late_archive_gather_winners failed");
+
+                m_prune_funcs->shift_add(
+                    cuda_utils::as_span(batch_folds_d),
+                    cuda_utils::as_span(win_origins_d),
+                    cuda_utils::as_span(win_valid_d), ffa_seg,
+                    cuda_utils::as_span(win_param_idx_d),
+                    cuda_utils::as_span(win_phase_shift_d),
+                    cuda_utils::as_span(win_folds_d), n_win, 0, n_in, stream);
+                m_prune_funcs->transform(cuda_utils::as_span(win_leaves_d), {},
+                                         coord_next, coord_cur, n_win, stream);
+
+                const SizeType old_l = next_leaves.size();
+                const SizeType old_f = next_folds.size();
+                next_leaves.resize(old_l + (n_win * l_stride));
+                next_folds.resize(old_f + (n_win * f_stride));
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(
+                        next_leaves.data() + old_l,
+                        thrust::raw_pointer_cast(win_leaves_d.data()),
+                        n_win * l_stride * sizeof(double),
+                        cudaMemcpyDeviceToHost, stream),
+                    "late archive next leaves D2H failed");
+                cuda_utils::check_cuda_call(
+                    cudaMemcpyAsync(
+                        next_folds.data() + old_f,
+                        thrust::raw_pointer_cast(win_folds_d.data()),
+                        n_win * f_stride * sizeof(FoldTypeCUDA),
+                        cudaMemcpyDeviceToHost, stream),
+                    "late archive next folds D2H failed");
+                cuda_utils::check_cuda_call(
+                    cudaStreamSynchronize(stream),
+                    "late archive next D2H sync failed");
+                next_count += n_win;
+            }
+            front_leaves.swap(next_leaves);
+            front_folds.swap(next_folds);
+            front_ep_scores.swap(next_ep_scores);
+            front_count = next_count;
+        }
+        archive.clear();
+        if (front_count == 0) {
+            return;
+        }
+
+        const auto uniq = search::detail::deduplicate_leaves(
+            front_leaves, front_count, l_stride);
+        if (uniq.size() < front_count) {
+            std::vector<double> dedup_l(uniq.size() * l_stride);
+            std::vector<HostFoldT> dedup_f(uniq.size() * f_stride);
+            std::vector<float> dedup_s(uniq.size());
+            for (SizeType i = 0; i < uniq.size(); ++i) {
+                std::copy_n(front_leaves.data() + (uniq[i] * l_stride),
+                            l_stride, dedup_l.data() + (i * l_stride));
+                std::copy_n(front_folds.data() + (uniq[i] * f_stride), f_stride,
+                            dedup_f.data() + (i * f_stride));
+                dedup_s[i] = front_ep_scores[uniq[i]];
+            }
+            front_leaves.swap(dedup_l);
+            front_folds.swap(dedup_f);
+            front_ep_scores.swap(dedup_s);
+            front_count = uniq.size();
+        }
+
+        const SizeType final_lvl = nsegments - 1;
+        const auto coord_mid     = m_snail_scheme.get_coord(final_lvl);
+        const auto seg_coords =
+            m_snail_scheme.get_segment_coords_so_far(final_lvl);
+        const SizeType n_segs_so_far = seg_coords.first.size();
+        if (n_segs_so_far > 0) {
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(
+                    thrust::raw_pointer_cast(ws.idx_segments_d.data()),
+                    seg_coords.first.data(), n_segs_so_far * sizeof(uint32_t),
+                    cudaMemcpyHostToDevice, stream),
+                "late archive ascend idx_segments H2D failed");
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(
+                    thrust::raw_pointer_cast(ws.coord_segments_d.data()),
+                    seg_coords.second.data(),
+                    n_segs_so_far * sizeof(std::pair<double, double>),
+                    cudaMemcpyHostToDevice, stream),
+                "late archive ascend coord_segments H2D failed");
+            cuda_utils::check_cuda_call(
+                cudaStreamSynchronize(stream),
+                "late archive ascend segments sync failed");
+        }
+
+        thrust::device_vector<double> asc_leaves_d(front_count * l_stride);
+        thrust::device_vector<FoldTypeCUDA> asc_folds_d(front_count * f_stride);
+        thrust::device_vector<float> asc_scores_d(front_count, 0.0F);
+        thrust::device_vector<float> asc_scores_ep_d(front_count, 0.0F);
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(asc_leaves_d.data()),
+                            front_leaves.data(),
+                            front_count * l_stride * sizeof(double),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive ascend leaves H2D failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(asc_folds_d.data()),
+                            front_folds.data(),
+                            front_count * f_stride * sizeof(FoldTypeCUDA),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive ascend folds H2D failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(asc_scores_d.data()),
+                            front_ep_scores.data(), front_count * sizeof(float),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive ascend scores H2D failed");
+
+        const SizeType ascend_cap =
+            std::max<SizeType>(1, std::min(m_batch_size, front_count));
+        for (SizeType off = 0; off < front_count; off += ascend_cap) {
+            const SizeType chunk = std::min(ascend_cap, front_count - off);
+            m_prune_funcs->ascend(
+                ffa_fold,
+                cuda_utils::as_span(asc_leaves_d)
+                    .subspan(off * l_stride, chunk * l_stride),
+                cuda_utils::as_span(asc_folds_d)
+                    .subspan(off * f_stride, chunk * f_stride),
+                cuda_utils::as_span(asc_scores_d).subspan(off, chunk),
+                cuda_utils::as_span(asc_scores_ep_d).subspan(off, chunk),
+                cuda_utils::as_span(ws.idx_segments_d).first(n_segs_so_far),
+                cuda_utils::as_span(ws.coord_segments_d).first(n_segs_so_far),
+                coord_mid, cuda_utils::as_span(prune_ws.branched_param_idx_d),
+                cuda_utils::as_span(prune_ws.branched_phase_shift_d), chunk,
+                stream);
+        }
+
+        std::vector<float> front_scores(front_count);
+        std::vector<float> front_scores_ep(front_count);
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(front_scores.data(),
+                            thrust::raw_pointer_cast(asc_scores_d.data()),
+                            front_count * sizeof(float), cudaMemcpyDeviceToHost,
+                            stream),
+            "late archive ascend scores D2H failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(front_scores_ep.data(),
+                            thrust::raw_pointer_cast(asc_scores_ep_d.data()),
+                            front_count * sizeof(float), cudaMemcpyDeviceToHost,
+                            stream),
+            "late archive ascend scores_ep D2H failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(front_folds.data(),
+                            thrust::raw_pointer_cast(asc_folds_d.data()),
+                            front_count * f_stride * sizeof(FoldTypeCUDA),
+                            cudaMemcpyDeviceToHost, stream),
+            "late archive ascend folds D2H failed");
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "late archive ascend sync failed");
+
+        const float final_thresh = m_threshold_scheme.empty()
+                                       ? static_cast<float>(m_cfg.get_snr_min())
+                                       : m_threshold_scheme.back();
+        std::vector<SizeType> kept;
+        kept.reserve(front_count);
+        for (SizeType i = 0; i < front_count; ++i) {
+            if (front_scores[i] >= final_thresh) {
+                kept.push_back(i);
+            }
+        }
+        if (kept.empty()) {
+            return;
+        }
+        std::sort(kept.begin(), kept.end(), [&](SizeType a, SizeType b) {
+            if (front_scores[a] != front_scores[b]) {
+                return front_scores[a] > front_scores[b];
+            }
+            return search::detail::leaf_bytes_less(
+                front_leaves.data() + (a * l_stride),
+                front_leaves.data() + (b * l_stride), l_stride);
+        });
+
+        std::vector<double> kept_leaves(kept.size() * l_stride);
+        std::vector<HostFoldT> kept_folds(kept.size() * f_stride);
+        std::vector<float> kept_scores(kept.size());
+        std::vector<float> kept_scores_ep(kept.size());
+        for (SizeType i = 0; i < kept.size(); ++i) {
+            const SizeType k = kept[i];
+            std::copy_n(front_leaves.data() + (k * l_stride), l_stride,
+                        kept_leaves.data() + (i * l_stride));
+            std::copy_n(front_folds.data() + (k * f_stride), f_stride,
+                        kept_folds.data() + (i * f_stride));
+            kept_scores[i]    = front_scores[k];
+            kept_scores_ep[i] = front_scores_ep[k];
+        }
+
+        // Compute widths and report rescued leaves via the exact same GPU path
+        // as collect_survivors().
+        thrust::device_vector<double> kept_leaves_d(kept_leaves.size());
+        thrust::device_vector<FoldTypeCUDA> kept_folds_d(kept_folds.size());
+        thrust::device_vector<float> kept_scores_d(kept_scores.size());
+        thrust::device_vector<float> kept_scores_ep_d(kept_scores_ep.size());
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(kept_leaves_d.data()),
+                            kept_leaves.data(),
+                            kept_leaves.size() * sizeof(double),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive kept leaves H2D failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(kept_folds_d.data()),
+                            kept_folds.data(),
+                            kept_folds.size() * sizeof(FoldTypeCUDA),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive kept folds H2D failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(kept_scores_d.data()),
+                            kept_scores.data(),
+                            kept_scores.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive kept scores H2D failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(thrust::raw_pointer_cast(kept_scores_ep_d.data()),
+                            kept_scores_ep.data(),
+                            kept_scores_ep.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, stream),
+            "late archive kept scores_ep H2D failed");
+
+        world_tree.reset();
+        const SizeType saved_level = m_prune_level;
+        m_prune_level              = final_lvl;
+        const SizeType staged      = world_tree.append_ascended(
+            cuda_utils::as_span(kept_leaves_d),
+            cuda_utils::as_span(kept_folds_d),
+            cuda_utils::as_span(kept_scores_d),
+            cuda_utils::as_span(kept_scores_ep_d), kept.size(), stream);
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "late archive stage sync failed");
+
+        RunResults rescued_reported;
+        collect_survivors(rescued_reported);
+        const auto novel = results.scratch
+                               ? results.scratch->filter_new_leaves(
+                                     rescued_reported.leaves, staged)
+                               : search::detail::filter_out_existing_leaves(
+                                     rescued_reported.leaves, staged,
+                                     results.leaves, {}, l_stride);
+        if (novel.empty()) {
+            m_prune_level = saved_level;
+            return;
+        }
+
+        std::vector<double> new_leaves(novel.size() * l_stride);
+        std::vector<float> new_scores(novel.size());
+        std::vector<float> new_scores_ep(novel.size());
+        std::vector<std::uint32_t> new_widths;
+        if (!rescued_reported.widths.empty()) {
+            new_widths.resize(novel.size());
+        }
+        for (SizeType i = 0; i < novel.size(); ++i) {
+            const SizeType k = novel[i];
+            std::copy_n(rescued_reported.leaves.data() + (k * l_stride),
+                        l_stride, new_leaves.data() + (i * l_stride));
+            new_scores[i]    = rescued_reported.scores[k];
+            new_scores_ep[i] = rescued_reported.scores_ep[k];
+            if (!new_widths.empty()) {
+                new_widths[i] = rescued_reported.widths[k];
+            }
+        }
+
+        if (!results.scratch && results.scores.size() + novel.size() <=
+                                    search::detail::slice_spill_rows()) {
+            results.leaves.insert(results.leaves.end(), new_leaves.begin(),
+                                  new_leaves.end());
+            results.scores.insert(results.scores.end(), new_scores.begin(),
+                                  new_scores.end());
+            results.scores_ep.insert(results.scores_ep.end(),
+                                     new_scores_ep.begin(),
+                                     new_scores_ep.end());
+            results.widths.insert(results.widths.end(), new_widths.begin(),
+                                  new_widths.end());
+        } else {
+            if (!results.scratch) {
+                results.scratch =
+                    std::make_unique<search::detail::SliceScratch>(
+                        search::detail::slice_scratch_stem(result_file,
+                                                           run_name),
+                        l_stride);
+                results.scratch->append_leaves(results.leaves);
+                results.scratch->append_scores(results.scores);
+                results.scratch->append_scores_ep(results.scores_ep);
+                results.scratch->append_widths(results.widths);
+                std::vector<double>().swap(results.leaves);
+                std::vector<float>().swap(results.scores);
+                std::vector<float>().swap(results.scores_ep);
+                std::vector<std::uint32_t>().swap(results.widths);
+            }
+            results.scratch->append_leaves(new_leaves);
+            results.scratch->append_scores(new_scores);
+            results.scratch->append_scores_ep(new_scores_ep);
+            results.scratch->append_widths(new_widths);
+        }
+        m_prune_level    = std::max(saved_level, final_lvl);
+        m_prune_complete = false;
+        spdlog::debug(
+            "Late archive: rescued {} leaf/leaves above threshold {:.2f} "
+            "(max S/N {:.2f})",
+            novel.size(), final_thresh, new_scores[0]);
+        if (m_truth != nullptr) {
+            // Merge rescued-leaf trace (using pre-report novel leaves and
+            // scores_ep) into the run's final level trace, matching CPU.
+            std::vector<double> novel_pre_report(novel.size() * l_stride);
+            for (SizeType i = 0; i < novel.size(); ++i) {
+                std::copy_n(kept_leaves.data() + (novel[i] * l_stride),
+                            l_stride, novel_pre_report.data() + (i * l_stride));
+            }
+            search::PruneStatsCollection rescued_stats;
+            rescued_stats.update_injection_trace(
+                search::detail::trace_rescued_leaves(
+                    *m_truth, novel_pre_report, new_scores_ep, novel.size(),
+                    m_cfg.get_nparams(), l_stride, final_lvl,
+                    m_snail_scheme.get_segment_idx(final_lvl),
+                    m_snail_scheme.get_coord(final_lvl).first, final_thresh));
+            m_pstats.merge_slice(rescued_stats, /*sum_resolved=*/false);
         }
     }
 

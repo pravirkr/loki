@@ -1172,43 +1172,46 @@ private:
                 .seed_slice_edges    = eval.seed_slice_edges,
                 .held_final_leaves   = eval.held_leaves,
             });
-            plan.chunk_stats.push_back(EPChunkStats{
-                .chunk_id         = chunk_id,
-                .nominal_f_start  = nominal_start,
-                .nominal_f_end    = nominal_end,
-                .actual_f_start   = actual_start,
-                .actual_f_end     = actual_end,
-                .nominal_width    = nominal_width,
-                .actual_width     = actual_width,
-                .nbins            = nbins,
-                .eta              = design.eta,
-                .ncoords          = eval.ncoords,
-                .max_sugg         = eval.max_sugg,
-                .branch_max       = eval.branch_max,
-                .batch_size       = eval.batch_size,
-                .predicted_peak   = eval.predicted_peak,
-                .predicted_live   = eval.predicted_live,
-                .peak_complexity  = eval.peak_complexity,
-                .pd               = eval.pd,
-                .pd_se            = eval.pd_se,
-                .memory_gb        = eval.memory_gb,
-                .overlap_fraction = overlap_fraction,
-                .n_seed_slices    = eval.seed_slice_edges.empty()
-                                        ? SizeType{1}
-                                        : eval.seed_slice_edges.size() - 1,
-            });
-
-            absorb(eval);
             const double n_slices =
                 eval.seed_slice_edges.empty()
                     ? 1.0
                     : static_cast<double>(eval.seed_slice_edges.size() - 1);
-            plan.estimated_search_s +=
+            const double chunk_search_s =
                 (kCudaIterationSeconds *
                  ((eval.total_parents / static_cast<double>(std::max<SizeType>(
                                             eval.batch_size, 1))) +
                   (n_slices * static_cast<double>(design.nsegments - 1)))) +
                 (kCudaLeafSeconds * eval.total_population);
+            plan.chunk_stats.push_back(EPChunkStats{
+                .chunk_id           = chunk_id,
+                .nominal_f_start    = nominal_start,
+                .nominal_f_end      = nominal_end,
+                .actual_f_start     = actual_start,
+                .actual_f_end       = actual_end,
+                .nominal_width      = nominal_width,
+                .actual_width       = actual_width,
+                .nbins              = nbins,
+                .eta                = design.eta,
+                .ncoords            = eval.ncoords,
+                .max_sugg           = eval.max_sugg,
+                .branch_max         = eval.branch_max,
+                .batch_size         = eval.batch_size,
+                .predicted_peak     = eval.predicted_peak,
+                .predicted_live     = eval.predicted_live,
+                .peak_complexity    = eval.peak_complexity,
+                .pd                 = eval.pd,
+                .pd_se              = eval.pd_se,
+                .memory_gb          = eval.memory_gb,
+                .overlap_fraction   = overlap_fraction,
+                .n_seed_slices      = eval.seed_slice_edges.empty()
+                                          ? SizeType{1}
+                                          : eval.seed_slice_edges.size() - 1,
+                .forecast_leaves    = eval.total_population,
+                .estimated_search_s = chunk_search_s,
+            });
+
+            absorb(eval);
+            plan.estimated_search_s += chunk_search_s;
             plan.max_sugg    = std::max(plan.max_sugg, eval.max_sugg);
             plan.max_ncoords = std::max(plan.max_ncoords, eval.ncoords);
         };

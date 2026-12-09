@@ -408,31 +408,37 @@ SizeType circ_taylor_validate_batch(std::span<double> leaves_branch,
                                     double p_orb_min,
                                     double omega_min_sq,
                                     double x_mass_const,
-                                    double validation_significance) {
+                                    double validation_significance,
+                                    double propagator_significance) {
     constexpr SizeType kParams       = 5U;
     constexpr SizeType kParamStride  = 2U;
     constexpr SizeType kLeavesStride = (kParams + 2) * kParamStride;
     constexpr double kTwoThirds      = 2.0 / 3.0;
+    constexpr double kSevenSixths    = 7.0 / 6.0;
 
     error_check::check_greater_equal(leaves_branch.size(),
                                      n_leaves * kLeavesStride,
                                      "leaves_branch size mismatch");
 
     const double omega_max_sq = std::pow(2.0 * std::numbers::pi / p_orb_min, 2);
+    const double k            = validation_significance;
     SizeType write_idx        = 0;
 
     for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo   = i * kLeavesStride;
-        const double snap   = leaves_branch[lo + 2];
-        const double dsnap  = leaves_branch[lo + 3];
-        const double accel  = leaves_branch[lo + 6];
-        const double daccel = leaves_branch[lo + 7];
+        const SizeType lo     = i * kLeavesStride;
+        const double crackle  = leaves_branch[lo + 0];
+        const double dcrackle = leaves_branch[lo + 1];
+        const double snap     = leaves_branch[lo + 2];
+        const double dsnap    = leaves_branch[lo + 3];
+        const double jerk     = leaves_branch[lo + 4];
+        const double djerk    = leaves_branch[lo + 5];
+        const double accel    = leaves_branch[lo + 6];
+        const double daccel   = leaves_branch[lo + 7];
 
-        // Determine whether snap is significantly measured
-        const bool is_sig_snap =
-            std::abs(snap) > (validation_significance * dsnap);
-        const bool is_sig_accel =
-            std::abs(accel) > (validation_significance * daccel);
+        // Snap / accel pair: snap = -omega^2 * accel, |accel| <= x *
+        // omega^(4/3).
+        const bool is_sig_snap      = std::abs(snap) > (k * dsnap);
+        const bool is_sig_accel     = std::abs(accel) > (k * daccel);
         const bool is_physical_snap = (-snap * accel) > 0.0;
         const bool snap_unphysical =
             is_sig_snap && is_sig_accel && !is_physical_snap;
@@ -445,10 +451,8 @@ SizeType circ_taylor_validate_batch(std::span<double> leaves_branch,
         // killed too; near the nodes (acceleration not significant) the
         // leaf is kept.
         if (omega_min_sq > 0.0 && is_sig_accel) {
-            const double snap_hi =
-                std::abs(snap) + (validation_significance * dsnap);
-            const double accel_lo =
-                std::abs(accel) - (validation_significance * daccel);
+            const double snap_hi  = std::abs(snap) + (k * dsnap);
+            const double accel_lo = std::abs(accel) - (k * daccel);
             if (snap_hi < omega_min_sq * accel_lo) {
                 continue;
             }
@@ -460,7 +464,6 @@ SizeType circ_taylor_validate_batch(std::span<double> leaves_branch,
             // an orbit or too heavy a companion: the point estimate
             // omega^2 = -snap / accel is uncertain by up to ~40 % near the
             // significance gate. accel_lo > 0 here (accel is significant).
-            const double k        = validation_significance;
             const double snap_lo  = std::abs(snap) - (k * dsnap);
             const double snap_hi  = std::abs(snap) + (k * dsnap);
             const double accel_lo = std::abs(accel) - (k * daccel);
@@ -474,6 +477,43 @@ SizeType circ_taylor_validate_batch(std::span<double> leaves_branch,
                 x_mass_const * std::pow(snap_hi / accel_lo, kTwoThirds);
             if (too_fast || too_heavy) {
                 continue;
+            }
+        }
+
+        // Crackle / jerk pair: only active in the hole (where crackle is
+        // branched to dcrackle; outside the hole, snap/accel determine omega
+        // and crackle is reconstructed during transform).
+        if (is_in_hole(snap, dsnap, jerk, djerk, accel, daccel,
+                       propagator_significance)) {
+            const bool is_sig_crackle      = std::abs(crackle) > (k * dcrackle);
+            const bool is_sig_jerk         = std::abs(jerk) > (k * djerk);
+            const bool is_physical_crackle = (-crackle * jerk) > 0.0;
+            const bool crackle_unphysical =
+                is_sig_crackle && is_sig_jerk && !is_physical_crackle;
+            if (crackle_unphysical) {
+                continue;
+            }
+            if (omega_min_sq > 0.0 && is_sig_jerk) {
+                const double crackle_hi = std::abs(crackle) + (k * dcrackle);
+                const double jerk_lo    = std::abs(jerk) - (k * djerk);
+                if (crackle_hi < omega_min_sq * jerk_lo) {
+                    continue;
+                }
+            }
+            const bool crackle_region =
+                is_sig_crackle && is_sig_jerk && is_physical_crackle;
+            if (crackle_region) {
+                const double crackle_lo = std::abs(crackle) - (k * dcrackle);
+                const double crackle_hi = std::abs(crackle) + (k * dcrackle);
+                const double jerk_lo    = std::abs(jerk) - (k * djerk);
+                const double jerk_hi    = std::abs(jerk) + (k * djerk);
+                const bool too_fast     = crackle_lo > omega_max_sq * jerk_hi;
+                const bool too_heavy =
+                    jerk_lo >
+                    x_mass_const * std::pow(crackle_hi / jerk_lo, kSevenSixths);
+                if (too_fast || too_heavy) {
+                    continue;
+                }
             }
         }
         if (write_idx != i) {
@@ -1093,14 +1133,10 @@ generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
             (utils::kCval / f0_batch[i]);
     }
 
-    // Track when first snap branching occurs for each frequency
-    std::vector<bool> snap_first_branched(n_freqs, false);
-    std::vector<bool> snap_active_mask(n_freqs, false);
     std::vector<double> dparam_new_batch(n_freqs * n_params, 0.0);
     std::vector<double> shift_bins_batch(n_freqs * n_params, 0.0);
     std::vector<double> dparam_cur_next(n_freqs * n_params, 0.0);
     std::vector<double> n_branches(n_freqs, 1.0);
-    std::vector<double> n_branches_snap(n_freqs, 1.0);
     const auto n_params_d = n_params + 1;
     std::vector<double> dparam_d_vec(n_freqs * n_params_d, 0.0);
 
@@ -1117,7 +1153,6 @@ generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
             f0_batch, 0, shift_bins_batch, n_freqs, n_params);
 
         std::ranges::fill(n_branches, 1.0);
-        std::ranges::fill(n_branches_snap, 1.0);
         // Determine branching needs
         for (SizeType i = 0; i < n_freqs; ++i) {
             for (SizeType j = 1; j < n_params; ++j) {
@@ -1134,16 +1169,16 @@ generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
                 n_branches[i] *= static_cast<double>(num_points);
                 dparam_cur_next[idx] =
                     dparam_cur_batch[idx] / static_cast<double>(num_points);
-                if (j == 1) {
-                    n_branches_snap[i] *= static_cast<double>(num_points);
-                }
             }
         }
-        // Worst leaf before the 0.5 snap-occupancy factor. Hole expansion can
-        // copy every child once per crackle branch, so the bound multiplies
-        // the d4..d1 product by the crackle count. The crackle width is
-        // carried for this bound (n_branches leaves it out); with the
-        // conservative tile it also widens the other widths.
+        // Worst leaf: hole expansion can copy every child once per crackle
+        // branch, so the bound multiplies the d4..d1 product by the crackle
+        // count. The crackle width is carried for this bound (n_branches leaves
+        // it out); with the conservative tile it also widens the other widths.
+        // We intentionally do not halve n_branches on the first snap split:
+        // validation only removes unphysical snap once |snap| > k * dsnap
+        // (typically ~10 levels after the first split), so halving early
+        // undercounts the tree peak by ~2x on pure noise.
         for (SizeType i = 0; i < n_freqs; ++i) {
             const SizeType idx0    = i * n_params;
             const double sig_cur   = dparam_cur_batch[idx0];
@@ -1165,15 +1200,6 @@ generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
                     ? std::numeric_limits<SizeType>::max()
                     : product * crackle_count;
             max_children = std::max(max_children, bound);
-        }
-        // Determine validation fraction
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            const auto snap_active = n_branches_snap[i] > 1.0;
-            // Apply 0.5x if this is the first time snap becomes active
-            const bool just_active = snap_active && !snap_first_branched[i];
-            n_branches[i] *= just_active ? 0.5 : 1.0;
-            snap_first_branched[i] = snap_first_branched[i] || just_active;
-            snap_active_mask[i]    = snap_active;
         }
 
         // Compute average branching factor and update weights

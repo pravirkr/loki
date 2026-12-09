@@ -766,13 +766,30 @@ std::string format_pow2(loki::SizeType n) {
 
 /// Writes the chunk table, the groups of equal nbins and the memory peak of an
 /// EP plan to stdout.
+std::string format_duration_approx(double seconds) {
+    if (!(seconds > 0.0)) {
+        return "<1 s";
+    }
+    if (seconds < 60.0) {
+        return fmt::format("{:.1f} s", seconds);
+    }
+    if (seconds < 3600.0) {
+        return fmt::format("{:.1f} min", seconds / 60.0);
+    }
+    return fmt::format("{:.1f} h", seconds / 3600.0);
+}
+
 template <typename FoldType>
 void print_ep_plan(const loki::algorithms::EPRegionPlanner<FoldType>& planner,
+                   const loki::search::EPTomlConfig& toml_cfg,
+                   const loki::search::PulsarSearchConfig& cfg,
+                   loki::Backend backend,
                    SizeType workers,
                    const std::optional<std::filesystem::path>& cache_path) {
-    const auto& chunks = planner.get_chunk_cfgs();
-    const auto& stats  = planner.get_stats();
-    const auto& con    = loki::cli::Console::get();
+    const auto& chunks      = planner.get_chunk_cfgs();
+    const auto& stats       = planner.get_stats();
+    const auto& chunk_stats = stats.get_chunk_stats();
+    const auto& con         = loki::cli::Console::get();
     if (chunks.empty()) {
         std::cout << con.title("EP plan:")
                   << " no chunks (the frequency range is empty)\n";
@@ -788,9 +805,10 @@ void print_ep_plan(const loki::algorithms::EPRegionPlanner<FoldType>& planner,
     std::cout
         << con.title("EP plan:")
         << fmt::format(
-               " {} chunks, nbins {}..{}, peak {:.3f} GB against a limit of "
-               "{:.3f} GB\n",
-               chunks.size(), nbins_lo, nbins_hi, stats.get_max_memory_gb(),
+               " {} chunks, nbins {}..{}, target_snr {:.2f}, min_pd {:.3f}, "
+               "peak {:.3f} GB against a limit of {:.3f} GB\n",
+               chunks.size(), nbins_lo, nbins_hi, cfg.get_target_snr(),
+               toml_cfg.min_pd, stats.get_max_memory_gb(),
                stats.get_memory_limit_gb());
 
     std::cout << con.header(fmt::format(
@@ -812,16 +830,21 @@ void print_ep_plan(const loki::algorithms::EPRegionPlanner<FoldType>& planner,
         const auto n_slices = chunk.seed_slice_edges.empty()
                                   ? SizeType{1}
                                   : chunk.seed_slice_edges.size() - 1;
-        std::cout << con.muted(fmt::format(
-                         "       predicted peak {}, live ring {}, batch {}{}",
-                         format_pow2(chunk.predicted_peak),
-                         format_pow2(chunk.predicted_live), chunk.batch_size,
-                         n_slices > 1
-                             ? fmt::format(", {} seed slices (forecast per "
-                                           "slice)",
-                                           n_slices)
-                             : std::string{}))
-                  << "\n";
+        const double leaves =
+            i < chunk_stats.size() ? chunk_stats[i].forecast_leaves : 0.0;
+        std::cout
+            << con.muted(fmt::format(
+                   "       predicted peak {}, live ring {}, batch {}{}{}",
+                   format_pow2(chunk.predicted_peak),
+                   format_pow2(chunk.predicted_live), chunk.batch_size,
+                   n_slices > 1 ? fmt::format(", {} seed slices (forecast per "
+                                              "slice)",
+                                              n_slices)
+                                : std::string{},
+                   leaves > 0.0
+                       ? fmt::format(", {:.2e} forecast leaves/run", leaves)
+                       : std::string{}))
+            << "\n";
     }
 
     // The sweep's groups: contiguous chunks of equal nbins and batch.
@@ -845,6 +868,29 @@ void print_ep_plan(const loki::algorithms::EPRegionPlanner<FoldType>& planner,
             begin, end - 1, nbins, batch, format_pow2(max_sugg), branch_max,
             workers);
         begin = end;
+    }
+    const double leaves_per_run = stats.get_total_forecast_leaves();
+    if (leaves_per_run > 0.0) {
+        const SizeType n_runs =
+            toml_cfg.ref_segs
+                ? toml_cfg.ref_segs->size()
+                : toml_cfg.n_runs.value_or(chunks.front().nsegments);
+        const double runs_d =
+            static_cast<double>(std::max<SizeType>(n_runs, 1));
+        const double total_leaves = leaves_per_run * runs_d;
+        // Planner's estimated_search_s is unscaled (~1.8-2.5x below measured
+        // L40/RTX 6000 Ada wall time); CPU rough rate ~30 ns/leaf per worker.
+        const bool is_cpu = backend == loki::Backend::kCPU;
+        const double est_s =
+            is_cpu ? (30.0e-9 * total_leaves) /
+                         static_cast<double>(std::max<SizeType>(workers, 1))
+                   : (2.0 * stats.get_estimated_search_s() * runs_d);
+        std::cout
+            << con.title("Estimated search work:")
+            << fmt::format(
+                   " {:.2e} forecast leaves ({} run{}), rough {} time ~{}\n",
+                   total_leaves, n_runs, n_runs == 1 ? "" : "s",
+                   is_cpu ? "CPU" : "GPU", format_duration_approx(est_s));
     }
     std::cout << con.title("Plan cache:")
               << fmt::format(" {}\n",
@@ -1044,7 +1090,8 @@ void plan_and_print_ep(const loki::search::EPTomlConfig& toml_cfg,
         if (force_replan && cache_path.has_value()) {
             planner.save_cache(*cache_path);
         }
-        print_ep_plan(planner, workers, cache_path);
+        print_ep_plan(planner, toml_cfg, cfg, exec.backend, workers,
+                      cache_path);
         if (exec.backend != loki::Backend::kCPU) {
             print_ep_host_memory(planner, toml_cfg, cfg);
         }
@@ -1056,7 +1103,8 @@ void plan_and_print_ep(const loki::search::EPTomlConfig& toml_cfg,
         if (force_replan && cache_path.has_value()) {
             planner.save_cache(*cache_path);
         }
-        print_ep_plan(planner, workers, cache_path);
+        print_ep_plan(planner, toml_cfg, cfg, exec.backend, workers,
+                      cache_path);
         if (exec.backend != loki::Backend::kCPU) {
             print_ep_host_memory(planner, toml_cfg, cfg);
         }
@@ -1404,9 +1452,10 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
     std::filesystem::create_directories(outdir_path);
 
     SPDLOG_INFO("Starting EP search: f0=[{:.3f}, {:.3f}] Hz, nbins={}, "
-                "eta={:.2f}, poly_basis={}, min_pd={:.3f}",
+                "eta={:.2f}, poly_basis={}, target_snr={:.2f}, min_pd={:.3f}",
                 toml_cfg.f_min, toml_cfg.f_max, ep_cfg.get_nbins(),
-                ep_cfg.get_eta(), toml_cfg.poly_basis, toml_cfg.min_pd);
+                ep_cfg.get_eta(), toml_cfg.poly_basis, ep_cfg.get_target_snr(),
+                toml_cfg.min_pd);
     if (exec.backend != loki::Backend::kCPU) {
         SPDLOG_INFO("Using {} backend on device {}",
                     loki::to_string(exec.backend), exec.device);
@@ -1442,6 +1491,7 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
     if (toml_cfg.observation.barycentric) {
         observation.barycentric = toml_cfg.observation.barycentric;
     }
+    toml_cfg.target_snr     = ep_cfg.get_target_snr();
     const double plan_s     = seconds_since(plan_start);
     const auto search_start = SteadyClock::now();
     execute_recording_spool(
@@ -1901,6 +1951,7 @@ int run_inject(loki::search::EPTomlConfig toml_cfg,
 
     const auto result_file =
         outdir_path / fmt::format("{}_ep_results.h5", toml_cfg.prefix);
+    toml_cfg.target_snr = ep_cfg.get_target_snr();
     record_provenance(result_file, toml_cfg, actual_nsamps, dt, config_toml);
     print_injection_summary(result_file, truth, cli.json);
     return 0;
@@ -3923,6 +3974,10 @@ int main(int argc, char** argv) {
         "Factor (>= 1) on the forecast population the world tree is sized "
         "for; the planner narrows chunks to keep the memory limit (default: "
         "1)");
+    ep_grp_pruning->add_option(
+        "--late-archive-top-k", ep_cfg.late_archive_top_k,
+        "Per-level top-K leaves archived from level nsegments / 2 for greedy "
+        "end-of-run extension; 0 disables (default: 64)");
 
     auto* ep_grp_rfi = ep->add_option_group(
         "RFI control (sets [ep.rfi], see the config template; the "
@@ -4340,6 +4395,10 @@ int main(int argc, char** argv) {
     inj_grp_ep->add_option("--tree-capacity-factor",
                            inject_ep_cfg.tree_capacity_factor,
                            "World-tree capacity multiplier");
+    inj_grp_ep->add_option(
+        "--late-archive-top-k", inject_ep_cfg.late_archive_top_k,
+        "Per-level top-K leaves archived from level nsegments / 2 for greedy "
+        "end-of-run extension; 0 disables (default: 64)");
     inj_grp_ep->add_option("-t,--threads", inject_ep_cfg.nthreads,
                            "OpenMP threads");
     inj_grp_ep->add_option("--memory-gb", inject_ep_cfg.max_process_memory_gb,
