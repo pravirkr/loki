@@ -61,8 +61,9 @@ struct FFATomlConfig {
     double eta{1.0};
     double ducy_max{0.2};
     double wtsp{1.5};
-    /// Minimum candidate SNR written to final FFA/EP HDF5; EP filtering is
-    /// reserved for future use.
+    /// Minimum candidate SNR written to final FFA/EP HDF5. Candidate-enabled
+    /// Taylor EP applies it to the final (post-ascend) scores; diagnostic-only
+    /// EP output keeps every final leaf. EP threshold design does not use it.
     double snr_min{7.0};
     bool use_fourier{true};
     bool use_boxcar_kadane{false};
@@ -185,8 +186,10 @@ public:
     /// Length of those segments: bseg_brute * 2^niters_ffa.
     SizeType get_bseg_ffa() const noexcept;
     bool has_explicit_nsegments() const noexcept;
-    /// Minimum candidate SNR written to final FFA/EP HDF5 (default 6).
-    /// Currently applied by FFA; EP output filtering is reserved for later.
+    /// Minimum candidate SNR written to final FFA/EP HDF5 (default 7).
+    /// Candidate-enabled Taylor EP applies it to the final (post-ascend)
+    /// scores; diagnostic-only EP output keeps every final leaf. EP threshold
+    /// design does not use it.
     double get_snr_min() const noexcept;
     SizeType get_max_passing_candidates() const noexcept;
     /// EP prunes on the Kadane score, a faster approximation of the boxcar
