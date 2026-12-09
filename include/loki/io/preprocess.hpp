@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <vector>
@@ -41,11 +42,31 @@ enum class ZapMode : std::uint8_t {
     kZero,
 };
 
-/// Known periodic RFI: zap Fourier bins with `|f - freq| <= width / 2`.
+/// Known periodic RFI: zap Fourier bins with `|f - k * freq| <= w_k / 2`
+/// for `k = 1 .. harmonics` (or all harmonics up to Nyquist when
+/// `harmonics == 0`). When `width_grows` is true, `w_k = k * width`;
+/// otherwise `w_k = width`.
 struct Birdie {
-    double freq{0.0};  ///< Hz
-    double width{0.0}; ///< Hz
+    double freq{0.0};        ///< Fundamental frequency, Hz
+    double width{0.0};       ///< Base width, Hz
+    SizeType harmonics{1};   ///< Harmonic count (0 = all up to Nyquist)
+    bool width_grows{false}; ///< Scale width linearly with harmonic k
 };
+
+/**
+ * @brief Read periodic RFI birdies from a whitespace-separated text file.
+ *
+ * Comments (`#` to end of line) and blank lines are ignored.
+ * - `.zaplist` files (PRESTO format): two columns `f_lo_hz f_hi_hz`.
+ * - Other files (peasoup / PRESTO `.birds` format): `freq_hz width_hz`,
+ *   optionally followed by `n_harmonics` (`0` = all up to Nyquist) and
+ *   `width_grows` (`0`/`1` or `false`/`true`).
+ *
+ * @throws std::runtime_error if @p path cannot be opened.
+ * @throws std::invalid_argument on malformed lines or out-of-range values.
+ */
+[[nodiscard]] std::vector<Birdie>
+read_birdies_file(const std::filesystem::path& path);
 
 /**
  * @brief Options of preprocess().

@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -50,11 +51,16 @@ void set_non_defaults(FFATomlConfig& cfg) {
     o.zap_whiten_bins           = 501;
     o.zap_mode                  = loki::io::ZapMode::kPhaseKept;
     o.zap_seed                  = 1234;
-    o.birdies   = {{.freq = 50.0, .width = 0.1}, {.freq = 60.0, .width = 0.25}};
-    cfg.f_min   = 0.1;
-    cfg.f_max   = 123.456;
-    cfg.acc_min = -25.0;
-    cfg.acc_max = 30.0;
+    cfg.birdies_file            = "obs/birdies.txt";
+    o.birdies                   = {
+        {.freq = 50.0, .width = 0.1},
+        {.freq = 60.0, .width = 0.25, .harmonics = 4, .width_grows = false},
+        {.freq = 12.5, .width = 0.05, .harmonics = 0, .width_grows = true},
+    };
+    cfg.f_min                    = 0.1;
+    cfg.f_max                    = 123.456;
+    cfg.acc_min                  = -25.0;
+    cfg.acc_max                  = 30.0;
     cfg.jerk_min                 = -0.5;
     cfg.jerk_max                 = 0.75;
     cfg.nbins                    = 128;
@@ -126,10 +132,13 @@ void check_same(const FFATomlConfig& a, const FFATomlConfig& b) {
     CHECK(o.zap_whiten_bins == p.zap_whiten_bins);
     CHECK(o.zap_mode == p.zap_mode);
     CHECK(o.zap_seed == p.zap_seed);
+    CHECK(a.birdies_file == b.birdies_file);
     REQUIRE(o.birdies.size() == p.birdies.size());
     for (std::size_t i = 0; i < o.birdies.size(); ++i) {
         CHECK(o.birdies[i].freq == p.birdies[i].freq);
         CHECK(o.birdies[i].width == p.birdies[i].width);
+        CHECK(o.birdies[i].harmonics == p.birdies[i].harmonics);
+        CHECK(o.birdies[i].width_grows == p.birdies[i].width_grows);
     }
     CHECK(a.f_min == b.f_min);
     CHECK(a.f_max == b.f_max);
@@ -370,4 +379,42 @@ TEST_CASE("candidate_options carries the birdies a robust preprocessing zaps",
     // Not a configuration key: the TOML text is unchanged.
     cfg.preprocess = true;
     CHECK(cfg.to_toml_string().find("zap_windows") == std::string::npos);
+}
+
+TEST_CASE("birdies_file merges with inline birdies and expands zap_windows",
+          "[config][ffa]") {
+    const loki::test::TempDir dir("loki-birdies-cfg");
+    const auto birds_path = dir / "rfi.birds";
+    {
+        std::ofstream out(birds_path);
+        out << "# peasoup / PRESTO birdies\n"
+            << "50.0 0.01 3\n"
+            << "75.0 0.02 2 1\n";
+    }
+    const std::string toml = "[preprocessing]\n"
+                             "birdies = [[10.0, 0.1, 2]]\n"
+                             "birdies_file = \"" +
+                             birds_path.string() +
+                             "\"\n"
+                             "[search]\n"
+                             "f_min = 1.0\n"
+                             "f_max = 200.0\n";
+    const auto cfg         = FFATomlConfig::from_string(toml);
+    const auto po          = cfg.to_preprocess_options();
+    REQUIRE(po.birdies.size() == 3);
+    CHECK(po.birdies[0].freq == 10.0);
+    CHECK(po.birdies[0].harmonics == 2);
+    CHECK(po.birdies[1].freq == 50.0);
+    CHECK(po.birdies[1].harmonics == 3);
+    CHECK(po.birdies[2].freq == 75.0);
+    CHECK(po.birdies[2].harmonics == 2);
+    CHECK(po.birdies[2].width_grows);
+
+    const auto co = cfg.candidate_options();
+    // 2 + 3 + 2 = 7 expanded windows
+    REQUIRE(co.zap_windows.size() == 7);
+    CHECK(co.zap_windows[0].lo == 9.95);
+    CHECK(co.zap_windows[1].lo == 19.95);
+    CHECK(co.zap_windows[6].lo == 150.0 - 0.02);
+    CHECK(co.zap_windows[6].hi == 150.0 + 0.02);
 }

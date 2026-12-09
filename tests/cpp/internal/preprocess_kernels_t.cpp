@@ -484,3 +484,20 @@ TEST_CASE("rfft/irfft round trip is exact for long transforms",
     }
     REQUIRE(err < 1e-4);
 }
+
+TEST_CASE("preprocess kernels: zap_fft_length returns 7-smooth lengths",
+          "[preprocess][fft]") {
+    REQUIRE(pd::zap_fft_length(0) == 0);
+    REQUIRE(pd::zap_fft_length(1) == 1);
+    REQUIRE(pd::zap_fft_length(2) == 2);
+    REQUIRE(pd::zap_fft_length(1U << 20U) == (SizeType{1} << 20U));
+    // Odd 7-smooth length (3^12) is preserved.
+    REQUIRE(pd::zap_fft_length(531'441) == 531'441);
+    // Non-7-smooth lengths pad to the smallest even 7-smooth integer >= n.
+    REQUIRE(pd::zap_fft_length(11) == 12);
+    REQUIRE(pd::zap_fft_length((SizeType{1} << 19U) + 101) == 524'880);
+    // Large odd composite length with big prime factors (97 * 239 * 10313).
+    const SizeType big = pd::zap_fft_length(239'086'279);
+    REQUIRE(big == 239'148'450);
+    REQUIRE(big % 2 == 0);
+}

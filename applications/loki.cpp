@@ -474,15 +474,16 @@ SearchTimeSeries load_search_timeseries(const loki::search::FFATomlConfig& cfg,
     return out;
 }
 
-/// Masked runs as long as a brute-fold segment can leave a fold bin with no
-/// weight in the per-segment scores of a pruning search.
+/// Masked runs as long as a scoring segment (`bseg_ffa` for EP, or the whole
+/// series for FFA) can leave fold bins with little or no weight.
 void warn_long_masked_run(const std::optional<loki::io::PreprocessReport>& rep,
-                          loki::SizeType bseg_brute) {
-    if (rep && 2 * rep->longest_masked_run >= bseg_brute) {
+                          loki::SizeType segment_samples,
+                          std::string_view segment_label) {
+    if (rep && 2 * rep->longest_masked_run >= segment_samples) {
         SPDLOG_WARN("Preprocessing masked a contiguous run of {} samples, "
-                    "comparable to the brute-fold segment ({} samples); "
-                    "scores of that segment are unreliable",
-                    rep->longest_masked_run, bseg_brute);
+                    "comparable to the {} ({} samples); scores of affected "
+                    "segments may be unreliable",
+                    rep->longest_masked_run, segment_label, segment_samples);
     }
 }
 
@@ -597,9 +598,10 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
 
     // Create the GPU context while the timeseries loads; the sweep's first
     // device call would otherwise pay for it. A failure surfaces there.
-    std::thread device_init;
+    // jthread joins automatically if loading or preprocessing throws.
+    std::jthread device_init;
     if (exec.backend != loki::Backend::kCPU) {
-        device_init = std::thread([exec] {
+        device_init = std::jthread([exec] {
             try {
                 loki::initialize_device(exec);
             } catch (...) { // NOLINT(bugprone-empty-catch): reported later
@@ -615,7 +617,7 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
     const double dt                    = loaded.dt;
 
     const auto ffa_cfg = toml_cfg.to_search_config(actual_nsamps, dt);
-    warn_long_masked_run(loaded.report, ffa_cfg.get_bseg_brute());
+    warn_long_masked_run(loaded.report, ffa_cfg.get_nsamps(), "series");
 
     const std::filesystem::path outdir_path = toml_cfg.outdir;
     std::filesystem::create_directories(outdir_path);
@@ -1446,7 +1448,8 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
         toml_cfg.n_runs =
             std::min(*toml_cfg.n_runs, plan_base.get_nsegments_ref_pool());
     }
-    warn_long_masked_run(loaded.report, ep_cfg.get_bseg_brute());
+    warn_long_masked_run(loaded.report, ep_cfg.get_bseg_ffa(),
+                         "pruning segment");
 
     const std::filesystem::path outdir_path = toml_cfg.outdir;
     std::filesystem::create_directories(outdir_path);

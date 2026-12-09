@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <numbers>
 #include <random>
 #include <stdexcept>
@@ -19,6 +20,8 @@
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
 #include "loki/io/timeseries.hpp"
+
+#include "temp_dir.hpp"
 
 using Catch::Matchers::WithinAbs;
 using Catch::Matchers::WithinRel;
@@ -692,8 +695,10 @@ TEST_CASE("preprocess: the CUDA spectral zap matches the CPU's",
     const auto mode =
         GENERATE(ZapMode::kNoise, ZapMode::kZero, ZapMode::kPhaseKept);
     const bool gaps = GENERATE(true, false);
-    // Even and odd lengths (the Nyquist bin is real only for even n).
-    const SizeType n = GENERATE(SizeType{1} << 19U, (SizeType{1} << 19U) + 101);
+    // Power-of-two, odd 7-smooth (real Nyquist only for even n), and
+    // non-7-smooth (padded to an even 7-smooth FFT length on both CPU and GPU).
+    const SizeType n = GENERATE(SizeType{1} << 19U, SizeType{531'441},
+                                (SizeType{1} << 19U) + 101);
     const auto raw   = lines_and_gaps(n, 51, gaps);
     PreprocessOptions opt;
     opt.zap_mode     = mode;
@@ -791,5 +796,93 @@ TEST_CASE("preprocess: small zap_whiten_bins whitens and zaps periodic RFI",
         REQUIRE(o.rep.n_zapped >= 1);
         REQUIRE(tone_amplitude(o.e, f_zap) < 0.02);
         REQUIRE_FALSE(o.rep.zap_bands.empty());
+    }
+}
+
+TEST_CASE("preprocess: read_birdies_file parses peasoup, PRESTO .birds, and "
+          ".zaplist",
+          "[io][preprocess]") {
+    const loki::test::TempDir dir("loki-birdies-file");
+    const auto birds = dir.path() / "lines.birds";
+    {
+        std::ofstream out(birds);
+        out << "# header comment\n"
+            << "\n"
+            << "50.0 1e-3            # mains single\n"
+            << "54.1667 0.002 0      # all harmonics to Nyquist\n"
+            << "12.5 0.01 4 1        # growing width\n"
+            << "30.0 0.005 2 false\n";
+    }
+    const auto parsed = loki::io::read_birdies_file(birds);
+    REQUIRE(parsed.size() == 4);
+    CHECK(parsed[0].freq == 50.0);
+    CHECK(parsed[0].width == 1e-3);
+    CHECK(parsed[0].harmonics == 1);
+    CHECK_FALSE(parsed[0].width_grows);
+    CHECK(parsed[1].harmonics == 0);
+    CHECK_FALSE(parsed[1].width_grows);
+    CHECK(parsed[2].harmonics == 4);
+    CHECK(parsed[2].width_grows);
+    CHECK(parsed[3].harmonics == 2);
+    CHECK_FALSE(parsed[3].width_grows);
+
+    const auto zaplist = dir.path() / "obs.zaplist";
+    {
+        std::ofstream out(zaplist);
+        out << "# f_lo f_hi\n"
+            << "49.9 50.1\n"
+            << "99.5 100.5\n";
+    }
+    const auto zapped = loki::io::read_birdies_file(zaplist);
+    REQUIRE(zapped.size() == 2);
+    CHECK_THAT(zapped[0].freq, WithinAbs(50.0, 1e-12));
+    CHECK_THAT(zapped[0].width, WithinAbs(0.2, 1e-12));
+    CHECK(zapped[0].harmonics == 1);
+
+    const auto empty = dir.path() / "empty.txt";
+    {
+        std::ofstream out(empty);
+        out << "# empty birdies file\n\n";
+    }
+    REQUIRE(loki::io::read_birdies_file(empty).empty());
+
+    REQUIRE_THROWS_AS(loki::io::read_birdies_file(dir.path() / "missing.txt"),
+                      std::runtime_error);
+    const auto bad = dir.path() / "bad.txt";
+    {
+        std::ofstream out(bad);
+        out << "50.0 -0.1\n";
+    }
+    REQUIRE_THROWS_AS(loki::io::read_birdies_file(bad), std::invalid_argument);
+}
+
+TEST_CASE("preprocess: harmonic birdies zap all requested harmonics on CPU and "
+          "CUDA",
+          "[io][preprocess][zap]") {
+    const SizeType n = 1U << 17U;
+    auto raw         = white(n, 77);
+    const double f0  = 60.0; // Nyquist = 500 Hz -> 8 harmonics up to 480 Hz
+    for (SizeType i = 0; i < n; ++i) {
+        const double t = static_cast<double>(i) * kTsamp;
+        for (int k = 1; k <= 4; ++k) {
+            raw[i] += static_cast<float>(
+                0.35 * std::sin(2.0 * std::numbers::pi * (k * f0) * t));
+        }
+    }
+    PreprocessOptions opt;
+    opt.zap_mode = loki::io::ZapMode::kZero;
+    opt.birdies  = {{.freq = f0, .width = 0.05, .harmonics = 0}};
+
+    const auto cpu = run(raw, opt, 2);
+    require_contract(cpu);
+    for (int k = 1; k <= 4; ++k) {
+        CHECK(tone_amplitude(cpu.e, k * f0) < 0.02);
+    }
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        const auto gpu = run_cuda(raw, opt);
+        require_close_zap(cpu, gpu);
+        for (int k = 1; k <= 4; ++k) {
+            CHECK(tone_amplitude(gpu.e, k * f0) < 0.02);
+        }
     }
 }

@@ -5,6 +5,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -292,20 +293,54 @@ double exp_power_threshold(double sigma) {
 std::vector<BinRange>
 birdie_ranges(std::span<const Birdie> birdies, double t_obs, SizeType nf) {
     std::vector<BinRange> out;
+    if (nf <= 1) {
+        return out;
+    }
     out.reserve(birdies.size());
+    const double max_bin = static_cast<double>(nf - 1);
     for (const auto& bd : birdies) {
-        const double lo = (bd.freq - (0.5 * bd.width)) * t_obs;
-        const double hi = (bd.freq + (0.5 * bd.width)) * t_obs;
-        auto k_lo       = static_cast<SizeType>(std::max(std::ceil(lo), 1.0));
-        auto k_hi       = static_cast<SizeType>(std::max(std::floor(hi), 0.0));
-        if (k_lo > k_hi) { // narrower than a bin: the nearest bin
-            k_lo = k_hi = static_cast<SizeType>(
-                std::max(std::llround(bd.freq * t_obs), 1LL));
+        const SizeType limit = bd.harmonics == 0
+                                   ? std::numeric_limits<SizeType>::max()
+                                   : bd.harmonics;
+        for (SizeType k = 1; k <= limit; ++k) {
+            const double fk = static_cast<double>(k) * bd.freq;
+            const double wk =
+                bd.width_grows ? static_cast<double>(k) * bd.width : bd.width;
+            const double lo = (fk - (0.5 * wk)) * t_obs;
+            const double hi = (fk + (0.5 * wk)) * t_obs;
+            if (lo > max_bin) {
+                break;
+            }
+            auto k_lo = static_cast<SizeType>(std::max(std::ceil(lo), 1.0));
+            auto k_hi = static_cast<SizeType>(std::max(std::floor(hi), 0.0));
+            if (k_lo > k_hi) { // narrower than a bin: the nearest bin
+                const auto nearest = std::llround(fk * t_obs);
+                if (nearest >= static_cast<long long>(nf)) {
+                    break;
+                }
+                k_lo = k_hi = static_cast<SizeType>(std::max(nearest, 1LL));
+            }
+            k_hi = std::min(k_hi, nf - 1);
+            if (k_lo <= k_hi) {
+                out.push_back({.lo = k_lo, .hi = k_hi});
+            }
+            if (hi >= max_bin) {
+                break;
+            }
         }
-        k_hi = std::min(k_hi, nf - 1);
-        if (k_lo <= k_hi) {
-            out.push_back({.lo = k_lo, .hi = k_hi});
+    }
+    if (out.size() > 1) {
+        std::ranges::sort(out, {}, &BinRange::lo);
+        std::vector<BinRange> merged;
+        merged.reserve(out.size());
+        for (const auto& r : out) {
+            if (!merged.empty() && r.lo <= merged.back().hi + 1) {
+                merged.back().hi = std::max(merged.back().hi, r.hi);
+            } else {
+                merged.push_back(r);
+            }
         }
+        out = std::move(merged);
     }
     return out;
 }
@@ -379,6 +414,60 @@ std::vector<double> zap_band_edges(double f_nyq) {
         }
     }
     return edges;
+}
+
+SizeType zap_fft_length(SizeType n) noexcept {
+    if (n < 2) {
+        return n;
+    }
+    auto rem = n;
+    for (const SizeType p :
+         {SizeType{2}, SizeType{3}, SizeType{5}, SizeType{7}}) {
+        while (rem % p == 0) {
+            rem /= p;
+        }
+    }
+    if (rem == 1) {
+        return n;
+    }
+    // Smallest even 7-smooth integer >= n.
+    SizeType best = 2;
+    while (best < n) {
+        if (best > std::numeric_limits<SizeType>::max() / 2) {
+            return n;
+        }
+        best *= 2;
+    }
+    for (SizeType p2 = 2; p2 < best;) {
+        for (SizeType p3 = p2; p3 < best;) {
+            for (SizeType p5 = p3; p5 < best;) {
+                SizeType v = p5;
+                while (v < n) {
+                    if (v > (best - 1) / 7) {
+                        v = best;
+                        break;
+                    }
+                    v *= 7;
+                }
+                if (v >= n && v < best) {
+                    best = v;
+                }
+                if (p5 > (best - 1) / 5) {
+                    break;
+                }
+                p5 *= 5;
+            }
+            if (p3 > (best - 1) / 3) {
+                break;
+            }
+            p3 *= 3;
+        }
+        if (p2 > (best - 1) / 2) {
+            break;
+        }
+        p2 *= 2;
+    }
+    return best;
 }
 
 PreprocessReport

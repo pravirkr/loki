@@ -199,6 +199,13 @@ private:
 /// the Nyquist frequency @p f_nyq.
 [[nodiscard]] std::vector<double> zap_band_edges(double f_nyq);
 
+/// FFT length for whole-series spectral zapping of @p n samples: returns @p n
+/// when @p n is already 7-smooth (factors in {2, 3, 5, 7}), otherwise the
+/// smallest even 7-smooth integer >= @p n. Keeps cuFFT on native mixed-radix
+/// kernels (avoiding 64-bit plan failures on large prime-factor lengths) and
+/// keeps CPU and GPU on the same frequency grid.
+[[nodiscard]] SizeType zap_fft_length(SizeType n) noexcept;
+
 /**
  * @brief The per-sample passes of the robust method on one backend.
  *

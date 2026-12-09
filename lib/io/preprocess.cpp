@@ -1,8 +1,20 @@
 #include "loki/io/preprocess.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -14,6 +26,123 @@
 #include "lib/io/preprocess_engine.hpp"
 
 namespace loki::io {
+namespace {
+
+[[nodiscard]] bool parse_double_token(const std::string& token, double& out) {
+    errno          = 0;
+    char* end      = nullptr;
+    const double v = std::strtod(token.c_str(), &end);
+    if (end != token.c_str() + token.size() || errno == ERANGE ||
+        !utils::is_finite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+[[nodiscard]] bool parse_size_token(const std::string& token, SizeType& out) {
+    const auto [ptr, ec] =
+        std::from_chars(token.data(), token.data() + token.size(), out);
+    return ec == std::errc{} && ptr == token.data() + token.size();
+}
+
+[[nodiscard]] bool parse_grow_token(const std::string& token, bool& out) {
+    std::string lower = token;
+    std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (lower == "0" || lower == "false") {
+        out = false;
+        return true;
+    }
+    if (lower == "1" || lower == "true") {
+        out = true;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+std::vector<Birdie> read_birdies_file(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    if (!in.is_open()) {
+        throw std::runtime_error(
+            fmt::format("cannot open birdies file '{}'", path.string()));
+    }
+    std::string ext = path.extension().string();
+    std::ranges::transform(ext, ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    const bool zaplist = (ext == ".zaplist");
+
+    std::vector<Birdie> out;
+    std::string line;
+    SizeType line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (const auto hash = line.find('#'); hash != std::string::npos) {
+            line.erase(hash);
+        }
+        std::istringstream iss(line);
+        std::vector<std::string> tokens;
+        for (std::string tok; iss >> tok;) {
+            tokens.push_back(std::move(tok));
+        }
+        if (tokens.empty()) {
+            continue;
+        }
+        if (zaplist) {
+            double f_lo = 0.0;
+            double f_hi = 0.0;
+            if (tokens.size() != 2 || !parse_double_token(tokens[0], f_lo) ||
+                !parse_double_token(tokens[1], f_hi) || f_lo < 0.0 ||
+                f_hi <= 0.0 || f_hi < f_lo) {
+                throw std::invalid_argument(fmt::format(
+                    "{}:{}: expected 'f_lo_hz f_hi_hz' with 0 <= f_lo <= f_hi "
+                    "and f_hi > 0",
+                    path.string(), line_no));
+            }
+            out.push_back(Birdie{.freq        = 0.5 * (f_lo + f_hi),
+                                 .width       = f_hi - f_lo,
+                                 .harmonics   = 1,
+                                 .width_grows = false});
+            continue;
+        }
+        if (tokens.size() < 2 || tokens.size() > 4) {
+            throw std::invalid_argument(fmt::format(
+                "{}:{}: expected 'freq_hz width_hz [n_harmonics [grow]]'",
+                path.string(), line_no));
+        }
+        double freq        = 0.0;
+        double width       = 0.0;
+        SizeType harmonics = 1;
+        bool width_grows   = false;
+        if (!parse_double_token(tokens[0], freq) ||
+            !parse_double_token(tokens[1], width) || freq <= 0.0 ||
+            width < 0.0) {
+            throw std::invalid_argument(fmt::format(
+                "{}:{}: birdie needs finite freq_hz > 0 and width_hz >= 0",
+                path.string(), line_no));
+        }
+        if (tokens.size() >= 3 && !parse_size_token(tokens[2], harmonics)) {
+            throw std::invalid_argument(fmt::format(
+                "{}:{}: n_harmonics must be a non-negative integer (0 = up to "
+                "Nyquist)",
+                path.string(), line_no));
+        }
+        if (tokens.size() == 4 && !parse_grow_token(tokens[3], width_grows)) {
+            throw std::invalid_argument(
+                fmt::format("{}:{}: width_grows must be 0, 1, false, or true",
+                            path.string(), line_no));
+        }
+        out.push_back(Birdie{.freq        = freq,
+                             .width       = width,
+                             .harmonics   = harmonics,
+                             .width_grows = width_grows});
+    }
+    return out;
+}
 
 void PreprocessOptions::validate() const {
     const PreprocessOptions& o = *this;

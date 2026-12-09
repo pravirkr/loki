@@ -54,12 +54,23 @@ void bind_io(py::module_& m) {
         .value("PhaseKept", io::ZapMode::kPhaseKept)
         .value("Zero", io::ZapMode::kZero);
     py::class_<io::Birdie>(m_io, "Birdie")
-        .def(py::init([](double freq, double width) {
-                 return io::Birdie{.freq = freq, .width = width};
+        .def(py::init([](double freq, double width, SizeType harmonics,
+                         bool width_grows) {
+                 return io::Birdie{.freq        = freq,
+                                   .width       = width,
+                                   .harmonics   = harmonics,
+                                   .width_grows = width_grows};
              }),
-             py::arg("freq"), py::arg("width") = 0.0)
+             py::arg("freq"), py::arg("width") = 0.0, py::arg("harmonics") = 1,
+             py::arg("width_grows") = false)
         .def_readwrite("freq", &io::Birdie::freq)
-        .def_readwrite("width", &io::Birdie::width);
+        .def_readwrite("width", &io::Birdie::width)
+        .def_readwrite("harmonics", &io::Birdie::harmonics)
+        .def_readwrite("width_grows", &io::Birdie::width_grows);
+    m_io.def(
+        "read_birdies_file", &io::read_birdies_file, py::arg("path"),
+        "Read periodic RFI birdies from a peasoup / PRESTO .birds or .zaplist "
+        "file.");
     using PO = io::PreprocessOptions;
     py::class_<PO>(m_io, "PreprocessOptions")
         .def(py::init<>())

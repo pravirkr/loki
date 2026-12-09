@@ -34,6 +34,9 @@ struct FFATomlConfig {
     /// Every option of loki::io::preprocess(). `preprocessing.filter_window`
     /// is the requested baseline window; see to_preprocess_options().
     io::PreprocessOptions preprocessing;
+    /// Optional path to a whitespace-separated birdies file (peasoup / PRESTO
+    /// .birds / .zaplist), merged with inline `preprocessing.birdies`.
+    std::optional<std::string> birdies_file;
     /// The effective baseline window is at least this many periods of f_min,
     /// so a slow pulsar is not subtracted with the baseline. 0 disables.
     double min_window_periods{10.0};

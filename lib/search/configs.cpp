@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -254,32 +255,77 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
             kZapModes),
         field<Cfg>("preprocessing", "zap_seed",
                    [](auto& c) -> auto& { return c.preprocessing.zap_seed; }),
+        field<Cfg>("preprocessing", "birdies_file",
+                   [](auto& c) -> auto& { return c.birdies_file; }),
         custom<Cfg>(
             "preprocessing", "birdies",
             [](const toml::table& t, const std::string& path, Cfg& c) {
                 const auto* arr = t["birdies"].as_array();
                 if (arr == nullptr) {
                     throw std::invalid_argument(fmt::format(
-                        "{} must be an array of [freq_hz, width_hz]", path));
+                        "{} must be an array of [freq_hz, width_hz] (with "
+                        "optional n_harmonics and width_grows)",
+                        path));
                 }
                 auto& birdies = c.preprocessing.birdies;
                 birdies.clear();
                 for (const auto& el : *arr) {
-                    const auto* pair = el.as_array();
-                    if (pair == nullptr || pair->size() != 2) {
+                    const auto* entry = el.as_array();
+                    if (entry == nullptr || entry->size() < 2 ||
+                        entry->size() > 4) {
                         throw std::invalid_argument(fmt::format(
-                            "{} entries must be [freq_hz, width_hz]", path));
+                            "{} entries must be [freq_hz, width_hz] or "
+                            "[freq_hz, width_hz, n_harmonics[, width_grows]]",
+                            path));
+                    }
+                    SizeType harmonics = 1;
+                    bool width_grows   = false;
+                    if (entry->size() >= 3) {
+                        const auto* h = (*entry)[2].as_integer();
+                        if (h == nullptr || h->get() < 0) {
+                            throw std::invalid_argument(fmt::format(
+                                "{} n_harmonics must be a non-negative integer",
+                                path));
+                        }
+                        harmonics = static_cast<SizeType>(h->get());
+                    }
+                    if (entry->size() == 4) {
+                        if (const auto* b = (*entry)[3].as_boolean()) {
+                            width_grows = b->get();
+                        } else if (const auto* g = (*entry)[3].as_integer();
+                                   g != nullptr &&
+                                   (g->get() == 0 || g->get() == 1)) {
+                            width_grows = g->get() != 0;
+                        } else {
+                            throw std::invalid_argument(fmt::format(
+                                "{} width_grows must be a boolean or 0/1",
+                                path));
+                        }
                     }
                     birdies.push_back(io::Birdie{
-                        .freq  = array_number((*pair)[0], path),
-                        .width = array_number((*pair)[1], path),
+                        .freq        = array_number((*entry)[0], path),
+                        .width       = array_number((*entry)[1], path),
+                        .harmonics   = harmonics,
+                        .width_grows = width_grows,
                     });
                 }
             },
             [](const Cfg& c, toml::table& t) {
                 toml::array birdies;
                 for (const auto& birdie : c.preprocessing.birdies) {
-                    birdies.push_back(toml::array{birdie.freq, birdie.width});
+                    if (birdie.harmonics == 1 && !birdie.width_grows) {
+                        birdies.push_back(
+                            toml::array{birdie.freq, birdie.width});
+                    } else if (!birdie.width_grows) {
+                        birdies.push_back(toml::array{
+                            birdie.freq, birdie.width,
+                            static_cast<std::int64_t>(birdie.harmonics)});
+                    } else {
+                        birdies.push_back(toml::array{
+                            birdie.freq, birdie.width,
+                            static_cast<std::int64_t>(birdie.harmonics),
+                            birdie.width_grows});
+                    }
                 }
                 t.insert("birdies", std::move(birdies));
             }),
@@ -480,6 +526,10 @@ void check_ffa_fields(const FFATomlConfig& cfg) {
         throw std::invalid_argument(
             "preprocessing.min_window_periods must be >= 0");
     }
+    if (cfg.birdies_file.has_value() && cfg.birdies_file->empty()) {
+        throw std::invalid_argument(
+            "preprocessing.birdies_file must not be empty");
+    }
     try {
         cfg.preprocessing.validate();
     } catch (const std::invalid_argument& err) {
@@ -591,9 +641,14 @@ zap_whiten_bins = 1001
 zap_mode = "noise"
 # zap_seed = 12345
 
-# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...].
-# Candidates at a ratio p/q (p, q <= 4) of one are flagged in_zap_window.
+# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...] or
+# [[freq_hz, width_hz, n_harmonics, width_grows], ...] (n_harmonics = 0 zaps
+# all harmonics to Nyquist). Candidates at a ratio p/q (p, q <= 4) of a window
+# are flagged in_zap_window.
 birdies = []
+# Optional whitespace-separated birdies file (peasoup / PRESTO .birds / .zaplist),
+# merged with inline birdies above.
+# birdies_file = "birdies.txt"
 
 [search]
 # Search frequency range in Hz (Period P = 1 / f)
@@ -784,10 +839,38 @@ CandidateOptions FFATomlConfig::candidate_options() const {
     CandidateOptions out = candidates;
     out.zap_windows.clear();
     if (preprocess && preprocessing.method == io::PreprocessMethod::kRobust) {
-        for (const auto& b : preprocessing.birdies) {
-            out.zap_windows.push_back(
-                {.lo = std::max(0.0, b.freq - (0.5 * b.width)),
-                 .hi = b.freq + (0.5 * b.width)});
+        const double max_query =
+            static_cast<double>(CandidateOptions::kZapWindowRatioMax) *
+            std::max(f_max, 1.0) * 1.1;
+        const double f_cap     = (tsamp && *tsamp > 0.0)
+                                     ? std::min(0.5 / *tsamp, max_query)
+                                     : max_query;
+        const auto add_birdies = [&](std::span<const io::Birdie> list) {
+            for (const auto& b : list) {
+                const SizeType limit =
+                    b.harmonics == 0 ? std::numeric_limits<SizeType>::max()
+                                     : b.harmonics;
+                for (SizeType k = 1; k <= limit; ++k) {
+                    const double fk = static_cast<double>(k) * b.freq;
+                    const double wk = b.width_grows
+                                          ? static_cast<double>(k) * b.width
+                                          : b.width;
+                    const double lo = std::max(0.0, fk - (0.5 * wk));
+                    const double hi = fk + (0.5 * wk);
+                    if (b.harmonics == 0 && lo > f_cap) {
+                        break;
+                    }
+                    out.zap_windows.push_back({.lo = lo, .hi = hi});
+                    if (b.harmonics == 0 && hi >= f_cap) {
+                        break;
+                    }
+                }
+            }
+        };
+        add_birdies(preprocessing.birdies);
+        if (birdies_file && !birdies_file->empty()) {
+            const auto from_file = io::read_birdies_file(*birdies_file);
+            add_birdies(from_file);
         }
     }
     return out;
@@ -795,6 +878,10 @@ CandidateOptions FFATomlConfig::candidate_options() const {
 
 io::PreprocessOptions FFATomlConfig::to_preprocess_options() const {
     io::PreprocessOptions o = preprocessing;
+    if (birdies_file && !birdies_file->empty()) {
+        auto from_file = io::read_birdies_file(*birdies_file);
+        o.birdies.insert(o.birdies.end(), from_file.begin(), from_file.end());
+    }
     // filter_window = 0 already means one baseline for the whole series.
     if (min_window_periods > 0.0 && f_min > 0.0 && o.filter_window > 0.0) {
         const double floor = min_window_periods / f_min;
@@ -2440,9 +2527,14 @@ zap_whiten_bins = 1001
 zap_mode = "noise"
 # zap_seed = 12345
 
-# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...].
-# Candidates at a ratio p/q (p, q <= 4) of one are flagged in_zap_window.
+# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...] or
+# [[freq_hz, width_hz, n_harmonics, width_grows], ...] (n_harmonics = 0 zaps
+# all harmonics to Nyquist). Candidates at a ratio p/q (p, q <= 4) of a window
+# are flagged in_zap_window.
 birdies = []
+# Optional whitespace-separated birdies file (peasoup / PRESTO .birds / .zaplist),
+# merged with inline birdies above.
+# birdies_file = "birdies.txt"
 
 [search]
 # Search frequency range in Hz (Period P = 1 / f)

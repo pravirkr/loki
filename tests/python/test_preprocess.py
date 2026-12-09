@@ -163,3 +163,41 @@ def test_cuda_zap_matches_cpu() -> None:
     for b_cpu, b_gpu in zip(cpu[2].zap_bands, gpu[2].zap_bands, strict=True):
         assert b_gpu.n_zapped == b_cpu.n_zapped
         assert b_gpu.power_ratio == pytest.approx(b_cpu.power_ratio, abs=2e-3)
+
+
+def test_birdies_file_and_harmonics(tmp_path) -> None:
+    birds_file = tmp_path / "rfi.birds"
+    birds_file.write_text("# comment\n50.0 0.1 3\n12.5 0.02 0 1\n")
+    loaded = io.read_birdies_file(str(birds_file))
+    assert len(loaded) == 2
+    assert (loaded[0].freq, loaded[0].width, loaded[0].harmonics) == (50.0, 0.1, 3)
+    assert loaded[0].width_grows is False
+    assert (loaded[1].harmonics, loaded[1].width_grows) == (0, True)
+
+    zaplist = tmp_path / "rfi.zaplist"
+    zaplist.write_text("99.5 100.5\n")
+    zl = io.read_birdies_file(str(zaplist))
+    assert len(zl) == 1
+    assert zl[0].freq == pytest.approx(100.0)
+    assert zl[0].width == pytest.approx(1.0)
+
+    n = 1 << 16
+    t = np.arange(n) * TSAMP
+    raw = _noise(n, seed=19)
+    for k in (1, 2, 3):
+        raw += (0.4 * np.sin(2 * np.pi * (k * 50.0) * t)).astype(np.float32)
+    opts = io.PreprocessOptions()
+    opts.zap_mode = io.ZapMode.Zero
+    opts.birdies = [io.Birdie(50.0, 0.1, harmonics=3)]
+    e_cpu, _, rep_cpu = io.preprocess(raw, TSAMP, opts, nthreads=2)
+    assert rep_cpu.n_zapped > 0
+    spec_raw = np.abs(np.fft.rfft(raw))
+    spec = np.abs(np.fft.rfft(e_cpu))
+    freqs = np.fft.rfftfreq(n, d=TSAMP)
+    for k in (1, 2, 3):
+        idx = int(np.argmin(np.abs(freqs - k * 50.0)))
+        assert 2.0 * spec_raw[idx] / n > 0.2
+        assert 2.0 * spec[idx] / n < 0.02
+    if "cuda" in libloki.available_backends():
+        _, _, rep_gpu = io.preprocess(raw, TSAMP, opts, backend="cuda")
+        assert rep_gpu.n_zapped == rep_cpu.n_zapped
