@@ -63,6 +63,9 @@ TEST_CASE("Candidate external sorting is independent of batch size",
     obs.dm              = 42;
     obs.start_mjd       = 60000;
     obs.barycentric     = false;
+    obs.ra              = "05:24:11.09";
+    obs.dec             = "-24:31:29.00";
+    obs.telescope       = "MeerKAT";
     obs.original_nsamps = 1234;
     loki::search::CandidateOptions small;
     small.memory_gb  = 0.0001;
@@ -87,6 +90,15 @@ TEST_CASE("Candidate external sorting is independent of batch size",
     double epoch = 0;
     a.getGroup("observation").getAttribute("reference_mjd").read(epoch);
     REQUIRE(epoch > 60000);
+    std::string ra;
+    std::string dec;
+    std::string telescope;
+    a.getGroup("observation").getAttribute("ra").read(ra);
+    a.getGroup("observation").getAttribute("dec").read(dec);
+    a.getGroup("observation").getAttribute("telescope").read(telescope);
+    REQUIRE(ra == "05:24:11.09");
+    REQUIRE(dec == "-24:31:29.00");
+    REQUIRE(telescope == "MeerKAT");
     REQUIRE(a.getGroup("search").hasAttribute("config_toml"));
     double phase_radius = 0;
     a.getGroup("processing").getAttribute("phase_radius").read(phase_radius);
@@ -109,6 +121,9 @@ TEST_CASE("Candidate retention selection and failed publication",
         REQUIRE(file.getDataSet("clusters/snr").getDimensions()[0] == 4);
         REQUIRE(file.getDataSet("candidates/snr").getDimensions()[0] == 2);
         REQUIRE_FALSE(file.getGroup("observation").hasAttribute("dm"));
+        REQUIRE_FALSE(file.getGroup("observation").hasAttribute("ra"));
+        REQUIRE_FALSE(file.getGroup("observation").hasAttribute("dec"));
+        REQUIRE_FALSE(file.getGroup("observation").hasAttribute("telescope"));
     }
     options.cluster        = false;
     options.flag_harmonics = true;

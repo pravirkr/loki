@@ -652,8 +652,8 @@ counts, relationships and selection must be read from `/clusters`.
 
 `/observation` records `searched_nsamps`, `original_nsamps`, `tsamp`, `tobs`,
 `reference_time_seconds`, source/input identity, and optionally `dm`,
-`start_mjd`, `reference_mjd`, `barycentric`. Unknown original sample count is
-zero. The reference is the midpoint of the **searched** interval, including
+`start_mjd`, `reference_mjd`, `barycentric`, `ra`, `dec`, `telescope`. Unknown
+original sample count is zero. The reference is the midpoint of the **searched** interval, including
 when the CLI truncates the original series to a power of two. Frequency-only
 trials have no evolving derivatives, so the midpoint convention is equivalent
 to their original frequency reference.
@@ -927,19 +927,25 @@ candidates at S/N 7, 4.4 GB on a network filesystem) it took 43 s.
 Matching groups to known pulsars needs the Earth's Doppler shift, so it is
 in Python: `loki-sift-match` (module `loki.sift`) runs the same grouping and
 matches each group's best frequency, divided by `1 + doppler`, with ratios
-`n/m <= 8/4` of a catalogue's frequencies:
+`p/q` up to `--nmax` / `--mmax` (default `16`/`16`; optionally filtered by
+`--dm-tol`, with `--csv` export) of a catalogue's frequencies:
 
 ```bash
+loki-sift-match 'results/*.h5' --catalog known.csv
+# Override pointing or site when the result files lack /observation metadata:
 loki-sift-match 'results/*.h5' --catalog known.csv \
-    --ra 05:34:31.9 --dec=+22:00:52 --site 50.5247,6.8836,319
+    --ra 05:34:31.9 --dec=+22:00:52 --site Effelsberg
 ```
 
 The catalogue is a CSV with `name`, `f0` (Hz) or `p0_ms`, and optionally
 `dm` and `doppler` (a binary's largest fractional orbital Doppler shift,
 added to `--match-tol`). The Doppler correction uses astropy, an optional
-dependency; without `--ra`, `--dec` and `--site` the frequencies are matched
-as observed. A file whose `/observation` records barycentric sample times is
-never shifted: its frequencies are barycentric already. In Python: `libloki.io.sift(files, options)`,
+dependency, and reads `ra`, `dec` and `telescope` from each file's
+`/observation` attributes automatically when present (`--ra`, `--dec` and
+`--site` override them, where `--site` accepts either a known observatory name
+or `lat,lon,height`; pass `--no-doppler` to match observed frequencies). A file
+whose `/observation` records barycentric sample times is never shifted: its
+frequencies are barycentric already. In Python: `libloki.io.sift(files, options)`,
 `loki.sift.match_groups(result, catalog, doppler=...)` and
 `loki.sift.astropy_doppler(ra, dec, lat, lon, height)`.
 

@@ -3219,35 +3219,79 @@ bool wildcard_match(std::string_view pattern, std::string_view name) {
 }
 
 /// The files of @p patterns: a path as given, or a quoted pattern with '*'
-/// or '?' in its file name (not in its directories), sorted.
+/// or '?' in any path component (directory or file name), sorted.
 std::vector<std::filesystem::path>
 expand_patterns(const std::vector<std::string>& patterns) {
     std::vector<std::filesystem::path> files;
     for (const auto& pattern : patterns) {
-        const std::filesystem::path path(pattern);
-        const auto name = path.filename().string();
-        if (name.find_first_of("*?") == std::string::npos) {
-            files.push_back(path);
+        if (pattern.find_first_of("*?") == std::string::npos) {
+            files.emplace_back(pattern);
             continue;
         }
-        const auto dir = path.parent_path().empty() ? std::filesystem::path(".")
-                                                    : path.parent_path();
-        std::vector<std::filesystem::path> matched;
-        if (std::filesystem::is_directory(dir)) {
-            for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-                if (entry.is_regular_file() &&
-                    wildcard_match(name, entry.path().filename().string())) {
-                    matched.push_back(path.parent_path() /
-                                      entry.path().filename());
-                }
+        const std::filesystem::path raw(pattern);
+        const auto root_path = raw.root_path();
+        std::filesystem::path root;
+        std::vector<std::string> parts;
+        bool consumed_root = false;
+        for (const auto& comp : raw) {
+            if (!consumed_root && !root_path.empty() && comp == root_path) {
+                root          = comp;
+                consumed_root = true;
+            } else if (!comp.empty()) {
+                parts.push_back(comp.string());
             }
         }
-        if (matched.empty()) {
+        std::vector<std::filesystem::path> current{root};
+        for (std::size_t idx = 0; idx < parts.size(); ++idx) {
+            const std::string& part = parts[idx];
+            const bool last         = (idx + 1 == parts.size());
+            std::vector<std::filesystem::path> next;
+            if (part.find_first_of("*?") == std::string::npos) {
+                for (const auto& base : current) {
+                    const auto cand = base.empty() ? std::filesystem::path(part)
+                                                   : (base / part);
+                    std::error_code ec;
+                    if (last ? std::filesystem::is_regular_file(cand, ec)
+                             : std::filesystem::is_directory(cand, ec)) {
+                        next.push_back(cand);
+                    }
+                }
+            } else {
+                for (const auto& base : current) {
+                    const auto dir =
+                        base.empty() ? std::filesystem::path(".") : base;
+                    std::error_code ec;
+                    if (!std::filesystem::is_directory(dir, ec)) {
+                        continue;
+                    }
+                    for (const auto& entry :
+                         std::filesystem::directory_iterator(dir, ec)) {
+                        const auto fname = entry.path().filename().string();
+                        if (!wildcard_match(part, fname)) {
+                            continue;
+                        }
+                        std::error_code entry_ec;
+                        const bool ok = last ? entry.is_regular_file(entry_ec)
+                                             : entry.is_directory(entry_ec);
+                        if (ok) {
+                            next.push_back(base.empty()
+                                               ? std::filesystem::path(fname)
+                                               : (base / fname));
+                        }
+                    }
+                }
+            }
+            current = std::move(next);
+            if (current.empty()) {
+                break;
+            }
+        }
+        if (current.empty()) {
             throw std::invalid_argument(
                 fmt::format("no file matches '{}'", pattern));
         }
-        std::ranges::sort(matched);
-        files.insert(files.end(), matched.begin(), matched.end());
+        std::ranges::sort(current);
+        files.insert(files.end(), current.begin(), current.end());
     }
     return files;
 }
@@ -3281,8 +3325,9 @@ std::string sift_json(const SiftCli& cli, const loki::io::SiftResult& r) {
             json_optional(f.dm), json_optional(f.start_mjd), f.segment);
     }
     out += fmt::format("\n  ],\n  \"n_candidates\": {},\n  \"n_segments\": "
-                       "{},\n  \"groups\": [",
-                       r.n_candidates, r.n_segments);
+                       "{},\n  \"total_trials\": {},\n  \"groups\": [",
+                       r.n_candidates, r.n_segments,
+                       json_optional(r.total_trials));
     for (std::size_t i = 0; i < r.groups.size(); ++i) {
         const auto& g = r.groups[i];
         const auto& b = g.members.front();
@@ -3302,15 +3347,15 @@ std::string sift_json(const SiftCli& cli, const loki::io::SiftResult& r) {
             "{}\n    {{\"index\": {}, \"snr\": {}, \"freq\": {}, \"fdot\": {}, "
             "\"duty_cycle\": {}, \"file\": {}, \"id\": {}, \"dm\": {}, "
             "\"n_members\": {}, \"segments\": [{}], \"dm_curve\": [{}], "
-            "\"edge_ratio\": {}, \"extrapolation_bins\": {}, "
+            "\"edge_ratio\": {}, \"extrapolation_bins\": {}, \"fap\": {}, "
             "\"harmonic_of\": {}, \"harmonic_numerator\": {}, "
             "\"harmonic_denominator\": {}, \"harmonic_offset_bins\": {}",
             i == 0 ? "" : ",", i, json_number(b.snr), json_number(b.freq),
             json_number(b.fdot), json_number(b.duty_cycle), b.file, b.id,
             json_optional(r.files[b.file].dm), g.members.size(), segments,
             curve, json_optional(g.edge_ratio),
-            json_optional(g.extrapolation_bins), g.harmonic_of,
-            g.harmonic_numerator, g.harmonic_denominator,
+            json_optional(g.extrapolation_bins), json_optional(g.fap),
+            g.harmonic_of, g.harmonic_numerator, g.harmonic_denominator,
             json_optional(g.harmonic_offset_bins));
         if (cli.members) {
             out += ", \"members\": [";
@@ -3338,7 +3383,7 @@ void write_sift_csv(const std::filesystem::path& path,
             fmt::format("cannot write '{}'", path.string()));
     }
     out << "index,snr,freq,fdot,duty_cycle,dm,segment,file,id,n_members,"
-           "n_segments,segments,dm_lo,dm_hi,edge_ratio,extrapolation_bins,"
+           "n_segments,segments,dm_lo,dm_hi,edge_ratio,extrapolation_bins,fap,"
            "harmonic_of,harmonic_numerator,harmonic_denominator,"
            "harmonic_offset_bins,dm_curve\n";
     const auto opt = [](const std::optional<double>& v) {
@@ -3354,7 +3399,7 @@ void write_sift_csv(const std::filesystem::path& path,
         }
         out << fmt::format(
             "{},{:.9g},{:.17g},{:.17g},{:.6g},{},{},\"{}\",{},{},{},{},{},{},"
-            "{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{}\n",
             i, b.snr, b.freq, b.fdot, b.duty_cycle, opt(r.files[b.file].dm),
             r.files[b.file].segment, r.files[b.file].path.string(), b.id,
             g.members.size(), g.segments.size(), sift_segments(g),
@@ -3362,8 +3407,8 @@ void write_sift_csv(const std::filesystem::path& path,
                                : fmt::format("{:g}", g.dm_curve.front().first),
             g.dm_curve.empty() ? ""
                                : fmt::format("{:g}", g.dm_curve.back().first),
-            opt(g.edge_ratio), opt(g.extrapolation_bins), g.harmonic_of,
-            g.harmonic_numerator, g.harmonic_denominator,
+            opt(g.edge_ratio), opt(g.extrapolation_bins), opt(g.fap),
+            g.harmonic_of, g.harmonic_numerator, g.harmonic_denominator,
             opt(g.harmonic_offset_bins), curve);
     }
 }
@@ -3373,18 +3418,18 @@ std::string sift_text(const SiftCli& cli, const loki::io::SiftResult& r) {
         "{} candidates (S/N >= {:g}) from {} files in {} segments: {} groups\n",
         r.n_candidates, cli.options.snr_min, r.files.size(), r.n_segments,
         r.groups.size());
-    out +=
-        fmt::format("{:>4} {:>7} {:>14} {:>10} {:>12} {:>8} {:>15} {:>5} "
-                    "{:>5} {:>6} {:>7}  {}\n",
-                    "#", "S/N", "f (Hz)", "P (ms)", "fdot (Hz/s)", "DM",
-                    "DM range", "segs", "duty", "edge", "extrap", "harmonic");
+    out += fmt::format("{:>4} {:>7} {:>14} {:>10} {:>12} {:>8} {:>15} {:>5} "
+                       "{:>5} {:>6} {:>7} {:>8}  {}\n",
+                       "#", "S/N", "f (Hz)", "P (ms)", "fdot (Hz/s)", "DM",
+                       "DM range", "segs", "duty", "edge", "extrap", "FAP",
+                       "harmonic");
     for (std::size_t i = 0; i < std::min(cli.top, r.groups.size()); ++i) {
         const auto& g  = r.groups[i];
         const auto& b  = g.members.front();
         const auto& dm = r.files[b.file].dm;
         out += fmt::format(
             "{:>4} {:>7.2f} {:>14.8f} {:>10.5f} {:>12.4e} {:>8} {:>15} {:>5} "
-            "{:>5.3f} {:>6} {:>7}  {}\n",
+            "{:>5.3f} {:>6} {:>7} {:>8}  {}\n",
             i, b.snr, b.freq, 1e3 / b.freq, b.fdot,
             dm ? fmt::format("{:.2f}", *dm) : "-",
             g.dm_curve.empty()
@@ -3395,7 +3440,7 @@ std::string sift_text(const SiftCli& cli, const loki::io::SiftResult& r) {
             g.edge_ratio ? fmt::format("{:.2f}", *g.edge_ratio) : "-",
             g.extrapolation_bins ? fmt::format("{:.1f}", *g.extrapolation_bins)
                                  : "-",
-            sift_harmonic(g));
+            g.fap ? fmt::format("{:.1e}", *g.fap) : "-", sift_harmonic(g));
     }
     return out;
 }

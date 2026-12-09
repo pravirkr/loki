@@ -156,6 +156,7 @@ def test_ffa_common_schema_and_repeated_execution(
         )
         assert first["clusters/member_count"][:].sum() == first["detections/snr"].size
         assert first["processing"].attrs["grouping"] == grouping
+        assert float(first["search"].attrs["n_trials"]) > 0.0
         raw = first["detections"]
         f = raw["f0"][:]
         duty = raw["duty_cycle"][:]
@@ -292,6 +293,9 @@ def _tim_header(path: Path, *, metadata: bool, refdm: float = 0) -> None:
         data += string("tstart") + struct.pack("<d", 60000)
         data += string("refdm") + struct.pack("<d", refdm)
         data += string("barycentric") + struct.pack("<i", 0)
+        data += string("src_raj") + struct.pack("<d", 52411.09)
+        data += string("src_dej") + struct.pack("<d", -243129.0)
+        data += string("telescope_id") + struct.pack("<i", 64)
     data += string("HEADER_END") + np.ones(64, np.float32).tobytes()
     path.write_bytes(data)
 
@@ -306,6 +310,9 @@ def test_timeseries_metadata_preserves_unknown_and_zero_dm(tmp_path: Path) -> No
         assert ts.observation.dm == (0 if known else None)
         assert ts.observation.start_mjd == (60000 if known else None)
         assert ts.observation.barycentric == (False if known else None)
+        assert ts.observation.ra == ("05:24:11.0900" if known else None)
+        assert ts.observation.dec == ("-24:31:29.0000" if known else None)
+        assert ts.observation.telescope == ("MeerKAT" if known else None)
 
 
 def test_invalid_header_dm_is_unknown_not_fatal(tmp_path: Path) -> None:
@@ -323,6 +330,9 @@ def test_presto_observation_metadata(tmp_path: Path) -> None:
     np.ones(64, np.float32).tofile(source)
     source.with_suffix(".inf").write_text(
         "Data file name without suffix = trial\n"
+        "Telescope used = 64\n"
+        "J2000 Right Ascension (hh:mm:ss.ssss) = 05:24:11.09\n"
+        "J2000 Declination (dd:mm:ss.ssss) = -24:31:29.00\n"
         "Number of bins in the time series = 64\n"
         "Width of each time series bin (sec) = 0.001\n"
         "Epoch of observation (MJD) = 60001.25\n"
@@ -335,6 +345,9 @@ def test_presto_observation_metadata(tmp_path: Path) -> None:
     assert series.observation.dm == 12.5
     assert series.observation.start_mjd == 60001.25
     assert series.observation.barycentric is False
+    assert series.observation.ra == "05:24:11.09"
+    assert series.observation.dec == "-24:31:29.00"
+    assert series.observation.telescope == "MeerKAT"
     assert series.observation.original_nsamps == 64
 
 

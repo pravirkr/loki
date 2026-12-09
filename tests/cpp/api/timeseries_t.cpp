@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -152,6 +153,71 @@ TEST_CASE("timeseries read_info returns the header without the samples",
     CHECK(info.observation.dm == obs.dm);
     CHECK(info.observation.start_mjd == obs.start_mjd);
     CHECK(info.observation.barycentric == obs.barycentric);
+    CHECK(info.observation.ra == obs.ra);
+    CHECK(info.observation.dec == obs.dec);
+    CHECK(info.observation.telescope == obs.telescope);
+    CHECK_FALSE(info.observation.ra.has_value());
+    CHECK_FALSE(info.observation.dec.has_value());
+    CHECK_FALSE(info.observation.telescope.has_value());
     CHECK(info.observation.original_nsamps == samples.size());
     REQUIRE_THROWS(loki::io::TimeSeries::read_info(dir.path() / "none.tim"));
+}
+
+TEST_CASE("timeseries reads RA, Dec, and telescope from PRESTO .inf", "[io]") {
+    const TempDir dir("loki-io-inf-tests");
+    const auto dat_path = dir.path() / "obs.dat";
+    const auto inf_path = dir.path() / "obs.inf";
+    {
+        std::ofstream dat(dat_path, std::ios::binary);
+        const std::vector<float> payload(64, 1.0F);
+        dat.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size() * sizeof(float)));
+    }
+    {
+        std::ofstream inf(inf_path);
+        inf << " Data file name without suffix          =  obs\n"
+            << " Telescope used                         =  64\n"
+            << " Object being observed                  =  J0524-2431\n"
+            << " J2000 Right Ascension (hh:mm:ss.ssss)  =  05:24:11.09\n"
+            << " J2000 Declination     (dd:mm:ss.ssss)  =  -24:31:29.00\n"
+            << " Epoch of observation (MJD)             =  61343.125\n"
+            << " Barycentered?           (1=yes, 0=no)  =  0\n"
+            << " Number of bins in the time series      =  64\n"
+            << " Width of each time series bin (sec)    =  0.001\n"
+            << " Dispersion measure (cm-3 pc)           =  62.25\n";
+    }
+    const auto info = loki::io::TimeSeries::read_info(dat_path);
+    REQUIRE(info.observation.ra == "05:24:11.09");
+    REQUIRE(info.observation.dec == "-24:31:29.00");
+    REQUIRE(info.observation.telescope == "MeerKAT");
+
+    // Synthetic sentinel values ("Fake" and 00:00:00/+00:00:00) stay unknown.
+    {
+        std::ofstream inf(inf_path);
+        inf << " Data file name without suffix          =  obs\n"
+            << " Telescope used                         =  Fake\n"
+            << " J2000 Right Ascension (hh:mm:ss.ssss)  =  00:00:00.0000\n"
+            << " J2000 Declination     (dd:mm:ss.ssss)  =  +00:00:00.0000\n"
+            << " Number of bins in the time series      =  64\n"
+            << " Width of each time series bin (sec)    =  0.001\n";
+    }
+    const auto fake_info = loki::io::TimeSeries::read_info(dat_path);
+    CHECK_FALSE(fake_info.observation.ra.has_value());
+    CHECK_FALSE(fake_info.observation.dec.has_value());
+    CHECK_FALSE(fake_info.observation.telescope.has_value());
+
+    // Malformed coordinates warn and stay unknown rather than failing read.
+    {
+        std::ofstream inf(inf_path);
+        inf << " Data file name without suffix          =  obs\n"
+            << " Telescope used                         =  Effelsberg\n"
+            << " J2000 Right Ascension (hh:mm:ss.ssss)  =  not-a-coord\n"
+            << " J2000 Declination     (dd:mm:ss.ssss)  =  99:00:00\n"
+            << " Number of bins in the time series      =  64\n"
+            << " Width of each time series bin (sec)    =  0.001\n";
+    }
+    const auto bad_info = loki::io::TimeSeries::read_info(dat_path);
+    CHECK_FALSE(bad_info.observation.ra.has_value());
+    CHECK_FALSE(bad_info.observation.dec.has_value());
+    REQUIRE(bad_info.observation.telescope == "Effelsberg");
 }

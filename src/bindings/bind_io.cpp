@@ -27,6 +27,9 @@ void bind_io(py::module_& m) {
         .def_readwrite("dm", &io::ObservationMetadata::dm)
         .def_readwrite("start_mjd", &io::ObservationMetadata::start_mjd)
         .def_readwrite("barycentric", &io::ObservationMetadata::barycentric)
+        .def_readwrite("ra", &io::ObservationMetadata::ra)
+        .def_readwrite("dec", &io::ObservationMetadata::dec)
+        .def_readwrite("telescope", &io::ObservationMetadata::telescope)
         .def_readwrite("source", &io::ObservationMetadata::source)
         .def_readwrite("input_path", &io::ObservationMetadata::input_path)
         .def_readwrite("original_nsamps",
@@ -273,6 +276,10 @@ void bind_io(py::module_& m) {
         .def_readonly("start_mjd", &io::SiftFile::start_mjd)
         .def_readonly("reference_mjd", &io::SiftFile::reference_mjd)
         .def_readonly("barycentric", &io::SiftFile::barycentric)
+        .def_readonly("ra", &io::SiftFile::ra)
+        .def_readonly("dec", &io::SiftFile::dec)
+        .def_readonly("telescope", &io::SiftFile::telescope)
+        .def_readonly("n_trials", &io::SiftFile::n_trials)
         .def_readonly("tobs", &io::SiftFile::tobs)
         .def_readonly("segment", &io::SiftFile::segment);
     py::class_<io::SiftMember>(m_io, "SiftMember")
@@ -293,12 +300,14 @@ void bind_io(py::module_& m) {
         .def_readonly("harmonic_denominator",
                       &io::SiftGroup::harmonic_denominator)
         .def_readonly("harmonic_offset_bins",
-                      &io::SiftGroup::harmonic_offset_bins);
+                      &io::SiftGroup::harmonic_offset_bins)
+        .def_readonly("fap", &io::SiftGroup::fap);
     py::class_<io::SiftResult>(m_io, "SiftResult")
         .def_readonly("files", &io::SiftResult::files)
         .def_readonly("groups", &io::SiftResult::groups)
         .def_readonly("n_candidates", &io::SiftResult::n_candidates)
-        .def_readonly("n_segments", &io::SiftResult::n_segments);
+        .def_readonly("n_segments", &io::SiftResult::n_segments)
+        .def_readonly("total_trials", &io::SiftResult::total_trials);
     m_io.def(
         "sift",
         [](const std::vector<std::filesystem::path>& files, const SO& options) {

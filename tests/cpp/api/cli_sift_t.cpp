@@ -34,9 +34,19 @@ std::pair<int, std::string> run_cli(const std::string& args,
                                 std::istreambuf_iterator<char>())};
 }
 
-void write_result(const std::filesystem::path& path, double dm, float snr) {
+void write_result(const std::filesystem::path& path,
+                  double dm,
+                  float snr,
+                  double n_trials = 0.0) {
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path());
+    }
     HighFive::File file(path.string(), HighFive::File::Truncate);
     file.createAttribute("schema_version", std::string("1.0"));
+    if (n_trials > 0.0) {
+        auto search = file.createGroup("search");
+        search.createAttribute("n_trials", n_trials);
+    }
     auto obs = file.createGroup("observation");
     obs.createAttribute("dm", dm);
     obs.createAttribute("start_mjd", 60000.0);
@@ -97,4 +107,41 @@ TEST_CASE("sift CLI groups files given by a pattern", "[cli]") {
     const auto [none, none_out] = run_cli(
         fmt::format(R"(sift "{}")", (dir / "x_*.h5").string()), out, log);
     CHECK(none != 0);
+}
+
+TEST_CASE("sift CLI expands wildcards in directory components and reports FAP",
+          "[cli]") {
+    if (std::string(LOKI_APP_PATH).empty()) {
+        SKIP("loki_app was not built (LOKI_APP_PATH undefined)");
+    }
+    const loki::test::TempDir dir("loki-cli-sift-glob");
+    write_result(dir / "seg_a" / "dm10" / "results.h5", 10.0, 9.0F, 1.0e12);
+    write_result(dir / "seg_b" / "dm20" / "results.h5", 20.0, 12.0F, 1.0e12);
+    const auto out = dir / "out.txt";
+    const auto log = dir / "log.txt";
+    const auto csv = dir / "groups.csv";
+
+    const auto pattern = (dir / "seg_*" / "dm??" / "results.h5").string();
+    const auto [status, json] = run_cli(
+        fmt::format(R"(sift "{}" --json --csv "{}")", pattern, csv.string()),
+        out, log);
+    INFO(json);
+    REQUIRE(status == 0);
+    CHECK(json.find("\"n_candidates\": 4") != std::string::npos);
+    CHECK(json.find("\"total_trials\": 2000000000000") != std::string::npos);
+    CHECK(json.find("\"fap\": ") != std::string::npos);
+
+    std::ifstream table(csv);
+    std::string header;
+    std::getline(table, header);
+    CHECK(header.find(",fap,") != std::string::npos);
+
+    // Unreadable file should produce a concise error without HDF5 stack dump.
+    const auto [bad_status, bad_out] = run_cli(
+        fmt::format(R"(sift "{}")", (dir / "missing.h5").string()), out, log);
+    CHECK(bad_status != 0);
+    std::ifstream err_in(log);
+    const std::string err_text((std::istreambuf_iterator<char>(err_in)),
+                               std::istreambuf_iterator<char>());
+    CHECK(err_text.find("HDF5-DIAG") == std::string::npos);
 }

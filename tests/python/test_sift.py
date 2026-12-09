@@ -7,12 +7,30 @@ from loki import libloki
 io = libloki.io
 
 
-def _write(path, dm, start_mjd, rows, barycentric=None):
+def _write(
+    path,
+    dm,
+    start_mjd,
+    rows,
+    barycentric=None,
+    ra=None,
+    dec=None,
+    telescope=None,
+    n_trials=None,
+):
     with h5py.File(path, "w") as h:
         h.attrs["schema_version"] = "1.0"
+        if n_trials is not None:
+            h.create_group("search").attrs["n_trials"] = float(n_trials)
         obs = h.create_group("observation")
         if barycentric is not None:
             obs.attrs["barycentric"] = np.bool_(barycentric)
+        if ra is not None:
+            obs.attrs["ra"] = ra
+        if dec is not None:
+            obs.attrs["dec"] = dec
+        if telescope is not None:
+            obs.attrs["telescope"] = telescope
         obs.attrs["dm"] = dm
         obs.attrs["start_mjd"] = start_mjd
         obs.attrs["reference_mjd"] = start_mjd + 500.0 / 86400.0
@@ -97,3 +115,170 @@ def test_sift_match_leaves_barycentric_files_unshifted(tmp_path) -> None:
             result, isolated, doppler=lambda _mjd: shift, tolerance=1e-7
         )[0]
         assert (match is None) == (barycentric is True)
+
+
+def test_sift_reads_ra_dec_telescope_and_resolves_doppler(tmp_path) -> None:
+    from loki import sift as loki_sift  # noqa: PLC0415
+
+    assert loki_sift.resolve_site("MeerKAT") == loki_sift.OBSERVATORIES["meerkat"]
+    assert loki_sift.resolve_site("64") == loki_sift.OBSERVATORIES["meerkat"]
+    assert loki_sift.resolve_site("50.5,6.8,319") == (50.5, 6.8, 319.0)
+    with pytest.raises(ValueError, match="unknown observatory"):
+        loki_sift.resolve_site("NoSuchTelescope")
+
+    topo = tmp_path / "topo.h5"
+    _write(
+        topo,
+        62.25,
+        61343.125,
+        [(100.001, 12.0)],
+        barycentric=False,
+        ra="05:24:11.09",
+        dec="-24:31:29.00",
+        telescope="MeerKAT",
+    )
+    bare = tmp_path / "bare.h5"
+    _write(bare, 62.25, 61343.125, [(100.001, 12.0)], barycentric=False)
+
+    res_topo = io.sift([str(topo)])
+    f_topo = res_topo.files[0]
+    assert f_topo.ra == "05:24:11.09"
+    assert f_topo.dec == "-24:31:29.00"
+    assert f_topo.telescope == "MeerKAT"
+
+    res_bare = io.sift([str(bare)])
+    assert res_bare.files[0].ra is None
+    assert res_bare.files[0].dec is None
+    assert res_bare.files[0].telescope is None
+
+    seen: list[tuple[str, str, float, float, float]] = []
+
+    def fake_factory(ra: str, dec: str, lat: float, lon: float, height: float):
+        seen.append((ra, dec, lat, lon, height))
+        return lambda _mjd: 1e-5
+
+    isolated = [loki_sift.KnownPulsar("A", 100.0)]
+    resolver = loki_sift.metadata_doppler(doppler_factory=fake_factory)
+    matched = loki_sift.match_groups(
+        res_topo, isolated, doppler_for_file=resolver, tolerance=1e-7
+    )
+    assert matched[0] is not None
+    assert matched[0].name == "A"
+    assert seen == [("05:24:11.09", "-24:31:29.00", -30.713, 21.443, 1054.0)]
+
+    # Without metadata, non-strict resolver leaves frequencies unshifted.
+    unmatched = loki_sift.match_groups(
+        res_bare, isolated, doppler_for_file=resolver, tolerance=1e-7
+    )
+    assert unmatched[0] is None
+
+
+def test_sift_match_cli_uses_observation_metadata(tmp_path, capsys) -> None:
+    pytest.importorskip("astropy")
+    from loki import sift as loki_sift  # noqa: PLC0415
+
+    ra, dec = "05:24:11.09", "-24:31:29.00"
+    start_mjd = 61343.125
+    ref_mjd = start_mjd + 500.0 / 86400.0
+    lat, lon, height = loki_sift.resolve_site("MeerKAT")
+    shift = loki_sift.astropy_doppler(ra, dec, lat, lon, height)(ref_mjd)
+    f_bary = 200.0
+    f_topo = f_bary * (1.0 + shift)
+
+    path = tmp_path / "obs.h5"
+    _write(
+        path,
+        62.25,
+        start_mjd,
+        [(f_topo, 12.0)],
+        barycentric=False,
+        ra=ra,
+        dec=dec,
+        telescope="MeerKAT",
+    )
+    catalog = tmp_path / "cat.csv"
+    catalog.write_text(f"name,f0,dm\nA,{f_bary:.8f},62.25\n")
+
+    assert (
+        loki_sift.main([str(path), "--catalog", str(catalog), "--match-tol", "1e-7"])
+        == 0
+    )
+    assert "A:1" in capsys.readouterr().out
+
+    assert (
+        loki_sift.main(
+            [
+                str(path),
+                "--catalog",
+                str(catalog),
+                "--match-tol",
+                "1e-7",
+                "--no-doppler",
+            ]
+        )
+        == 0
+    )
+    assert "A:1" not in capsys.readouterr().out
+
+
+def test_sift_match_high_order_harmonics_dm_tol_glob_and_csv(tmp_path, capsys) -> None:
+    from loki import sift as loki_sift  # noqa: PLC0415
+
+    # Subharmonic 1/9 and 1/15 of a 221.15 Hz pulsar (masked fundamental).
+    f_psr = 221.15
+    sub1 = tmp_path / "seg_1"
+    sub2 = tmp_path / "seg_2"
+    sub1.mkdir()
+    sub2.mkdir()
+    _write(
+        sub1 / "res.h5",
+        62.25,
+        61343.1,
+        [(f_psr / 9.0, 10.0), (f_psr / 15.0, 8.5)],
+        barycentric=True,
+        n_trials=5e11,
+    )
+    _write(
+        sub2 / "res.h5",
+        62.25,
+        61343.2,
+        [(f_psr / 9.0, 9.5)],
+        barycentric=True,
+        n_trials=5e11,
+    )
+    catalog = tmp_path / "cat.csv"
+    catalog.write_text(f"name,f0,dm\nPSR_B,{f_psr:.6f},62.3\n")
+    csv_out = tmp_path / "matched.csv"
+
+    pattern = str(tmp_path / "seg_*" / "res.h5")
+    assert (
+        loki_sift.main(
+            [
+                pattern,
+                "--catalog",
+                str(catalog),
+                "--dm-tol",
+                "0.5",
+                "--csv",
+                str(csv_out),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "PSR_B:1/9" in out
+    assert "PSR_B:1/15" in out
+    assert "FAP" in out
+    csv_text = csv_out.read_text()
+    assert "match_name,match_ratio,match_dm" in csv_text
+    assert "PSR_B,1/9,62.3" in csv_text
+    assert "PSR_B,1/15,62.3" in csv_text
+
+    # Tight --dm-tol excludes the catalogue entry; --mmax 8 excludes 1/9 & 1/15.
+    res = io.sift([str(sub1 / "res.h5")])
+    assert res.total_trials == pytest.approx(5e11)
+    assert res.groups[0].fap is not None
+    assert res.groups[0].fap < 1e-10
+    known = loki_sift.load_catalog(catalog)
+    assert loki_sift.match_groups(res, known, dm_tolerance=0.01) == [None, None]
+    assert loki_sift.match_groups(res, known, nmax=8, mmax=8) == [None, None]

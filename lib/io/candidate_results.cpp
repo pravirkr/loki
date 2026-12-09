@@ -1188,6 +1188,15 @@ void publish_candidate_results(const std::filesystem::path& spool,
             if (observation.barycentric) {
                 obs.createAttribute("barycentric", *observation.barycentric);
             }
+            if (observation.ra && !observation.ra->empty()) {
+                obs.createAttribute("ra", *observation.ra);
+            }
+            if (observation.dec && !observation.dec->empty()) {
+                obs.createAttribute("dec", *observation.dec);
+            }
+            if (observation.telescope && !observation.telescope->empty()) {
+                obs.createAttribute("telescope", *observation.telescope);
+            }
             obs.createAttribute("source", observation.source);
             obs.createAttribute("input_path", observation.input_path);
             obs.createAttribute("original_nsamps", observation.original_nsamps);

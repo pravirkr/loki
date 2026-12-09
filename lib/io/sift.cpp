@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -47,12 +48,41 @@ struct Record {
     SiftMember member;
 };
 
+/// Gaussian tail Q(s) = 0.5 * erfc(s / sqrt(2)) and Bonferroni FAP
+/// 1 - exp(-n_trials * Q(s)) in [0, 1], safe under -ffast-math.
+[[nodiscard]] double gaussian_fap(double snr, double n_trials) noexcept {
+    if (snr <= 0.0) {
+        return 1.0;
+    }
+    double lambda = 0.0;
+    if (snr <= 25.0) {
+        const double q = 0.5 * std::erfc(snr / std::numbers::sqrt2);
+        lambda         = n_trials * q;
+    } else {
+        const double log_q = (-0.5 * snr * snr) -
+                             std::log(snr * std::sqrt(2.0 * std::numbers::pi));
+        const double log_lam = std::log(n_trials) + log_q;
+        if (log_lam < -700.0) {
+            return 0.0;
+        }
+        if (log_lam > 40.0) {
+            return 1.0;
+        }
+        lambda = std::exp(log_lam);
+    }
+    if (lambda >= 40.0) {
+        return 1.0;
+    }
+    return -std::expm1(-lambda);
+}
+
 /// Reads @p path's observation and its candidates at or above
 /// @p snr_min into @p records. Returns the file and its segment key.
 std::pair<SiftFile, std::string> read_file(const std::filesystem::path& path,
                                            SizeType index,
                                            double snr_min,
                                            std::vector<Record>& records) {
+    const HighFive::SilenceHDF5 silence;
     std::optional<HighFive::File> opened;
     try {
         opened.emplace(path.string(), HighFive::File::ReadOnly);
@@ -76,6 +106,18 @@ std::pair<SiftFile, std::string> read_file(const std::filesystem::path& path,
         out.start_mjd     = optional_attribute<double>(obs, "start_mjd");
         out.reference_mjd = optional_attribute<double>(obs, "reference_mjd");
         out.barycentric   = optional_attribute<bool>(obs, "barycentric");
+        out.ra            = optional_attribute<std::string>(obs, "ra");
+        out.dec           = optional_attribute<std::string>(obs, "dec");
+        out.telescope     = optional_attribute<std::string>(obs, "telescope");
+        if (out.ra && out.ra->empty()) {
+            out.ra.reset();
+        }
+        if (out.dec && out.dec->empty()) {
+            out.dec.reset();
+        }
+        if (out.telescope && out.telescope->empty()) {
+            out.telescope.reset();
+        }
         out.tobs = optional_attribute<double>(obs, "tobs").value_or(0.0);
         if (out.dm && !utils::is_finite(*out.dm)) {
             out.dm.reset();
@@ -105,6 +147,19 @@ std::pair<SiftFile, std::string> read_file(const std::filesystem::path& path,
         if (utils::is_finite(root_tobs) && root_tobs > 0.0) {
             out.tobs = root_tobs;
         }
+    }
+    if (file.exist("search")) {
+        out.n_trials =
+            optional_attribute<double>(file.getGroup("search"), "n_trials");
+    }
+    if (!out.n_trials && file.hasAttribute("n_trials")) {
+        double root_trials = 0.0;
+        file.getAttribute("n_trials").read(root_trials);
+        out.n_trials = root_trials;
+    }
+    if (out.n_trials &&
+        (!utils::is_finite(*out.n_trials) || *out.n_trials <= 0)) {
+        out.n_trials.reset();
     }
     const auto table = file.getGroup("candidates");
     const auto f0    = column<double>(table, "f0");
@@ -202,6 +257,20 @@ SiftResult sift(std::span<const std::filesystem::path> files,
     }
     result.n_segments   = next;
     result.n_candidates = records.size();
+    if (!result.files.empty()) {
+        double total = 0.0;
+        bool all     = true;
+        for (const auto& file : result.files) {
+            if (!file.n_trials) {
+                all = false;
+                break;
+            }
+            total += *file.n_trials;
+        }
+        if (all && utils::is_finite(total) && total > 0.0) {
+            result.total_trials = total;
+        }
+    }
 
     // The DM range of all files, for the edge ratio.
     std::optional<double> dm_lo;
@@ -284,6 +353,9 @@ SiftResult sift(std::span<const std::filesystem::path> files,
                 }
             }
             previous = m;
+        }
+        if (result.total_trials) {
+            group.fap = gaussian_fap(best_snr, *result.total_trials);
         }
         result.groups.push_back(std::move(group));
     }

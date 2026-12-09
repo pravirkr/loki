@@ -818,18 +818,29 @@ void FFAResultWriter::write_metadata(const FFAResultMetadata& metadata) {
 
 void FFAResultWriter::write_regions(std::span<const FFASearchConfig> configs) {
     const std::scoped_lock lock(m_hdf5_mutex);
-    auto regions = h5_file().createGroup("regions");
+    auto regions        = h5_file().createGroup("regions");
+    double total_trials = 0.0;
     for (std::size_t i = 0; i < configs.size(); ++i) {
         const auto& cfg = configs[i];
         auto region     = regions.createGroup(fmt::format("region_{:04d}", i));
+        const auto widths  = cfg.get_scoring_widths();
+        const auto counts  = cfg.get_param_grid_count(cfg.get_tobs());
+        double grid_trials = 1.0;
+        for (const auto c : counts) {
+            grid_trials *= static_cast<double>(c);
+        }
+        const double region_trials = grid_trials *
+                                     static_cast<double>(cfg.get_nbins()) *
+                                     static_cast<double>(widths.size());
+        total_trials += region_trials;
         region.createAttribute("source_region", static_cast<std::uint64_t>(i));
         region.createAttribute("nbins", cfg.get_nbins());
         region.createAttribute("eta", cfg.get_eta());
         region.createAttribute("f_min", cfg.get_f_min());
         region.createAttribute("f_max", cfg.get_f_max());
-        region.createDataSet("scoring_widths", cfg.get_scoring_widths());
-        region.createDataSet("param_counts",
-                             cfg.get_param_grid_count(cfg.get_tobs()));
+        region.createAttribute("n_trials", region_trials);
+        region.createDataSet("scoring_widths", widths);
+        region.createDataSet("param_counts", counts);
         std::vector<double> limits;
         for (const auto& limit : cfg.get_param_limits()) {
             limits.push_back(limit.min);
@@ -841,6 +852,7 @@ void FFAResultWriter::write_regions(std::span<const FFASearchConfig> configs) {
                 HighFive::DataSpace({cfg.get_nparams(), std::size_t{2}}))
             .write_raw(limits.data());
     }
+    h5_file().createAttribute("n_trials", total_trials);
 }
 
 void FFAResultWriter::write_results(

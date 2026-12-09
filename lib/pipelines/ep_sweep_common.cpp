@@ -63,11 +63,21 @@ void initialize_ep_results(
 
     auto main_chunks_group = main_h5.createGroup("chunks");
     const SizeType nchunks = chunk_cfgs.size();
+    double total_trials    = 0.0;
 
     for (SizeType i = 0; i < nchunks; ++i) {
         const auto& chunk              = chunk_cfgs[i];
         const std::string chunk_prefix = fmt::format("chunk_{:04d}", i);
-        auto chunk_group = main_chunks_group.createGroup(chunk_prefix);
+        auto chunk_group    = main_chunks_group.createGroup(chunk_prefix);
+        const auto widths   = chunk.cfg.get_scoring_widths();
+        double chunk_leaves = static_cast<double>(chunk.ncoords);
+        for (const float b : chunk.branching_pattern) {
+            chunk_leaves *= static_cast<double>(b);
+        }
+        const double chunk_trials = chunk_leaves *
+                                    static_cast<double>(chunk.cfg.get_nbins()) *
+                                    static_cast<double>(widths.size());
+        total_trials += chunk_trials;
 
         chunk_group.createAttribute("chunk_id", i);
         chunk_group.createAttribute("nominal_f_start", chunk.nominal_f_start);
@@ -83,10 +93,10 @@ void initialize_ep_results(
         chunk_group.createAttribute("pd_se", chunk.pd_se);
         chunk_group.createAttribute("chunk_memory_gb", chunk.chunk_memory_gb);
         chunk_group.createAttribute("nsegments", chunk.nsegments);
+        chunk_group.createAttribute("n_trials", chunk_trials);
 
         chunk_group.createDataSet("threshold_scheme", chunk.threshold_scheme);
-        chunk_group.createDataSet("scoring_widths",
-                                  chunk.cfg.get_scoring_widths());
+        chunk_group.createDataSet("scoring_widths", widths);
         chunk_group.createDataSet("branching_pattern", chunk.branching_pattern);
         // The parameter box of the chunk, in param_names order, [min, max]
         // per parameter. It applies at the pruning's reference segment, so a
@@ -102,6 +112,7 @@ void initialize_ep_results(
                            HighFive::create_datatype<double>())
             .write_raw(limits.data());
     }
+    main_h5.createAttribute("n_trials", total_trials);
     main_h5.createAttribute("total_pruning_gflops", 0.0);
 }
 } // namespace
