@@ -583,6 +583,16 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
         return 0;
     }
 
+    // Validate the search configuration against the series header before
+    // reading and preprocessing the samples (e.g. nbins vs Doppler-widened
+    // f_max).
+    if (!toml_cfg.timeseries_path.empty() &&
+        std::filesystem::exists(toml_cfg.timeseries_path)) {
+        const auto info =
+            loki::io::TimeSeries::read_info(toml_cfg.timeseries_path);
+        (void)toml_cfg.to_search_config(info.nsamps, info.dt);
+    }
+
     // Create the GPU context while the timeseries loads; the sweep's first
     // device call would otherwise pay for it. A failure surfaces there.
     std::thread device_init;

@@ -944,6 +944,49 @@ FFATomlConfig::to_search_config(std::optional<SizeType> override_nsamps,
             "(multi-width boxcar decoding is required)");
     }
 
+    const double eff_f_max = limits.back().max;
+    const double p_min     = 1.0 / eff_f_max;
+    const double nyquist   = 0.5 / final_tsamp;
+    if (!(p_min > 2.0 * final_tsamp)) {
+        if (orbit.has_value()) {
+            const double max_intrinsic = nyquist / (eff_f_max / f_max);
+            throw std::invalid_argument(fmt::format(
+                "search.f_max ({:.6g} Hz) Doppler-widens to {:.6f} Hz under "
+                "[search.orbit], which meets or exceeds the Nyquist frequency "
+                "({:.6f} Hz) for tsamp = {:.9g} s. Lower search.f_max below "
+                "{:.6f} Hz or use a finer tsamp.",
+                f_max, eff_f_max, nyquist, final_tsamp, max_intrinsic));
+        }
+        throw std::invalid_argument(fmt::format(
+            "search.f_max ({:.6f} Hz) meets or exceeds the Nyquist frequency "
+            "({:.6f} Hz) for tsamp = {:.9g} s. Lower search.f_max or use a "
+            "finer tsamp.",
+            eff_f_max, nyquist, final_tsamp));
+    }
+    const double nbins_f_max = 1.0 / (static_cast<double>(nbins) * final_tsamp);
+    if (!(p_min >= static_cast<double>(nbins) * final_tsamp)) {
+        const auto max_nbins =
+            static_cast<SizeType>(std::floor(p_min / final_tsamp));
+        if (orbit.has_value()) {
+            const double max_intrinsic = nbins_f_max / (eff_f_max / f_max);
+            throw std::invalid_argument(fmt::format(
+                "search.f_max ({:.6g} Hz) Doppler-widens to {:.6f} Hz under "
+                "[search.orbit], which exceeds the nbins = {} limit of "
+                "{:.6f} Hz for tsamp = {:.9g} s (p_min >= nbins * tsamp). "
+                "Lower search.f_max to <= {:.6f} Hz or reduce search.nbins "
+                "to <= {}.",
+                f_max, eff_f_max, nbins, nbins_f_max, final_tsamp,
+                max_intrinsic, max_nbins));
+        }
+        throw std::invalid_argument(fmt::format(
+            "search.f_max ({:.6f} Hz) exceeds the nbins = {} limit of "
+            "{:.6f} Hz for tsamp = {:.9g} s (p_min >= nbins * tsamp). "
+            "Lower search.f_max to <= {:.6f} Hz or reduce search.nbins "
+            "to <= {}.",
+            eff_f_max, nbins, nbins_f_max, final_tsamp, nbins_f_max,
+            max_nbins));
+    }
+
     // Entry point: 0 (or less) means "all threads". Below this layer the
     // count is only clamped from below (docs/architecture.md, Numerics).
     const int effective_nthreads =

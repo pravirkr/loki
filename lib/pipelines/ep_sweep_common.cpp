@@ -213,6 +213,21 @@ EPSweepWriter::EPSweepWriter(
     m_thread = std::thread([this] { run(); });
 }
 
+EPSweepWriter::EPSweepWriter(
+    const std::filesystem::path& result_file,
+    const std::vector<algorithms::EPChunkConfig>& chunks,
+    const search::PulsarSearchConfig& cfg,
+    float min_pd,
+    std::string_view poly_basis,
+    float ref_ducy)
+    : EPSweepWriter(result_file,
+                    chunks,
+                    cfg,
+                    min_pd,
+                    poly_basis,
+                    ref_ducy,
+                    std::nullopt) {}
+
 EPSweepWriter::~EPSweepWriter() {
     {
         const std::lock_guard lock(m_mutex);

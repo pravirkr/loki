@@ -1115,6 +1115,7 @@ void publish_candidate_results(const std::filesystem::path& spool,
     cap.reset();
     progress.phase("merging sorted runs", 0);
     const auto sorted = sort.finish();
+    processor.set_expected_detections(nrows);
     // The atomic publication file must live beside the destination, even if
     // scratch sorting is explicitly placed on another filesystem.
     ScratchDirectory publication(output.parent_path().empty()

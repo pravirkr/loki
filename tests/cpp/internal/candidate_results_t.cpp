@@ -824,3 +824,50 @@ TEST_CASE("Rows at a ratio p/q <= 4 of a zapped window are flagged",
     options.zap_windows = {{.lo = 2.0, .hi = 1.0}};
     CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }
+
+TEST_CASE("Candidate publication reports needed memory_gb on budget overflow",
+          "[candidates][hdf5]") {
+    const loki::test::TempDir dir("loki-candidate-mem-msg");
+    const auto raw = dir / "raw.h5";
+    {
+        loki::search::FFAResultWriter writer(raw);
+        loki::search::FFAResultMetadata meta;
+        meta.param_names = {"accel", "freq"};
+        meta.tobs        = 10;
+        meta.tsamp       = 0.01;
+        meta.nsamps      = 1000;
+        writer.write_metadata(meta);
+        constexpr std::size_t kCount = 200;
+        std::vector<double> params;
+        std::vector<float> snr;
+        std::vector<std::uint16_t> widths(kCount, 1);
+        std::vector<std::uint16_t> bins(kCount, 10);
+        for (std::size_t i = 0; i < kCount; ++i) {
+            params.push_back(0);
+            params.push_back(10.0 + static_cast<double>(i));
+            snr.push_back(static_cast<float>(i + 6));
+        }
+        writer.write_results(params, snr, widths, bins, kCount, 2);
+        writer.finalize();
+    }
+    loki::search::CandidateOptions tight;
+    tight.memory_gb = 0.0001;
+    const auto out  = dir / "published.h5";
+    std::string msg;
+    try {
+        loki::io::detail::write_candidate_results(raw, out, {}, tight);
+    } catch (const std::runtime_error& e) {
+        msg = e.what();
+    }
+    REQUIRE_THAT(msg, Catch::Matchers::ContainsSubstring("of 200 detections"));
+    REQUIRE_THAT(msg, Catch::Matchers::ContainsSubstring("up to "));
+    // Extract the worst-case GB recommendation ("up to X GB") and verify
+    // retrying with that budget succeeds.
+    const auto pos = msg.find("up to ");
+    REQUIRE(pos != std::string::npos);
+    const double suggested_gb = std::stod(msg.substr(pos + 6));
+    REQUIRE(suggested_gb > tight.memory_gb);
+    tight.memory_gb = suggested_gb;
+    REQUIRE_NOTHROW(
+        loki::io::detail::write_candidate_results(raw, out, {}, tight));
+}
