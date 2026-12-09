@@ -8,6 +8,7 @@
 #include <fstream>
 #include <future>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,6 +25,7 @@
 #include <fmt/ranges.h>
 #include <spdlog/spdlog.h>
 
+#include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/interrupt.hpp"
 #include "loki/common/types.hpp"
@@ -125,6 +127,12 @@ public:
     /// spills to its scratch: this worker's share of slice_spill_rows().
     void set_spill_rows(SizeType rows) {
         m_spill_rows = std::max<SizeType>(rows, 1);
+    }
+
+    /// Optional truth ephemeris for per-level injection tracking (null
+    /// disables).
+    void set_injection_truth(const InjectionTruth* truth) noexcept {
+        m_truth = truth;
     }
 
     void execute(std::span<const FoldType> ffa_fold,
@@ -242,6 +250,7 @@ private:
     // windows of harvested candidates.
     const PruneRFIConfig* m_rfi;
     const search::GridMask* m_mask_base;
+    const InjectionTruth* m_truth{nullptr};
     search::GridMask m_mask;
     search::HarvestBuffer<FoldType> m_harvest;
     SizeType m_n_harvested_total{}; ///< Includes harvests beyond the cap
@@ -282,6 +291,81 @@ private:
     }
     [[nodiscard]] SizeType get_n_seed_slices() const noexcept {
         return m_seed_edges.empty() ? 1 : m_seed_edges.size() - 1;
+    }
+
+    void
+    record_injection_trace(SizeType level, SizeType seg_idx, float threshold) {
+        if (m_truth == nullptr) {
+            return;
+        }
+        constexpr float kNoLeafDist = 1e30F;
+        const auto coord            = m_snail_scheme.get_coord(level);
+        const SizeType n_params     = m_cfg.get_nparams();
+        std::array<double, 5> truth_p{};
+        m_truth->eval_at(coord.first, n_params, truth_p.data());
+
+        const auto& world_tree = get_workspace().world_tree;
+        const auto leaves_cv   = world_tree.get_leaves_circular_view();
+        const auto scores_cv   = world_tree.get_scores_circular_view();
+        const SizeType stride  = world_tree.get_leaves_stride();
+        const double cell_tol  = m_truth->cell_tol;
+
+        float best_dist        = kNoLeafDist;
+        float best_near_score  = 0.0F;
+        float best_inbox_score = std::numeric_limits<float>::lowest();
+        SizeType n_in_box      = 0;
+
+        const auto scan = [&](std::span<const double> leaves,
+                              std::span<const float> scores) {
+            const SizeType n = scores.size();
+            for (SizeType i = 0; i < n; ++i) {
+                const SizeType lo   = i * stride;
+                const double f0     = leaves[lo + ((n_params + 1) * 2) + 0];
+                const double v      = leaves[lo + ((n_params - 1) * 2) + 0];
+                const double dv     = leaves[lo + ((n_params - 1) * 2) + 1];
+                const double s      = 1.0 - (v * utils::kInvCval);
+                const double f_leaf = f0 * s;
+                const double df     = std::abs(f0 * dv * utils::kInvCval);
+                const double df_err = std::abs(f_leaf - truth_p[n_params - 1]);
+                double d_max =
+                    df > 0.0 ? (df_err / df) : (df_err <= 1e-12 ? 0.0 : 1e30);
+                for (SizeType j = 0; j + 1 < n_params; ++j) {
+                    const double val = leaves[lo + (j * 2) + 0];
+                    const double err = leaves[lo + (j * 2) + 1];
+                    const double p   = val / s;
+                    const double dp  = std::hypot(
+                        err / s, (val * utils::kInvCval / (s * s)) * dv);
+                    const double diff = std::abs(p - truth_p[j]);
+                    const double dj =
+                        dp > 0.0 ? (diff / dp) : (diff <= 1e-12 ? 0.0 : 1e30);
+                    d_max = std::max(d_max, dj);
+                }
+                const auto d_f = static_cast<float>(d_max);
+                const float sc = scores[i];
+                if (d_f < best_dist ||
+                    (d_f == best_dist && sc > best_near_score)) {
+                    best_dist       = d_f;
+                    best_near_score = sc;
+                }
+                if (d_max <= cell_tol) {
+                    ++n_in_box;
+                    best_inbox_score = std::max(best_inbox_score, sc);
+                }
+            }
+        };
+        scan(leaves_cv.first, scores_cv.first);
+        scan(leaves_cv.second, scores_cv.second);
+
+        m_pstats.update_injection_trace(InjectionLevelTrace{
+            .level         = level,
+            .seg_idx       = seg_idx,
+            .n_in_box      = n_in_box,
+            .t_mid         = coord.first,
+            .threshold     = threshold,
+            .dist_min      = best_dist,
+            .nearest_score = best_near_score,
+            .in_box_score  = n_in_box > 0 ? best_inbox_score : 0.0F,
+        });
     }
 
     /// Per-run state, shared by the run's seed slices: the snail scheme, the
@@ -375,6 +459,7 @@ private:
             .n_leaves_masked = n_seeds_masked,
         };
         m_pstats.update_stats(pstats_cur);
+        record_injection_trace(m_prune_level, pstats_cur.seg_idx, 0.0F);
 
         // Write the initial prune stats to the log file
         std::ofstream log(log_file, std::ios::app);
@@ -828,6 +913,7 @@ private:
         log << pstats_cur.get_summary();
         log.close();
         m_pstats.update_stats(pstats_cur, stats.batch_timers);
+        record_injection_trace(m_prune_level, seg_idx_cur, threshold);
         if (circular) {
             m_pstats.update_circular(search::CircularStageCounts{
                 .level            = m_prune_level,
@@ -1422,6 +1508,15 @@ public:
         m_seed_edges = std::move(f_edges);
     }
 
+    void set_injection_truth(std::optional<InjectionTruth> truth) override {
+        if (truth && m_poly_basis != "taylor") {
+            throw std::invalid_argument(
+                "EPMultiPass: injection tracking requires poly_basis == "
+                "'taylor'");
+        }
+        m_truth = std::move(truth);
+    }
+
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,
                  const std::filesystem::path& outdir,
@@ -1523,6 +1618,7 @@ private:
     std::string m_poly_basis;
     bool m_show_progress;
     std::optional<search::detail::LeafReductionSpec> m_reduction;
+    std::optional<InjectionTruth> m_truth;
     std::vector<SizeType> m_seed_edges;
     PruneRFIConfig m_rfi_config;
 
@@ -1584,6 +1680,7 @@ private:
             m_branch_max, m_poly_basis, m_rfi_config, m_mask_base);
         prune.set_leaf_reduction(m_reduction ? &*m_reduction : nullptr);
         prune.set_seed_slices(m_seed_edges);
+        prune.set_injection_truth(m_truth ? &*m_truth : nullptr);
         for (const auto ref_seg : ref_segs) {
             prune.execute(ffa_fold, ref_seg, m_ascend_levels, outdir, log_file,
                           result_file,
@@ -1639,6 +1736,7 @@ private:
                     m_branch_max, m_poly_basis, m_rfi_config, m_mask_base);
                 prune.set_leaf_reduction(m_reduction ? &*m_reduction : nullptr);
                 prune.set_seed_slices(m_seed_edges);
+                prune.set_injection_truth(m_truth ? &*m_truth : nullptr);
                 // The workers' runs share the in-memory cap: a bright line
                 // fills all of them at once.
                 prune.set_spill_rows(search::detail::slice_spill_rows() /

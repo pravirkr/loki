@@ -15,6 +15,7 @@
 
 #include <highfive/highfive.hpp>
 
+#include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
@@ -189,6 +190,12 @@ public:
     get_circular_counts() const noexcept {
         return m_circular_list;
     }
+    /// Record per-level truth-leaf tracking for an injected pulse.
+    void update_injection_trace(const algorithms::InjectionLevelTrace& trace);
+    [[nodiscard]] const std::vector<algorithms::InjectionLevelTrace>&
+    get_injection_trace() const noexcept {
+        return m_injection_trace;
+    }
     /**
      * @brief Add the stats of another seed slice of the same run.
      *
@@ -222,6 +229,7 @@ public:
 private:
     std::vector<PruneStats> m_stats_list;
     std::vector<CircularStageCounts> m_circular_list;
+    std::vector<algorithms::InjectionLevelTrace> m_injection_trace;
     PruneTimerStats m_accumulated_timers;
 };
 

@@ -153,6 +153,11 @@ EPFreqSweep::~EPFreqSweep()                                       = default;
 EPFreqSweep::EPFreqSweep(EPFreqSweep&& other) noexcept            = default;
 EPFreqSweep& EPFreqSweep::operator=(EPFreqSweep&& other) noexcept = default;
 
+void EPFreqSweep::set_injection_truth(
+    std::optional<algorithms::InjectionTruth> truth) {
+    m_impl->m_engine->set_injection_truth(std::move(truth));
+}
+
 namespace {
 
 /// Searches @p input; with candidates, through a staging spool that is

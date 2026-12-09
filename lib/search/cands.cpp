@@ -119,6 +119,19 @@ HighFive::CompoundType create_compound_circular_stage_counts() {
     };
 }
 
+HighFive::CompoundType create_compound_injection_level_trace() {
+    return {
+        {"level", HighFive::create_datatype<SizeType>()},
+        {"seg_idx", HighFive::create_datatype<SizeType>()},
+        {"n_in_box", HighFive::create_datatype<SizeType>()},
+        {"t_mid", HighFive::create_datatype<double>()},
+        {"threshold", HighFive::create_datatype<float>()},
+        {"dist_min", HighFive::create_datatype<float>()},
+        {"nearest_score", HighFive::create_datatype<float>()},
+        {"in_box_score", HighFive::create_datatype<float>()},
+    };
+}
+
 HighFive::CompoundType create_compound_prune_timer_stats() {
     return {
         {"branch", HighFive::create_datatype<float>()},
@@ -398,10 +411,40 @@ void PruneStatsCollection::merge_slice(const PruneStatsCollection& other,
         it->n_leaves_crackle += row.n_leaves_crackle;
     }
     std::ranges::sort(m_circular_list, {}, &CircularStageCounts::level);
+    for (const auto& row : other.m_injection_trace) {
+        const auto it =
+            std::ranges::find_if(m_injection_trace, [&row](const auto& t) {
+                return t.level == row.level;
+            });
+        if (it == m_injection_trace.end()) {
+            m_injection_trace.push_back(row);
+            continue;
+        }
+        if (row.dist_min < it->dist_min ||
+            (row.dist_min == it->dist_min &&
+             row.nearest_score > it->nearest_score)) {
+            it->dist_min      = row.dist_min;
+            it->nearest_score = row.nearest_score;
+        }
+        if (row.n_in_box > 0) {
+            if (it->n_in_box > 0) {
+                it->in_box_score = std::max(it->in_box_score, row.in_box_score);
+            } else {
+                it->in_box_score = row.in_box_score;
+            }
+            it->n_in_box += row.n_in_box;
+        }
+    }
+    std::ranges::sort(m_injection_trace, {},
+                      &algorithms::InjectionLevelTrace::level);
     m_accumulated_timers += other.m_accumulated_timers;
 }
 void PruneStatsCollection::update_circular(const CircularStageCounts& counts) {
     m_circular_list.push_back(counts);
+}
+void PruneStatsCollection::update_injection_trace(
+    const algorithms::InjectionLevelTrace& trace) {
+    m_injection_trace.push_back(trace);
 }
 std::optional<PruneStats>
 PruneStatsCollection::get_stats(SizeType level) const {
@@ -1328,6 +1371,11 @@ void PruneResultWriter::write_run_group(
             "level_stats_circular", circular,
             io::detail::small_table_props({circular.size()}));
     }
+    if (!pstats.get_injection_trace().empty()) {
+        const auto& trace = pstats.get_injection_trace();
+        run_group.createDataSet("injection_trace", trace,
+                                io::detail::small_table_props({trace.size()}));
+    }
     if (!timer_stats.empty()) {
         run_group.createDataSet("timer_stats", timer_stats);
     }
@@ -1559,3 +1607,5 @@ HIGHFIVE_REGISTER_TYPE(loki::search::PruneTimerStatsPacked,
                        loki::search::create_compound_prune_timer_stats)
 HIGHFIVE_REGISTER_TYPE(loki::search::CircularStageCounts,
                        loki::search::create_compound_circular_stage_counts)
+HIGHFIVE_REGISTER_TYPE(loki::algorithms::InjectionLevelTrace,
+                       loki::search::create_compound_injection_level_trace)

@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,7 @@
 #endif
 
 #include "loki/algorithms/ep_regions.hpp"
+#include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/regions.hpp"
 #include "loki/common/backend.hpp"
 #include "loki/common/interrupt.hpp"
@@ -1458,6 +1460,449 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
                      ep_run_stats(result_file, loaded, plan_s, execute_s,
                                   seconds_since(run_start)));
     print_ep_summary(result_file);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// loki inject
+// ---------------------------------------------------------------------------
+
+struct InjectCli {
+    double freq{0.0};
+    double snr{0.0};
+    double ducy{0.1};
+    std::string shape{"gaussian"};
+    double phi0{0.5};
+    double vel{0.0};
+    double acc{0.0};
+    double jerk{0.0};
+    double snap{0.0};
+    double crackle{0.0};
+    std::optional<double> p_orb;
+    std::optional<double> x_orb;
+    std::optional<double> m_c;
+    double m_p{1.4};
+    double sin_i{1.0};
+    double psi{0.3};
+    std::optional<double> mod_tref;
+    double cell_tol{1.5};
+    bool white_noise{false};
+    std::uint64_t noise_seed{1};
+    bool json{false};
+};
+
+HighFive::CompoundType make_injection_trace_type() {
+    return {
+        {"level", HighFive::create_datatype<SizeType>()},
+        {"seg_idx", HighFive::create_datatype<SizeType>()},
+        {"n_in_box", HighFive::create_datatype<SizeType>()},
+        {"t_mid", HighFive::create_datatype<double>()},
+        {"threshold", HighFive::create_datatype<float>()},
+        {"dist_min", HighFive::create_datatype<float>()},
+        {"nearest_score", HighFive::create_datatype<float>()},
+        {"in_box_score", HighFive::create_datatype<float>()},
+    };
+}
+
+struct RunRecoveryRow {
+    std::string run;
+    long long deepest{-1};
+    long long lost_at{-1};
+    SizeType max_level{0};
+    float score_deepest{0.0F};
+    float thresh_lost{0.0F};
+    float final_snr{0.0F};
+    float dist_final{1e30F};
+    bool recovered{false};
+    std::vector<loki::algorithms::InjectionLevelTrace> trace;
+};
+
+struct ChunkRecoverySummary {
+    std::string name;
+    double f_start{0.0};
+    double f_end{0.0};
+    SizeType nbins{0};
+    double eta{0.0};
+    SizeType n_levels{0};
+    std::vector<RunRecoveryRow> runs;
+};
+
+std::vector<ChunkRecoverySummary>
+collect_injection_summary(const std::filesystem::path& result_file,
+                          const loki::algorithms::InjectionTruth& truth) {
+    std::vector<ChunkRecoverySummary> all_chunks;
+    std::vector<ChunkRecoverySummary> matched_chunks;
+    const HighFive::File h5(result_file.string(), HighFive::File::ReadOnly);
+    if (!h5.exist("chunks")) {
+        return {};
+    }
+    double f_obs = truth.freq;
+    truth.eval_at(truth.t_ref, 1, &f_obs);
+    const auto trace_type = make_injection_trace_type();
+    const auto chunks_grp = h5.getGroup("chunks");
+    auto chunk_names      = chunks_grp.listObjectNames();
+    std::ranges::sort(chunk_names);
+
+    for (const auto& ck_name : chunk_names) {
+        const auto ck = chunks_grp.getGroup(ck_name);
+        ChunkRecoverySummary cs;
+        cs.name = ck_name;
+        if (ck.hasAttribute("actual_f_start")) {
+            ck.getAttribute("actual_f_start").read(cs.f_start);
+        }
+        if (ck.hasAttribute("actual_f_end")) {
+            ck.getAttribute("actual_f_end").read(cs.f_end);
+        }
+        if (ck.hasAttribute("nbins")) {
+            ck.getAttribute("nbins").read(cs.nbins);
+        }
+        if (ck.hasAttribute("eta")) {
+            ck.getAttribute("eta").read(cs.eta);
+        }
+        if (ck.hasAttribute("nsegments")) {
+            ck.getAttribute("nsegments").read(cs.n_levels);
+        }
+        if (!ck.exist("runs")) {
+            continue;
+        }
+        const auto runs_grp = ck.getGroup("runs");
+        auto run_names      = runs_grp.listObjectNames();
+        std::ranges::sort(run_names);
+        for (const auto& rname : run_names) {
+            const auto rg = runs_grp.getGroup(rname);
+            if (!rg.exist("injection_trace")) {
+                continue;
+            }
+            const auto ds    = rg.getDataSet("injection_trace");
+            const auto dims  = ds.getDimensions();
+            const SizeType n = dims.empty() ? 0UL : dims[0];
+            std::vector<loki::algorithms::InjectionLevelTrace> rows(n);
+            if (n > 0) {
+                ds.read_raw(rows.data(), trace_type);
+            }
+            RunRecoveryRow rr;
+            rr.run       = rname;
+            rr.max_level = cs.n_levels > 0 ? cs.n_levels - 1 : 0;
+            bool ever_in = false;
+            for (const auto& row : rows) {
+                if (row.n_in_box > 0) {
+                    ever_in          = true;
+                    rr.deepest       = static_cast<long long>(row.level);
+                    rr.score_deepest = row.in_box_score;
+                    if (row.level == rr.max_level) {
+                        rr.recovered = true;
+                        rr.final_snr = row.in_box_score;
+                    }
+                } else if (ever_in && rr.lost_at < 0) {
+                    rr.lost_at     = static_cast<long long>(row.level);
+                    rr.thresh_lost = row.threshold;
+                }
+            }
+            if (!rows.empty()) {
+                rr.dist_final = rows.back().dist_min;
+                if (rr.recovered) {
+                    rr.thresh_lost = rows.back().threshold;
+                }
+            }
+            rr.trace = std::move(rows);
+            cs.runs.push_back(std::move(rr));
+        }
+        const bool covers = (f_obs >= cs.f_start && f_obs <= cs.f_end);
+        if (covers) {
+            matched_chunks.push_back(cs);
+        }
+        all_chunks.push_back(std::move(cs));
+    }
+    return matched_chunks.empty() ? all_chunks : matched_chunks;
+}
+
+void print_injection_summary(const std::filesystem::path& result_file,
+                             const loki::algorithms::InjectionTruth& truth,
+                             bool as_json) {
+    const auto chunks = collect_injection_summary(result_file, truth);
+    double f_obs      = truth.freq;
+    truth.eval_at(truth.t_ref, 1, &f_obs);
+    if (as_json) {
+        std::string out = fmt::format(
+            "{{\"truth\": {{\"freq\": {:.12g}, \"f_obs\": {:.12g}, "
+            "\"t_ref\": {:.12g}, \"snr\": {:.6g}, \"ducy\": {:.6g}, "
+            "\"circular\": {}, \"cell_tol\": {:.6g}}}, \"chunks\": [",
+            truth.freq, f_obs, truth.t_ref, truth.snr, truth.ducy,
+            truth.circular ? "true" : "false", truth.cell_tol);
+        for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+            const auto& cs = chunks[ci];
+            SizeType n_rec = 0;
+            for (const auto& r : cs.runs) {
+                if (r.recovered) {
+                    ++n_rec;
+                }
+            }
+            const double pd = cs.runs.empty()
+                                  ? 0.0
+                                  : static_cast<double>(n_rec) /
+                                        static_cast<double>(cs.runs.size());
+            if (ci > 0) {
+                out += ", ";
+            }
+            out += fmt::format(
+                "{{\"chunk\": \"{}\", \"f_start\": {:.6f}, \"f_end\": {:.6f}, "
+                "\"nbins\": {}, \"eta\": {:.4g}, \"n_levels\": {}, "
+                "\"n_runs\": {}, \"n_recovered\": {}, \"pd\": {:.6f}, "
+                "\"runs\": [",
+                cs.name, cs.f_start, cs.f_end, cs.nbins, cs.eta, cs.n_levels,
+                cs.runs.size(), n_rec, pd);
+            for (std::size_t ri = 0; ri < cs.runs.size(); ++ri) {
+                const auto& r = cs.runs[ri];
+                const double rt =
+                    truth.snr > 0.0
+                        ? static_cast<double>(r.final_snr) / truth.snr
+                        : 0.0;
+                if (ri > 0) {
+                    out += ", ";
+                }
+                out += fmt::format(
+                    "{{\"run\": \"{}\", \"deepest\": {}, \"max_level\": {}, "
+                    "\"lost_at\": {}, \"recovered\": {}, "
+                    "\"score_deepest\": {:.4f}, \"thresh_lost\": {:.4f}, "
+                    "\"final_snr\": {:.4f}, \"retention\": {:.4f}, "
+                    "\"dist_final\": {:.4g}}}",
+                    r.run, r.deepest, r.max_level, r.lost_at,
+                    r.recovered ? "true" : "false", r.score_deepest,
+                    r.thresh_lost, r.final_snr, rt, r.dist_final);
+            }
+            out += "]}";
+        }
+        out += "]}\n";
+        std::cout << out;
+        return;
+    }
+
+    std::cout << fmt::format(
+        "Injection recovery: f={:.6f} Hz (f_obs={:.6f} Hz at t_ref={:.2f} s), "
+        "S/N={:.2f}, ducy={:.3f}, {}, cell_tol={:.2f}\n",
+        truth.freq, f_obs, truth.t_ref, truth.snr, truth.ducy,
+        truth.circular
+            ? fmt::format(
+                  "circular(P_orb={:.1f}s, x_orb={:.4f}lt-s, psi={:.3f})",
+                  truth.p_orb, truth.x_orb, truth.psi)
+            : fmt::format("taylor(acc={:.4g}, jerk={:.4g})", truth.acc,
+                          truth.jerk),
+        truth.cell_tol);
+    for (const auto& cs : chunks) {
+        std::cout << fmt::format(
+            "Chunk {} [{:.3f}, {:.3f}] Hz (nbins={}, eta={:.2f}, levels={}):\n",
+            cs.name, cs.f_start, cs.f_end, cs.nbins, cs.eta, cs.n_levels);
+        std::cout << fmt::format(
+            "  {:<8} {:>10} {:>8} {:>10} {:>11} {:>10} {:>6} {:>10}\n", "run",
+            "deepest", "lost_at", "score_deep", "thresh_lost", "final_snr",
+            "ret", "dist_final");
+        SizeType n_rec = 0;
+        std::vector<long long> depths;
+        std::vector<double> rets;
+        for (const auto& r : cs.runs) {
+            depths.push_back(r.deepest);
+            const double rt = truth.snr > 0.0
+                                  ? static_cast<double>(r.final_snr) / truth.snr
+                                  : 0.0;
+            if (r.recovered) {
+                ++n_rec;
+                rets.push_back(rt);
+            }
+            const std::string lost_str =
+                r.recovered
+                    ? "ok"
+                    : (r.lost_at >= 0 ? std::to_string(r.lost_at) : "-");
+            const std::string dist_str =
+                r.dist_final >= 1e29F ? "-"
+                                      : fmt::format("{:.2f}", r.dist_final);
+            std::cout << fmt::format(
+                "  {:<8} {:>4}/{:<5} {:>8} {:>10.2f} {:>11.2f} {:>10.2f} "
+                "{:>6.2f} {:>10}\n",
+                r.run, r.deepest, r.max_level, lost_str, r.score_deepest,
+                r.thresh_lost, r.final_snr, rt, dist_str);
+        }
+        const double pd = cs.runs.empty()
+                              ? 0.0
+                              : 100.0 * static_cast<double>(n_rec) /
+                                    static_cast<double>(cs.runs.size());
+        long long med_d = -1;
+        long long min_d = -1;
+        long long max_d = -1;
+        if (!depths.empty()) {
+            std::ranges::sort(depths);
+            min_d = depths.front();
+            max_d = depths.back();
+            med_d = depths[depths.size() / 2];
+        }
+        double mean_ret = 0.0;
+        double med_ret  = 0.0;
+        if (!rets.empty()) {
+            std::ranges::sort(rets);
+            for (const double x : rets) {
+                mean_ret += x;
+            }
+            mean_ret /= static_cast<double>(rets.size());
+            med_ret = rets[rets.size() / 2];
+        }
+        std::cout << fmt::format(
+            "Summary ({}): Pd = {}/{} ({:.1f}%), deepest median {} (min {}, "
+            "max {}), recovered retention mean {:.2f} (median {:.2f})\n",
+            cs.name, n_rec, cs.runs.size(), pd, med_d, min_d, max_d, mean_ret,
+            med_ret);
+    }
+}
+
+int run_inject(loki::search::EPTomlConfig toml_cfg,
+               const InjectCli& cli,
+               std::string_view config_toml,
+               bool clamp_default_runs = false) {
+    if (!(cli.freq > 0.0)) {
+        throw std::invalid_argument("inject: --f must be positive");
+    }
+    if (!(cli.snr > 0.0)) {
+        throw std::invalid_argument("inject: --snr must be positive");
+    }
+    if (!(cli.ducy > 0.0 && cli.ducy < 1.0)) {
+        throw std::invalid_argument("inject: --ducy must be in (0, 1)");
+    }
+    if (!(cli.cell_tol > 0.0)) {
+        throw std::invalid_argument("inject: --cell-tol must be positive");
+    }
+    if (toml_cfg.poly_basis != "taylor") {
+        throw std::invalid_argument(
+            "inject: per-level tracking requires poly_basis == 'taylor'");
+    }
+    check_frequency_range(toml_cfg);
+    toml_cfg.check_rfi_backend();
+    const loki::Exec exec = search_exec(toml_cfg);
+
+    // Load real background on CPU (so injection modifies host ts_e cleanly) or
+    // synthesize unit-Gaussian white noise.
+    std::vector<float> ts_e;
+    std::vector<float> ts_v;
+    loki::SizeType actual_nsamps = 0;
+    double dt                    = 0.0;
+    loki::io::ObservationMetadata observation;
+
+    const bool use_file = !cli.white_noise && !toml_cfg.timeseries_path.empty();
+    if (use_file) {
+        if (!std::filesystem::exists(toml_cfg.timeseries_path)) {
+            throw std::runtime_error(
+                fmt::format("inject: input timeseries does not exist: {}",
+                            toml_cfg.timeseries_path));
+        }
+        const auto cpu_exec =
+            loki::Exec::cpu(toml_cfg.nthreads > 0 ? toml_cfg.nthreads : 1);
+        auto loaded   = load_search_timeseries(toml_cfg, cpu_exec);
+        actual_nsamps = loaded.nsamps;
+        dt            = loaded.dt;
+        observation   = loaded.observation;
+        ts_e.resize(actual_nsamps);
+        ts_v.resize(actual_nsamps);
+        loaded.series.copy_to_host(ts_e, ts_v);
+    } else {
+        if (!toml_cfg.nsamps.has_value() || !toml_cfg.tsamp.has_value()) {
+            throw std::invalid_argument(
+                "inject: without -i/--input (or with --white-noise), pass "
+                "--nsamps and --tsamp (or set them in [input])");
+        }
+        actual_nsamps = *toml_cfg.nsamps;
+        dt            = *toml_cfg.tsamp;
+        ts_e.resize(actual_nsamps);
+        ts_v.assign(actual_nsamps, 1.0F);
+        std::mt19937_64 rng(cli.noise_seed);
+        std::normal_distribution<float> dist(0.0F, 1.0F);
+        for (float& x : ts_e) {
+            x = dist(rng);
+        }
+    }
+
+    const auto ep_cfg = toml_cfg.to_ep_search_config(actual_nsamps, dt);
+    if (clamp_default_runs && toml_cfg.n_runs.has_value()) {
+        const loki::plans::FFAPlanBase plan_base(ep_cfg);
+        toml_cfg.n_runs =
+            std::min(*toml_cfg.n_runs, plan_base.get_nsegments_ref_pool());
+    }
+
+    // Build modulator and truth matching PulseSignalConfig identically.
+    const double t_ref =
+        cli.mod_tref.value_or(0.5 * static_cast<double>(actual_nsamps) * dt);
+    loki::simulation::ModulatorParams mod;
+    std::string mod_type = "derivative";
+    loki::algorithms::InjectionTruth truth;
+    truth.freq     = cli.freq;
+    truth.t_ref    = t_ref;
+    truth.snr      = cli.snr;
+    truth.ducy     = cli.ducy;
+    truth.cell_tol = cli.cell_tol;
+    if (cli.p_orb.has_value()) {
+        mod_type       = "circular";
+        mod.p_orb      = *cli.p_orb;
+        mod.psi        = cli.psi;
+        mod.m_p        = cli.m_p;
+        mod.sin_i      = cli.sin_i;
+        mod.x_orb      = cli.x_orb;
+        mod.m_c        = cli.m_c;
+        truth.circular = true;
+        truth.p_orb    = *cli.p_orb;
+        truth.psi      = cli.psi;
+        if (cli.x_orb.has_value()) {
+            truth.x_orb = *cli.x_orb;
+        } else if (cli.m_c.has_value()) {
+            truth.x_orb = loki::algorithms::InjectionTruth::circular_x_orb(
+                *cli.p_orb, *cli.m_c, cli.m_p, cli.sin_i);
+        } else {
+            throw std::invalid_argument(
+                "inject: circular orbit (--p-orb) needs --x-orb or --m-c");
+        }
+    } else if (cli.crackle != 0.0) {
+        mod_type   = "derivative_series";
+        mod.coeffs = {0.0, cli.vel, cli.acc, cli.jerk, cli.snap, cli.crackle};
+        truth.vel  = cli.vel;
+        truth.acc  = cli.acc;
+        truth.jerk = cli.jerk;
+        truth.snap = cli.snap;
+        truth.crackle = cli.crackle;
+    } else {
+        mod.vel    = cli.vel;
+        mod.acc    = cli.acc;
+        mod.jerk   = cli.jerk;
+        mod.snap   = cli.snap;
+        truth.vel  = cli.vel;
+        truth.acc  = cli.acc;
+        truth.jerk = cli.jerk;
+        truth.snap = cli.snap;
+    }
+
+    const loki::simulation::PulseSignalConfig pulse_cfg(
+        1.0 / cli.freq, dt, actual_nsamps, cli.snr, cli.ducy, mod_type, mod,
+        t_ref, cli.noise_seed);
+    const double scale =
+        pulse_cfg.inject(ts_e, ts_v, ep_cfg.get_nbins(), cli.shape, cli.phi0);
+    SPDLOG_INFO("Injected signal-only pulse: f={:.6f} Hz, S/N={:.2f}, "
+                "ducy={:.3f}, nbins={}, scale={:.4g}",
+                cli.freq, cli.snr, cli.ducy, ep_cfg.get_nbins(), scale);
+
+    const std::filesystem::path outdir_path = toml_cfg.outdir;
+    std::filesystem::create_directories(outdir_path);
+
+    // Disable candidate clustering and per-run leaf reduction for injection
+    // runs so every run's per-level trace and raw leaves are written directly.
+    toml_cfg.candidates.enabled      = false;
+    toml_cfg.candidates.max_per_cell = 0;
+    const auto cache      = prepare_ep_plan_cache(toml_cfg, ep_cfg, exec);
+    const auto rfi_config = toml_cfg.prune_rfi_config();
+    loki::pipelines::EPFreqSweep sweep(
+        ep_cfg, /*show_progress=*/!cli.json, toml_cfg.min_pd,
+        toml_cfg.poly_basis, toml_cfg.ref_ducy, rfi_config, cache,
+        toml_cfg.n_runs, toml_cfg.ref_segs, exec);
+    sweep.set_injection_truth(truth);
+    sweep.execute(ts_e, ts_v, outdir_path, toml_cfg.prefix, observation);
+
+    const auto result_file =
+        outdir_path / fmt::format("{}_ep_results.h5", toml_cfg.prefix);
+    record_provenance(result_file, toml_cfg, actual_nsamps, dt, config_toml);
+    print_injection_summary(result_file, truth, cli.json);
     return 0;
 }
 
@@ -3062,6 +3507,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    loki::search::EPTomlConfig inject_ep_cfg;
+    inject_ep_cfg.prefix = "inject";
+    if (cfg_arg.has_value() && has_subcommand(argc, argv, "inject")) {
+        try {
+            inject_ep_cfg = loki::search::EPTomlConfig::load(*cfg_arg);
+        } catch (const std::exception& ex) {
+            loki::cli::Console::get().error(ex.what());
+            return 1;
+        }
+    }
+
     bool ffa_dry_run = false;
 
     std::string ffa_config_path;
@@ -3738,12 +4194,170 @@ int main(int argc, char** argv) {
                    "With --json: list each group's members (file, id) for "
                    "loki refold");
 
+    // =========================================================================
+    // Subcommand: inject
+    // =========================================================================
+    auto* inject = app.add_subcommand(
+        "inject",
+        "Inject a clean linear-in-S/N pulse into real data or white noise, "
+        "run EP with per-level truth tracking, and report per-run survival "
+        "and Pd");
+    InjectCli inject_cli;
+    std::string inject_config_path;
+    bool inject_no_plan_cache = false;
+    std::string inject_plan_cache_path;
+    std::string inject_backend_name;
+    std::string inject_preproc_method;
+    std::vector<SizeType> inject_ref_segs;
+
+    inject->add_option("-c,--config", inject_config_path,
+                       "Path to EP TOML configuration file");
+    auto* inj_grp_sig = inject->add_option_group("Injected Signal");
+    inj_grp_sig
+        ->add_option("--f,--freq", inject_cli.freq,
+                     "Rest/reference pulse frequency in Hz")
+        ->required();
+    inj_grp_sig
+        ->add_option("--snr", inject_cli.snr,
+                     "Target signal-only folded GLRT S/N")
+        ->required();
+    inj_grp_sig->add_option("--ducy", inject_cli.ducy,
+                            "Pulse duty cycle FWTM in (0, 1) (default: 0.1)");
+    inj_grp_sig
+        ->add_option("--shape", inject_cli.shape,
+                     "Pulse shape: gaussian, boxcar, von_mises (default: "
+                     "gaussian)")
+        ->check(CLI::IsMember({"gaussian", "boxcar", "von_mises"}));
+    inj_grp_sig->add_option("--phi0", inject_cli.phi0,
+                            "Pulse phase in [0, 1) (default: 0.5)");
+    inj_grp_sig->add_option("--vel", inject_cli.vel,
+                            "Line-of-sight velocity in m/s");
+    inj_grp_sig->add_option("--acc", inject_cli.acc,
+                            "Line-of-sight acceleration in m/s^2");
+    inj_grp_sig->add_option("--jerk", inject_cli.jerk,
+                            "Line-of-sight jerk in m/s^3");
+    inj_grp_sig->add_option("--snap", inject_cli.snap,
+                            "Line-of-sight snap in m/s^4");
+    inj_grp_sig->add_option("--crackle", inject_cli.crackle,
+                            "Line-of-sight crackle in m/s^5");
+    inj_grp_sig->add_option("--p-orb", inject_cli.p_orb,
+                            "Circular orbital period in seconds");
+    inj_grp_sig->add_option("--x-orb", inject_cli.x_orb,
+                            "Projected semi-major axis in light-seconds");
+    inj_grp_sig->add_option("--m-c", inject_cli.m_c,
+                            "Companion mass in solar masses");
+    inj_grp_sig->add_option("--m-p", inject_cli.m_p,
+                            "Pulsar mass in solar masses (default: 1.4)");
+    inj_grp_sig->add_option("--sin-i", inject_cli.sin_i,
+                            "Sine of orbital inclination (default: 1.0)");
+    inj_grp_sig->add_option("--psi", inject_cli.psi,
+                            "Orbital phase at t_ref in radians (default: 0.3)");
+    inj_grp_sig->add_option("--mod-tref", inject_cli.mod_tref,
+                            "Reference epoch in seconds (default: T/2)");
+    inj_grp_sig->add_option("--cell-tol", inject_cli.cell_tol,
+                            "Matching tolerance in grid cell widths "
+                            "(default: 1.5)");
+
+    auto* inj_grp_io = inject->add_option_group("Background & Output");
+    inj_grp_io->add_option("-i,--input", inject_ep_cfg.timeseries_path,
+                           "Real background timeseries (.tim or .dat)");
+    inj_grp_io->add_flag("--white-noise", inject_cli.white_noise,
+                         "Synthesize unit-Gaussian white noise (ignoring any "
+                         "timeseries in config)");
+    inj_grp_io->add_option("--noise-seed", inject_cli.noise_seed,
+                           "RNG seed for synthetic white noise (default: 1)");
+    inj_grp_io->add_option("--nsamps", inject_ep_cfg.nsamps,
+                           "Sample count for white-noise background");
+    inj_grp_io->add_option("--tsamp", inject_ep_cfg.tsamp,
+                           "Sample interval in seconds for white-noise "
+                           "background");
+    inj_grp_io->add_option("-o,--outdir", inject_ep_cfg.outdir,
+                           "Output directory for the results file");
+    inj_grp_io->add_option("-p,--prefix", inject_ep_cfg.prefix,
+                           "Prefix for the results file (default: inject)");
+    inj_grp_io->add_flag("--preprocess,!--no-preprocess",
+                         inject_ep_cfg.preprocess,
+                         "Enable/disable preprocessing of background input");
+    inj_grp_io
+        ->add_option("--preproc-method", inject_preproc_method,
+                     "Preprocessing method: robust (default) or zscore")
+        ->transform(CLI::IsMember({"robust", "zscore"}, CLI::ignore_case));
+    inj_grp_io->add_option("--filter-window",
+                           inject_ep_cfg.preprocessing.filter_window,
+                           "Baseline (running median) window in seconds");
+    inj_grp_io->add_flag("--no-plan-cache", inject_no_plan_cache,
+                         "Disable automatic EP plan caching");
+    inj_grp_io->add_option("--plan-cache", inject_plan_cache_path,
+                           "Plan cache file (HDF5) to write or reuse");
+    inj_grp_io->add_flag("--json", inject_cli.json,
+                         "Write recovery summary as JSON to stdout");
+
+    auto* inj_grp_ep = inject->add_option_group("EP Search Overrides");
+    inj_grp_ep->add_option("--fmin", inject_ep_cfg.f_min,
+                           "Minimum search frequency in Hz");
+    inj_grp_ep->add_option("--fmax", inject_ep_cfg.f_max,
+                           "Maximum search frequency in Hz");
+    inj_grp_ep->add_option("--acc-min", inject_ep_cfg.acc_min,
+                           "Minimum acceleration in m/s^2");
+    inj_grp_ep->add_option("--acc-max", inject_ep_cfg.acc_max,
+                           "Maximum acceleration in m/s^2");
+    inj_grp_ep->add_option("--jerk-min", inject_ep_cfg.jerk_min,
+                           "Minimum jerk in m/s^3");
+    inj_grp_ep->add_option("--jerk-max", inject_ep_cfg.jerk_max,
+                           "Maximum jerk in m/s^3");
+    inj_grp_ep->add_option("--nbins", inject_ep_cfg.nbins, "Phase bin count");
+    inj_grp_ep->add_option("--eta", inject_ep_cfg.eta, "Tolerance parameter");
+    inj_grp_ep->add_option("--snr-min", inject_ep_cfg.snr_min,
+                           "Minimum final S/N");
+    inj_grp_ep->add_option("--ducy-max", inject_ep_cfg.ducy_max,
+                           "Maximum duty cycle");
+    inj_grp_ep->add_flag("--fourier,!--time", inject_ep_cfg.use_fourier,
+                         "Use Fourier-domain (default) or time-domain folding");
+    inj_grp_ep->add_option("--target-snr", inject_ep_cfg.target_snr,
+                           "EP target S/N");
+    inj_grp_ep->add_option("--min-pd", inject_ep_cfg.min_pd,
+                           "Requested detection probability cutoff");
+    inj_grp_ep->add_option("--ref-ducy", inject_ep_cfg.ref_ducy,
+                           "Reference duty cycle");
+    inj_grp_ep->add_option("--prune-poly-order", inject_ep_cfg.prune_poly_order,
+                           "Polynomial order of pruning");
+    inj_grp_ep->add_option("--n-runs", inject_ep_cfg.n_runs,
+                           "Number of runs to prune");
+    inj_grp_ep
+        ->add_option("--ref-segs", inject_ref_segs,
+                     "Explicit reference segments, comma separated")
+        ->delimiter(',');
+    inj_grp_ep->add_option("--p-orb-min", inject_ep_cfg.p_orb_min,
+                           "Minimum orbital period prior in seconds");
+    inj_grp_ep->add_option("--m-c-max", inject_ep_cfg.m_c_max,
+                           "Maximum companion mass prior in solar masses");
+    inj_grp_ep->add_option("--m-p-min", inject_ep_cfg.m_p_min,
+                           "Minimum pulsar mass prior in solar masses");
+    inj_grp_ep->add_option("--nsegments", inject_ep_cfg.nsegments,
+                           "Segments the pruning starts from");
+    inj_grp_ep->add_option("--bseg-brute", inject_ep_cfg.bseg_brute,
+                           "Minimum brute-force fold segment length");
+    inj_grp_ep->add_option("--tree-capacity-factor",
+                           inject_ep_cfg.tree_capacity_factor,
+                           "World-tree capacity multiplier");
+    inj_grp_ep->add_option("-t,--threads", inject_ep_cfg.nthreads,
+                           "OpenMP threads");
+    inj_grp_ep->add_option("--memory-gb", inject_ep_cfg.max_process_memory_gb,
+                           "Memory cap in GB");
+    inj_grp_ep
+        ->add_option("--backend", inject_backend_name,
+                     "Execution backend: cpu or cuda")
+        ->transform(CLI::IsMember({"cpu", "cuda"}, CLI::ignore_case));
+    inj_grp_ep->add_option("--device", inject_ep_cfg.device,
+                           "GPU device ordinal for --backend cuda");
+
     simulate->fallthrough();
     search->fallthrough();
     inspect->fallthrough();
     refold->fallthrough();
     publish->fallthrough();
     sift->fallthrough();
+    inject->fallthrough();
     ffa->fallthrough();
     ep->fallthrough();
 
@@ -3778,6 +4392,23 @@ int main(int argc, char** argv) {
     }
     if (!ep_ref_segs.empty()) {
         ep_cfg.ref_segs = ep_ref_segs;
+    }
+    if (!inject_backend_name.empty()) {
+        inject_ep_cfg.backend = loki::parse_backend(inject_backend_name);
+    }
+    if (inject_no_plan_cache) {
+        inject_ep_cfg.use_plan_cache = false;
+    }
+    if (!inject_preproc_method.empty()) {
+        inject_ep_cfg.preprocessing.method =
+            parse_method(inject_preproc_method);
+    }
+    if (!inject_plan_cache_path.empty()) {
+        inject_ep_cfg.plan_cache =
+            std::filesystem::path(inject_plan_cache_path);
+    }
+    if (!inject_ref_segs.empty()) {
+        inject_ep_cfg.ref_segs = inject_ref_segs;
     }
     if (!ep_pulsar_mask.empty() || ep_harvest || ep_impulsive_veto ||
         ep_harvest_min_snr || ep_harvest_offset) {
@@ -3844,6 +4475,27 @@ int main(int argc, char** argv) {
 
         if (sift->parsed()) {
             return run_sift(sift_cli);
+        }
+
+        if (inject->parsed()) {
+            std::string config_toml;
+            std::filesystem::path config_path;
+            if (!inject_config_path.empty()) {
+                config_path = inject_config_path;
+            } else if (cfg_arg.has_value()) {
+                config_path = *cfg_arg;
+            }
+            if (!config_path.empty() && std::filesystem::exists(config_path)) {
+                config_toml = read_text_file(config_path);
+            }
+            bool clamp_default_runs = false;
+            if (!inject_ep_cfg.n_runs.has_value() &&
+                !inject_ep_cfg.ref_segs.has_value()) {
+                inject_ep_cfg.n_runs = 16;
+                clamp_default_runs   = true;
+            }
+            return run_inject(inject_ep_cfg, inject_cli, config_toml,
+                              clamp_default_runs);
         }
 
         if (search->parsed() && ffa->parsed()) {

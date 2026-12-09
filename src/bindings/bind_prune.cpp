@@ -32,6 +32,29 @@ void bind_prune(py::module_& m) {
     auto m_prune = m.def_submodule("prune", "Pruning submodule");
 
     // EP submodule
+    py::class_<algorithms::InjectionTruth>(
+        m_prune, "InjectionTruth",
+        "Truth ephemeris for per-level EP injection tracking.")
+        .def(py::init<>())
+        .def_readwrite("freq", &algorithms::InjectionTruth::freq)
+        .def_readwrite("t_ref", &algorithms::InjectionTruth::t_ref)
+        .def_readwrite("snr", &algorithms::InjectionTruth::snr)
+        .def_readwrite("ducy", &algorithms::InjectionTruth::ducy)
+        .def_readwrite("vel", &algorithms::InjectionTruth::vel)
+        .def_readwrite("acc", &algorithms::InjectionTruth::acc)
+        .def_readwrite("jerk", &algorithms::InjectionTruth::jerk)
+        .def_readwrite("snap", &algorithms::InjectionTruth::snap)
+        .def_readwrite("crackle", &algorithms::InjectionTruth::crackle)
+        .def_readwrite("circular", &algorithms::InjectionTruth::circular)
+        .def_readwrite("p_orb", &algorithms::InjectionTruth::p_orb)
+        .def_readwrite("x_orb", &algorithms::InjectionTruth::x_orb)
+        .def_readwrite("psi", &algorithms::InjectionTruth::psi)
+        .def_readwrite("cell_tol", &algorithms::InjectionTruth::cell_tol)
+        .def_static("circular_x_orb",
+                    &algorithms::InjectionTruth::circular_x_orb,
+                    py::arg("p_orb"), py::arg("m_c"), py::arg("m_p") = 1.4,
+                    py::arg("sin_i") = 1.0);
+
     bind_prune_rfi(m_prune);
     bind_ep_multi_pass<float>(m_prune, "EPMultiPassTime");
     bind_ep_multi_pass<ComplexType>(m_prune, "EPMultiPassFourier");
@@ -214,6 +237,8 @@ void bind_prune(py::module_& m) {
             py::arg("series"), py::arg("outdir") = "./",
             py::arg("file_prefix") = "test", py::kw_only(),
             py::arg("observation") = io::ObservationMetadata{})
+        .def("set_injection_truth", &EPFreqSweep::set_injection_truth,
+             py::arg("truth"))
         .def_static(
             "publish_candidates", &EPFreqSweep::publish_candidates,
             py::arg("spool"), py::arg("output"), py::kw_only(),

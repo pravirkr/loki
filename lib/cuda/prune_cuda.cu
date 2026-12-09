@@ -1,10 +1,13 @@
 #include "lib/cuda/prune_cuda.cuh"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -51,6 +54,122 @@ namespace {
 
 // Parameters of a circular-orbit search (crackle, snap, jerk, accel, freq).
 constexpr SizeType kCircularParams = 5;
+
+constexpr float kNoLeafDist      = 1e30F;
+constexpr int kTraceBlockThreads = 256;
+constexpr int kTraceMaxBlocks    = 256;
+
+struct DeviceTraceBlock {
+    unsigned long long n_in_box;
+    float dist_min;
+    float nearest_score;
+    float in_box_score;
+    unsigned int pad;
+};
+static_assert(sizeof(DeviceTraceBlock) == 24);
+
+__global__ void
+track_injection_truth_kernel(const double* __restrict__ leaves,
+                             const float* __restrict__ scores,
+                             SizeType n_leaves,
+                             SizeType n_params,
+                             double t0,
+                             double t1,
+                             double t2,
+                             double t3,
+                             double t4,
+                             double cell_tol,
+                             DeviceTraceBlock* __restrict__ out_blocks) {
+    __shared__ float s_dist[kTraceBlockThreads];
+    __shared__ float s_near[kTraceBlockThreads];
+    __shared__ float s_inbox[kTraceBlockThreads];
+    __shared__ unsigned long long s_count[kTraceBlockThreads];
+
+    const double truth[5]        = {t0, t1, t2, t3, t4};
+    const SizeType leaves_stride = (n_params + 2) * 2;
+    constexpr double kInvC       = 1.0 / 299792458.0;
+
+    float best_dist        = kNoLeafDist;
+    float best_near_score  = 0.0F;
+    float best_inbox_score = -1e30F;
+    unsigned long long cnt = 0ULL;
+
+    const SizeType tid =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const SizeType stride = static_cast<SizeType>(gridDim.x) * blockDim.x;
+    for (SizeType i = tid; i < n_leaves; i += stride) {
+        const SizeType lo   = i * leaves_stride;
+        const double f0     = leaves[lo + ((n_params + 1) * 2) + 0];
+        const double v      = leaves[lo + ((n_params - 1) * 2) + 0];
+        const double dv     = leaves[lo + ((n_params - 1) * 2) + 1];
+        const double s      = 1.0 - (v * kInvC);
+        const double f_leaf = f0 * s;
+        const double df     = fabs(f0 * dv * kInvC);
+        const double df_err = fabs(f_leaf - truth[n_params - 1]);
+        double d_max =
+            df > 0.0 ? (df_err / df) : (df_err <= 1e-12 ? 0.0 : 1e30);
+        for (SizeType j = 0; j + 1 < n_params; ++j) {
+            const double val  = leaves[lo + (j * 2) + 0];
+            const double err  = leaves[lo + (j * 2) + 1];
+            const double p    = val / s;
+            const double dp   = hypot(err / s, (val * kInvC / (s * s)) * dv);
+            const double diff = fabs(p - truth[j]);
+            const double dj =
+                dp > 0.0 ? (diff / dp) : (diff <= 1e-12 ? 0.0 : 1e30);
+            if (dj > d_max) {
+                d_max = dj;
+            }
+        }
+        const float d_f = static_cast<float>(d_max);
+        const float sc  = scores[i];
+        if (d_f < best_dist || (d_f == best_dist && sc > best_near_score)) {
+            best_dist       = d_f;
+            best_near_score = sc;
+        }
+        if (d_max <= cell_tol) {
+            if (cnt == 0ULL || sc > best_inbox_score) {
+                best_inbox_score = sc;
+            }
+            ++cnt;
+        }
+    }
+
+    const int lane = threadIdx.x;
+    s_dist[lane]   = best_dist;
+    s_near[lane]   = best_near_score;
+    s_inbox[lane]  = best_inbox_score;
+    s_count[lane]  = cnt;
+    __syncthreads();
+
+    for (int step = kTraceBlockThreads / 2; step > 0; step >>= 1) {
+        if (lane < step) {
+            const int other = lane + step;
+            if (s_dist[other] < s_dist[lane] ||
+                (s_dist[other] == s_dist[lane] &&
+                 s_near[other] > s_near[lane])) {
+                s_dist[lane] = s_dist[other];
+                s_near[lane] = s_near[other];
+            }
+            if (s_count[other] > 0ULL) {
+                if (s_count[lane] == 0ULL || s_inbox[other] > s_inbox[lane]) {
+                    s_inbox[lane] = s_inbox[other];
+                }
+                s_count[lane] += s_count[other];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        out_blocks[blockIdx.x] = DeviceTraceBlock{
+            .n_in_box      = s_count[0],
+            .dist_min      = s_dist[0],
+            .nearest_score = s_near[0],
+            .in_box_score  = s_count[0] > 0ULL ? s_inbox[0] : 0.0F,
+            .pad           = 0U,
+        };
+    }
+}
 
 struct ExecutionStream {
     cudaStream_t stream{nullptr};
@@ -280,6 +399,12 @@ public:
         m_seed_edges.assign(f_edges.begin(), f_edges.end());
     }
 
+    /// Optional truth ephemeris for per-level injection tracking (null
+    /// disables).
+    void set_injection_truth(const InjectionTruth* truth) noexcept {
+        m_truth = truth;
+    }
+
     void execute(cuda::std::span<const FoldTypeCUDA> ffa_fold,
                  SizeType ref_seg,
                  std::span<const SizeType> ascend_levels,
@@ -432,6 +557,90 @@ private:
     thrust::device_vector<double> m_harvest_leaves_d;
     thrust::device_vector<float> m_harvest_scores_d;
     thrust::device_vector<FoldTypeCUDA> m_harvest_folds_d;
+    const InjectionTruth* m_truth{nullptr};
+    thrust::device_vector<DeviceTraceBlock> m_trace_blocks_d;
+
+    void record_injection_trace(SizeType level,
+                                SizeType seg_idx,
+                                float threshold,
+                                cudaStream_t stream) {
+        if (m_truth == nullptr) {
+            return;
+        }
+        const auto coord        = m_snail_scheme.get_coord(level);
+        const SizeType n_params = m_cfg.get_nparams();
+        std::array<double, 5> truth_p{};
+        m_truth->eval_at(coord.first, n_params, truth_p.data());
+
+        const auto& world_tree = get_workspace().world_tree;
+        const auto leaves_cv   = world_tree.get_leaves_circular_view();
+        const auto scores_cv   = world_tree.get_scores_circular_view();
+
+        float best_dist        = kNoLeafDist;
+        float best_near_score  = 0.0F;
+        float best_inbox_score = std::numeric_limits<float>::lowest();
+        SizeType n_in_box      = 0;
+
+        auto scan = [&](cuda::std::span<const double> leaves,
+                        cuda::std::span<const float> scores) {
+            const SizeType n = scores.size();
+            if (n == 0) {
+                return;
+            }
+            const int n_blocks = static_cast<int>(std::min<SizeType>(
+                static_cast<SizeType>(kTraceMaxBlocks),
+                (n + kTraceBlockThreads - 1) / kTraceBlockThreads));
+            if (m_trace_blocks_d.size() < static_cast<SizeType>(n_blocks)) {
+                m_trace_blocks_d.resize(static_cast<SizeType>(n_blocks));
+            }
+            track_injection_truth_kernel<<<n_blocks, kTraceBlockThreads, 0,
+                                           stream>>>(
+                leaves.data(), scores.data(), n, n_params, truth_p[0],
+                truth_p[1], truth_p[2], truth_p[3], truth_p[4],
+                m_truth->cell_tol,
+                thrust::raw_pointer_cast(m_trace_blocks_d.data()));
+            cuda_utils::check_last_cuda_error(
+                "track_injection_truth_kernel launch failed");
+            std::vector<DeviceTraceBlock> blocks_h(
+                static_cast<SizeType>(n_blocks));
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(
+                    blocks_h.data(),
+                    thrust::raw_pointer_cast(m_trace_blocks_d.data()),
+                    blocks_h.size() * sizeof(DeviceTraceBlock),
+                    cudaMemcpyDeviceToHost, stream),
+                "injection trace copy failed");
+            cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                        "injection trace sync failed");
+            for (const auto& b : blocks_h) {
+                if (b.dist_min < best_dist ||
+                    (b.dist_min == best_dist &&
+                     b.nearest_score > best_near_score)) {
+                    best_dist       = b.dist_min;
+                    best_near_score = b.nearest_score;
+                }
+                if (b.n_in_box > 0ULL) {
+                    if (n_in_box == 0 || b.in_box_score > best_inbox_score) {
+                        best_inbox_score = b.in_box_score;
+                    }
+                    n_in_box += static_cast<SizeType>(b.n_in_box);
+                }
+            }
+        };
+        scan(leaves_cv.first, scores_cv.first);
+        scan(leaves_cv.second, scores_cv.second);
+
+        m_pstats.update_injection_trace(InjectionLevelTrace{
+            .level         = level,
+            .seg_idx       = seg_idx,
+            .n_in_box      = n_in_box,
+            .t_mid         = coord.first,
+            .threshold     = threshold,
+            .dist_min      = best_dist,
+            .nearest_score = best_near_score,
+            .in_box_score  = n_in_box > 0 ? best_inbox_score : 0.0F,
+        });
+    }
 
     [[nodiscard]] memory::EPWorkspaceCUDA<FoldTypeCUDA>&
     get_workspace() noexcept {
@@ -849,6 +1058,7 @@ private:
             .n_leaves_masked = n_seeds_masked,
         };
         m_pstats.update_stats(pstats_cur);
+        record_injection_trace(m_prune_level, pstats_cur.seg_idx, 0.0F, stream);
         if (world_tree.get_size() == 0) {
             m_prune_complete = true;
         }
@@ -1489,6 +1699,7 @@ private:
             .n_overloads     = world_tree.overload_count() - n_overloads,
         };
         m_pstats.update_stats(pstats_cur);
+        record_injection_trace(m_prune_level, seg_idx_cur, threshold, stream);
 
         // Check if no survivors
         if (world_tree.get_size() == 0) {
@@ -2140,6 +2351,19 @@ public:
         m_seed_edges = std::move(f_edges);
     }
 
+    void set_injection_truth(const InjectionTruth* truth) {
+        if (truth != nullptr && m_poly_basis != "taylor") {
+            throw std::invalid_argument(
+                "EPMultiPassCudaCore: injection tracking requires poly_basis "
+                "== 'taylor'");
+        }
+        if (truth != nullptr) {
+            m_truth = *truth;
+        } else {
+            m_truth.reset();
+        }
+    }
+
     void execute_device(const std::filesystem::path& outdir,
                         std::string_view file_prefix) {
         timing::SimpleTimer timer;
@@ -2188,6 +2412,7 @@ private:
     PruneRFIConfig m_rfi_config;
     search::GridMask m_mask_base;
     std::vector<SizeType> m_seed_edges;
+    std::optional<InjectionTruth> m_truth;
 
     // Validate the RFI configuration and rasterise the static pulsar mask
     // onto the (accel, freq) grid that resolve() snaps to (as on CPU).
@@ -2295,6 +2520,7 @@ private:
             m_branch_max, m_poly_basis, m_device_id, m_execution_stream.get(),
             sink, &m_rfi_config, &m_mask_base);
         prune.set_seed_slices(m_seed_edges);
+        prune.set_injection_truth(m_truth ? &*m_truth : nullptr);
         for (const auto ref_seg : ref_segs_to_process) {
             loki::interrupt::check(m_execution_stream.get());
             prune.execute(ffa_fold, ref_seg, m_ascend_levels, outdir, log_file,
@@ -2411,6 +2637,12 @@ void EPMultiPassCudaCore<FoldTypeCUDA>::set_seed_slices(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void EPMultiPassCudaCore<FoldTypeCUDA>::set_injection_truth(
+    const InjectionTruth* truth) {
+    m_impl->set_injection_truth(truth);
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void EPMultiPassCudaCore<FoldTypeCUDA>::execute_device(
     const std::filesystem::path& outdir, std::string_view file_prefix) {
     m_impl->execute_device(outdir, file_prefix);
@@ -2479,6 +2711,10 @@ public:
 
     void set_seed_slices(std::vector<SizeType> f_edges) override {
         m_impl.set_seed_slices(std::move(f_edges));
+    }
+
+    void set_injection_truth(std::optional<InjectionTruth> truth) override {
+        m_impl.set_injection_truth(truth ? &*truth : nullptr);
     }
 
 private:

@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h>
 
+#include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
@@ -115,6 +116,10 @@ public:
     /// Prune each run's seeds in the frequency slices between @p f_edges
     /// (see EPMultiPassEngine::set_seed_slices); empty by default (one slice).
     void set_seed_slices(std::vector<SizeType> f_edges);
+
+    /// Optional truth ephemeris for per-level injection tracking (null
+    /// disables).
+    void set_injection_truth(const InjectionTruth* truth);
 
     /// Runs the FFA of the chunk on the shared device inputs and prunes it.
     /// Only for the shared-pipeline constructor.
