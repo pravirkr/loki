@@ -688,7 +688,7 @@ ducy_max = 0.2
 # Boxcar width trial geometric scale factor (typically 1.2 - 1.5)
 wtsp = 1.5
 
-# Minimum candidate SNR written to final HDF5 (EP filtering reserved for later)
+# Minimum candidate SNR written to final HDF5
 snr_min = 7.0
 
 # Folding domain: true for Fourier-domain FFA (recommended), false for Time-domain FFA
@@ -2581,7 +2581,7 @@ ducy_max = 0.2
 # Boxcar width trial geometric scale factor (typically 1.2 - 1.5)
 wtsp = 1.5
 
-# Minimum candidate SNR written to final HDF5 (EP filtering reserved for later)
+# Minimum candidate SNR written to final HDF5; diagnostic-only EP output keeps all leaves
 snr_min = 7.0
 
 # Folding domain: true for Fourier-domain FFA (recommended), false for Time-domain FFA

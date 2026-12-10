@@ -122,8 +122,10 @@ void bind_configs(py::module_& m) {
                                })
         .def_property_readonly(
             "snr_min", &FFASearchConfig::get_snr_min,
-            "Minimum candidate SNR for final FFA/EP HDF5 (default 6); "
-            "EP output filtering is reserved for future use.")
+            "Minimum candidate SNR for final FFA/EP HDF5 (default 7). "
+            "Candidate-enabled Taylor EP applies it to the final (post-ascend) "
+            "scores; diagnostic-only EP output keeps every final leaf. EP "
+            "threshold design does not use it (see target_snr).")
         .def_property_readonly("ducy_max", &FFASearchConfig::get_ducy_max)
         .def_property_readonly("wtsp", &FFASearchConfig::get_wtsp)
         .def_property_readonly("bseg_brute", &FFASearchConfig::get_bseg_brute)
