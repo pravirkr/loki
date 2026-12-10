@@ -64,8 +64,9 @@ constexpr std::string_view kCacheVersion = "1.24.0";
 /// Threshold design of the planner: mode "descent" of DynamicThresholdScheme
 /// (docs/dts.md) at the true nbins of every region. The seed is fixed: the
 /// scheme sets the chunking, so plans of one configuration must not change
-/// from run to run. CUDA results are reproducible per (seed, batch_size), so
-/// the batch size is part of the cache key.
+/// from run to run. The CUDA batch size sets the random streams of a grid
+/// search only, which the descent never runs; it stays in the cache key so
+/// existing caches keep matching.
 constexpr std::string_view kDtsMode = "descent";
 constexpr uint64_t kDtsSeed         = 0x10C1;
 constexpr SizeType kDtsBatchSize    = 256;
@@ -459,6 +460,14 @@ public:
             chunk_grp.createAttribute("fold_size", chunk.fold_size);
             chunk_grp.createAttribute("held_final_leaves",
                                       chunk.held_final_leaves);
+            if (i < m_stats.get_chunk_stats().size()) {
+                chunk_grp.createAttribute(
+                    "forecast_leaves",
+                    m_stats.get_chunk_stats()[i].forecast_leaves);
+                chunk_grp.createAttribute(
+                    "estimated_search_s",
+                    m_stats.get_chunk_stats()[i].estimated_search_s);
+            }
             // Empty for one slice.
             chunk_grp.createDataSet("seed_slice_edges", chunk.seed_slice_edges);
 
@@ -867,28 +876,40 @@ public:
             const double overlap_fraction =
                 (actual_width - nominal_width) / actual_width;
 
+            double forecast_leaves    = 0.0;
+            double estimated_search_s = 0.0;
+            if (chunk_grp.hasAttribute("forecast_leaves")) {
+                chunk_grp.getAttribute("forecast_leaves").read(forecast_leaves);
+            }
+            if (chunk_grp.hasAttribute("estimated_search_s")) {
+                chunk_grp.getAttribute("estimated_search_s")
+                    .read(estimated_search_s);
+            }
+
             chunk_stats.push_back(EPChunkStats{
-                .chunk_id         = i,
-                .nominal_f_start  = nominal_f_start,
-                .nominal_f_end    = nominal_f_end,
-                .actual_f_start   = actual_f_start,
-                .actual_f_end     = actual_f_end,
-                .nominal_width    = nominal_width,
-                .actual_width     = actual_width,
-                .nbins            = nbins,
-                .eta              = eta,
-                .ncoords          = ncoords,
-                .max_sugg         = max_sugg,
-                .branch_max       = branch_max,
-                .batch_size       = batch_size,
-                .predicted_peak   = predicted_peak,
-                .predicted_live   = predicted_live,
-                .peak_complexity  = peak_complexity,
-                .pd               = pd,
-                .pd_se            = pd_se,
-                .memory_gb        = chunk_memory_gb,
-                .overlap_fraction = overlap_fraction,
-                .n_seed_slices    = n_seed_slices,
+                .chunk_id           = i,
+                .nominal_f_start    = nominal_f_start,
+                .nominal_f_end      = nominal_f_end,
+                .actual_f_start     = actual_f_start,
+                .actual_f_end       = actual_f_end,
+                .nominal_width      = nominal_width,
+                .actual_width       = actual_width,
+                .nbins              = nbins,
+                .eta                = eta,
+                .ncoords            = ncoords,
+                .max_sugg           = max_sugg,
+                .branch_max         = branch_max,
+                .batch_size         = batch_size,
+                .predicted_peak     = predicted_peak,
+                .predicted_live     = predicted_live,
+                .peak_complexity    = peak_complexity,
+                .pd                 = pd,
+                .pd_se              = pd_se,
+                .memory_gb          = chunk_memory_gb,
+                .overlap_fraction   = overlap_fraction,
+                .n_seed_slices      = n_seed_slices,
+                .forecast_leaves    = forecast_leaves,
+                .estimated_search_s = estimated_search_s,
             });
 
             max_sugg_all        = std::max(max_sugg_all, max_sugg);
@@ -1023,9 +1044,11 @@ private:
         m_stats.set_memory_limit_gb(m_memory_limit_gb);
 
         spdlog::info(
-            "EPRegionPlanner complete: {} chunks planned, max_sugg={}, "
-            "max_mem={:.2f} GB (limit: {:.2f} GB, n_workers={})",
-            m_chunk_cfgs.size(), utils::format_pow2(m_stats.get_max_sugg()),
+            "EPRegionPlanner complete: {} chunks planned, target_snr={:.2f}, "
+            "min_pd={:.3f}, max_sugg={}, max_mem={:.2f} GB (limit: {:.2f} GB, "
+            "n_workers={})",
+            m_chunk_cfgs.size(), m_base_cfg.get_target_snr(), m_min_pd,
+            utils::format_pow2(m_stats.get_max_sugg()),
             m_stats.get_max_memory_gb(), max_memory_gb, m_memory.n_workers);
     }
 
@@ -1060,7 +1083,8 @@ private:
     }
 
     /// The engine of a design: it only simulates samples (the descent
-    /// searches no grid), so it allocates no search pools on either backend.
+    /// searches no grid), so it is evaluation-only on either backend: no
+    /// search pools or states, and any pattern the descent accepts.
     std::unique_ptr<detection::detail::ThresholdsEngine>
     make_threshold_engine(std::span<const float> branching_pattern,
                           SizeType nbins,
@@ -1075,15 +1099,12 @@ private:
                 kDtsBeamWidth, kDtsTrialsStart, "improved",
                 m_base_cfg.get_nthreads(), seed, /*simulate=*/false);
         }
-        detection::SharedOptions shared;
-        shared.min_pd     = scheme_target();
-        shared.w_terminal = kDtsWTerminal;
-        shared.pd_policy  = kDtsPdPolicy;
+        // Mode improved reads none of the SharedOptions.
         return detection::detail::make_thresholds_engine(
             branching_pattern, m_ref_ducy, nbins, kDtsNTrials, kDtsNProbs,
             kDtsProbMin, snr, kDtsNThresholds, ducy_max, wtsp, kDtsBeamWidth,
-            kDtsTrialsStart, "improved", seed, kDtsBatchSize, kDtsGuess, shared,
-            m_exec);
+            kDtsTrialsStart, "improved", seed, kDtsBatchSize, kDtsGuess,
+            /*simulate=*/false, detection::SharedOptions{}, m_exec);
     }
 
     /// Samples of a design, sized to the memory budget: the host or device

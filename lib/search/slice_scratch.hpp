@@ -11,6 +11,7 @@
 #include <fstream>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "loki/common/types.hpp"
 
@@ -58,6 +59,11 @@ public:
 
     /// Ends the appends; the columns must have equal row counts.
     void seal();
+
+    /// Returns indices in [0, cand_count) whose leaf rows do not yet appear in
+    /// the `.leaves` file (call before seal()).
+    [[nodiscard]] std::vector<SizeType>
+    filter_new_leaves(std::span<const double> cand_leaves, SizeType cand_count);
 
     /// Reads rows [begin, begin + n) of every column (sealed scratch only;
     /// sequential calls are the cheap ones). @p widths may be empty when

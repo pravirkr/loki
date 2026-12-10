@@ -12,6 +12,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 namespace {
 loki::search::Candidate trial(std::uint64_t id,
@@ -219,11 +220,13 @@ TEST_CASE("Harmonic families take the simplest ratio and bright binaries",
         mem_opts.cluster                  = false;
         mem_opts.harmonic_denominator_max = 5000;
         mem_opts.memory_gb                = 0.001;
-        REQUIRE_THROWS_AS(
+        REQUIRE_THROWS_WITH(
             loki::search::cluster_candidates(
                 std::array{trial(0, 100.0, 20), trial(1, 200.0, 10)}, kTobs,
                 mem_opts),
-            std::runtime_error);
+            Catch::Matchers::ContainsSubstring(
+                "harmonic_denominator_max = 5000") &&
+                Catch::Matchers::ContainsSubstring("need >="));
         // Single cluster skips table construction even when max_order is huge.
         REQUIRE_NOTHROW(loki::search::cluster_candidates(
             std::array{trial(0, 100.0, 20)}, kTobs, mem_opts));
@@ -248,7 +251,10 @@ TEST_CASE("Candidate processing validates input and bounds representatives",
     for (std::uint64_t i = 0; i < 100; ++i) {
         many.push_back(trial(i, 10, 12));
     }
-    REQUIRE_THROWS(loki::search::cluster_candidates(many, 1, options));
+    REQUIRE_THROWS_WITH(
+        loki::search::cluster_candidates(many, 1, options),
+        Catch::Matchers::ContainsSubstring("of 100 detections") &&
+            Catch::Matchers::ContainsSubstring("up to"));
     REQUIRE(loki::search::cluster_candidates({}, 1).clusters.empty());
 }
 
@@ -365,7 +371,10 @@ TEST_CASE("Transitive graph index is bounded by the host memory budget",
     for (std::uint64_t i = 0; i < 100; ++i) {
         input.push_back(trial(i, 10 + static_cast<double>(i), 20));
     }
-    REQUIRE_THROWS(loki::search::cluster_candidates(input, 1, options));
+    REQUIRE_THROWS_WITH(
+        loki::search::cluster_candidates(input, 1, options),
+        Catch::Matchers::ContainsSubstring("of 100 detections") &&
+            Catch::Matchers::ContainsSubstring("up to"));
     // Duplicate widths at one track do not require 100 independent graph nodes.
     for (auto& c : input) {
         c.derivatives[0] = 10;

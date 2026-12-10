@@ -126,6 +126,10 @@ public:
         m_engine->execute(ts_e, ts_v, outdir, file_prefix);
     }
 
+    void set_injection_truth(std::optional<InjectionTruth> truth) {
+        m_engine->set_injection_truth(std::move(truth));
+    }
+
 private:
     std::unique_ptr<detail::EPMultiPassEngine<FoldType>> m_engine;
 };
@@ -200,6 +204,12 @@ void EPMultiPass<FoldType>::execute(std::span<const float> ts_e,
                                     const std::filesystem::path& outdir,
                                     std::string_view file_prefix) {
     m_impl->execute(ts_e, ts_v, outdir, file_prefix);
+}
+
+template <SupportedFoldType FoldType>
+void EPMultiPass<FoldType>::set_injection_truth(
+    std::optional<InjectionTruth> truth) {
+    m_impl->set_injection_truth(std::move(truth));
 }
 
 // Explicit instantiation

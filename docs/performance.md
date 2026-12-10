@@ -116,6 +116,11 @@ the FFA and EP workloads and the comparison tools).
   `--no-candidates` file 26.2 instead of 29.1 MB. Writing the 512 tables
   costs about 66 ms more (104 to 170 ms); the search took 34 s. Values are
   identical.
+- Baseline floor for standalone `loki refold` (no search configuration):
+  the default 1 s baseline window subtracted most of a slow, wide pulse.
+  A 0.25 Hz pulse with duty cycle 0.3 (2^16 samples of 4 ms) refolded at
+  S/N 11.7 against 35.1 without preprocessing; with the window raised to 10
+  periods of the lowest `--f`, as the searches raise it, S/N 28.7.
 
 ## Deferred, with the reason
 
@@ -125,6 +130,7 @@ the FFA and EP workloads and the comparison tools).
 | Exact K-th trimming on world-tree overflow | Science change on overflow; needs a recovery study |
 | FP16 / BF16 tree folds | Science change; needs a recovery study |
 | CPU intra-run threading | Workers are `min(nthreads, n_runs)`; with 16 runs a large node idles in the pruning stage. Medium effort, exact numerics required. Measure the pruning share of a CPU production run first. |
+| CUDA seed index list in the memory model (4 B per FFA coordinate, allocated by sliced or masked runs; counted only with RFI control) | About 100 kB per chunk at 25k coordinates, inside the 0.5 GiB unmodelled reserve. Counting it moves chunk edges wherever the limit binds (2026-11-26, 8 CUDA configs: identical at 30 GB; at 4 GB 8 and 11 of 27 chunks of two wide searches moved, edges by up to 3.7 Hz). Add it with the next memory-model version bump. |
 | S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | One mechanism, three reports. Needs an injection and refold harness before any kernel-math change; the 2.5-bin figure has no recorded reproduction. |
 
 ## Measured production profile (2026-11, L40, 2^25 samples, jerk, 16 runs)
@@ -213,6 +219,29 @@ wrote. With `max_per_cell = 0` it took 79 s at `memory_gb = 4` against
 65 s for the same stage inside the search (465 candidates both ways), and
 both fail at `memory_gb = 1`. The cost is in grouping every leaf, not in
 publishing a spool.
+
+A Taylor search without candidates (`--no-candidates`) now reduces its runs
+as the search with candidates does (`max_per_cell = 0` keeps every leaf).
+Measured 2026-11-25 on an EDGAR L40 node (injected accelerated pulse,
+acceleration, 2^24 samples, 16 runs in 2 chunks, CUDA): 9.77 M final leaves
+became 1,202; the raw result went from 743 MB to 495 kB and the run from
+6.8 to 3.8 s (search 5.7 to 3.2 s, the time spent writing leaves). `loki
+publish` of the reduced raw result took 0.2 s and gave the product of the
+search with candidates: the same 490 candidates and 1,202 detections, with
+scores within the CUDA run-to-run jitter (at most 8e-7 relative, against
+1e-6 between two searches with candidates). Publishing the full 743 MB raw
+result at the default `memory_gb = 1` failed after 124 s (the transitive
+track index exceeded the host memory budget).
+
+A CPU search reduces one run at a time (its workers take turns), so one
+`memory_gb` covers them all. Measured 2026-11-25 on an EDGAR L40 node (CPU,
+4 threads, 8 runs, bright accelerated pulse, 0.17 M final leaves): 3.22,
+2.84 and 3.25 s against 3.23, 3.24 and 3.26 s without the turn-taking. A
+bound for heavier runs: reducing costs at most 0.63 us per leaf (19.3 M
+leaves above `snr_min` read and reduced in 12.1 s by `loki publish`), while
+CPU pruning spends about 30 us of thread time per final leaf (1.3 s x 4
+threads for those 0.17 M), so a serialised reduction is a few percent of a
+run's work at most.
 
 Measured and rejected: pooling every run's leaves into the same frequency
 cells (as first proposed). The strongest runs of a source fill its cell, so
@@ -574,7 +603,7 @@ The planner now chooses slices (docs/memory.md, "Seed slices"): a chunk that
 does not fit takes the fewest slices that fit, before the width search
 narrows it; on CUDA a smaller batch replaces slices only where the search-time
 model says it is cheaper. On the same chunk (CUDA, limit set with
-`--memory-gb`, search with `--no-candidates`):
+`--memory-gb`, search with `--no-candidates`, which then kept every leaf):
 
 | Limit | Before: chunks, CUDA batch | After: chunks, slices, CUDA batch | Search after |
 |---|---|---|---|
@@ -975,6 +1004,16 @@ samples:
 | the same donor, as signal z-scores per stage | last 3 | 0.996 | 1.12 | |
 | the same donor, as signal z-scores | last 2 | 1.024 | 1.22 | |
 
+Free-Pd warm starts (`pd_policy = "free"`), measured 2026-11-26 (CUDA, the
+six quick suite cases, seed 1, warm starts at the cold free optimum shifted
+by 0, -0.3, -0.6 and +0.3 S/N, judged on fresh samples). Pinning the start
+to `min_pd` first, as before, threw the optimum away: L = C / Pd 6.38
+against 5.67 cold (seg16), 4.27 against 4.20 (seg4). Keeping a start above
+`min_pd`: 5.66-5.67 and 4.196-4.197, the cold optimum, from every shift;
+seg8 3.020 to 3.014; prod within its ±5 % scatter; seg32 0.6-2 % above the
+pinned result (39.6-40.2 against 39.4; cold 39.9). Every schedule judged at
+or above `min_pd`; `"pin"` schedules are bit-identical.
+
 The warm solves below 1 show that the full solve is about 2 % from
 converged. Two passes from a neighbour take 0.10 / 0.12 / 0.16 s at 16 / 64 /
 128 bins, within the time of `shared` (0.11 / 0.23 / 0.43 s). The converged
@@ -1233,6 +1272,12 @@ trials at the true bin count):
     factor 2.0): plan `5.8 -> 1.4 s` (4.1×), search `295.2 -> 181.7 s` (-38 %,
     saving 113 s), total `302.3 -> 185.8 s`; all 3 known pulsars recovered
     (strongest improves by +0.78 S/N, other two identical).
+  - Planning only, on the CPU backend (2026-11-27, EDGAR CPU node,
+    `search ep --plan-only`, no plan cache): a 2-parameter acceleration
+    search (`5-720 Hz`, `|a| <= 35`, `16-1024` bins, growth factor 2.0, 8
+    chunks, 2^24 samples, 32 runs) plans in 100.6 s at 4 threads (448.9 s
+    with the previous planner, 4.5x) and 65.3 s at 8 (307.0 s, 4.7x). A plan
+    cache pays this once per configuration and observation length.
   - What the designs predict for the marginal losses: Pd per run of each
     plan's own thresholds on the search's signal model, region by region (the
     jerk plans of growth factor 2.0 and 1.5). At S/N 7.0 the previous design
@@ -1319,3 +1364,47 @@ Do not retry:
 | More host threads for the descent | Only the block deltas run in parallel; the forward and backward passes are sequential over stages, and idle threads spinning between the parallel loops slow them. |
 | Smooth-min differentiable genealogy (log-sum-exp survival margin on the noise genealogy and signal sample, optimised with L-BFGS-B and augmented Lagrangian) | C 1.108 of the block coordinate descent on the 127-stage production pattern (6.8 s on CPU against 0.08 s for the host moves): per-element exp/log evaluations and flat gradients on sparse late-stage survivor trees lose both time and cost to exact finite-step block counts. |
 | Strided outer-trial OpenMP transpose and OpenMP `pin_shift` / `prepare_pass` with early break in `SignalSample` | Reading `stage_major[s * n + t]` with `n = 2^15` (128 KB stride) caused L1/TLB set-aliasing (+35-45 ms), the inner `if (m <= -1.0F) break` prevented AVX vectorisation, and short OpenMP regions slowed 16-64 bin solves by 40-50 % (0.21-0.27 s against 0.13-0.17 s with a 64 × 32 cache-blocked serial transpose and vectorised active-trial `pin_shift`). |
+
+### Circular crackle–jerk validation and greedy late archive
+
+In `circ_taylor_validate_batch` (CPU and CUDA), validating the `(crackle, jerk)`
+pair in the crackle hole (sign, `p_orb_min`, `p_orb_max`, and companion mass
+`|jerk| <= x_mass * (omega^2)^(7/6)`) mirrors the `(snap, accel)` checks and
+removes unphysical high-omega crackle leaves before they propagate into later
+levels. The check is gated on `is_in_hole(..., propagator_significance)` so
+outside the hole, where `crackle` is unbranched until `transform()`, stale
+crackle values never kill physical snap/accel leaves.
+
+The insulated greedy top-K late archive (`late_archive_top_k`, default `64`,
+`0` disables with zero allocations) records the top-K surviving leaves per level
+from `M/2` onwards, merges exact global top-K across seed slices, and greedily
+extends archived leaves once at the end of each run.
+
+Measured 2026-12-07 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+12.4, Release build) against `0ace43c` on 2^26-sample circular crackle searches
+(`nbins = 16`, `eta = 1.5`, `P_orb >= 1 T_obs`, `m_c <= 10`):
+
+| Workload | `0ace43c` | Crackle–jerk validation (`k = 0`) | With late archive (`k = 64`) |
+|---|---|---|---|
+| 773–783 Hz, 4 runs, 1 slice (`S/N = 32` circular `P_orb = 9000 s`) | 39.34 s (9564 GFLOPs) | 37.21 s (8979 GFLOPs, -5.4 %) | 37.36 s (+0.15 s, +0.4 %) |
+| 685–810 Hz, 2 runs, 6 slices | 77.98 s (21822 GFLOPs, 4 trims) | 74.32 s (20538 GFLOPs, -4.7 %, 3 trims) | 74.58 s (+0.26 s, +0.35 %) |
+
+### Circular branching forecast and tree capacity
+
+`generate_bp_circ_taylor()` (`lib/cpu/circular_cpu.cpp`) previously multiplied
+`n_branches[i]` by `0.5` on each frequency's first `snap` split (`L = 11–12`),
+assuming `circ_taylor_validate_batch` immediately rejects half the leaves.
+Because validation only kills unphysical `snap` once `|snap| > k * dsnap`
+(`k = 5`, roughly 9–10 levels later), the forecast underestimated the live tree
+by `~2x` across the tree's peak (`L = 11–20`), causing pure-noise trims in
+circular searches. Removing the premature `0.5x` makes the forecast conservative
+through the peak and absorbs the early crackle-hole bump as well.
+
+Measured 2026-12-08 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+12.4, Release build) on `2^26`-sample white noise (`eta = 1.5`, 44 GB limit,
+`P_orb >= 1 T_obs`, `m_c <= 10`):
+
+| Band | Before (`defa072` / `5216ccf`) | After |
+|---|---|---|
+| 685–1000 Hz (`nbins = 16`, 2 runs) | 2 chunks (13 + 5 slices), peak 97.7 % / 124.5 % of `max_sugg`, 231.0 s | 2 chunks (34 + 9 slices), 0 overloads, peak 38.9 % / 51.3 %, 232.7 s (+0.7 %) |
+| 515–685 Hz (`nbins = 24`, per run) | 2 chunks (35 + 26 slices), 4–6 overloads/run at L11 (147/32 runs), 325.8 s/run | 3 chunks (64 + 58 + 21 slices), 0 overloads, peak 38.5–42.2 %, 326.7 s/run (+0.3 %) |

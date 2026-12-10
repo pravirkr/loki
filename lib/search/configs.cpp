@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -254,32 +255,77 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
             kZapModes),
         field<Cfg>("preprocessing", "zap_seed",
                    [](auto& c) -> auto& { return c.preprocessing.zap_seed; }),
+        field<Cfg>("preprocessing", "birdies_file",
+                   [](auto& c) -> auto& { return c.birdies_file; }),
         custom<Cfg>(
             "preprocessing", "birdies",
             [](const toml::table& t, const std::string& path, Cfg& c) {
                 const auto* arr = t["birdies"].as_array();
                 if (arr == nullptr) {
                     throw std::invalid_argument(fmt::format(
-                        "{} must be an array of [freq_hz, width_hz]", path));
+                        "{} must be an array of [freq_hz, width_hz] (with "
+                        "optional n_harmonics and width_grows)",
+                        path));
                 }
                 auto& birdies = c.preprocessing.birdies;
                 birdies.clear();
                 for (const auto& el : *arr) {
-                    const auto* pair = el.as_array();
-                    if (pair == nullptr || pair->size() != 2) {
+                    const auto* entry = el.as_array();
+                    if (entry == nullptr || entry->size() < 2 ||
+                        entry->size() > 4) {
                         throw std::invalid_argument(fmt::format(
-                            "{} entries must be [freq_hz, width_hz]", path));
+                            "{} entries must be [freq_hz, width_hz] or "
+                            "[freq_hz, width_hz, n_harmonics[, width_grows]]",
+                            path));
+                    }
+                    SizeType harmonics = 1;
+                    bool width_grows   = false;
+                    if (entry->size() >= 3) {
+                        const auto* h = (*entry)[2].as_integer();
+                        if (h == nullptr || h->get() < 0) {
+                            throw std::invalid_argument(fmt::format(
+                                "{} n_harmonics must be a non-negative integer",
+                                path));
+                        }
+                        harmonics = static_cast<SizeType>(h->get());
+                    }
+                    if (entry->size() == 4) {
+                        if (const auto* b = (*entry)[3].as_boolean()) {
+                            width_grows = b->get();
+                        } else if (const auto* g = (*entry)[3].as_integer();
+                                   g != nullptr &&
+                                   (g->get() == 0 || g->get() == 1)) {
+                            width_grows = g->get() != 0;
+                        } else {
+                            throw std::invalid_argument(fmt::format(
+                                "{} width_grows must be a boolean or 0/1",
+                                path));
+                        }
                     }
                     birdies.push_back(io::Birdie{
-                        .freq  = array_number((*pair)[0], path),
-                        .width = array_number((*pair)[1], path),
+                        .freq        = array_number((*entry)[0], path),
+                        .width       = array_number((*entry)[1], path),
+                        .harmonics   = harmonics,
+                        .width_grows = width_grows,
                     });
                 }
             },
             [](const Cfg& c, toml::table& t) {
                 toml::array birdies;
                 for (const auto& birdie : c.preprocessing.birdies) {
-                    birdies.push_back(toml::array{birdie.freq, birdie.width});
+                    if (birdie.harmonics == 1 && !birdie.width_grows) {
+                        birdies.push_back(
+                            toml::array{birdie.freq, birdie.width});
+                    } else if (!birdie.width_grows) {
+                        birdies.push_back(toml::array{
+                            birdie.freq, birdie.width,
+                            static_cast<std::int64_t>(birdie.harmonics)});
+                    } else {
+                        birdies.push_back(toml::array{
+                            birdie.freq, birdie.width,
+                            static_cast<std::int64_t>(birdie.harmonics),
+                            birdie.width_grows});
+                    }
                 }
                 t.insert("birdies", std::move(birdies));
             }),
@@ -456,6 +502,8 @@ const toml_utils::Schema<EPTomlConfig>& ep_schema() {
                      [](auto& c) -> auto& { return c.overflow_keep_fraction; }),
             field<E>("ep", "tree_capacity_factor",
                      [](auto& c) -> auto& { return c.tree_capacity_factor; }),
+            field<E>("ep", "late_archive_top_k",
+                     [](auto& c) -> auto& { return c.late_archive_top_k; }),
             toml_utils::sub_table<E>(
                 "ep", "rfi", [](auto& c) -> auto& { return c.rfi; },
                 rfi_schema()),
@@ -477,6 +525,10 @@ void check_ffa_fields(const FFATomlConfig& cfg) {
         cfg.min_window_periods < 0.0) {
         throw std::invalid_argument(
             "preprocessing.min_window_periods must be >= 0");
+    }
+    if (cfg.birdies_file.has_value() && cfg.birdies_file->empty()) {
+        throw std::invalid_argument(
+            "preprocessing.birdies_file must not be empty");
     }
     try {
         cfg.preprocessing.validate();
@@ -501,6 +553,19 @@ void check_ffa_fields(const FFATomlConfig& cfg) {
     }
     cfg.candidates.validate();
     cfg.observation.validate();
+}
+
+/// A relative preprocessing.birdies_file names a file beside the
+/// configuration file @p config_path, wherever the program runs.
+void resolve_birdies_file(FFATomlConfig& cfg,
+                          const std::filesystem::path& config_path) {
+    if (!cfg.birdies_file.has_value()) {
+        return;
+    }
+    const std::filesystem::path file(*cfg.birdies_file);
+    if (file.is_relative()) {
+        cfg.birdies_file = (config_path.parent_path() / file).string();
+    }
 }
 
 void require_positive(double value, std::string_view path) {
@@ -589,9 +654,14 @@ zap_whiten_bins = 1001
 zap_mode = "noise"
 # zap_seed = 12345
 
-# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...].
-# Candidates at a ratio p/q (p, q <= 4) of one are flagged in_zap_window.
+# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...] or
+# [[freq_hz, width_hz, n_harmonics, width_grows], ...] (n_harmonics = 0 zaps
+# all harmonics to Nyquist). Candidates at a ratio p/q (p, q <= 4) of a window
+# are flagged in_zap_window.
 birdies = []
+# Optional whitespace-separated birdies file (peasoup / PRESTO .birds / .zaplist),
+# merged with inline birdies above. A relative path is relative to this file.
+# birdies_file = "birdies.txt"
 
 [search]
 # Search frequency range in Hz (Period P = 1 / f)
@@ -775,17 +845,50 @@ FFATomlConfig FFATomlConfig::from_string(std::string_view toml_content) {
 }
 
 FFATomlConfig FFATomlConfig::load(const std::filesystem::path& path) {
-    return toml_utils::load_file(path, &FFATomlConfig::from_string);
+    auto cfg = toml_utils::load_file(path, &FFATomlConfig::from_string);
+    resolve_birdies_file(cfg, path);
+    return cfg;
 }
 
 CandidateOptions FFATomlConfig::candidate_options() const {
     CandidateOptions out = candidates;
     out.zap_windows.clear();
     if (preprocess && preprocessing.method == io::PreprocessMethod::kRobust) {
-        for (const auto& b : preprocessing.birdies) {
-            out.zap_windows.push_back(
-                {.lo = std::max(0.0, b.freq - (0.5 * b.width)),
-                 .hi = b.freq + (0.5 * b.width)});
+        const double max_query =
+            static_cast<double>(CandidateOptions::kZapWindowRatioMax) *
+            std::max(f_max, 1.0) * 1.1;
+        const double f_cap     = (tsamp && *tsamp > 0.0)
+                                     ? std::min(0.5 / *tsamp, max_query)
+                                     : max_query;
+        const auto add_birdies = [&](std::span<const io::Birdie> list) {
+            for (const auto& b : list) {
+                const SizeType limit =
+                    b.harmonics == 0 ? std::numeric_limits<SizeType>::max()
+                                     : b.harmonics;
+                // Harmonic 0 means up to Nyquist; above max_query a window
+                // matches no candidate, whatever the harmonic count.
+                const double cap = b.harmonics == 0 ? f_cap : max_query;
+                for (SizeType k = 1; k <= limit; ++k) {
+                    const double fk = static_cast<double>(k) * b.freq;
+                    const double wk = b.width_grows
+                                          ? static_cast<double>(k) * b.width
+                                          : b.width;
+                    const double lo = std::max(0.0, fk - (0.5 * wk));
+                    const double hi = fk + (0.5 * wk);
+                    if (lo > cap) {
+                        break;
+                    }
+                    out.zap_windows.push_back({.lo = lo, .hi = hi});
+                    if (hi >= cap) {
+                        break;
+                    }
+                }
+            }
+        };
+        add_birdies(preprocessing.birdies);
+        if (birdies_file && !birdies_file->empty()) {
+            const auto from_file = io::read_birdies_file(*birdies_file);
+            add_birdies(from_file);
         }
     }
     return out;
@@ -793,6 +896,10 @@ CandidateOptions FFATomlConfig::candidate_options() const {
 
 io::PreprocessOptions FFATomlConfig::to_preprocess_options() const {
     io::PreprocessOptions o = preprocessing;
+    if (birdies_file && !birdies_file->empty()) {
+        auto from_file = io::read_birdies_file(*birdies_file);
+        o.birdies.insert(o.birdies.end(), from_file.begin(), from_file.end());
+    }
     // filter_window = 0 already means one baseline for the whole series.
     if (min_window_periods > 0.0 && f_min > 0.0 && o.filter_window > 0.0) {
         const double floor = min_window_periods / f_min;
@@ -942,6 +1049,49 @@ FFATomlConfig::to_search_config(std::optional<SizeType> override_nsamps,
         throw std::invalid_argument(
             "use_boxcar_kadane is not supported for FFA frequency sweep "
             "(multi-width boxcar decoding is required)");
+    }
+
+    const double eff_f_max = limits.back().max;
+    const double p_min     = 1.0 / eff_f_max;
+    const double nyquist   = 0.5 / final_tsamp;
+    if (!(p_min > 2.0 * final_tsamp)) {
+        if (orbit.has_value()) {
+            const double max_intrinsic = nyquist / (eff_f_max / f_max);
+            throw std::invalid_argument(fmt::format(
+                "search.f_max ({:.6g} Hz) Doppler-widens to {:.6f} Hz under "
+                "[search.orbit], which meets or exceeds the Nyquist frequency "
+                "({:.6f} Hz) for tsamp = {:.9g} s. Lower search.f_max below "
+                "{:.6f} Hz or use a finer tsamp.",
+                f_max, eff_f_max, nyquist, final_tsamp, max_intrinsic));
+        }
+        throw std::invalid_argument(fmt::format(
+            "search.f_max ({:.6f} Hz) meets or exceeds the Nyquist frequency "
+            "({:.6f} Hz) for tsamp = {:.9g} s. Lower search.f_max or use a "
+            "finer tsamp.",
+            eff_f_max, nyquist, final_tsamp));
+    }
+    const double nbins_f_max = 1.0 / (static_cast<double>(nbins) * final_tsamp);
+    if (!(p_min >= static_cast<double>(nbins) * final_tsamp)) {
+        const auto max_nbins =
+            static_cast<SizeType>(std::floor(p_min / final_tsamp));
+        if (orbit.has_value()) {
+            const double max_intrinsic = nbins_f_max / (eff_f_max / f_max);
+            throw std::invalid_argument(fmt::format(
+                "search.f_max ({:.6g} Hz) Doppler-widens to {:.6f} Hz under "
+                "[search.orbit], which exceeds the nbins = {} limit of "
+                "{:.6f} Hz for tsamp = {:.9g} s (p_min >= nbins * tsamp). "
+                "Lower search.f_max to <= {:.6f} Hz or reduce search.nbins "
+                "to <= {}.",
+                f_max, eff_f_max, nbins, nbins_f_max, final_tsamp,
+                max_intrinsic, max_nbins));
+        }
+        throw std::invalid_argument(fmt::format(
+            "search.f_max ({:.6f} Hz) exceeds the nbins = {} limit of "
+            "{:.6f} Hz for tsamp = {:.9g} s (p_min >= nbins * tsamp). "
+            "Lower search.f_max to <= {:.6f} Hz or reduce search.nbins "
+            "to <= {}.",
+            eff_f_max, nbins, nbins_f_max, final_tsamp, nbins_f_max,
+            max_nbins));
     }
 
     // Entry point: 0 (or less) means "all threads". Below this layer the
@@ -1976,6 +2126,7 @@ public:
     double m_target_snr;
     double m_overflow_keep_fraction;
     double m_tree_capacity_factor{1.0};
+    SizeType m_late_archive_top_k{64};
 
     double get_x_mass_const() const noexcept {
         constexpr double kSafety = 1.1;
@@ -2117,6 +2268,9 @@ double EPSearchConfig::get_overflow_keep_fraction() const noexcept {
 double EPSearchConfig::get_tree_capacity_factor() const noexcept {
     return m_ep_impl->m_tree_capacity_factor;
 }
+SizeType EPSearchConfig::get_late_archive_top_k() const noexcept {
+    return m_ep_impl->m_late_archive_top_k;
+}
 
 EPSearchConfig EPSearchConfig::get_updated_ep_config(
     SizeType nbins,
@@ -2132,6 +2286,7 @@ EPSearchConfig EPSearchConfig::get_updated_ep_config(
         m_ep_impl->m_overflow_keep_fraction);
     out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
     out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
+    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
     return out;
 }
 
@@ -2149,6 +2304,7 @@ EPSearchConfig EPSearchConfig::get_updated_ep_config(SizeType nbins,
         m_ep_impl->m_overflow_keep_fraction);
     out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
     out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
+    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
     return out;
 }
 
@@ -2164,6 +2320,7 @@ EPSearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
         m_ep_impl->m_overflow_keep_fraction);
     out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
     out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
+    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
     return out;
 }
 
@@ -2196,6 +2353,12 @@ EPSearchConfig EPSearchConfig::with_tree_capacity_factor(double factor) const {
     }
     auto out                              = *this;
     out.m_ep_impl->m_tree_capacity_factor = factor;
+    return out;
+}
+
+EPSearchConfig EPSearchConfig::with_late_archive_top_k(SizeType top_k) const {
+    auto out                            = *this;
+    out.m_ep_impl->m_late_archive_top_k = top_k;
     return out;
 }
 
@@ -2382,9 +2545,14 @@ zap_whiten_bins = 1001
 zap_mode = "noise"
 # zap_seed = 12345
 
-# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...].
-# Candidates at a ratio p/q (p, q <= 4) of one are flagged in_zap_window.
+# Robust: known RFI lines, always zapped, as [[freq_hz, width_hz], ...] or
+# [[freq_hz, width_hz, n_harmonics, width_grows], ...] (n_harmonics = 0 zaps
+# all harmonics to Nyquist). Candidates at a ratio p/q (p, q <= 4) of a window
+# are flagged in_zap_window.
 birdies = []
+# Optional whitespace-separated birdies file (peasoup / PRESTO .birds / .zaplist),
+# merged with inline birdies above. A relative path is relative to this file.
+# birdies_file = "birdies.txt"
 
 [search]
 # Search frequency range in Hz (Period P = 1 / f)
@@ -2484,6 +2652,11 @@ overflow_keep_fraction = 0.5
 # for RFI or a bright source, and the planner narrows the chunks to keep the
 # memory limit (docs/memory.md, "Ring capacity").
 tree_capacity_factor = 1.0
+
+# Per-level top-K leaves archived from level nsegments / 2 onward and extended
+# greedily (best child per parent, no threshold pruning) at the end of each
+# run. Set to 0 to disable completely.
+late_archive_top_k = 64
 
 # RFI control of the pruning (impulsive_veto: CPU only). Omit the table for
 # none.
@@ -2660,7 +2833,9 @@ EPTomlConfig EPTomlConfig::from_string(std::string_view toml_content) {
 }
 
 EPTomlConfig EPTomlConfig::load(const std::filesystem::path& path) {
-    return toml_utils::load_file(path, &EPTomlConfig::from_string);
+    auto cfg = toml_utils::load_file(path, &EPTomlConfig::from_string);
+    resolve_birdies_file(cfg, path);
+    return cfg;
 }
 
 EPSearchConfig
@@ -2710,7 +2885,8 @@ EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
                           validation_significance, use_conservative_tile,
                           target_snr, overflow_keep_fraction)
         .with_p_orb_max(p_orb_max)
-        .with_tree_capacity_factor(tree_capacity_factor);
+        .with_tree_capacity_factor(tree_capacity_factor)
+        .with_late_archive_top_k(late_archive_top_k);
 }
 
 void EPRFIOptions::validate() const {

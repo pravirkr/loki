@@ -227,3 +227,68 @@ TEST_CASE("[search.orbit] rejects incomplete or conflicting input",
     CHECK_THROWS_AS(convert(orbit_doc("order = \"jerk\"\np_orb_min = 1e-6\n")),
                     std::invalid_argument);
 }
+
+TEST_CASE("to_search_config validates nbins against Doppler-widened f_max",
+          "[config][orbit]") {
+    // At tsamp = 60.235294118e-6 s, nbins = 32 allows f_max <= 518.7988 Hz.
+    // Intrinsic f_max = 518 Hz is valid by hand, but [search.orbit] widens it
+    // past the nbins = 32 limit.
+    const std::string doc = "[input]\n"
+                            "nsamps = 1048576\n"
+                            "tsamp = 0.000060235294118\n"
+                            "[search]\n"
+                            "f_min = 10.0\n"
+                            "f_max = 518.0\n"
+                            "nbins = 32\n"
+                            "[search.orbit]\n"
+                            "order = \"accel\"\n"
+                            "p_orb_min = 3600.0\n"
+                            "m_c_max = 10.0\n"
+                            "m_p_min = 1.2\n";
+    const auto ffa_cfg    = FFATomlConfig::from_string(doc);
+    std::string err_msg;
+    try {
+        (void)ffa_cfg.to_search_config();
+        FAIL("expected std::invalid_argument");
+    } catch (const std::invalid_argument& e) {
+        err_msg = e.what();
+    }
+    CHECK(err_msg.find("Doppler-widens") != std::string::npos);
+    CHECK(err_msg.find("nbins = 32") != std::string::npos);
+    CHECK(err_msg.find("search.f_max") != std::string::npos);
+
+    // EPTomlConfig fails up front through the same check.
+    const auto ep_cfg = EPTomlConfig::from_string(doc);
+    CHECK_THROWS_AS(ep_cfg.to_ep_search_config(), std::invalid_argument);
+
+    // Lowering f_max or nbins as advised succeeds.
+    auto lower_f  = ffa_cfg;
+    lower_f.f_max = 515.0;
+    CHECK_NOTHROW(lower_f.to_search_config());
+    auto lower_nb  = ffa_cfg;
+    lower_nb.nbins = 31;
+    CHECK_NOTHROW(lower_nb.to_search_config());
+
+    // Doppler-widened f_max exceeding Nyquist is also caught up front.
+    auto near_nyq  = ffa_cfg;
+    near_nyq.nbins = 2;
+    near_nyq.f_max = 8295.0; // Nyquist ~ 8300.78 Hz; widens past Nyquist
+    std::string nyq_msg;
+    try {
+        (void)near_nyq.to_search_config();
+        FAIL("expected std::invalid_argument");
+    } catch (const std::invalid_argument& e) {
+        nyq_msg = e.what();
+    }
+    CHECK(nyq_msg.find("Doppler-widens") != std::string::npos);
+    CHECK(nyq_msg.find("Nyquist") != std::string::npos);
+
+    // Non-orbit f_max exceeding the nbins limit also fails up front.
+    FFATomlConfig plain;
+    plain.nsamps = 1U << 16U;
+    plain.tsamp  = 1e-3;
+    plain.f_min  = 1.0;
+    plain.f_max  = 20.0; // nbins = 64 allows <= 15.625 Hz
+    plain.nbins  = 64;
+    CHECK_THROWS_AS(plain.to_search_config(), std::invalid_argument);
+}

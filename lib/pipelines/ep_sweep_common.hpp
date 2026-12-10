@@ -116,9 +116,17 @@ public:
                   float min_pd,
                   std::string_view poly_basis,
                   float ref_ducy,
-                  std::optional<search::detail::LeafReductionSpec> reduction =
-                      std::nullopt,
+                  std::optional<search::detail::LeafReductionSpec> reduction,
                   std::span<const algorithms::PruneRFIConfig> rfi_configs = {});
+    /// Without a per-run reduction. A separate overload rather than a
+    /// default argument: nvcc 12.4 stops with an internal error on a
+    /// `= std::nullopt` default of this optional.
+    EPSweepWriter(const std::filesystem::path& result_file,
+                  const std::vector<algorithms::EPChunkConfig>& chunks,
+                  const search::PulsarSearchConfig& cfg,
+                  float min_pd,
+                  std::string_view poly_basis,
+                  float ref_ducy);
     ~EPSweepWriter();
     EPSweepWriter(const EPSweepWriter&)            = delete;
     EPSweepWriter& operator=(const EPSweepWriter&) = delete;

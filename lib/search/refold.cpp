@@ -39,19 +39,32 @@ struct Boxcar {
 };
 
 /// The best boxcar of a profile: the maximum over widths 1..wmax and start
-/// bins of sum(e) / sqrt(sum(v)); the first width, then the first start
-/// bin, wins a tie.
+/// bins of the heteroscedastic GLRT
+/// (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) / V_tot);
+/// the first width, then the first start bin, wins a tie.
 Boxcar boxcar_snr(std::span<const double> e,
                   std::span<const double> v,
                   SizeType wmax,
                   std::vector<double>& ce,
                   std::vector<double>& cv) {
     const SizeType n = e.size();
+    double e_tot     = 0.0;
+    double v_tot     = 0.0;
+    for (SizeType i = 0; i < n; ++i) {
+        e_tot += e[i];
+        v_tot += v[i];
+    }
+    if (!(v_tot > kVarianceFloor)) {
+        return {.snr = 0.0, .width = 0, .start = 0};
+    }
+    const double mean  = e_tot / v_tot;
+    const double v_min = std::max(kVarianceFloor, 1e-12 * v_tot);
     ce.assign((2 * n) + 1, 0.0);
     cv.assign((2 * n) + 1, 0.0);
     for (SizeType i = 0; i < 2 * n; ++i) {
-        ce[i + 1] = ce[i] + e[i % n];
-        cv[i + 1] = cv[i] + v[i % n];
+        const SizeType b = i % n;
+        ce[i + 1]        = ce[i] + (e[b] - (mean * v[b]));
+        cv[i + 1]        = cv[i] + v[b];
     }
     Boxcar best;
     bool any_valid = false;
@@ -59,11 +72,13 @@ Boxcar boxcar_snr(std::span<const double> e,
         Boxcar row;
         bool row_valid = false;
         for (SizeType k = 0; k < n; ++k) {
-            const double sv = cv[w + k] - cv[k];
-            if (!(sv > 0.0)) {
+            const double vw    = cv[w + k] - cv[k];
+            const double v_off = v_tot - vw;
+            if (!(vw > v_min && v_off > v_min)) {
                 continue;
             }
-            const double s = (ce[w + k] - ce[k]) / std::sqrt(sv);
+            const double s =
+                (ce[w + k] - ce[k]) / std::sqrt(vw * (v_off / v_tot));
             if (!row_valid || s > row.snr) {
                 row       = {.snr = s, .width = w, .start = k};
                 row_valid = true;
@@ -417,12 +432,20 @@ RefoldResult refold(std::span<const float> ts_e,
     result.start_bin = best_scored.box.start;
     result.df        = best_point.df;
     result.dfd       = best_point.dfd;
+    double e_tot     = 0.0;
+    double v_tot     = 0.0;
+    for (SizeType b = 0; b < nbins; ++b) {
+        e_tot += best_scored.e[b];
+        v_tot += best_scored.v[b];
+    }
+    const double mean = v_tot > 0.0 ? (e_tot / v_tot) : 0.0;
     result.profile.resize(nbins);
     for (SizeType b = 0; b < nbins; ++b) {
         result.profile[b] =
             best_scored.v[b] > 0.0
-                ? static_cast<float>(best_scored.e[b] /
-                                     std::sqrt(best_scored.v[b]))
+                ? static_cast<float>(
+                      (best_scored.e[b] - (mean * best_scored.v[b])) /
+                      std::sqrt(best_scored.v[b]))
                 : 0.0F;
     }
 

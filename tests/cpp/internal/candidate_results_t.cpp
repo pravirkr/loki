@@ -63,6 +63,9 @@ TEST_CASE("Candidate external sorting is independent of batch size",
     obs.dm              = 42;
     obs.start_mjd       = 60000;
     obs.barycentric     = false;
+    obs.ra              = "05:24:11.09";
+    obs.dec             = "-24:31:29.00";
+    obs.telescope       = "MeerKAT";
     obs.original_nsamps = 1234;
     loki::search::CandidateOptions small;
     small.memory_gb  = 0.0001;
@@ -87,6 +90,15 @@ TEST_CASE("Candidate external sorting is independent of batch size",
     double epoch = 0;
     a.getGroup("observation").getAttribute("reference_mjd").read(epoch);
     REQUIRE(epoch > 60000);
+    std::string ra;
+    std::string dec;
+    std::string telescope;
+    a.getGroup("observation").getAttribute("ra").read(ra);
+    a.getGroup("observation").getAttribute("dec").read(dec);
+    a.getGroup("observation").getAttribute("telescope").read(telescope);
+    REQUIRE(ra == "05:24:11.09");
+    REQUIRE(dec == "-24:31:29.00");
+    REQUIRE(telescope == "MeerKAT");
     REQUIRE(a.getGroup("search").hasAttribute("config_toml"));
     double phase_radius = 0;
     a.getGroup("processing").getAttribute("phase_radius").read(phase_radius);
@@ -109,6 +121,9 @@ TEST_CASE("Candidate retention selection and failed publication",
         REQUIRE(file.getDataSet("clusters/snr").getDimensions()[0] == 4);
         REQUIRE(file.getDataSet("candidates/snr").getDimensions()[0] == 2);
         REQUIRE_FALSE(file.getGroup("observation").hasAttribute("dm"));
+        REQUIRE_FALSE(file.getGroup("observation").hasAttribute("ra"));
+        REQUIRE_FALSE(file.getGroup("observation").hasAttribute("dec"));
+        REQUIRE_FALSE(file.getGroup("observation").hasAttribute("telescope"));
     }
     options.cluster        = false;
     options.flag_harmonics = true;
@@ -556,11 +571,32 @@ TEST_CASE("Dominance absorbs trials a stronger trial of the run explains",
                                              trial(50.1, 0, 1.5F, 0, 1)};
     REQUIRE(loki::search::detail::DominanceReducer(tobs, options).reduce(far) ==
             0);
+    // Log cells reach two cells either side in ln(f): 50.1 Hz is within
+    // 50 exp(2w) for 2w = 0.001999, although beyond the linearised
+    // 50 (1 + 2w); with 2w = 0.0019 it is out of reach.
+    options.cell_bins      = 0;
+    options.cell_log_width = 0.001999 / 2;
+    std::vector<loki::search::Candidate> log_near{trial(50.0, 0, 100, 0, 0),
+                                                  trial(50.1, 0, 1.5F, 0, 1)};
+    REQUIRE(loki::search::detail::DominanceReducer(tobs, options)
+                .reduce(log_near) == 1);
+    options.cell_log_width = 0.0019 / 2;
+    std::vector<loki::search::Candidate> log_far{trial(50.0, 0, 100, 0, 0),
+                                                 trial(50.1, 0, 1.5F, 0, 1)};
+    REQUIRE(
+        loki::search::detail::DominanceReducer(tobs, options).reduce(log_far) ==
+        0);
+    options.cell_log_width = 0;
+    options.cell_bins      = 1;
     // Dominance runs only within the cell cap: without it, kappa is valid
     // but has no effect.
     options.max_per_cell = 0;
     REQUIRE_NOTHROW(options.validate());
     REQUIRE_THROWS_AS(loki::search::detail::DominanceReducer(tobs, options),
+                      std::invalid_argument);
+    // The observation length is checked before the reach divides by it.
+    options.max_per_cell = 4;
+    REQUIRE_THROWS_AS(loki::search::detail::DominanceReducer(0.0, options),
                       std::invalid_argument);
 }
 
@@ -802,4 +838,51 @@ TEST_CASE("Rows at a ratio p/q <= 4 of a zapped window are flagged",
 
     options.zap_windows = {{.lo = 2.0, .hi = 1.0}};
     CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+}
+
+TEST_CASE("Candidate publication reports needed memory_gb on budget overflow",
+          "[candidates][hdf5]") {
+    const loki::test::TempDir dir("loki-candidate-mem-msg");
+    const auto raw = dir / "raw.h5";
+    {
+        loki::search::FFAResultWriter writer(raw);
+        loki::search::FFAResultMetadata meta;
+        meta.param_names = {"accel", "freq"};
+        meta.tobs        = 10;
+        meta.tsamp       = 0.01;
+        meta.nsamps      = 1000;
+        writer.write_metadata(meta);
+        constexpr std::size_t kCount = 200;
+        std::vector<double> params;
+        std::vector<float> snr;
+        std::vector<std::uint16_t> widths(kCount, 1);
+        std::vector<std::uint16_t> bins(kCount, 10);
+        for (std::size_t i = 0; i < kCount; ++i) {
+            params.push_back(0);
+            params.push_back(10.0 + static_cast<double>(i));
+            snr.push_back(static_cast<float>(i + 6));
+        }
+        writer.write_results(params, snr, widths, bins, kCount, 2);
+        writer.finalize();
+    }
+    loki::search::CandidateOptions tight;
+    tight.memory_gb = 0.0001;
+    const auto out  = dir / "published.h5";
+    std::string msg;
+    try {
+        loki::io::detail::write_candidate_results(raw, out, {}, tight);
+    } catch (const std::runtime_error& e) {
+        msg = e.what();
+    }
+    REQUIRE_THAT(msg, Catch::Matchers::ContainsSubstring("of 200 detections"));
+    REQUIRE_THAT(msg, Catch::Matchers::ContainsSubstring("up to "));
+    // Extract the worst-case GB recommendation ("up to X GB") and verify
+    // retrying with that budget succeeds.
+    const auto pos = msg.find("up to ");
+    REQUIRE(pos != std::string::npos);
+    const double suggested_gb = std::stod(msg.substr(pos + 6));
+    REQUIRE(suggested_gb > tight.memory_gb);
+    tight.memory_gb = suggested_gb;
+    REQUIRE_NOTHROW(
+        loki::io::detail::write_candidate_results(raw, out, {}, tight));
 }

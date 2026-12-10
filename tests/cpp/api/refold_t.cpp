@@ -312,3 +312,100 @@ TEST_CASE("legacy_ffa candidates carry reference_time and resolve by id for "
     CHECK(res.snr_in > 0.7 * kSnr);
     CHECK(res.snr >= res.snr_in);
 }
+
+TEST_CASE("refold boxcar GLRT is invariant to DC offset and handles "
+          "heteroscedastic weights and broad pulses",
+          "[refold]") {
+    constexpr double kAccel = 2.0e5;
+    loki::simulation::ModulatorParams mod;
+    mod.acc          = kAccel;
+    const auto base  = simulate("derivative", mod);
+    const auto tgt   = refold_taylor_target(kFreq, std::array{kAccel});
+    const auto clean = refold(base.e, base.v, kDt, kTref, tgt);
+
+    SECTION("negative and positive DC offsets leave S/N and profile intact") {
+        for (const float offset : std::array{-0.25F, 5.0F}) {
+            std::vector<float> shifted(base.e.size());
+            for (SizeType i = 0; i < base.e.size(); ++i) {
+                shifted[i] = base.e[i] + (offset * base.v[i]);
+            }
+            const auto res = refold(shifted, base.v, kDt, kTref, tgt);
+            CHECK(res.snr_in == Catch::Approx(clean.snr_in).epsilon(1e-3));
+            CHECK(res.snr == Catch::Approx(clean.snr).epsilon(1e-3));
+            CHECK(res.width == clean.width);
+            CHECK(res.start_bin == clean.start_bin);
+            REQUIRE(res.profile.size() == clean.profile.size());
+            for (SizeType b = 0; b < clean.profile.size(); ++b) {
+                CHECK(res.profile[b] ==
+                      Catch::Approx(clean.profile[b]).margin(1e-2));
+            }
+        }
+    }
+
+    SECTION("exact heteroscedastic GLRT on known bin weights and offset") {
+        constexpr SizeType kBins  = 16;
+        constexpr SizeType kSamps = 16384;
+        constexpr double kF       = 1.0 / (static_cast<double>(kBins) * kDt);
+        std::vector<float> e(kSamps);
+        std::vector<float> v(kSamps);
+        constexpr double kOffset = -1.5;
+        constexpr double kAmp    = 0.25;
+        double v_on              = 0.0;
+        double v_tot             = 0.0;
+        for (SizeType i = 0; i < kSamps; ++i) {
+            const SizeType b = i % kBins;
+            // Vary weight strongly across phase bins (heteroscedastic).
+            const double w = 0.5 + (0.25 * static_cast<double>(b % 4));
+            const bool on  = (b >= 4 && b < 8); // width 4
+            v[i]           = static_cast<float>(w);
+            e[i] = static_cast<float>((kOffset + (on ? kAmp : 0.0)) * w);
+            v_tot += w;
+            if (on) {
+                v_on += w;
+            }
+        }
+        const double expected_snr =
+            kAmp * std::sqrt(v_on * (v_tot - v_on) / v_tot);
+        RefoldOptions opts;
+        opts.nbins    = kBins;
+        opts.nsub     = 16;
+        opts.df_steps = 1;
+        const auto res =
+            refold(e, v, kDt, 0.5 * static_cast<double>(kSamps) * kDt,
+                   refold_taylor_target(kF, std::array<double, 0>{}), opts);
+        CHECK(res.snr_in == Catch::Approx(expected_snr).epsilon(1e-4));
+        CHECK(res.width_in == 4U);
+        CHECK(res.snr == Catch::Approx(expected_snr).epsilon(1e-4));
+        CHECK(res.width == 4U);
+        CHECK(res.start_bin == 4U);
+        // Weighted sum of profile * sqrt(v_b) is zero.
+        double weighted_sum = 0.0;
+        for (SizeType b = 0; b < kBins; ++b) {
+            const double w  = 0.5 + (0.25 * static_cast<double>(b % 4));
+            const double vb = w * static_cast<double>(kSamps / kBins);
+            weighted_sum += static_cast<double>(res.profile[b]) * std::sqrt(vb);
+        }
+        CHECK(weighted_sum == Catch::Approx(0.0).margin(1e-2));
+    }
+
+    SECTION("broad duty cycle recovers expected boxcar S/N under offset") {
+        loki::simulation::PulseSignalConfig cfg(
+            1.0 / kFreq, kDt, kNsamps, kSnr, /*ducy=*/0.35, "derivative",
+            loki::simulation::ModulatorParams{}, std::nullopt, /*seed=*/13);
+        auto ts = cfg.generate("gaussian");
+        std::vector<float> e(ts.get_ts_e().begin(), ts.get_ts_e().end());
+        std::vector<float> v(ts.get_ts_v().begin(), ts.get_ts_v().end());
+        // Simulate a median-vs-mean negative bias.
+        for (SizeType i = 0; i < e.size(); ++i) {
+            e[i] -= 0.1F * v[i];
+        }
+        RefoldOptions opts;
+        opts.nbins = 32;
+        const auto res =
+            refold(e, v, kDt, kTref,
+                   refold_taylor_target(kFreq, std::array<double, 0>{}), opts);
+        CHECK(res.snr_in > 0.7 * kSnr);
+        CHECK(res.snr > 0.7 * kSnr);
+        CHECK(res.width >= 6U);
+    }
+}

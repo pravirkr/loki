@@ -343,7 +343,8 @@ kernel_validate_branches_circular(const double* __restrict__ leaves_branch,
                                   double p_orb_min,
                                   double omega_min_sq,
                                   double x_mass_const,
-                                  double validation_significance) {
+                                  double validation_significance,
+                                  double propagator_significance) {
     constexpr uint32_t kLeavesStride = 14;
 
     const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
@@ -351,15 +352,22 @@ kernel_validate_branches_circular(const double* __restrict__ leaves_branch,
         return;
     }
 
-    const uint32_t lo   = tid * kLeavesStride;
-    const double snap   = leaves_branch[lo + 2];
-    const double dsnap  = leaves_branch[lo + 3];
-    const double accel  = leaves_branch[lo + 6];
-    const double daccel = leaves_branch[lo + 7];
+    const uint32_t lo     = tid * kLeavesStride;
+    const double crackle  = leaves_branch[lo + 0];
+    const double dcrackle = leaves_branch[lo + 1];
+    const double snap     = leaves_branch[lo + 2];
+    const double dsnap    = leaves_branch[lo + 3];
+    const double jerk     = leaves_branch[lo + 4];
+    const double djerk    = leaves_branch[lo + 5];
+    const double accel    = leaves_branch[lo + 6];
+    const double daccel   = leaves_branch[lo + 7];
 
     const double omega_max_sq = pow(2.0 * M_PI / p_orb_min, 2);
-    const bool is_sig_snap    = fabs(snap) > (validation_significance * dsnap);
-    const bool is_sig_accel = fabs(accel) > (validation_significance * daccel);
+    const double k            = validation_significance;
+
+    // Snap / accel pair (mirrors CPU circ_taylor_validate_batch).
+    const bool is_sig_snap      = fabs(snap) > (k * dsnap);
+    const bool is_sig_accel     = fabs(accel) > (k * daccel);
     const bool is_physical_snap = (-snap * accel) > 0.0;
     const bool snap_unphysical =
         is_sig_snap && is_sig_accel && !is_physical_snap;
@@ -368,33 +376,66 @@ kernel_validate_branches_circular(const double* __restrict__ leaves_branch,
         validation_mask[tid] = 0U; // kill outright
         return;
     }
-    // p_orb_max: the whole cell is an orbit slower than omega_min (see the
-    // CPU circ_taylor_validate_batch).
     if (omega_min_sq > 0.0 && is_sig_accel) {
-        const double snap_hi = fabs(snap) + (validation_significance * dsnap);
-        const double accel_lo =
-            fabs(accel) - (validation_significance * daccel);
+        const double snap_hi  = fabs(snap) + (k * dsnap);
+        const double accel_lo = fabs(accel) - (k * daccel);
         if (snap_hi < omega_min_sq * accel_lo) {
             validation_mask[tid] = 0U;
             return;
         }
     }
-    if (!snap_region) {
-        validation_mask[tid] = 1U; // hole region — always preserve
-        return;
+    if (snap_region) {
+        const double snap_lo  = fabs(snap) - (k * dsnap);
+        const double snap_hi  = fabs(snap) + (k * dsnap);
+        const double accel_lo = fabs(accel) - (k * daccel);
+        const double accel_hi = fabs(accel) + (k * daccel);
+        const bool too_fast   = snap_lo > omega_max_sq * accel_hi;
+        const bool too_heavy =
+            accel_lo > x_mass_const * pow(snap_hi / accel_lo, 2.0 / 3.0);
+        if (too_fast || too_heavy) {
+            validation_mask[tid] = 0U;
+            return;
+        }
     }
-    // Kill only when the whole cell, widened by k widths, is too fast an
-    // orbit or too heavy a companion (see the CPU circ_taylor_validate_batch).
-    // accel_lo > 0 here (accel is significant).
-    const double k        = validation_significance;
-    const double snap_lo  = fabs(snap) - (k * dsnap);
-    const double snap_hi  = fabs(snap) + (k * dsnap);
-    const double accel_lo = fabs(accel) - (k * daccel);
-    const double accel_hi = fabs(accel) + (k * daccel);
-    const bool too_fast   = snap_lo > omega_max_sq * accel_hi;
-    const bool too_heavy =
-        accel_lo > x_mass_const * pow(snap_hi / accel_lo, 2.0 / 3.0);
-    validation_mask[tid] = (too_fast || too_heavy) ? 0U : 1U;
+
+    // Crackle / jerk pair: only active in the hole (mirrors CPU
+    // circ_taylor_validate_batch).
+    const bool in_hole_snap =
+        (fabs(snap) > (propagator_significance * dsnap)) &&
+        (fabs(accel) > (propagator_significance * daccel)) && is_physical_snap;
+    const bool in_hole =
+        (!in_hole_snap) && (fabs(jerk) > (propagator_significance * djerk));
+    if (in_hole) {
+        const bool is_sig_crackle      = fabs(crackle) > (k * dcrackle);
+        const bool is_sig_jerk         = fabs(jerk) > (k * djerk);
+        const bool is_physical_crackle = (-crackle * jerk) > 0.0;
+        if (is_sig_crackle && is_sig_jerk && !is_physical_crackle) {
+            validation_mask[tid] = 0U;
+            return;
+        }
+        if (omega_min_sq > 0.0 && is_sig_jerk) {
+            const double crackle_hi = fabs(crackle) + (k * dcrackle);
+            const double jerk_lo    = fabs(jerk) - (k * djerk);
+            if (crackle_hi < omega_min_sq * jerk_lo) {
+                validation_mask[tid] = 0U;
+                return;
+            }
+        }
+        if (is_sig_crackle && is_sig_jerk && is_physical_crackle) {
+            const double crackle_lo = fabs(crackle) - (k * dcrackle);
+            const double crackle_hi = fabs(crackle) + (k * dcrackle);
+            const double jerk_lo    = fabs(jerk) - (k * djerk);
+            const double jerk_hi    = fabs(jerk) + (k * djerk);
+            const bool too_fast     = crackle_lo > omega_max_sq * jerk_hi;
+            const bool too_heavy =
+                jerk_lo > x_mass_const * pow(crackle_hi / jerk_lo, 7.0 / 6.0);
+            if (too_fast || too_heavy) {
+                validation_mask[tid] = 0U;
+                return;
+            }
+        }
+    }
+    validation_mask[tid] = 1U;
 }
 
 __global__ void
@@ -883,7 +924,8 @@ void circ_taylor_validate_async_cuda(
     double omega_min_sq,
     double x_mass_const,
     double validation_significance,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    double propagator_significance) {
     constexpr SizeType kThreadsPerBlock = 256;
     const auto blocks_per_grid =
         (n_leaves + kThreadsPerBlock - 1) / kThreadsPerBlock;
@@ -892,7 +934,8 @@ void circ_taylor_validate_async_cuda(
     cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
     kernel_validate_branches_circular<<<grid_dim, block_dim, 0, stream>>>(
         leaves_branch.data(), validation_mask.data(), n_leaves, p_orb_min,
-        omega_min_sq, x_mass_const, validation_significance);
+        omega_min_sq, x_mass_const, validation_significance,
+        propagator_significance);
     cuda_utils::check_last_cuda_error(
         "kernel_validate_branches_circular launch failed");
 }
@@ -906,10 +949,11 @@ circ_taylor_validate_batch_cuda(cuda::std::span<const double> leaves_branch,
                                 double x_mass_const,
                                 double validation_significance,
                                 memory::CUBScratchArena& scratch_ws,
-                                cudaStream_t stream) {
-    circ_taylor_validate_async_cuda(leaves_branch, validation_mask, n_leaves,
-                                    p_orb_min, omega_min_sq, x_mass_const,
-                                    validation_significance, stream);
+                                cudaStream_t stream,
+                                double propagator_significance) {
+    circ_taylor_validate_async_cuda(
+        leaves_branch, validation_mask, n_leaves, p_orb_min, omega_min_sq,
+        x_mass_const, validation_significance, stream, propagator_significance);
 
     // Count number of passing profiles
     auto transform_it = thrust::make_transform_iterator(

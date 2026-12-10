@@ -2,14 +2,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -96,6 +100,40 @@ open_reader(const std::filesystem::path& path) {
     throw error_check::DetailedException("unhandled timeseries path");
 }
 
+[[nodiscard]] bool iequals(std::string_view a, std::string_view b) noexcept {
+    return std::ranges::equal(a, b, [](char c1, char c2) {
+        const auto lower = [](char c) {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                          : c;
+        };
+        return lower(c1) == lower(c2);
+    });
+}
+
+[[nodiscard]] std::optional<std::string>
+normalize_telescope(std::string_view raw) {
+    const auto first = raw.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto last = raw.find_last_not_of(" \t\r\n");
+    const std::string trimmed(raw.substr(first, last - first + 1));
+    std::int32_t id = 0;
+    const auto [ptr, ec] =
+        std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), id);
+    std::string resolved;
+    if (ec == std::errc{} && ptr == trimmed.data() + trimmed.size()) {
+        const auto name = psrio::formats::sigproc::telescope_name(id);
+        resolved        = (name != "unknown") ? std::string(name) : trimmed;
+    } else {
+        resolved = trimmed;
+    }
+    if (iequals(resolved, "fake") || iequals(resolved, "unknown")) {
+        return std::nullopt;
+    }
+    return resolved;
+}
+
 /// The observation metadata of @p path from its parsed @p header: the
 /// fields the header actually holds (psrio's unified header uses zero for a
 /// missing value).
@@ -114,6 +152,19 @@ ObservationMetadata observation_from_header(const std::filesystem::path& path,
         obs.start_mjd = h.tstart;
         if (h.barycentric) {
             obs.barycentric = *h.barycentric != 0;
+        }
+        if (h.src_raj && utils::is_finite(*h.src_raj)) {
+            obs.ra = h.ra_string();
+        }
+        if (h.src_dej && utils::is_finite(*h.src_dej)) {
+            obs.dec = h.dec_string();
+        }
+        if (h.telescope_id) {
+            const auto name           = h.telescope_name();
+            const std::string raw_tel = (name != "unknown")
+                                            ? std::string(name)
+                                            : std::to_string(*h.telescope_id);
+            obs.telescope             = normalize_telescope(raw_tel);
         }
     } else {
         auto inf = path;
@@ -142,12 +193,47 @@ ObservationMetadata observation_from_header(const std::filesystem::path& path,
             if (key.starts_with("barycentered?")) {
                 obs.barycentric = header.barycentric != 0;
             }
+            if (key.starts_with("j2000 right ascension") &&
+                !header.ra.empty()) {
+                obs.ra = header.ra;
+            }
+            if (key.starts_with("j2000 declination") && !header.dec.empty()) {
+                obs.dec = header.dec;
+            }
+            if (key.starts_with("telescope used")) {
+                obs.telescope = normalize_telescope(header.telescope);
+            }
         }
     }
     // psrio serializes its absent unified start time as zero on synthetic
     // data. It is a sentinel, not a usable observational reference MJD.
     if (obs.start_mjd && *obs.start_mjd == 0) {
         obs.start_mjd.reset();
+    }
+    std::optional<double> ra_rad;
+    if (obs.ra) {
+        try {
+            ra_rad = psrio::astro::ra_to_rad(*obs.ra);
+        } catch (const std::invalid_argument&) {
+            spdlog::warn("'{}': ignoring header RA '{}'; it is unknown",
+                         path.string(), *obs.ra);
+            obs.ra.reset();
+        }
+    }
+    std::optional<double> dec_rad;
+    if (obs.dec) {
+        try {
+            dec_rad = psrio::astro::dec_to_rad(*obs.dec);
+        } catch (const std::invalid_argument&) {
+            spdlog::warn("'{}': ignoring header Dec '{}'; it is unknown",
+                         path.string(), *obs.dec);
+            obs.dec.reset();
+        }
+    }
+    // psrio writes (00:00:00.0000, +00:00:00.0000) for unset synthetic coords.
+    if (ra_rad && dec_rad && *ra_rad == 0.0 && *dec_rad == 0.0) {
+        obs.ra.reset();
+        obs.dec.reset();
     }
     // A header value the metadata cannot hold (a negative reference DM, say)
     // makes that field unknown rather than the file unreadable.

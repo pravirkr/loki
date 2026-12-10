@@ -145,13 +145,14 @@ SizeType zap_cpu(const BlockGrid& grid,
                  std::span<std::uint8_t> mask,
                  std::vector<std::uint8_t>& flagged,
                  int nthreads) {
-    const SizeType n = x.size();
+    const SizeType n     = x.size();
+    const SizeType n_fft = zap_fft_length(n);
     // The noise seed follows the input, so a rerun on the same data
     // reproduces the output bit for bit.
     const std::uint64_t seed = o.zap_seed.value_or(o.zap_mode == ZapMode::kNoise
                                                        ? data_seed(x, nthreads)
                                                        : std::uint64_t{0});
-    flagged.assign((n / 2) + 1, 0U);
+    flagged.assign((n_fft / 2) + 1, 0U);
     const SizeType block = grid.block;
     const double clamp   = o.clip_sigma;
     whiten(x, grid, mu, var, z, nthreads);
@@ -174,8 +175,19 @@ SizeType zap_cpu(const BlockGrid& grid,
                          .mode          = o.zap_mode,
                          .seed          = seed,
                          .gap_passes    = kZapGapPasses};
-    const SizeType n_zapped =
-        zap_spectrum(z, tsamp, zs, mask, flagged, nthreads);
+    SizeType n_zapped = 0;
+    if (n_fft == n) {
+        n_zapped = zap_spectrum(z, tsamp, zs, mask, flagged, nthreads);
+    } else {
+        std::vector<float> z_pad(n_fft, 0.0F);
+        std::ranges::copy(z, z_pad.begin());
+        std::vector<std::uint8_t> mask_pad(n_fft, 0U);
+        std::ranges::copy(mask, mask_pad.begin());
+        n_zapped = zap_spectrum(z_pad, tsamp, zs, mask_pad, flagged, nthreads);
+        if (n_zapped > 0) {
+            std::copy_n(z_pad.begin(), n, z.begin());
+        }
+    }
     float* xp         = x.data();
     const bool update = n_zapped > 0;
 #pragma omp parallel num_threads(nthreads) default(none) shared(grid)          \
@@ -376,7 +388,15 @@ public:
 
     std::vector<PreprocessReport::ZapBand>
     zap_check(double tsamp, const PreprocessOptions& o) override {
-        return zap_bands(m_x, tsamp, m_flagged, o.zap_whiten_bins, m_nthreads);
+        const SizeType n_fft = zap_fft_length(m_x.size());
+        if (n_fft == m_x.size()) {
+            return zap_bands(m_x, tsamp, m_flagged, o.zap_whiten_bins,
+                             m_nthreads);
+        }
+        std::vector<float> x_pad(n_fft, 0.0F);
+        std::ranges::copy(m_x, x_pad.begin());
+        return zap_bands(x_pad, tsamp, m_flagged, o.zap_whiten_bins,
+                         m_nthreads);
     }
 
     void output(const BlockGrid& grid,

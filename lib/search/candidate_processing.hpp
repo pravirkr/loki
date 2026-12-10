@@ -62,8 +62,10 @@ private:
     std::uint64_t m_max;
     std::uint64_t m_cap; ///< Current per-cell keep, at most m_max.
     bool m_log;
-    double m_scale;
-    double m_memory_gb;
+    double m_scale{};
+    double m_memory_gb{};
+    double m_total_memory_gb{};
+    std::size_t m_reserved_bytes{0};
     // Each cell is a heap whose front is its weakest kept trial.
     std::unordered_map<Key, std::vector<Candidate>, KeyHash> m_cells;
     std::uint64_t m_kept{};
@@ -93,7 +95,7 @@ private:
     double m_tobs;
     CandidateOptions m_options;
     bool m_bins;
-    double m_reach; ///< Hz with cell_bins, else a fraction of frequency.
+    double m_reach{}; ///< Hz with cell_bins, else a fraction of frequency.
 };
 
 /// The trial of an EP final leaf: @p leaf is its spool row of
@@ -167,6 +169,11 @@ public:
     CandidateClusterer(double tobs,
                        const CandidateOptions& options,
                        std::size_t reserved_bytes = 0);
+    /// Total detections about to be appended (0 if unknown); used to estimate
+    /// the worst-case memory_gb in budget errors.
+    void set_expected_detections(std::size_t count) noexcept {
+        m_expected_detections = count;
+    }
     std::uint64_t append(const Candidate& candidate);
     void finish();
     [[nodiscard]] std::uint64_t cluster_id(std::uint64_t provisional) const;
@@ -184,9 +191,13 @@ private:
     void finish_transitive();
     /// Sets each cluster's harmonic parent (CandidateOptions::flag_harmonics).
     void flag_harmonic_families();
+    [[nodiscard]] double needed_memory_gb(double required_bytes) const noexcept;
     double m_tobs;
     CandidateOptions m_options;
     double m_memory_gb;
+    std::size_t m_reserved_bytes{0};
+    std::size_t m_expected_detections{0};
+    std::size_t m_appended{0};
     std::multimap<double, std::uint64_t> m_index;
     std::map<std::array<double, 6>, std::uint64_t> m_tracks;
     std::vector<Node> m_nodes;

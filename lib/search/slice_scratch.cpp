@@ -14,12 +14,16 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
 #include "loki/common/types.hpp"
+
+#include "lib/search/late_archive.hpp"
 
 namespace loki::search::detail {
 namespace {
@@ -145,6 +149,71 @@ std::uint64_t SliceScratch::bytes() const noexcept {
     return (m_leaves_rows * m_stride * sizeof(double)) +
            ((m_scores_rows + m_scores_ep_rows) * sizeof(float)) +
            (m_widths_rows * sizeof(std::uint32_t));
+}
+
+std::vector<SizeType>
+SliceScratch::filter_new_leaves(std::span<const double> cand_leaves,
+                                SizeType cand_count) {
+    if (cand_count == 0) {
+        return {};
+    }
+    if (m_leaves_rows == 0) {
+        std::vector<SizeType> all(cand_count);
+        for (SizeType i = 0; i < cand_count; ++i) {
+            all[i] = i;
+        }
+        return all;
+    }
+    m_leaves.flush();
+    std::ifstream in(column_path(m_stem, 0), std::ios::binary);
+    if (!in) {
+        throw std::runtime_error(
+            fmt::format("seed-slice scratch: cannot read {}",
+                        column_path(m_stem, 0).string()));
+    }
+    std::unordered_set<std::uint64_t> cand_hashes;
+    cand_hashes.reserve(cand_count * 2);
+    std::vector<std::uint64_t> hashes(cand_count);
+    for (SizeType c = 0; c < cand_count; ++c) {
+        hashes[c] =
+            leaf_bytes_hash(cand_leaves.data() + (c * m_stride), m_stride);
+        cand_hashes.insert(hashes[c]);
+    }
+    std::vector<std::uint8_t> seen(cand_count, 0U);
+    SizeType remaining = cand_count;
+
+    constexpr SizeType kChunkRows = 4096;
+    std::vector<double> buf(std::min(kChunkRows, m_leaves_rows) * m_stride);
+    SizeType left = m_leaves_rows;
+    while (left > 0 && remaining > 0) {
+        const SizeType n = std::min(kChunkRows, left);
+        in.read(reinterpret_cast<char*>(buf.data()),
+                static_cast<std::streamsize>(n * m_stride * sizeof(double)));
+        for (SizeType i = 0; i < n && remaining > 0; ++i) {
+            const double* pe      = buf.data() + (i * m_stride);
+            const std::uint64_t h = leaf_bytes_hash(pe, m_stride);
+            if (!cand_hashes.contains(h)) {
+                continue;
+            }
+            for (SizeType c = 0; c < cand_count; ++c) {
+                if (seen[c] == 0U && hashes[c] == h &&
+                    leaf_bytes_equal(pe, cand_leaves.data() + (c * m_stride),
+                                     m_stride)) {
+                    seen[c] = 1U;
+                    --remaining;
+                }
+            }
+        }
+        left -= n;
+    }
+    std::vector<SizeType> out;
+    out.reserve(remaining);
+    for (SizeType c = 0; c < cand_count; ++c) {
+        if (seen[c] == 0U) {
+            out.push_back(c);
+        }
+    }
+    return out;
 }
 
 void SliceScratch::seal() {

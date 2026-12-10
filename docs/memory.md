@@ -34,7 +34,8 @@ FFA and candidate-enabled Taylor EP searches, default 7.0. It is defined in
 `[search].snr_min`, CLI `--snr-min`, Python `snr_min`). FFA applies it to
 candidate extraction. Taylor EP applies it to the final reintegrated scores
 after independent runs finish and merge;
-diagnostic-only EP output retains all final leaves.
+diagnostic-only EP output (the constructor without candidate options, or
+`max_per_cell = 0`) retains all final leaves.
 
 `EPSearchConfig::target_snr` is an entropic information limit used only for EP
 multipass and pipeline threshold design, independent of `snr_min` (TOML
@@ -69,7 +70,7 @@ thresholds. The last pruning threshold is chosen freely by cost (`w_terminal =
 1`, weighing the leaves that go on to `ascend`): `snr_min` is applied strictly
 to the reintegrated post-`ascend` scores when writing candidates, so marginal
 leaves whose reintegrated score clears `snr_min` are not lost before `ascend`,
-diagnostic `--no-candidates` spools keep all surviving leaves, and changing
+`--no-candidates --max-per-cell 0` results keep all surviving leaves, and changing
 `snr_min` (`loki publish` or re-running) reuses the cached plan without
 invalidation.
 
@@ -476,6 +477,22 @@ against the model. On CUDA the host residual is not the quantity the limit
 checks: `max_process_memory_gb` means device memory, and host memory has its
 own forecast (CUDA backend, Host memory).
 
+The late archive of EP pruning (`late_archive_top_k`, 64 by default) is
+not in the model either; it is bounded by its configuration, not by the
+tree. Each run keeps on the host, per CPU worker, the top `k` leaves of each
+level from `nsegments / 2` on: about `k * nsegments / 2` leaves of
+`(nparams + 2) * 16` bytes plus one fold (`2 * nbins` floats in the time
+domain, `2 * (nbins / 2 + 1)` complex values in the Fourier domain). The
+greedy extension at the end of the run holds about as much again, and on
+CUDA the extended leaves are copied to the device to be ascended. With
+`k = 64`, 64 segments and 128 Fourier bins that is about 2.3 MB, inside the
+reserve; with 1024 segments and 1024 bins it is about 270 MB per worker, so
+lower `late_archive_top_k` (0 turns the archive off) for such searches on a
+tight limit. On CUDA the archive finds each level's top `k` from a
+histogram of the scores; when more than `max(8 k, 8192)` leaves tie near
+the top, it copies all the level's scores to the host instead (4 bytes per
+leaf of the tree).
+
 ## Planning
 
 ### Parameter limits
@@ -786,7 +803,9 @@ is a science choice: it loses pulses narrower than the grid.
 ## Candidate postprocessing
 
 EP candidate publication also reserves `candidates.memory_gb` before CPU
-planning when the candidate-enabled sweep overload is used. CLI dry runs,
+planning when the candidate-enabled sweep overload is used, and so does a
+Taylor search without candidates that reduces its runs (`max_per_cell` not
+0, as by default). CLI dry runs,
 plan-only runs, cache preparation and execution use this same reservation.
 The legacy diagnostic-only API does not reserve a candidate index. Its CPU
 memory model now additionally covers a uint32 winning-width result per final

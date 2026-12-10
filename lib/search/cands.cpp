@@ -119,6 +119,19 @@ HighFive::CompoundType create_compound_circular_stage_counts() {
     };
 }
 
+HighFive::CompoundType create_compound_injection_level_trace() {
+    return {
+        {"level", HighFive::create_datatype<SizeType>()},
+        {"seg_idx", HighFive::create_datatype<SizeType>()},
+        {"n_in_box", HighFive::create_datatype<SizeType>()},
+        {"t_mid", HighFive::create_datatype<double>()},
+        {"threshold", HighFive::create_datatype<float>()},
+        {"dist_min", HighFive::create_datatype<float>()},
+        {"nearest_score", HighFive::create_datatype<float>()},
+        {"in_box_score", HighFive::create_datatype<float>()},
+    };
+}
+
 HighFive::CompoundType create_compound_prune_timer_stats() {
     return {
         {"branch", HighFive::create_datatype<float>()},
@@ -398,10 +411,45 @@ void PruneStatsCollection::merge_slice(const PruneStatsCollection& other,
         it->n_leaves_crackle += row.n_leaves_crackle;
     }
     std::ranges::sort(m_circular_list, {}, &CircularStageCounts::level);
+    for (const auto& row : other.m_injection_trace) {
+        const auto it =
+            std::ranges::find_if(m_injection_trace, [&row](const auto& t) {
+                return t.level == row.level;
+            });
+        if (it == m_injection_trace.end()) {
+            m_injection_trace.push_back(row);
+            continue;
+        }
+        if (row.dist_min < it->dist_min ||
+            (row.dist_min == it->dist_min &&
+             row.nearest_score > it->nearest_score)) {
+            it->dist_min      = row.dist_min;
+            it->nearest_score = row.nearest_score;
+        }
+        if (row.n_in_box > 0) {
+            if (it->n_in_box > 0) {
+                it->in_box_score = std::max(it->in_box_score, row.in_box_score);
+            } else {
+                it->in_box_score = row.in_box_score;
+            }
+            it->n_in_box += row.n_in_box;
+        }
+    }
+    std::ranges::sort(m_injection_trace, {},
+                      &algorithms::InjectionLevelTrace::level);
     m_accumulated_timers += other.m_accumulated_timers;
 }
 void PruneStatsCollection::update_circular(const CircularStageCounts& counts) {
     m_circular_list.push_back(counts);
+}
+void PruneStatsCollection::update_injection_trace(
+    const algorithms::InjectionLevelTrace& trace) {
+    if (!m_injection_trace.empty() &&
+        m_injection_trace.back().level == trace.level) {
+        m_injection_trace.back() = trace;
+        return;
+    }
+    m_injection_trace.push_back(trace);
 }
 std::optional<PruneStats>
 PruneStatsCollection::get_stats(SizeType level) const {
@@ -770,18 +818,29 @@ void FFAResultWriter::write_metadata(const FFAResultMetadata& metadata) {
 
 void FFAResultWriter::write_regions(std::span<const FFASearchConfig> configs) {
     const std::scoped_lock lock(m_hdf5_mutex);
-    auto regions = h5_file().createGroup("regions");
+    auto regions        = h5_file().createGroup("regions");
+    double total_trials = 0.0;
     for (std::size_t i = 0; i < configs.size(); ++i) {
         const auto& cfg = configs[i];
         auto region     = regions.createGroup(fmt::format("region_{:04d}", i));
+        const auto widths  = cfg.get_scoring_widths();
+        const auto counts  = cfg.get_param_grid_count(cfg.get_tobs());
+        double grid_trials = 1.0;
+        for (const auto c : counts) {
+            grid_trials *= static_cast<double>(c);
+        }
+        const double region_trials = grid_trials *
+                                     static_cast<double>(cfg.get_nbins()) *
+                                     static_cast<double>(widths.size());
+        total_trials += region_trials;
         region.createAttribute("source_region", static_cast<std::uint64_t>(i));
         region.createAttribute("nbins", cfg.get_nbins());
         region.createAttribute("eta", cfg.get_eta());
         region.createAttribute("f_min", cfg.get_f_min());
         region.createAttribute("f_max", cfg.get_f_max());
-        region.createDataSet("scoring_widths", cfg.get_scoring_widths());
-        region.createDataSet("param_counts",
-                             cfg.get_param_grid_count(cfg.get_tobs()));
+        region.createAttribute("n_trials", region_trials);
+        region.createDataSet("scoring_widths", widths);
+        region.createDataSet("param_counts", counts);
         std::vector<double> limits;
         for (const auto& limit : cfg.get_param_limits()) {
             limits.push_back(limit.min);
@@ -793,6 +852,7 @@ void FFAResultWriter::write_regions(std::span<const FFASearchConfig> configs) {
                 HighFive::DataSpace({cfg.get_nparams(), std::size_t{2}}))
             .write_raw(limits.data());
     }
+    h5_file().createAttribute("n_trials", total_trials);
 }
 
 void FFAResultWriter::write_results(
@@ -1071,9 +1131,12 @@ void PruneResultWriter::write_run_results(
             leaves_view.first.size() / stride +
                 leaves_view.second.size() / stride,
             n_leaves, "write_run_results: circular view size mismatch");
-        reduced = detail::reduce_run_leaves(
-            *reduction, n_leaves, n_params, leaf,
-            [&](std::size_t i) { return pick(scores_view, i); }, widths);
+        {
+            const std::scoped_lock lock(m_reduce_mutex);
+            reduced = detail::reduce_run_leaves(
+                *reduction, n_leaves, n_params, leaf,
+                [&](std::size_t i) { return pick(scores_view, i); }, widths);
+        }
         const auto n = reduced->retained.size();
         kept_leaves.reserve(n * stride);
         kept_scores.reserve(n);
@@ -1175,17 +1238,20 @@ void PruneResultWriter::write_run_results(
         }
         // Pass 1: the reduction, streamed. Pass 2: the retained rows, in
         // ascending leaf order, as the in-memory path writes them.
-        detail::RunLeafReducer reducer(*reduction, n_params);
-        for_each_batch([&](SizeType begin, SizeType n) {
-            for (SizeType k = 0; k < n; ++k) {
-                reducer.add(
-                    begin + k,
-                    std::span<const double>(leaves).subspan(k * stride, stride),
-                    scores[k], widths[k]);
-            }
-        });
-        const auto reduced = reducer.finish(n_total);
-        const auto n_kept  = reduced.retained.size();
+        const auto reduced = [&] {
+            const std::scoped_lock lock(m_reduce_mutex);
+            detail::RunLeafReducer reducer(*reduction, n_params);
+            for_each_batch([&](SizeType begin, SizeType n) {
+                for (SizeType k = 0; k < n; ++k) {
+                    reducer.add(begin + k,
+                                std::span<const double>(leaves).subspan(
+                                    k * stride, stride),
+                                scores[k], widths[k]);
+                }
+            });
+            return reducer.finish(n_total);
+        }();
+        const auto n_kept = reduced.retained.size();
         std::vector<double> kept_leaves;
         std::vector<float> kept_scores;
         std::vector<float> kept_scores_ep;
@@ -1321,6 +1387,11 @@ void PruneResultWriter::write_run_group(
         run_group.createDataSet(
             "level_stats_circular", circular,
             io::detail::small_table_props({circular.size()}));
+    }
+    if (!pstats.get_injection_trace().empty()) {
+        const auto& trace = pstats.get_injection_trace();
+        run_group.createDataSet("injection_trace", trace,
+                                io::detail::small_table_props({trace.size()}));
     }
     if (!timer_stats.empty()) {
         run_group.createDataSet("timer_stats", timer_stats);
@@ -1553,3 +1624,5 @@ HIGHFIVE_REGISTER_TYPE(loki::search::PruneTimerStatsPacked,
                        loki::search::create_compound_prune_timer_stats)
 HIGHFIVE_REGISTER_TYPE(loki::search::CircularStageCounts,
                        loki::search::create_compound_circular_stage_counts)
+HIGHFIVE_REGISTER_TYPE(loki::algorithms::InjectionLevelTrace,
+                       loki::search::create_compound_injection_level_trace)

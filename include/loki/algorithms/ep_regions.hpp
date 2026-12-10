@@ -88,6 +88,11 @@ struct EPChunkStats {
     double overlap_fraction{0.0};
     /// Seed slices of each run (1: every seed at once).
     SizeType n_seed_slices{1};
+    /// Forecast total leaves evaluated across all stages of one run.
+    double forecast_leaves{0.0};
+    /// Planner's per-run search-time estimate for this chunk (seconds, unscaled
+    /// CUDA cost model).
+    double estimated_search_s{0.0};
 };
 
 /**
@@ -161,6 +166,22 @@ public:
     [[nodiscard]] const std::vector<EPChunkStats>&
     get_chunk_stats() const noexcept {
         return m_chunk_stats;
+    }
+    /// Sum of per-chunk forecast leaves across one run.
+    [[nodiscard]] double get_total_forecast_leaves() const noexcept {
+        double total = 0.0;
+        for (const auto& c : m_chunk_stats) {
+            total += c.forecast_leaves;
+        }
+        return total;
+    }
+    /// Sum of per-chunk planner search-time estimates for one run (seconds).
+    [[nodiscard]] double get_estimated_search_s() const noexcept {
+        double total = 0.0;
+        for (const auto& c : m_chunk_stats) {
+            total += c.estimated_search_s;
+        }
+        return total;
     }
 
 private:

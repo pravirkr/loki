@@ -226,3 +226,89 @@ TEST_CASE("The p_orb_min and mass checks kill only cells wholly beyond them",
     CHECK(orbit_survivors(kHeavyLeaves, kPOrbMinTiny, kXMassHeavy) ==
           std::vector<loki::SizeType>{1, 2});
 }
+
+TEST_CASE("Crackle-jerk validation mirrors snap-accel checks", "[circular]") {
+    constexpr auto crank_leaf = [](double c, double dc, double j,
+                                   double dj) -> Leaf {
+        return {.crackle  = c,
+                .dcrackle = dc,
+                .snap     = 0.0,
+                .dsnap    = 0.0,
+                .jerk     = j,
+                .djerk    = dj,
+                .accel    = 0.0,
+                .daccel   = 0.0};
+    };
+
+    // Unphysical sign (-crackle * jerk <= 0) when both are significant.
+    const std::array<Leaf, 3> sign_leaves = {
+        crank_leaf(+2e-4, 1e-6, +1.0, 0.01), // 0: same sign -> killed
+        crank_leaf(-2e-4, 1e-6, +1.0, 0.01), // 1: physical -> kept
+        crank_leaf(+2e-6, 1e-6, +1.0, 0.01), // 2: crackle insignificant -> kept
+    };
+    CHECK(orbit_survivors(sign_leaves, kPOrbMinTiny, kXMassHuge) ==
+          std::vector<loki::SizeType>{1, 2});
+
+    // p_orb_min: omega_max^2 = 1e-4, k = 5.
+    const std::array<Leaf, 4> fast_crackle = {
+        crank_leaf(-2e-4, 1e-6, 1.0, 0.01),    // 0: 2x omega_max^2 -> killed
+        crank_leaf(-1.2e-4, 1e-6, 1.0, 0.01),  // 1: wholly faster -> killed
+        crank_leaf(-1.08e-4, 1e-6, 1.0, 0.01), // 2: cell reaches limit -> kept
+        crank_leaf(-0.9e-4, 1e-6, 1.0, 0.01),  // 3: slower -> kept
+    };
+    CHECK(orbit_survivors(fast_crackle, kPOrbMinFast, kXMassHuge) ==
+          std::vector<loki::SizeType>{2, 3});
+
+    // p_orb_max: omega_min^2 = 1e-4, k = 5.
+    const std::array<Leaf, 5> slow_crackle = {
+        crank_leaf(0.0, 1e-7, 1.0, 0.01),     // 0: wide orbit -> killed
+        crank_leaf(-2e-4, 1e-6, 1.0, 0.01),   // 1: faster -> kept
+        crank_leaf(-0.9e-4, 2e-6, 1.0, 0.01), // 2: margin -> kept
+        crank_leaf(-0.9e-4, 1e-7, 1.0, 0.01), // 3: wholly slower -> killed
+        crank_leaf(0.0, 1e-7, 0.03, 0.01),    // 4: jerk insignificant -> kept
+    };
+    {
+        auto batch = make_leaves(slow_crackle);
+        std::vector<loki::SizeType> origins(slow_crackle.size());
+        std::iota(origins.begin(), origins.end(), loki::SizeType{0});
+        const auto n = loki::core::circ_taylor_validate_batch(
+            batch, origins, slow_crackle.size(), kPOrbMinTiny, kOmegaMinSq,
+            kXMassHuge, kValidSig);
+        origins.resize(n);
+        CHECK(origins == std::vector<loki::SizeType>{1, 2, 4});
+    }
+
+    // Companion mass limit on jerk: |jerk| <= x_mass * (omega^2)^(7/6).
+    // At omega^2 = 1e-4, (omega^2)^(7/6) = 10^(-14/3) = 2.1544e-5;
+    // with x_mass = 1e5, limit is ~2.154 m/s^3.
+    const std::array<Leaf, 3> heavy_crackle = {
+        crank_leaf(-3.0e-4, 1e-7, 3.0, 0.01), // 0: wholly too heavy -> killed
+        crank_leaf(-2.3e-4, 1e-6, 2.3, 0.05), // 1: margin -> kept
+        crank_leaf(-1.5e-4, 1e-6, 1.5, 0.05), // 2: physical -> kept
+    };
+    CHECK(orbit_survivors(heavy_crackle, kPOrbMinTiny, 1e5) ==
+          std::vector<loki::SizeType>{1, 2});
+
+    // Outside the hole (snap & accel significant at propagator_significance
+    // and physical), crackle is stale until transform and must not kill.
+    const std::array<Leaf, 2> outside_hole = {
+        Leaf{.crackle  = +2e-4,
+             .dcrackle = 1e-6,
+             .snap     = -2e-4,
+             .dsnap    = 1e-6,
+             .jerk     = +1.0,
+             .djerk    = 0.01,
+             .accel    = +1.0,
+             .daccel   = 0.01}, // 0: outside hole -> kept despite bad crackle
+        Leaf{.crackle  = +2e-4,
+             .dcrackle = 1e-6,
+             .snap     = 0.0,
+             .dsnap    = 1e-4,
+             .jerk     = +1.0,
+             .djerk    = 0.01,
+             .accel    = +1.0,
+             .daccel   = 0.01}, // 1: in hole -> killed
+    };
+    CHECK(orbit_survivors(outside_hole, kPOrbMinTiny, kXMassHuge) ==
+          std::vector<loki::SizeType>{0});
+}

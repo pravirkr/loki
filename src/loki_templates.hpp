@@ -359,6 +359,8 @@ void bind_ep_multi_pass(py::module& m, const std::string& name) {
         },
         py::arg("ts_e"), py::arg("ts_v"), py::arg("outdir"),
         py::arg("file_prefix"));
+    cls.def("set_injection_truth", &EPMultiPass<FoldType>::set_injection_truth,
+            py::arg("truth"));
 }
 
 } // namespace loki

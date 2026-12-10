@@ -39,7 +39,8 @@ circ_taylor_validate_batch_cuda(cuda::std::span<const double> leaves_branch,
                                 double x_mass_const,
                                 double validation_significance,
                                 memory::CUBScratchArena& scratch_ws,
-                                cudaStream_t stream);
+                                cudaStream_t stream,
+                                double propagator_significance = 2.0);
 
 void circ_taylor_validate_async_cuda(
     cuda::std::span<const double> leaves_branch,
@@ -49,7 +50,8 @@ void circ_taylor_validate_async_cuda(
     double omega_min_sq,
     double x_mass_const,
     double validation_significance,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    double propagator_significance = 2.0);
 
 void circ_taylor_resolve_batch_cuda(
     cuda::std::span<const double> leaves_branch,

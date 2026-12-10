@@ -130,6 +130,46 @@ struct Folded {
     return std::ranges::max(snr);
 }
 
+/// Heteroscedastic GLRT boxcar S/N over widths 1..n/2 for a folded profile.
+[[nodiscard]] double glrt_boxcar_snr(std::span<const double> e,
+                                     std::span<const double> v) {
+    constexpr double kVarianceFloor = 1e-12;
+    const SizeType n                = e.size();
+    const SizeType wmax             = n / 2;
+    double e_tot                    = 0.0;
+    double v_tot                    = 0.0;
+    for (SizeType i = 0; i < n; ++i) {
+        e_tot += e[i];
+        v_tot += v[i];
+    }
+    if (!(v_tot > kVarianceFloor)) {
+        return 0.0;
+    }
+    const double mean  = e_tot / v_tot;
+    const double v_min = std::max(kVarianceFloor, 1e-12 * v_tot);
+    std::vector<double> ce((2 * n) + 1, 0.0);
+    std::vector<double> cv((2 * n) + 1, 0.0);
+    for (SizeType i = 0; i < 2 * n; ++i) {
+        const SizeType b = i % n;
+        ce[i + 1]        = ce[i] + (e[b] - (mean * v[b]));
+        cv[i + 1]        = cv[i] + v[b];
+    }
+    double best = 0.0;
+    for (SizeType w = 1; w <= wmax; ++w) {
+        for (SizeType k = 0; k < n; ++k) {
+            const double vw    = cv[w + k] - cv[k];
+            const double v_off = v_tot - vw;
+            if (!(vw > v_min && v_off > v_min)) {
+                continue;
+            }
+            const double s =
+                (ce[w + k] - ce[k]) / std::sqrt(vw * (v_off / v_tot));
+            best = std::max(best, s);
+        }
+    }
+    return best;
+}
+
 [[nodiscard]] double calibrate_scale(const Folded& noise,
                                      const Folded& tmpl,
                                      double snr_target,
@@ -465,6 +505,63 @@ io::TimeSeries PulseSignalConfig::generate_noise() {
         sample = m_impl->unit_normal() * static_cast<float>(stdnoise);
     }
     return {std::move(ts_e), std::move(ts_v), m_impl->dt};
+}
+
+double PulseSignalConfig::inject(std::span<float> ts_e,
+                                 std::span<const float> ts_v,
+                                 SizeType nbins,
+                                 std::string_view shape,
+                                 double phi0) const {
+    error_check::check_equal(ts_e.size(), m_impl->nsamps,
+                             "inject: ts_e size must match nsamps");
+    error_check::check_equal(ts_v.size(), m_impl->nsamps,
+                             "inject: ts_v size must match nsamps");
+    const SizeType bins =
+        nbins != 0 ? nbins
+                   : std::clamp<SizeType>(
+                         static_cast<SizeType>(m_impl->period / m_impl->dt),
+                         kMinBins, SizeType{64});
+    error_check::check(bins >= kMinBins,
+                       "inject: nbins must be at least 4 phase bins");
+    const double phase = positive_mod(phi0, 1.0);
+    const SizeType ngrid =
+        std::max<SizeType>(4096, static_cast<SizeType>(100.0 / m_impl->ducy));
+    const auto kind = detail::parse_pulse_shape(shape);
+    const std::vector<float> lut =
+        detail::build_cdf_lut(kind, m_impl->ducy, phase, ngrid);
+    const std::vector<double> proper = m_impl->proper_time();
+    const std::vector<float> tmpl    = detail::generate_pulse_template(
+        proper, m_impl->dt, m_impl->period, lut);
+
+    const double freq = 1.0 / m_impl->period;
+    std::vector<double> e_sig(bins, 0.0);
+    std::vector<double> v_bin(bins, 0.0);
+    for (SizeType i = 0; i < m_impl->nsamps; ++i) {
+        const double w = static_cast<double>(ts_v[i]);
+        if (!(w > 0.0)) {
+            continue;
+        }
+        const auto bin =
+            psr_utils::get_phase_idx_uint(proper[i], freq, bins, 0.0);
+        e_sig[bin] += static_cast<double>(tmpl[i]) * w;
+        v_bin[bin] += w;
+    }
+    const double snr_unit = glrt_boxcar_snr(e_sig, v_bin);
+    error_check::check(snr_unit > 0.0,
+                       "inject: pulse template has zero folded SNR");
+    const double scale = m_impl->snr / snr_unit;
+    const auto n       = static_cast<IndexType>(m_impl->nsamps);
+#pragma omp parallel for schedule(static) default(none)                        \
+    shared(ts_e, ts_v, tmpl) firstprivate(n, scale)
+    for (IndexType i = 0; i < n; ++i) {
+        const auto idx = static_cast<SizeType>(i);
+        const double w = static_cast<double>(ts_v[idx]);
+        if (w > 0.0) {
+            ts_e[idx] +=
+                static_cast<float>(scale * static_cast<double>(tmpl[idx]) * w);
+        }
+    }
+    return scale;
 }
 
 double PulseSignalConfig::period() const noexcept { return m_impl->period; }

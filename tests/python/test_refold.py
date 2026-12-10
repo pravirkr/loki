@@ -17,16 +17,26 @@ def taylor_leaf(accel: float, freq: float) -> np.ndarray:
 
 def boxcar_snr(e: np.ndarray, v: np.ndarray, wmax: int) -> tuple[float, int]:
     n = len(e)
-    ce = np.concatenate([[0.0], np.cumsum(np.concatenate([e, e]))])
+    e_tot = float(np.sum(e))
+    v_tot = float(np.sum(v))
+    if not (v_tot > 1e-12):
+        return (0.0, 0)
+    mean = e_tot / v_tot
+    v_min = max(1e-12, 1e-12 * v_tot)
+    ec = e - mean * v
+    ce = np.concatenate([[0.0], np.cumsum(np.concatenate([ec, ec]))])
     cv = np.concatenate([[0.0], np.cumsum(np.concatenate([v, v]))])
     best = (-np.inf, 0)
     for w in range(1, wmax + 1):
         se = ce[w : w + n] - ce[:n]
         sv = cv[w : w + n] - cv[:n]
-        s = np.where(sv > 0, se / np.sqrt(np.where(sv > 0, sv, 1.0)), -np.inf)
+        v_off = v_tot - sv
+        valid = (sv > v_min) & (v_off > v_min)
+        denom = np.sqrt(np.where(valid, sv * (v_off / v_tot), 1.0))
+        s = np.where(valid, se / denom, -np.inf)
         if s.max() > best[0]:
             best = (float(s.max()), w)
-    return best
+    return best if np.isfinite(best[0]) else (0.0, 0)
 
 
 def reference(e, v, tsamp, t_ref, leaf, nbins, nsub, df_steps, step_bins):
@@ -101,3 +111,15 @@ def test_refold_leaf_model_and_split(series) -> None:
     assert own["profile"].shape == (16,)
     with pytest.raises(ValueError, match="model"):
         libloki.fold.refold(e, v, tsamp, t_ref, leaf, model="orbit")
+
+
+def test_refold_dc_offset_invariance(series) -> None:
+    e, v, tsamp, t_ref, leaf = series
+    base = libloki.fold.refold(e, v, tsamp, t_ref, leaf, nbins=16, nsub=32)
+    shifted = libloki.fold.refold(
+        (e - 0.5 * v).astype(np.float32), v, tsamp, t_ref, leaf, nbins=16, nsub=32
+    )
+    assert shifted["snr_in"] == pytest.approx(base["snr_in"], rel=1e-3)
+    assert shifted["snr"] == pytest.approx(base["snr"], rel=1e-3)
+    assert shifted["width"] == base["width"]
+    assert np.allclose(shifted["profile"], base["profile"], atol=1e-2)

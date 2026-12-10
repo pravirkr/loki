@@ -24,15 +24,21 @@ struct Row {
 constexpr double kTobs = 1000.0;
 
 /// Writes the parts of a published result file sift reads.
-std::filesystem::path write_result(const loki::test::TempDir& dir,
-                                   const std::string& name,
-                                   std::optional<double> dm,
-                                   double start_mjd,
-                                   const std::vector<Row>& rows) {
+std::filesystem::path
+write_result(const loki::test::TempDir& dir,
+             const std::string& name,
+             std::optional<double> dm,
+             double start_mjd,
+             const std::vector<Row>& rows,
+             std::optional<double> n_trials = std::nullopt) {
     const auto path = dir / name;
     HighFive::File file(path.string(), HighFive::File::Truncate);
     file.createAttribute("schema_version", std::string("1.0"));
     file.createAttribute("tobs", kTobs);
+    if (n_trials) {
+        auto search = file.createGroup("search");
+        search.createAttribute("n_trials", *n_trials);
+    }
     auto obs = file.createGroup("observation");
     if (dm) {
         obs.createAttribute("dm", *dm);
@@ -153,6 +159,19 @@ TEST_CASE("sift groups candidates over DM trials and segments", "[sift]") {
         CHECK(res.groups[1].harmonic_numerator == 2);
         CHECK(res.groups[1].harmonic_denominator == 1);
     }
+
+    SECTION("one DM trial has no edge ratio") {
+        const std::vector<std::filesystem::path> one{
+            write_result(dir, "dm1_0.h5", 10.0, 60000.0, {{100.0, 12.0F}}),
+            write_result(dir, "dm1_1.h5", 10.0, 60000.1,
+                         {{100.0 + 1e-6, 11.0F}}),
+        };
+        const auto res = loki::io::sift(one);
+        REQUIRE(res.groups.size() == 1);
+        CHECK(res.groups[0].dm_curve.size() == 1);
+        CHECK_FALSE(res.groups[0].edge_ratio.has_value());
+    }
+
     SECTION("a raw file is refused") {
         const auto raw = dir / "raw.h5";
         {
@@ -164,5 +183,38 @@ TEST_CASE("sift groups candidates over DM trials and segments", "[sift]") {
         CHECK_THROWS_AS(loki::io::sift(std::vector<std::filesystem::path>{
                             dir / "missing.h5"}),
                         std::runtime_error);
+    }
+
+    SECTION("trial counts yield Bonferroni Gaussian FAP per group") {
+        const std::vector<std::filesystem::path> with_trials{
+            write_result(dir, "fap_0.h5", 10.0, 60000.0,
+                         {{100.0, 9.0F}, {200.0, 7.0F}, {300.0, 40.0F}},
+                         5.0e11),
+            write_result(dir, "fap_1.h5", 20.0, 60000.0, {{100.0, 8.0F}},
+                         5.0e11),
+        };
+        const auto res = loki::io::sift(with_trials);
+        REQUIRE(res.total_trials.has_value());
+        CHECK(*res.total_trials == Catch::Approx(1.0e12));
+        REQUIRE(res.groups.size() == 3);
+        // S/N 40 -> FAP = 0 (no NaN/underflow issue)
+        REQUIRE(res.groups[0].fap.has_value());
+        CHECK(*res.groups[0].fap == 0.0);
+        // S/N 9 with 1e12 trials: Q(9) ~ 1.1286e-19 -> FAP ~ 1.13e-7
+        REQUIRE(res.groups[1].fap.has_value());
+        CHECK(*res.groups[1].fap == Catch::Approx(1.1286e-7).epsilon(1e-2));
+        // S/N 7 with 1e12 trials: Q(7) ~ 1.28e-12 -> FAP ~ 1 - exp(-1.28) ~
+        // 0.72
+        REQUIRE(res.groups[2].fap.has_value());
+        CHECK(*res.groups[2].fap > 0.5);
+        CHECK(*res.groups[2].fap < 1.0);
+
+        // Mixing a file without n_trials leaves total_trials and fap unset.
+        auto mixed = with_trials;
+        mixed.push_back(
+            write_result(dir, "fap_none.h5", 30.0, 60000.0, {{100.0, 7.5F}}));
+        const auto res_mixed = loki::io::sift(mixed);
+        CHECK_FALSE(res_mixed.total_trials.has_value());
+        CHECK_FALSE(res_mixed.groups[0].fap.has_value());
     }
 }

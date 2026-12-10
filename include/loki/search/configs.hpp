@@ -34,6 +34,10 @@ struct FFATomlConfig {
     /// Every option of loki::io::preprocess(). `preprocessing.filter_window`
     /// is the requested baseline window; see to_preprocess_options().
     io::PreprocessOptions preprocessing;
+    /// Optional path to a whitespace-separated birdies file (peasoup / PRESTO
+    /// .birds / .zaplist), merged with inline `preprocessing.birdies`. load()
+    /// resolves a relative path against the configuration file's directory.
+    std::optional<std::string> birdies_file;
     /// The effective baseline window is at least this many periods of f_min,
     /// so a slow pulsar is not subtracted with the baseline. 0 disables.
     double min_window_periods{10.0};
@@ -342,6 +346,10 @@ public:
     /// narrows the chunks so that the memory limit still holds. See
     /// with_tree_capacity_factor().
     double get_tree_capacity_factor() const noexcept;
+    /// Per-level top-K leaves archived from level nsegments / 2 onward and
+    /// extended greedily (best child per parent, no threshold pruning) at the
+    /// end of each run. Zero disables the archive completely.
+    SizeType get_late_archive_top_k() const noexcept;
 
     /// Same as FFASearchConfig::get_updated_config, but keeps the EP fields.
     /// A distinct name, so it never hides the base overloads: through an
@@ -375,6 +383,10 @@ public:
     /// This configuration with get_tree_capacity_factor() = @p factor. Throws
     /// std::invalid_argument unless @p factor is finite and at least 1.
     [[nodiscard]] EPSearchConfig with_tree_capacity_factor(double factor) const;
+
+    /// This configuration with get_late_archive_top_k() = @p top_k. Zero
+    /// disables the late-level greedy archive completely.
+    [[nodiscard]] EPSearchConfig with_late_archive_top_k(SizeType top_k) const;
 
     // --- TOML Helpers ---
     static EPSearchConfig
@@ -473,6 +485,9 @@ struct EPTomlConfig : FFATomlConfig {
     double overflow_keep_fraction{0.5};
     /// Factor (>= 1) on the forecast population the world tree is sized for
     double tree_capacity_factor{1.0};
+    /// Per-level top-K leaves archived from level nsegments / 2 for greedy
+    /// extension at the end of each run; 0 disables.
+    SizeType late_archive_top_k{64};
     /// [ep.rfi]; absent = no RFI control.
     std::optional<EPRFIOptions> rfi;
 

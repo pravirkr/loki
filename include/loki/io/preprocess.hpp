@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <vector>
@@ -41,11 +42,36 @@ enum class ZapMode : std::uint8_t {
     kZero,
 };
 
-/// Known periodic RFI: zap Fourier bins with `|f - freq| <= width / 2`.
+/// Known periodic RFI: zap Fourier bins with `|f - k * freq| <= w_k / 2`
+/// for `k = 1 .. harmonics` (or all harmonics up to Nyquist when
+/// `harmonics == 0`). When `width_grows` is true, `w_k = k * width`;
+/// otherwise `w_k = width`.
 struct Birdie {
-    double freq{0.0};  ///< Hz
-    double width{0.0}; ///< Hz
+    double freq{0.0};        ///< Fundamental frequency, Hz
+    double width{0.0};       ///< Base width, Hz
+    SizeType harmonics{1};   ///< Harmonic count (0 = all up to Nyquist)
+    bool width_grows{false}; ///< Scale width linearly with harmonic k
 };
+
+/**
+ * @brief Read periodic RFI birdies from a whitespace-separated text file.
+ *
+ * Comments (`#` to end of line) and blank lines are ignored.
+ * - `.zaplist` files (PRESTO format): `freq_hz width_hz` (centre and full
+ *   width). Barycentric lines (`B` prefix) are skipped.
+ * - Other files (peasoup / PRESTO `.birds` format): `freq_hz width_hz`,
+ *   optionally followed by `n_harmonics` (at least 1), `grow` (`0`/`1` or
+ *   `false`/`true`: width scales as `k * width_hz`) and `bary`. Barycentric
+ *   lines (`bary` = 1) and pulsar lines (`P name n_harmonics`) are skipped.
+ *
+ * Skipped lines are counted in one warning: the series is searched at
+ * topocentric frequencies.
+ *
+ * @throws std::runtime_error if @p path cannot be opened.
+ * @throws std::invalid_argument on malformed lines or out-of-range values.
+ */
+[[nodiscard]] std::vector<Birdie>
+read_birdies_file(const std::filesystem::path& path);
 
 /**
  * @brief Options of preprocess().

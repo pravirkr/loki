@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
@@ -96,6 +97,10 @@ public:
                  const std::filesystem::path& outdir        = "./",
                  std::string_view file_prefix               = "test",
                  const io::ObservationMetadata& observation = {});
+
+    /// Optional truth ephemeris for per-level injection tracking (Taylor basis
+    /// only). When set, each run records `injection_trace` per level.
+    void set_injection_truth(std::optional<algorithms::InjectionTruth> truth);
 
     /// Retry postprocessing of a completed EP spool without searching again.
     /// With no override, snr_min is read from the saved search configuration.

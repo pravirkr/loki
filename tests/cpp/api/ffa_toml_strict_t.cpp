@@ -67,7 +67,8 @@ zap_sigma = 7.0
 zap_whiten_bins = 501
 zap_mode = "zero"
 zap_seed = 99
-birdies = [[50.0, 0.1], [60, 0]]
+birdies = [[50.0, 0.1], [60, 0, 3], [25.0, 0.05, 0, true]]
+birdies_file = "birdies.txt"
 )";
     const auto cfg         = loki::search::FFATomlConfig::from_string(toml);
     const auto& o          = cfg.preprocessing;
@@ -87,10 +88,18 @@ birdies = [[50.0, 0.1], [60, 0]]
     REQUIRE(o.zap_whiten_bins == 501);
     REQUIRE(o.zap_mode == loki::io::ZapMode::kZero);
     REQUIRE(o.zap_seed == 99U);
-    REQUIRE(o.birdies.size() == 2);
+    REQUIRE(cfg.birdies_file == "birdies.txt");
+    REQUIRE(o.birdies.size() == 3);
     REQUIRE(o.birdies[0].freq == 50.0);
     REQUIRE(o.birdies[0].width == 0.1);
+    REQUIRE(o.birdies[0].harmonics == 1);
+    REQUIRE_FALSE(o.birdies[0].width_grows);
     REQUIRE(o.birdies[1].freq == 60.0);
+    REQUIRE(o.birdies[1].harmonics == 3);
+    REQUIRE_FALSE(o.birdies[1].width_grows);
+    REQUIRE(o.birdies[2].freq == 25.0);
+    REQUIRE(o.birdies[2].harmonics == 0);
+    REQUIRE(o.birdies[2].width_grows);
 }
 
 TEST_CASE("FFATomlConfig rejects bad [preprocessing] values", "[config][ffa]") {
@@ -101,8 +110,10 @@ TEST_CASE("FFATomlConfig rejects bad [preprocessing] values", "[config][ffa]") {
         "block_scales = [0.0]", "block_scales = 1.0", "block_sigma = 0.0",
         "min_good_fraction = 1.5", "clip_sigma = -1.0", "zap_sigma = 0.0",
         "zap_whiten_bins = 2", "birdies = [[50.0]]", "birdies = [[-1.0, 0.1]]",
-        "zap_periodic = 1", "zap_mode = \"soft\"", "n_iter = 1.5",
-        "unknown = 1");
+        "birdies = [[50.0, 0.1, -1]]", "birdies = [[50.0, 0.1, 1.5]]",
+        "birdies = [[50.0, 0.1, 2, 2]]", "birdies = [[50.0, 0.1, 2, true, 1]]",
+        "birdies_file = \"\"", "zap_periodic = 1", "zap_mode = \"soft\"",
+        "n_iter = 1.5", "unknown = 1");
     CAPTURE(bad);
     REQUIRE_THROWS_AS(loki::search::FFATomlConfig::from_string(
                           "[preprocessing]\n" + bad + "\n"),

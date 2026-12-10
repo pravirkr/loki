@@ -106,7 +106,9 @@ constexpr SizeType ep_cuda_batch_for_nbins(SizeType nbins,
 ///     longer placed alone); a minimum chunk snapped to its region's start
 ///     keeps the minimum width's slice allowance; the CUDA batch is halved
 ///     when the replanned sweep does not fit.
-constexpr std::uint32_t kEPMemoryModelVersion = 19U;
+/// 20: the circular forecast no longer halves a frequency's branching at its
+///     first snap split.
+constexpr std::uint32_t kEPMemoryModelVersion = 20U;
 
 /// Worst-case size of the per-run harvest store (see PruneRFIConfig).
 /// Normalised: all fields are zero/false when harvesting is disabled.

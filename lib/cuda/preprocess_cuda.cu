@@ -1083,9 +1083,10 @@ public:
                  std::span<const float> var,
                  double tsamp,
                  const PreprocessOptions& o) override {
-        const SizeType n  = m_n;
-        const SizeType nf = (n / 2) + 1;
-        allocate_zap(nf, o.zap_whiten_bins);
+        const SizeType n     = m_n;
+        const SizeType n_fft = zap_fft_length(n);
+        const SizeType nf    = (n_fft / 2) + 1;
+        allocate_zap(n_fft, nf, o.zap_whiten_bins);
         // The noise seed follows the input (x is still the raw series), so
         // a rerun on the same data reproduces the output bit for bit.
         const std::uint64_t seed = o.zap_seed.value_or(
@@ -1096,7 +1097,30 @@ public:
         kernel_zap_prepare<<<grid_for(n), 256, 0, m_stream>>>(
             ptr(m_z), ptr(m_mask), n, clip);
         cuda_utils::check_last_cuda_error("preprocess: zap_prepare");
+        if (n_fft > n) {
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(ptr(m_fft_z), ptr(m_z), n * sizeof(float),
+                                cudaMemcpyDeviceToDevice, m_stream),
+                "preprocess: zap pad copy");
+            cuda_utils::check_cuda_call(
+                cudaMemsetAsync(ptr(m_fft_z) + n, 0,
+                                (n_fft - n) * sizeof(float), m_stream),
+                "preprocess: zap pad zero");
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(ptr(m_fft_mask), ptr(m_mask), n,
+                                cudaMemcpyDeviceToDevice, m_stream),
+                "preprocess: zap pad mask copy");
+            cuda_utils::check_cuda_call(
+                cudaMemsetAsync(ptr(m_fft_mask) + n, 0, n_fft - n, m_stream),
+                "preprocess: zap pad mask zero");
+        }
         const SizeType n_zapped = zap_spectrum(tsamp, o, seed);
+        if (n_fft > n && n_zapped > 0) {
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(ptr(m_z), ptr(m_fft_z), n * sizeof(float),
+                                cudaMemcpyDeviceToDevice, m_stream),
+                "preprocess: zap unpad copy");
+        }
         // whiten() and the spectrum's medians reused the block buffers.
         const SizeType nb = grid.nblocks;
         auto& f           = block_buffers(nb);
@@ -1111,10 +1135,22 @@ public:
 
     std::vector<PreprocessReport::ZapBand>
     zap_check(double tsamp, const PreprocessOptions& o) override {
-        const SizeType n  = m_n;
+        const SizeType n  = m_n_fft;
         const SizeType nf = (n / 2) + 1;
         // x holds ts_e after output().
-        m_fft->rfft(ptr(m_x), ptr(m_spec));
+        const float* x_ptr = ptr(m_x);
+        if (m_n_fft > m_n) {
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(ptr(m_fft_z), ptr(m_x), m_n * sizeof(float),
+                                cudaMemcpyDeviceToDevice, m_stream),
+                "preprocess: zap_check pad copy");
+            cuda_utils::check_cuda_call(
+                cudaMemsetAsync(ptr(m_fft_z) + m_n, 0,
+                                (m_n_fft - m_n) * sizeof(float), m_stream),
+                "preprocess: zap_check pad zero");
+            x_ptr = ptr(m_fft_z);
+        }
+        m_fft->rfft(x_ptr, ptr(m_spec));
         kernel_power<<<grid_for(nf), 256, 0, m_stream>>>(ptr(m_spec), nf,
                                                          ptr(m_power));
         kernel_valid_from<<<grid_for(nf), 256, 0, m_stream>>>(
@@ -1278,7 +1314,10 @@ private:
 
     // --- Spectral zap state: allocated by zap(), released by zap_check()
     // (or the destructor). flagged survives for the self-check.
+    SizeType m_n_fft{0};
     std::optional<math::LongRealFFT> m_fft;
+    DVec<float> m_fft_z;
+    DVec<std::uint8_t> m_fft_mask;
     DVec<ComplexTypeCUDA> m_spec;
     DVec<float> m_power;
     DVec<float> m_mean;
@@ -1292,24 +1331,29 @@ private:
     /// Device bytes the zap needs on top of the series (docs/memory.md):
     /// per bin the spectrum, power, mean and four flag bytes; the block
     /// arrays of the local mean power (10 bytes per block, plus long-row
-    /// scratch); the cuFFT work area and the noise table; 256 MB of slack
-    /// for cuFFT's plan tables, temporaries and allocation granularity
-    /// (measured: about 50 MB above the counted bytes at 2^26 and 2^27).
-    [[nodiscard]] SizeType zap_bytes(SizeType whiten_bins) const {
-        const SizeType nf  = (m_n / 2) + 1;
+    /// scratch); the cuFFT work area, optional 7-smooth padding buffers and
+    /// the noise table; 256 MB of slack for cuFFT's plan tables, temporaries
+    /// and allocation granularity (measured: about 50 MB above the counted
+    /// bytes at 2^26 and 2^27).
+    [[nodiscard]] SizeType zap_bytes(SizeType n_fft,
+                                     SizeType whiten_bins) const {
+        const SizeType nf  = (n_fft / 2) + 1;
         const PowerGrid pg = power_grid(whiten_bins, nf);
         const SizeType nb  = (nf + pg.block - 1) / pg.block;
         const SizeType scratch =
             pg.block > kSmemCap ? 4 * m_sms * 2 * pg.block * sizeof(float) : 0;
+        const SizeType pad =
+            n_fft > m_n ? n_fft * (sizeof(float) + sizeof(std::uint8_t)) : 0;
         return (nf * (sizeof(ComplexTypeCUDA) + (2 * sizeof(float)) + 4)) +
-               (nb * 10) + scratch + math::LongRealFFT::workspace_bytes(m_n) +
-               kNormalLutBytes + (SizeType{1} << 28U);
+               (nb * 10) + scratch + pad +
+               math::LongRealFFT::workspace_bytes(n_fft) + kNormalLutBytes +
+               (SizeType{1} << 28U);
     }
     static constexpr SizeType kNormalLutBytes =
         math::kNormalLutSize * sizeof(float);
 
-    void allocate_zap(SizeType nf, SizeType whiten_bins) {
-        const SizeType need = zap_bytes(whiten_bins);
+    void allocate_zap(SizeType n_fft, SizeType nf, SizeType whiten_bins) {
+        const SizeType need = zap_bytes(n_fft, whiten_bins);
         std::size_t free_b  = 0;
         std::size_t total_b = 0;
         cuda_utils::check_cuda_call(cudaMemGetInfo(&free_b, &total_b),
@@ -1322,7 +1366,12 @@ private:
                 m_n, static_cast<double>(need) * 1e-9,
                 static_cast<double>(free_b) * 1e-9));
         }
-        m_fft.emplace(m_n, m_device, m_stream);
+        m_n_fft = n_fft;
+        m_fft.emplace(n_fft, m_device, m_stream);
+        if (n_fft > m_n) {
+            m_fft_z.resize(n_fft);
+            m_fft_mask.resize(n_fft);
+        }
         m_spec.resize(nf);
         m_power.resize(nf);
         m_mean.resize(nf);
@@ -1338,6 +1387,9 @@ private:
 
     void release_zap() {
         m_fft.reset();
+        m_n_fft = 0;
+        free_dvec(m_fft_z);
+        free_dvec(m_fft_mask);
         free_dvec(m_spec);
         free_dvec(m_power);
         free_dvec(m_mean);
@@ -1407,14 +1459,18 @@ private:
         sync("preprocess: mean upload sync failed");
     }
 
-    /// zap_spectrum() on the device, on m_z with the sample mask m_mask
-    /// (1 = valid; others are gaps, zero in z). Fills m_flagged.
+    /// zap_spectrum() on the device, on z_ptr (length m_n_fft) with sample
+    /// mask mask_ptr (1 = valid; others are gaps or padding, zero in z).
+    /// Fills m_flagged.
     SizeType
     zap_spectrum(double tsamp, const PreprocessOptions& o, std::uint64_t seed) {
-        const SizeType n      = m_n;
+        const SizeType n      = m_n_fft;
         const SizeType nf     = (n / 2) + 1;
         const unsigned int gf = grid_for(nf);
-        m_fft->rfft(ptr(m_z), ptr(m_spec));
+        float* z_ptr          = m_n_fft > m_n ? ptr(m_fft_z) : ptr(m_z);
+        const std::uint8_t* mask_ptr =
+            m_n_fft > m_n ? ptr(m_fft_mask) : ptr(m_mask);
+        m_fft->rfft(z_ptr, ptr(m_spec));
         kernel_power<<<gf, 256, 0, m_stream>>>(ptr(m_spec), nf, ptr(m_power));
         const double t_obs = static_cast<double>(n) * tsamp;
         cuda_utils::check_cuda_call(
@@ -1458,7 +1514,7 @@ private:
             unsigned long long nz = 0;
             copy_down(ptr(m_count), &nz, 1);
             if (nz > 0) {
-                m_fft->irfft(ptr(m_spec), ptr(m_z));
+                m_fft->irfft(ptr(m_spec), z_ptr);
             }
             return static_cast<SizeType>(nz);
         }
@@ -1469,17 +1525,17 @@ private:
         }
         // Gaps put a fraction of a removed line back; repeat the removal
         // (see zap_spectrum() on the host).
-        const SizeType n_gap  = n - count_eq(ptr(m_mask), n, 1U);
+        const SizeType n_gap  = n - count_eq(mask_ptr, n, 1U);
         const bool gaps       = static_cast<double>(n_gap) >=
                                 kZapMinGapFraction * static_cast<double>(n);
         const SizeType passes = gaps ? std::max<SizeType>(kZapGapPasses, 1) : 1;
         for (SizeType pass = 0; pass + 1 < passes; ++pass) {
             kernel_zero_zapped<<<gf, 256, 0, m_stream>>>(ptr(m_spec),
                                                          ptr(m_zapf), nf);
-            m_fft->irfft(ptr(m_spec), ptr(m_z));
-            kernel_zero_gaps<<<grid_for(n), 256, 0, m_stream>>>(ptr(m_z),
-                                                                ptr(m_mask), n);
-            m_fft->rfft(ptr(m_z), ptr(m_spec));
+            m_fft->irfft(ptr(m_spec), z_ptr);
+            kernel_zero_gaps<<<grid_for(n), 256, 0, m_stream>>>(z_ptr, mask_ptr,
+                                                                n);
+            m_fft->rfft(z_ptr, ptr(m_spec));
         }
         cuda_utils::check_last_cuda_error("preprocess: zap gap passes");
         if (passes > 1) {
@@ -1490,15 +1546,15 @@ private:
             local_mean_power(nf, o.zap_whiten_bins, ptr(m_valid));
         }
         if (gaps) {
-            raise_fill_for_gaps(nf);
+            raise_fill_for_gaps(nf, mask_ptr);
         }
         kernel_noise_fill<<<gf, 256, 0, m_stream>>>(
             ptr(m_spec), ptr(m_mean), ptr(m_zapf), nf,
             o.zap_mode == ZapMode::kNoise, n % 2 == 0, seed, ptr(m_lut));
-        m_fft->irfft(ptr(m_spec), ptr(m_z));
+        m_fft->irfft(ptr(m_spec), z_ptr);
         if (n_gap > 0) {
-            kernel_zero_gaps<<<grid_for(n), 256, 0, m_stream>>>(ptr(m_z),
-                                                                ptr(m_mask), n);
+            kernel_zero_gaps<<<grid_for(n), 256, 0, m_stream>>>(z_ptr, mask_ptr,
+                                                                n);
         }
         cuda_utils::check_last_cuda_error("preprocess: zap fill");
         return nzap;
@@ -1506,12 +1562,12 @@ private:
 
     /// Zeroing the gaps after the fill keeps only part of its in-window
     /// power (GapRetention); draws each flagged run that much stronger.
-    void raise_fill_for_gaps(SizeType nf) {
-        const SizeType block = gap_retention_block(m_n);
-        const SizeType nd    = m_n / block;
+    void raise_fill_for_gaps(SizeType nf, const std::uint8_t* mask_ptr) {
+        const SizeType block = gap_retention_block(m_n_fft);
+        const SizeType nd    = m_n_fft / block;
         DVec<SizeType> d_cnt(nd);
         kernel_gap_counts<<<grid_blocks(nd), 256, 0, m_stream>>>(
-            ptr(m_mask), nd, block, ptr(d_cnt));
+            mask_ptr, nd, block, ptr(d_cnt));
         cuda_utils::check_last_cuda_error("preprocess: gap counts");
         std::vector<SizeType> cnt(nd);
         copy_down(ptr(d_cnt), cnt.data(), nd);

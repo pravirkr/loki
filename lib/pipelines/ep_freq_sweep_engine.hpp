@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
@@ -40,6 +41,10 @@ public:
     /// with max_per_cell). The spec's nbins is set per chunk.
     virtual void set_leaf_reduction(
         std::optional<search::detail::LeafReductionSpec> spec) = 0;
+
+    /// Optional truth ephemeris for per-level injection tracking.
+    virtual void
+    set_injection_truth(std::optional<algorithms::InjectionTruth> truth) = 0;
 
     EPFreqSweepEngine(const EPFreqSweepEngine&)            = delete;
     EPFreqSweepEngine& operator=(const EPFreqSweepEngine&) = delete;

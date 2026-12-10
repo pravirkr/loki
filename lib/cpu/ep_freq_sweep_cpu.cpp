@@ -110,6 +110,16 @@ public:
         m_reduction = std::move(spec);
     }
 
+    void set_injection_truth(
+        std::optional<algorithms::InjectionTruth> truth) override {
+        if (truth && m_poly_basis != "taylor") {
+            throw std::invalid_argument(
+                "EPFreqSweep: injection tracking requires poly_basis == "
+                "'taylor'");
+        }
+        m_truth = std::move(truth);
+    }
+
     void execute(const detail::SweepInput& input,
                  const std::filesystem::path& outdir,
                  std::string_view file_prefix) override {
@@ -235,6 +245,9 @@ public:
                     chunk_ep->set_leaf_reduction(spec);
                 }
                 chunk_ep->set_seed_slices(chunk.seed_slice_edges);
+                if (m_truth) {
+                    chunk_ep->set_injection_truth(m_truth);
+                }
 
                 chunk_ep->execute(ts_e, ts_v, tmp_dir, chunk_prefix);
             }
@@ -261,6 +274,7 @@ private:
     float m_ref_ducy;
     algorithms::PruneRFIConfig m_rfi_config;
     std::optional<search::detail::LeafReductionSpec> m_reduction;
+    std::optional<algorithms::InjectionTruth> m_truth;
     std::optional<SizeType> m_n_runs;
     std::optional<std::vector<SizeType>> m_ref_segs;
     // Workers pruning at the same time: min(nthreads, runs).

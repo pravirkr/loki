@@ -200,6 +200,15 @@ public:
                                cuda::std::span<const uint32_t> indices_batch,
                                SizeType n_keep,
                                cudaStream_t stream);
+
+    /// Append up to @p count already-ascended device leaves into the finalized
+    /// tree (outside an in-place update), capping at remaining capacity.
+    SizeType append_ascended(cuda::std::span<const double> leaves_batch,
+                             cuda::std::span<const FoldTypeCUDA> folds_batch,
+                             cuda::std::span<const float> scores_batch,
+                             cuda::std::span<const float> scores_ep_batch,
+                             SizeType count,
+                             cudaStream_t stream);
     /**
      * @brief Add batch during update with threshold filtering, scattered.
      *

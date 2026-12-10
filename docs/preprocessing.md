@@ -106,7 +106,10 @@ so a CUDA search does not spend its single host core on it.
    - Stages 2 and 3 are repeated `n_iter` times, so the baseline and the
      mask converge together.
 4. **Periodic zap** (optional).
-   - The valid `z` is Fourier transformed.
+   - The valid `z` is Fourier transformed (lengths with prime factors above 7
+     are zero-padded to the next even 7-smooth length with the padded tail
+     masked as a gap and discarded after the inverse transform, on both CPU
+     and GPU).
    - The power is whitened by its running median over `zap_whiten_bins`
      (divided by `ln 2`, so it follows Exp(1)).
    - Flagged bins are those above the Gaussian-equivalent `zap_sigma`,
@@ -171,7 +174,8 @@ so a CUDA search does not spend its single host core on it.
 | `zap_periodic` | `false` | robust: threshold zap of the whitened spectrum |
 | `zap_sigma` | `8.0` | robust: zap threshold, as a Gaussian-equivalent significance |
 | `zap_whiten_bins` | `1001` | robust: running-median width of the spectrum, in bins |
-| `birdies` | `[]` | robust: `[[freq_hz, width_hz], ...]`, always zapped |
+| `birdies` | `[]` | robust: `[[freq_hz, width_hz], ...]` or `[[freq_hz, width_hz, n_harmonics[, width_grows]], ...]` (`n_harmonics = 0` zaps all harmonics up to Nyquist; `width_grows = true` scales width as `k * width_hz`), always zapped |
+| `birdies_file` | unset | robust: path to a whitespace-separated birdies file, merged with `birdies`: `freq_hz width_hz [n_harmonics [grow [bary]]]` (PRESTO `.birds`; `n_harmonics` at least 1), or a PRESTO `.zaplist` (`freq_hz width_hz`, centre and full width). Barycentric lines (`bary` = 1, a `.zaplist` `B` line) and `.birds` pulsar lines (`P`) are skipped with one warning, since the series is topocentric. A relative path is relative to the configuration file. A search reads the file once, before the data, and records its birdies in `config_effective` (with `birdies_file` removed), so `refold` and `publish` use the birdies the search zapped |
 | `zap_mode` | `"noise"` | robust: replacement of zapped bins: `"noise"`, `"phase_kept"` or `"zero"` |
 | `zap_seed` | unset | robust: seed of the `"noise"` fill; unset hashes the input series |
 
@@ -230,5 +234,5 @@ load time:
 `TimeSeries` checks the same rules on construction.
 
 A fold bin can still have zero weight if a masked run covers almost a whole
-brute-fold segment. The CLI warns when the longest masked run reaches half a
-brute-fold segment.
+scoring segment (`bseg_ffa` in an EP pruning search, or the whole series in an
+FFA search). The CLI warns when the longest masked run reaches half that length.

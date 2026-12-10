@@ -92,7 +92,8 @@ struct RefoldResult {
     /// S/N and start bin of each time part at the best point.
     std::vector<float> split_snr;
     std::vector<SizeType> split_start_bin;
-    /// The best fold: signal over the root of its variance, per bin.
+    /// The best fold: baseline-subtracted signal over the root of its
+    /// variance, per bin.
     std::vector<float> profile;
 };
 
@@ -105,7 +106,8 @@ struct RefoldResult {
  * algorithms::fold_phase; offsets df, dfd shift subintegration s by
  * df * t_s + dfd * t_s^2 / 2 cycles (t_s its mid time from t_ref) before the
  * subintegrations are summed. S/N is the maximum over boxcar widths
- * 1..nbins/2 and start bins of sum(signal) / sqrt(sum(variance)).
+ * 1..nbins/2 and start bins of the heteroscedastic GLRT
+ * (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) / V_tot).
  */
 [[nodiscard]] RefoldResult refold(std::span<const float> ts_e,
                                   std::span<const float> ts_v,

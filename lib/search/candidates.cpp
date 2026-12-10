@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 
+#include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
 #include "loki/common/interrupt.hpp"
@@ -23,6 +24,16 @@
 
 namespace loki::search {
 namespace {
+/// Formats a required host memory_gb recommendation, rounded up so rerunning
+/// with the printed value satisfies the guard.
+std::string format_memory_gb(double gb) {
+    if (gb >= 1.0) {
+        return fmt::format("{:.1f}", std::ceil(gb * 10.0) / 10.0);
+    }
+    return fmt::format("{:.3f}",
+                       std::max(std::ceil(gb * 1000.0) / 1000.0, 0.001));
+}
+
 /// Degree of the phase-difference polynomial: one per frequency derivative.
 constexpr std::size_t kPhaseDegree =
     std::tuple_size_v<decltype(Candidate::derivatives)>;
@@ -368,10 +379,8 @@ CellCap::CellCap(const CandidateOptions& options,
                  std::size_t reserved_bytes)
     : m_max(options.max_per_cell),
       m_cap(options.max_per_cell),
-      m_log(options.cell_log_width > 0),
-      m_scale(m_log ? 1 / options.cell_log_width : tobs / options.cell_bins),
-      m_memory_gb(options.memory_gb -
-                  static_cast<double>(reserved_bytes) / utils::kBytesPerGB) {
+      m_log(options.cell_log_width > 0) {
+    // Validate before dividing by the cell width or the observation length.
     options.validate();
     if (m_max == 0) {
         throw std::invalid_argument("candidate cell cap needs max_per_cell");
@@ -380,9 +389,18 @@ CellCap::CellCap(const CandidateOptions& options,
         throw std::invalid_argument(
             "candidate cell_bins needs a positive observation length");
     }
+    m_scale = m_log ? 1 / options.cell_log_width : tobs / options.cell_bins;
+    m_total_memory_gb = options.memory_gb;
+    m_reserved_bytes  = reserved_bytes;
+    m_memory_gb = options.memory_gb -
+                  (static_cast<double>(reserved_bytes) / utils::kBytesPerGB);
     if (m_memory_gb <= 0) {
-        throw std::runtime_error(
-            "candidate source index exhausts the host memory budget");
+        const double reserved_gb =
+            static_cast<double>(reserved_bytes) / utils::kBytesPerGB;
+        throw std::runtime_error(fmt::format(
+            "candidate source index ({} GB) exhausts the host memory budget "
+            "({:.3g} GB); increase candidate memory_gb",
+            format_memory_gb(reserved_gb), options.memory_gb));
     }
 }
 
@@ -413,9 +431,15 @@ void CellCap::add(const Candidate& c) {
         // m are its strongest m/2.
         while (required() > m_memory_gb * utils::kBytesPerGB / 2) {
             if (m_cap == 1) {
-                throw std::runtime_error(
-                    "candidate cells exceed host memory budget with one trial "
-                    "each; increase candidate memory_gb or the cell width");
+                const double need_gb = ((2.0 * required()) +
+                                        static_cast<double>(m_reserved_bytes)) /
+                                       utils::kBytesPerGB;
+                throw std::runtime_error(fmt::format(
+                    "candidate cells exceed host memory budget ({:.3g} GB) "
+                    "with {} cells at one trial each; increase candidate "
+                    "memory_gb (need > {} GB) or the cell width",
+                    m_total_memory_gb, m_cells.size(),
+                    format_memory_gb(need_gb)));
             }
             m_cap /= 2;
             for (auto& [key, trials] : m_cells) {
@@ -456,9 +480,8 @@ void CellCap::add_to_full(std::vector<Candidate>& kept, const Candidate& c) {
 DominanceReducer::DominanceReducer(double tobs, const CandidateOptions& options)
     : m_tobs(tobs),
       m_options(options),
-      m_bins(options.cell_bins > 0),
-      m_reach(m_bins ? 2 * options.cell_bins / tobs
-                     : 2 * options.cell_log_width) {
+      m_bins(options.cell_bins > 0) {
+    // Validate before dividing by the observation length.
     options.validate();
     if (options.dominance_kappa <= 0 || options.max_per_cell == 0) {
         throw std::invalid_argument(
@@ -468,6 +491,8 @@ DominanceReducer::DominanceReducer(double tobs, const CandidateOptions& options)
         throw std::invalid_argument(
             "candidate dominance needs a positive observation length");
     }
+    m_reach =
+        m_bins ? 2 * options.cell_bins / tobs : 2 * options.cell_log_width;
 }
 
 bool DominanceReducer::explains(const Candidate& strong,
@@ -475,6 +500,9 @@ bool DominanceReducer::explains(const Candidate& strong,
     if (weak.snr > m_options.dominance_kappa * strong.snr) {
         return false; // the ratio never exceeds one
     }
+    // The narrower duty cycle, also in the boxcar model below: the stronger
+    // trial's own absorbs more per-run detections of the same source
+    // (docs/candidates.md, "Absorbing trials a stronger trial explains").
     const double w     = std::min(strong.duty_cycle(), weak.duty_cycle());
     const double limit = std::max(m_options.phase_radius, m_options.radius * w);
     if (phase_span(weak, strong, m_tobs, 1.0, limit) <= limit) {
@@ -516,11 +544,13 @@ std::uint64_t DominanceReducer::reduce(std::vector<Candidate>& trials) const {
         if (i > 0 && c.source_region != trials[i - 1].source_region) {
             by_freq.clear();
         }
-        const double f     = c.derivatives[0];
-        const double reach = m_bins ? m_reach : m_reach * f;
-        bool explained     = false;
-        for (auto it = by_freq.lower_bound(f - reach);
-             it != by_freq.end() && it->first <= f + reach; ++it) {
+        const double f = c.derivatives[0];
+        // Two cells either side: in Fourier bins, or in ln(f) for log cells.
+        const double lo = m_bins ? f - m_reach : f * std::exp(-m_reach);
+        const double hi = m_bins ? f + m_reach : f * std::exp(m_reach);
+        bool explained  = false;
+        for (auto it = by_freq.lower_bound(lo);
+             it != by_freq.end() && it->first <= hi; ++it) {
             if (explains(kept[it->second], c)) {
                 explained = true;
                 break;
@@ -596,6 +626,11 @@ Candidate ep_leaf_candidate(std::span<const double> leaf,
     return c;
 }
 
+// The search's cap reserves nothing from memory_gb: it holds no source index,
+// which publication's cap sets aside from the same budget. When the budget
+// binds, publication can therefore keep fewer leaves per cell than the search
+// did, never more; below it both keep the same leaves. The search reduces one
+// run at a time (PruneResultWriter), so one memory_gb covers every worker.
 RunLeafReducer::RunLeafReducer(const LeafReductionSpec& spec,
                                std::size_t nparams)
     : m_spec(&spec),
@@ -689,17 +724,29 @@ CandidateClusterer::CandidateClusterer(double tobs,
     : m_tobs(tobs),
       m_options(options),
       m_memory_gb(options.memory_gb -
-                  static_cast<double>(reserved_bytes) / utils::kBytesPerGB) {
+                  static_cast<double>(reserved_bytes) / utils::kBytesPerGB),
+      m_reserved_bytes(reserved_bytes) {
     positive(tobs, "candidate tobs must be finite and positive");
     options.validate();
     if (m_memory_gb <= 0) {
-        throw std::runtime_error(
-            "candidate source index exhausts the host memory budget");
+        const double reserved_gb =
+            static_cast<double>(reserved_bytes) / utils::kBytesPerGB;
+        throw std::runtime_error(fmt::format(
+            "candidate source index ({} GB) exhausts the host memory budget "
+            "({:.3g} GB); increase candidate memory_gb",
+            format_memory_gb(reserved_gb), options.memory_gb));
     }
+}
+
+double
+CandidateClusterer::needed_memory_gb(double required_bytes) const noexcept {
+    return ((2.0 * required_bytes) + static_cast<double>(m_reserved_bytes)) /
+           utils::kBytesPerGB;
 }
 
 std::uint64_t CandidateClusterer::append(const Candidate& c) {
     c.validate();
+    ++m_appended;
     if (m_options.cluster && m_options.grouping == "transitive") {
         return append_transitive(c);
     }
@@ -740,8 +787,28 @@ std::uint64_t CandidateClusterer::append(const Candidate& c) {
     const double required = static_cast<double>(clusters.size() + 1) *
                             static_cast<double>(kBytesPerCluster);
     if (required > m_memory_gb * utils::kBytesPerGB / 2) {
-        throw std::runtime_error("candidate representative index exceeds host "
-                                 "memory budget; increase candidate memory_gb");
+        const double need_now = needed_memory_gb(required);
+        if (m_expected_detections > 0) {
+            const std::size_t worst =
+                std::max(clusters.size() + 1, m_expected_detections);
+            const double need_max =
+                needed_memory_gb(static_cast<double>(worst) *
+                                 static_cast<double>(kBytesPerCluster));
+            throw std::runtime_error(fmt::format(
+                "candidate representative index exceeds host memory budget "
+                "({:.3g} GB) at {} clusters ({} of {} detections); increase "
+                "candidate memory_gb (need > {} GB, up to {} GB for all "
+                "detections)",
+                m_options.memory_gb, clusters.size() + 1, m_appended,
+                m_expected_detections, format_memory_gb(need_now),
+                format_memory_gb(need_max)));
+        }
+        throw std::runtime_error(fmt::format(
+            "candidate representative index exceeds host memory budget "
+            "({:.3g} GB) at {} clusters; increase candidate memory_gb (need > "
+            "{} GB)",
+            m_options.memory_gb, clusters.size() + 1,
+            format_memory_gb(need_now)));
     }
     const auto id = static_cast<std::uint64_t>(clusters.size());
     clusters.push_back(CandidateCluster{.representative = c});
@@ -777,11 +844,31 @@ std::uint64_t CandidateClusterer::append_transitive(const Candidate& c) {
         // remapping and serialization scratch are covered conservatively.
         constexpr std::size_t kBytesPerNode =
             8 * sizeof(Node) + 8 * sizeof(CandidateCluster) + 512;
-        if (static_cast<double>(m_nodes.size() + 1) * kBytesPerNode >
-            m_memory_gb * utils::kBytesPerGB / 2) {
-            throw std::runtime_error(
-                "candidate transitive track index exceeds host "
-                "memory budget; increase candidate memory_gb");
+        const double required = static_cast<double>(m_nodes.size() + 1) *
+                                static_cast<double>(kBytesPerNode);
+        if (required > m_memory_gb * utils::kBytesPerGB / 2) {
+            const double need_now = needed_memory_gb(required);
+            if (m_expected_detections > 0) {
+                const std::size_t worst =
+                    std::max(m_nodes.size() + 1, m_expected_detections);
+                const double need_max =
+                    needed_memory_gb(static_cast<double>(worst) *
+                                     static_cast<double>(kBytesPerNode));
+                throw std::runtime_error(fmt::format(
+                    "candidate transitive track index exceeds host memory "
+                    "budget ({:.3g} GB) at {} tracks ({} of {} detections); "
+                    "increase candidate memory_gb (need > {} GB, up to {} GB "
+                    "for all detections)",
+                    m_options.memory_gb, m_nodes.size() + 1, m_appended,
+                    m_expected_detections, format_memory_gb(need_now),
+                    format_memory_gb(need_max)));
+            }
+            throw std::runtime_error(fmt::format(
+                "candidate transitive track index exceeds host memory budget "
+                "({:.3g} GB) at {} tracks; increase candidate memory_gb (need "
+                "> {} GB)",
+                m_options.memory_gb, m_nodes.size() + 1,
+                format_memory_gb(need_now)));
         }
         node = static_cast<std::uint64_t>(m_nodes.size());
         m_nodes.push_back(
@@ -860,11 +947,14 @@ void CandidateClusterer::flag_harmonic_families() {
     const std::size_t bytes_per_entry =
         sizeof(std::uint32_t) * 2 + sizeof(double) +
         (doppler_tol > 0.0 ? sizeof(double) : std::size_t{0});
-    if (est_pairs * static_cast<double>(bytes_per_entry) >
-        m_memory_gb * utils::kBytesPerGB / 2.0) {
-        throw std::runtime_error(
-            "harmonic ratio table exceeds host memory budget; lower "
-            "harmonic_denominator_max or increase candidate memory_gb");
+    const double req = est_pairs * static_cast<double>(bytes_per_entry);
+    if (req > m_memory_gb * utils::kBytesPerGB / 2.0) {
+        const double need_gb = needed_memory_gb(req);
+        throw std::runtime_error(fmt::format(
+            "harmonic ratio table exceeds host memory budget ({:.3g} GB) for "
+            "harmonic_denominator_max = {}; lower harmonic_denominator_max or "
+            "increase candidate memory_gb (need >= {} GB)",
+            m_options.memory_gb, max_order, format_memory_gb(need_gb)));
     }
 
     // The reduced ratios p/q, simplest (smallest p * q) first.
@@ -1021,11 +1111,17 @@ CandidateClustering cluster_candidates(std::span<const Candidate> candidates,
                                        double tobs,
                                        const CandidateOptions& options) {
     detail::CandidateClusterer processor(tobs, options);
+    processor.set_expected_detections(candidates.size());
     // The convenience API's input and index are charged separately from the
     // representative budget reserved inside the processor.
-    if (static_cast<double>(candidates.size()) * sizeof(std::size_t) >
-        options.memory_gb * utils::kBytesPerGB / 4) {
-        throw std::runtime_error("candidate input index exceeds memory budget");
+    const double input_bytes =
+        static_cast<double>(candidates.size()) * sizeof(std::size_t);
+    if (input_bytes > options.memory_gb * utils::kBytesPerGB / 4) {
+        const double need_gb = (4.0 * input_bytes) / utils::kBytesPerGB;
+        throw std::runtime_error(fmt::format(
+            "candidate input index exceeds host memory budget ({:.3g} GB) for "
+            "{} detections; increase candidate memory_gb (need >= {} GB)",
+            options.memory_gb, candidates.size(), format_memory_gb(need_gb)));
     }
     std::vector<std::size_t> order(candidates.size());
     std::iota(order.begin(), order.end(), 0);

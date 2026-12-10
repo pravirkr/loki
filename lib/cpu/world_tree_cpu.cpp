@@ -432,6 +432,42 @@ bool WorldTree<FoldType>::add(std::span<const double> leaf,
 }
 
 template <SupportedFoldType FoldType>
+SizeType
+WorldTree<FoldType>::append_ascended(std::span<const double> leaves_batch,
+                                     std::span<const FoldType> folds_batch,
+                                     std::span<const float> scores_batch,
+                                     std::span<const float> scores_ep_batch,
+                                     SizeType count) {
+    error_check::check(!m_is_updating,
+                       "WorldTree: append_ascended requires finalized tree");
+    const auto avail  = m_capacity > m_size ? m_capacity - m_size : SizeType{0};
+    const auto to_add = std::min(count, avail);
+    if (to_add == 0) {
+        return 0;
+    }
+    const auto start = get_circular_index(m_size, m_head, m_capacity);
+    const auto n1    = std::min(to_add, m_capacity - start);
+    const auto n2    = to_add - n1;
+
+    std::copy_n(leaves_batch.data(), n1 * m_leaves_stride,
+                m_leaves.data() + (start * m_leaves_stride));
+    std::copy_n(folds_batch.data(), n1 * m_folds_stride,
+                m_folds.data() + (start * m_folds_stride));
+    std::copy_n(scores_batch.data(), n1, m_scores.data() + start);
+    std::copy_n(scores_ep_batch.data(), n1, m_scores_ep.data() + start);
+    if (n2 > 0) {
+        std::copy_n(leaves_batch.data() + (n1 * m_leaves_stride),
+                    n2 * m_leaves_stride, m_leaves.data());
+        std::copy_n(folds_batch.data() + (n1 * m_folds_stride),
+                    n2 * m_folds_stride, m_folds.data());
+        std::copy_n(scores_batch.data() + n1, n2, m_scores.data());
+        std::copy_n(scores_ep_batch.data() + n1, n2, m_scores_ep.data());
+    }
+    m_size += to_add;
+    return to_add;
+}
+
+template <SupportedFoldType FoldType>
 float WorldTree<FoldType>::add_batch_scattered(
     std::span<const double> leaves_batch,
     std::span<const FoldType> folds_batch,

@@ -14,17 +14,20 @@ earlier versions:
 - CLI: `loki search ffa --no-candidates` or `loki search ep --no-candidates`;
 - Python/C++: `CandidateOptions.enabled = False` (`enabled = false`).
 
-With processing off, nothing is grouped, selected or sorted, and no host
-memory is reserved for it: the whole `max_process_memory_gb` goes to the
+With processing off, nothing is grouped, selected or sorted. FFA reserves
+no host memory for it: the whole `max_process_memory_gb` goes to the
 search. FFA writes the flat detection file `<prefix>_ffa_results.h5` of
 earlier versions, one root row per passing trial with the search attributes
 at the root. It also carries two additive items, `detection_id` and
 `/regions`. This flat file is also the spool candidate processing starts
 from, so `loki publish` (or `FFAFreqSweep.publish_candidates`) can
 publish it later. EP writes
-only its run diagnostics, as the constructor without candidates does; Taylor
-runs still save their winning `width`. `publish_candidates` refuses options
-with processing off.
+its run groups; Taylor runs still save their winning `width`. A Taylor EP
+search reduces each run as it writes it, as with processing on (below), and
+reserves `memory_gb` for that on the CPU: `loki publish` of the result then
+gives the product the search with candidates would have written. Add
+`max_per_cell = 0` (`--max-per-cell 0`) to keep every final leaf, as earlier
+versions did. `publish_candidates` refuses options with processing off.
 
 ## EP candidates
 
@@ -80,10 +83,11 @@ spool again (`publish_candidates`, for example after an interrupted
 postprocessing), or republishing a reduced product, requires the same
 options and `snr_min`, and gives the same product; other options raise an
 error, since the dropped leaves are gone. To
-keep every final leaf, search with `max_per_cell = 0`, or without candidates
-(`--no-candidates`), which never reduces. Publishing a full spool, such as
-one written with `--no-candidates`, reduces it then: a 10 GB spool of 83
-million leaves gave a 1.5 MB result. With `max_per_cell = 0` the run groups
+keep every final leaf, search with `max_per_cell = 0`, with or without
+candidates. A search without candidates (`--no-candidates`) reduces its runs
+too, unless `max_per_cell = 0`. Publishing a full spool, such as one written
+with `--no-candidates --max-per-cell 0`, reduces it then: a 10 GB spool of
+83 million leaves gave a 1.5 MB result. With `max_per_cell = 0` the run groups
 are copied whole, as before.
 
 EP limits on acceleration, jerk and higher derivatives (from `[search]` or
@@ -536,8 +540,10 @@ keeps every trial.
 in Python), which keeps 32 leaves per cell of 64 Fourier bins (`max_per_cell
 = 32`, `cell_bins = 64`) and absorbs dominated leaves (`dominance_kappa =
 1.5`, below). `max_per_cell = 0` in `[candidates]` (or `--max-per-cell 0`)
-keeps every leaf and gives the full, unreduced product. FFA searches and a
-default-constructed `CandidateOptions` keep every trial.
+keeps every leaf and gives the full, unreduced product. A Taylor search
+without candidates (`--no-candidates`) reduces its runs with the same
+options. FFA searches and a default-constructed `CandidateOptions` keep
+every trial.
 
 On searches with known pulsars and injections, these defaults kept every
 source's best S/N and every run that detected it, while publishing 2
@@ -567,7 +573,11 @@ FFA) would exceed it, every cell keeps half as many, as often as needed, and the
 is still independent of the order the trials arrive in, and the same as a
 smaller `max_per_cell` from the start. Only when one trial per cell does not
 fit does the cap fail. The cap applies to EP and FFA alike, and to
-`publish_candidates`.
+`publish_candidates`. An EP search that reduces its runs as it writes them
+reduces one run at a time, whatever the number of CPU workers, so one
+`memory_gb` covers them all; publication also sets aside its source index
+from `memory_gb`, so when the budget binds it can keep fewer leaves per cell
+than the search did, never more.
 
 ### Absorbing trials a stronger trial explains
 
@@ -586,6 +596,13 @@ run that explains it:
   observation, and a boxcar of width W (from w to a duty cycle of 0.3, in
   steps of 1.5) that holds a fraction q of the samples recovers
   `q * sqrt(w / W)` of the stronger S/N.
+
+Both tests use w, the narrower of the two duty cycles, not the stronger
+trial's own. With the stronger trial's duty cycle the model absorbs more of
+a run's weaker responses to the same source: measured on three searches with
+known pulsars and injections (2026-11), 1 to 38 percent fewer candidates,
+every source still published at its best S/N, but fewer of the runs that
+detected it.
 
 Only kept trials within two cell widths in frequency are compared. Absorbed
 trials are not detections of the product; the root attribute `n_dominated`
@@ -635,11 +652,19 @@ counts, relationships and selection must be read from `/clusters`.
 
 `/observation` records `searched_nsamps`, `original_nsamps`, `tsamp`, `tobs`,
 `reference_time_seconds`, source/input identity, and optionally `dm`,
-`start_mjd`, `reference_mjd`, `barycentric`. Unknown original sample count is
-zero. The reference is the midpoint of the **searched** interval, including
+`start_mjd`, `reference_mjd`, `barycentric`, `ra`, `dec`, `telescope`. Unknown
+original sample count is zero. The reference is the midpoint of the **searched** interval, including
 when the CLI truncates the original series to a power of two. Frequency-only
 trials have no evolving derivatives, so the midpoint convention is equivalent
 to their original frequency reference.
+
+`/search` records `n_trials`, the nominal number of trials of the search,
+also per region (FFA, `regions/region_*/n_trials`: the product of the
+parameter grid counts, times nbins, times the number of boxcar widths) or
+per chunk (EP, `chunks/chunk_*/n_trials`: the final-level coordinates times
+the branching factors, times nbins, times the widths). The trials are
+correlated, so it overcounts the independent ones. Files written before it
+existed have none.
 
 For kinematic acceleration and jerk, the conversion is:
 
@@ -781,7 +806,9 @@ loki refold series.dat --f 141.0 --acc 30 --jerk 0.2 --snap -1e-4 --crackle 1e-6
 
 With `--result`, the series is preprocessed as the search did (the file's
 `config_effective`, or `-c`), cut to the searched samples, and folded at
-the file's reference time. An EP candidate is folded with the phase model
+the file's reference time. Without either, it is preprocessed with the
+defaults, and the baseline window is raised to 10 periods of the lowest
+`--f`, as a search raises it for `f_min`. An EP candidate is folded with the phase model
 the search propagated its leaf with (`psr_utils::leaf_phase`, from the
 leaf and its errors that the run keeps): in a five-parameter search, a
 circular orbit where its terms are significant. An FFA candidate, and a
@@ -798,9 +825,12 @@ exactly at the target phase (sample i at time i * tsamp, its start, as the
 search's brute fold), and frequency offsets (`--df-span-t`, +-3 / T, in
 steps of `--df-step-bins` / (nbins T), 0.25) and optionally fdot offsets
 (`--fd-steps`, `--fd-span`) shift the subintegrations before they are
-summed. S/N is the best boxcar, widths 1 to nbins/2, of sum(signal) /
-sqrt(sum(variance)), with nbins min(64, max(8, samples per period)) unless
-`--nbins` is given. This is not the search's scoring (its widths and
+summed. S/N is the best boxcar, widths 1 to nbins/2, of the
+heteroscedastic GLRT (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) /
+V_tot), which subtracts the off-pulse baseline, with nbins min(64, max(8,
+samples per period)) unless `--nbins` is given. `--profile` prints the
+baseline-subtracted profile, (E_b - (E_tot / V_tot) V_b) / sqrt(V_b) per
+bin. This is not the search's scoring (its widths and
 nbins), so the output shows the search S/N, width and nbins next to the
 refold. `--split N` also scores the best point in N contiguous parts of
 the observation (a pulsar is present in each; a short burst is not).
@@ -826,9 +856,12 @@ loki publish out/raw_ffa_results.h5 -o out/run.h5   # a --no-candidates result
 ```
 
 - **Output.** A spool publishes beside itself as `<prefix>_ffa_results.h5`
-  or `<prefix>_ep_results.h5`; any other file needs `-o`. An existing file
-  is replaced only with `--force` (atomically, once the new product is
-  written), and a published result file is refused.
+  or `<prefix>_ep_results.h5`; any other file needs `-o`. The product is
+  written as `<output>.publishing` next to the output, gets its provenance
+  and `/run_stats`, is read back, and only then renamed to the output, so a
+  failed or interrupted publish leaves no output (and keeps the spool). An
+  existing file is replaced only with `--force`, and a published result file
+  is refused.
 - **Candidate options.** From `-c`, else the configuration the file stores
   (`loki search`, when it keeps a spool, records its effective configuration and
   command line there), else the defaults, with a warning. `--memory-gb`,
@@ -862,6 +895,7 @@ each group:
 
 ```bash
 loki sift 'results/*_ep_results.h5'                 # quoted: loki expands it
+loki sift 'day*/dm_*/*_ep_results.h5'               # every path component
 loki sift 'results/*.h5' --min-segs 2 --csv groups.csv
 loki sift 'results/*.h5' --json --members > groups.json
 ```
@@ -882,7 +916,10 @@ loki sift 'results/*.h5' --json --members > groups.json
   `extrap` is how far, in frequency bins of the later segment, each
   segment's best member is from the previous segment's Taylor extrapolation
   (`f + fdot dt`): about 1 for an isolated pulsar, large for a binary or for
-  interference.
+  interference. `fap` is the Gaussian false-alarm probability of the best
+  S/N s over all the files' trials, 1 - exp(-N Q(s)), with N the sum of
+  their `n_trials` and Q the one-sided normal tail. It is conservative (the
+  trials are correlated) and empty when any file has no `n_trials`.
 - **Harmonics.** A group is a harmonic `p/q` of a stronger group (`p, q <=
   --harmonic-order`, 16) when its best frequency is within the tolerance of
   `p/q` times the stronger group's best, `p/q` is the only such ratio, its
@@ -894,7 +931,8 @@ loki sift 'results/*.h5' --json --members > groups.json
   of 467 groups, against 23 with the file check, which kept every
   catalogue-labelled harmonic (offsets at most 0.17 bins).
 - **Output.** A table of the strongest `-n` (50) groups; `--csv` writes every
-  group, `--json` writes every group to stdout, and `--members` adds each
+  group, `--json` writes every group to stdout (with `total_trials`, the sum
+  N above), and `--members` adds each
   group's members (file index and candidate id) for
   `loki refold --result FILE --id ID`. Result files are only read; raw and
   spool files are refused (publish them first).
@@ -905,20 +943,36 @@ candidates at S/N 7, 4.4 GB on a network filesystem) it took 43 s.
 Matching groups to known pulsars needs the Earth's Doppler shift, so it is
 in Python: `loki-sift-match` (module `loki.sift`) runs the same grouping and
 matches each group's best frequency, divided by `1 + doppler`, with ratios
-`n/m <= 8/4` of a catalogue's frequencies:
+`p/q` up to `--nmax` / `--mmax` (with `--csv` export) of a catalogue's
+frequencies. The default is `16`/`16` (159 distinct ratios) for the command
+and for `match_groups()`; it was `8`/`4` (22). The higher orders catch the
+high harmonics of bright known pulsars, but give about 7 times more chance
+matches at the default `--match-tol`, and a chance match labels a new
+source as known: restrict the catalogue to the field, or skip entries more
+than `--dm-tol` from the file's DM.
 
 ```bash
+loki-sift-match 'results/*.h5' --catalog known.csv
+# Override the pointing when the result files lack /observation metadata,
+# and give the site for tolerances below about 2e-6:
 loki-sift-match 'results/*.h5' --catalog known.csv \
-    --ra 05:34:31.9 --dec=+22:00:52 --site 50.5247,6.8836,319
+    --ra 05:34:31.9 --dec=+22:00:52 --site 50.525,6.884,319
 ```
 
 The catalogue is a CSV with `name`, `f0` (Hz) or `p0_ms`, and optionally
 `dm` and `doppler` (a binary's largest fractional orbital Doppler shift,
 added to `--match-tol`). The Doppler correction uses astropy, an optional
-dependency; without `--ra`, `--dec` and `--site` the frequencies are matched
-as observed. In Python: `libloki.io.sift(files, options)`,
+dependency. It reads `ra` and `dec` from each file's `/observation`
+attributes (`--ra` and `--dec` override them) and is computed at the
+geocentre, which leaves out the Earth's rotation, at most 1.6e-6 (`--site
+lat,lon,height`, in degrees and metres, gives the exact site; the
+`telescope` attribute is not used). A file without RA and Dec is matched
+without the shift, and one warning counts such files; pass `--no-doppler`
+to match observed frequencies. A file whose `/observation` records
+barycentric sample times is never shifted: its frequencies are barycentric
+already. In Python: `libloki.io.sift(files, options)`,
 `loki.sift.match_groups(result, catalog, doppler=...)` and
-`loki.sift.astropy_doppler(ra, dec, lat, lon, height)`.
+`loki.sift.astropy_doppler(ra, dec[, lat, lon, height])`.
 
 ## PulsarX conversion
 
@@ -972,6 +1026,7 @@ are rejected rather than silently truncated.
   `[search] snr_min = 6.0`. Candidate-enabled Taylor EP applies `snr_min`
   to final reintegrated scores after all runs finish. Its pruning uses the
   independent `target_snr`, which is unchanged. Diagnostic-only EP output
+  (the constructor without candidate options, or `max_per_cell = 0`)
   retains all final leaves without this candidate filter.
 - **Root datasets now mean the selected candidates.** `snr`, `param_sets`,
   `width` and `nbins` are hard links to `/candidates`: one row per selected
@@ -987,8 +1042,9 @@ are rejected rather than silently truncated.
 - **CPU memory.** The candidate budget `candidates.memory_gb` (default 1 GB) is
   reserved inside `max_process_memory_gb`. A CPU search with
   `max_process_memory_gb <= memory_gb` now fails at construction; lower
-  `[candidates] memory_gb` or raise the search cap. Candidate-enabled Taylor
-  EP uses the same reservation. CUDA keeps its device search cap and a
+  `[candidates] memory_gb` or raise the search cap. Taylor EP uses the same
+  reservation, also without candidates unless `max_per_cell = 0` (it reduces
+  its runs as it writes them). CUDA keeps its device search cap and a
   separate host candidate budget.
 
 ### Reading old files

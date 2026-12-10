@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
@@ -99,6 +100,9 @@ public:
      * the frequency cells of the plan (search::check_seed_slice_edges).
      */
     virtual void set_seed_slices(std::vector<SizeType> f_edges) = 0;
+
+    /// Optional truth ephemeris for per-level injection tracking.
+    virtual void set_injection_truth(std::optional<InjectionTruth> truth) = 0;
 
     EPMultiPassEngine(const EPMultiPassEngine&)            = delete;
     EPMultiPassEngine& operator=(const EPMultiPassEngine&) = delete;
