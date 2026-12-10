@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <spdlog/spdlog.h>
 
 #include "loki/common/backend.hpp"
 
@@ -78,7 +79,8 @@ std::vector<Birdie> read_birdies_file(const std::filesystem::path& path) {
 
     std::vector<Birdie> out;
     std::string line;
-    SizeType line_no = 0;
+    SizeType line_no   = 0;
+    SizeType n_skipped = 0; // barycentric and pulsar lines
     while (std::getline(in, line)) {
         ++line_no;
         if (const auto hash = line.find('#'); hash != std::string::npos) {
@@ -92,32 +94,26 @@ std::vector<Birdie> read_birdies_file(const std::filesystem::path& path) {
         if (tokens.empty()) {
             continue;
         }
-        if (zaplist) {
-            double f_lo = 0.0;
-            double f_hi = 0.0;
-            if (tokens.size() != 2 || !parse_double_token(tokens[0], f_lo) ||
-                !parse_double_token(tokens[1], f_hi) || f_lo < 0.0 ||
-                f_hi <= 0.0 || f_hi < f_lo) {
-                throw std::invalid_argument(fmt::format(
-                    "{}:{}: expected 'f_lo_hz f_hi_hz' with 0 <= f_lo <= f_hi "
-                    "and f_hi > 0",
-                    path.string(), line_no));
-            }
-            out.push_back(Birdie{.freq        = 0.5 * (f_lo + f_hi),
-                                 .width       = f_hi - f_lo,
-                                 .harmonics   = 1,
-                                 .width_grows = false});
+        // A series is searched at topocentric frequencies, so a barycentric
+        // line ("B" in a .zaplist, bary = 1 in a .birds file) or a pulsar
+        // line ("P name n_harmonics") cannot be zapped where it lies.
+        if ((zaplist && tokens[0].front() == 'B') ||
+            (!zaplist && tokens[0].front() == 'P')) {
+            ++n_skipped;
             continue;
         }
-        if (tokens.size() < 2 || tokens.size() > 4) {
+        const auto max_tokens = zaplist ? SizeType{2} : SizeType{5};
+        if (tokens.size() < 2 || tokens.size() > max_tokens) {
             throw std::invalid_argument(fmt::format(
-                "{}:{}: expected 'freq_hz width_hz [n_harmonics [grow]]'",
-                path.string(), line_no));
+                "{}:{}: expected {}", path.string(), line_no,
+                zaplist ? "'freq_hz width_hz'"
+                        : "'freq_hz width_hz [n_harmonics [grow [bary]]]'"));
         }
         double freq        = 0.0;
         double width       = 0.0;
         SizeType harmonics = 1;
         bool width_grows   = false;
+        bool barycentric   = false;
         if (!parse_double_token(tokens[0], freq) ||
             !parse_double_token(tokens[1], width) || freq <= 0.0 ||
             width < 0.0) {
@@ -125,21 +121,37 @@ std::vector<Birdie> read_birdies_file(const std::filesystem::path& path) {
                 "{}:{}: birdie needs finite freq_hz > 0 and width_hz >= 0",
                 path.string(), line_no));
         }
-        if (tokens.size() >= 3 && !parse_size_token(tokens[2], harmonics)) {
+        if (tokens.size() >= 3 &&
+            (!parse_size_token(tokens[2], harmonics) || harmonics == 0)) {
             throw std::invalid_argument(fmt::format(
-                "{}:{}: n_harmonics must be a non-negative integer (0 = up to "
-                "Nyquist)",
+                "{}:{}: n_harmonics must be a positive integer in a birdies "
+                "file (to zap up to Nyquist, use n_harmonics = 0 in the "
+                "birdies list of the configuration)",
                 path.string(), line_no));
         }
-        if (tokens.size() == 4 && !parse_grow_token(tokens[3], width_grows)) {
+        if (tokens.size() >= 4 && !parse_grow_token(tokens[3], width_grows)) {
             throw std::invalid_argument(
-                fmt::format("{}:{}: width_grows must be 0, 1, false, or true",
+                fmt::format("{}:{}: grow must be 0, 1, false, or true",
                             path.string(), line_no));
+        }
+        if (tokens.size() == 5 && !parse_grow_token(tokens[4], barycentric)) {
+            throw std::invalid_argument(
+                fmt::format("{}:{}: bary must be 0, 1, false, or true",
+                            path.string(), line_no));
+        }
+        if (barycentric) {
+            ++n_skipped;
+            continue;
         }
         out.push_back(Birdie{.freq        = freq,
                              .width       = width,
                              .harmonics   = harmonics,
                              .width_grows = width_grows});
+    }
+    if (n_skipped > 0) {
+        spdlog::warn("'{}': skipped {} barycentric or pulsar line(s); only "
+                     "topocentric birdies are zapped",
+                     path.string(), n_skipped);
     }
     return out;
 }

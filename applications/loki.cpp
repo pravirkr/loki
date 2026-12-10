@@ -146,6 +146,19 @@ void configure_output(const OutputOptions& opts,
     spdlog::debug("{}: {}", version_text(), command);
 }
 
+/// Moves the birdies of [preprocessing] birdies_file into the inline birdies,
+/// so a search reads the file once, before any data, and config_effective
+/// records the birdies it zapped (refold and publish then need no file).
+void inline_birdies_file(loki::search::FFATomlConfig& cfg) {
+    if (!cfg.birdies_file.has_value()) {
+        return;
+    }
+    const auto from_file = loki::io::read_birdies_file(*cfg.birdies_file);
+    cfg.preprocessing.birdies.insert(cfg.preprocessing.birdies.end(),
+                                     from_file.begin(), from_file.end());
+    cfg.birdies_file.reset();
+}
+
 /// Records how @p result_file was produced: the effective config (after
 /// defaults and command-line overrides, with the sample count and interval
 /// the search read from its input), the command line, the version, and the
@@ -2441,10 +2454,12 @@ struct RefoldSetup {
 };
 
 /// @p algorithm "ep" or "ffa" reads the configuration as that search's;
-/// empty tries EP, then FFA.
+/// empty tries EP, then FFA. With @p config_file (-c) the configuration is
+/// loaded from it, so a relative birdies_file is found beside it.
 RefoldSetup refold_setup(const std::optional<std::string>& text,
                          std::string source,
-                         std::string_view algorithm) {
+                         std::string_view algorithm,
+                         const std::filesystem::path& config_file = {}) {
     RefoldSetup setup;
     if (!text || text->empty()) {
         return setup;
@@ -2452,9 +2467,12 @@ RefoldSetup refold_setup(const std::optional<std::string>& text,
     std::string error;
     if (algorithm != "ffa") {
         try {
-            const auto cfg   = loki::search::EPTomlConfig::from_string(*text);
-            setup.preprocess = cfg.preprocess;
-            setup.options    = cfg.to_preprocess_options();
+            const auto cfg =
+                config_file.empty()
+                    ? loki::search::EPTomlConfig::from_string(*text)
+                    : loki::search::EPTomlConfig::load(config_file);
+            setup.preprocess              = cfg.preprocess;
+            setup.options                 = cfg.to_preprocess_options();
             setup.propagator_significance = cfg.propagator_significance;
             setup.source                  = std::move(source);
             return setup;
@@ -2464,7 +2482,10 @@ RefoldSetup refold_setup(const std::optional<std::string>& text,
     }
     if (algorithm != "ep") {
         try {
-            const auto cfg   = loki::search::FFATomlConfig::from_string(*text);
+            const auto cfg =
+                config_file.empty()
+                    ? loki::search::FFATomlConfig::from_string(*text)
+                    : loki::search::FFATomlConfig::load(config_file);
             setup.preprocess = cfg.preprocess;
             setup.options    = cfg.to_preprocess_options();
             setup.source     = std::move(source);
@@ -2678,8 +2699,9 @@ int run_refold(RefoldCli cli) {
     } else if (!cli.ids.empty() || cli.top > 0) {
         throw std::invalid_argument("--id and --top need --result");
     }
-    auto setup = refold_setup(config_text, config_source,
-                              cli.config.empty() ? summary.algorithm : "");
+    auto setup =
+        refold_setup(config_text, config_source,
+                     cli.config.empty() ? summary.algorithm : "", cli.config);
     if (cli.no_preprocess) {
         setup.preprocess = false;
     }
@@ -3039,7 +3061,9 @@ int publish_as(const PublishCli& cli, const PublishSource& src) {
     TomlConfig cfg;
     if (text) {
         try {
-            cfg = TomlConfig::from_string(*text);
+            // -c is loaded from its file: a relative birdies_file is beside it.
+            cfg = cli.config.empty() ? TomlConfig::from_string(*text)
+                                     : TomlConfig::load(cli.config);
         } catch (const std::exception& e) {
             throw std::invalid_argument(fmt::format(
                 "cannot read the search configuration ({}): {}\nPass the "
@@ -3611,6 +3635,9 @@ int main(int argc, char** argv) {
     if (cfg_arg.has_value() && has_subcommand(argc, argv, "inject")) {
         try {
             inject_ep_cfg = loki::search::EPTomlConfig::load(*cfg_arg);
+            // The search's prefix would name the search's own results file,
+            // which the injection run overwrites; only -p changes it.
+            inject_ep_cfg.prefix = "inject";
         } catch (const std::exception& ex) {
             loki::cli::Console::get().error(ex.what());
             return 1;
@@ -4194,8 +4221,10 @@ int main(int argc, char** argv) {
                             "Fold the series as read");
     grp_refold_io->add_option("-t,--threads", refold_cli.threads,
                               "CPU threads (default: all)");
-    grp_refold_io->add_flag("--profile", refold_cli.profile,
-                            "Print the best profile (signal / sqrt(var))");
+    grp_refold_io->add_flag(
+        "--profile", refold_cli.profile,
+        "Print the best profile (baseline-subtracted signal / "
+        "sqrt(var))");
     grp_refold_io->add_flag("--json", refold_cli.json,
                             "Write the results as JSON to stdout");
 
@@ -4601,6 +4630,7 @@ int main(int argc, char** argv) {
                 inject_ep_cfg.n_runs = 16;
                 clamp_default_runs   = true;
             }
+            inline_birdies_file(inject_ep_cfg);
             return run_inject(inject_ep_cfg, inject_cli, config_toml,
                               clamp_default_runs);
         }
@@ -4627,6 +4657,7 @@ int main(int argc, char** argv) {
                 config_toml = read_text_file(config_path);
             }
 
+            inline_birdies_file(ffa_cfg);
             return run_search_ffa(ffa_cfg, config_toml, ffa_dry_run);
         }
 
@@ -4665,6 +4696,7 @@ int main(int argc, char** argv) {
             if (ep_plan_only) {
                 return run_plan_ep(ep_cfg, clamp_default_runs);
             }
+            inline_birdies_file(ep_cfg);
             return run_search_ep(ep_cfg, config_toml, ep_dry_run,
                                  clamp_default_runs);
         }

@@ -658,6 +658,14 @@ when the CLI truncates the original series to a power of two. Frequency-only
 trials have no evolving derivatives, so the midpoint convention is equivalent
 to their original frequency reference.
 
+`/search` records `n_trials`, the nominal number of trials of the search,
+also per region (FFA, `regions/region_*/n_trials`: the product of the
+parameter grid counts, times nbins, times the number of boxcar widths) or
+per chunk (EP, `chunks/chunk_*/n_trials`: the final-level coordinates times
+the branching factors, times nbins, times the widths). The trials are
+correlated, so it overcounts the independent ones. Files written before it
+existed have none.
+
 For kinematic acceleration and jerk, the conversion is:
 
 ```text
@@ -817,9 +825,12 @@ exactly at the target phase (sample i at time i * tsamp, its start, as the
 search's brute fold), and frequency offsets (`--df-span-t`, +-3 / T, in
 steps of `--df-step-bins` / (nbins T), 0.25) and optionally fdot offsets
 (`--fd-steps`, `--fd-span`) shift the subintegrations before they are
-summed. S/N is the best boxcar, widths 1 to nbins/2, of sum(signal) /
-sqrt(sum(variance)), with nbins min(64, max(8, samples per period)) unless
-`--nbins` is given. This is not the search's scoring (its widths and
+summed. S/N is the best boxcar, widths 1 to nbins/2, of the
+heteroscedastic GLRT (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) /
+V_tot), which subtracts the off-pulse baseline, with nbins min(64, max(8,
+samples per period)) unless `--nbins` is given. `--profile` prints the
+baseline-subtracted profile, (E_b - (E_tot / V_tot) V_b) / sqrt(V_b) per
+bin. This is not the search's scoring (its widths and
 nbins), so the output shows the search S/N, width and nbins next to the
 refold. `--split N` also scores the best point in N contiguous parts of
 the observation (a pulsar is present in each; a short burst is not).
@@ -884,6 +895,7 @@ each group:
 
 ```bash
 loki sift 'results/*_ep_results.h5'                 # quoted: loki expands it
+loki sift 'day*/dm_*/*_ep_results.h5'               # every path component
 loki sift 'results/*.h5' --min-segs 2 --csv groups.csv
 loki sift 'results/*.h5' --json --members > groups.json
 ```
@@ -904,7 +916,10 @@ loki sift 'results/*.h5' --json --members > groups.json
   `extrap` is how far, in frequency bins of the later segment, each
   segment's best member is from the previous segment's Taylor extrapolation
   (`f + fdot dt`): about 1 for an isolated pulsar, large for a binary or for
-  interference.
+  interference. `fap` is the Gaussian false-alarm probability of the best
+  S/N s over all the files' trials, 1 - exp(-N Q(s)), with N the sum of
+  their `n_trials` and Q the one-sided normal tail. It is conservative (the
+  trials are correlated) and empty when any file has no `n_trials`.
 - **Harmonics.** A group is a harmonic `p/q` of a stronger group (`p, q <=
   --harmonic-order`, 16) when its best frequency is within the tolerance of
   `p/q` times the stronger group's best, `p/q` is the only such ratio, its
@@ -916,7 +931,8 @@ loki sift 'results/*.h5' --json --members > groups.json
   of 467 groups, against 23 with the file check, which kept every
   catalogue-labelled harmonic (offsets at most 0.17 bins).
 - **Output.** A table of the strongest `-n` (50) groups; `--csv` writes every
-  group, `--json` writes every group to stdout, and `--members` adds each
+  group, `--json` writes every group to stdout (with `total_trials`, the sum
+  N above), and `--members` adds each
   group's members (file index and candidate id) for
   `loki refold --result FILE --id ID`. Result files are only read; raw and
   spool files are refused (publish them first).
@@ -927,27 +943,36 @@ candidates at S/N 7, 4.4 GB on a network filesystem) it took 43 s.
 Matching groups to known pulsars needs the Earth's Doppler shift, so it is
 in Python: `loki-sift-match` (module `loki.sift`) runs the same grouping and
 matches each group's best frequency, divided by `1 + doppler`, with ratios
-`p/q` up to `--nmax` / `--mmax` (default `16`/`16`; optionally filtered by
-`--dm-tol`, with `--csv` export) of a catalogue's frequencies:
+`p/q` up to `--nmax` / `--mmax` (with `--csv` export) of a catalogue's
+frequencies. The default is `16`/`16` (159 distinct ratios) for the command
+and for `match_groups()`; it was `8`/`4` (22). The higher orders catch the
+high harmonics of bright known pulsars, but give about 7 times more chance
+matches at the default `--match-tol`, and a chance match labels a new
+source as known: restrict the catalogue to the field, or skip entries more
+than `--dm-tol` from the file's DM.
 
 ```bash
 loki-sift-match 'results/*.h5' --catalog known.csv
-# Override pointing or site when the result files lack /observation metadata:
+# Override the pointing when the result files lack /observation metadata,
+# and give the site for tolerances below about 2e-6:
 loki-sift-match 'results/*.h5' --catalog known.csv \
-    --ra 05:34:31.9 --dec=+22:00:52 --site Effelsberg
+    --ra 05:34:31.9 --dec=+22:00:52 --site 50.525,6.884,319
 ```
 
 The catalogue is a CSV with `name`, `f0` (Hz) or `p0_ms`, and optionally
 `dm` and `doppler` (a binary's largest fractional orbital Doppler shift,
 added to `--match-tol`). The Doppler correction uses astropy, an optional
-dependency, and reads `ra`, `dec` and `telescope` from each file's
-`/observation` attributes automatically when present (`--ra`, `--dec` and
-`--site` override them, where `--site` accepts either a known observatory name
-or `lat,lon,height`; pass `--no-doppler` to match observed frequencies). A file
-whose `/observation` records barycentric sample times is never shifted: its
-frequencies are barycentric already. In Python: `libloki.io.sift(files, options)`,
+dependency. It reads `ra` and `dec` from each file's `/observation`
+attributes (`--ra` and `--dec` override them) and is computed at the
+geocentre, which leaves out the Earth's rotation, at most 1.6e-6 (`--site
+lat,lon,height`, in degrees and metres, gives the exact site; the
+`telescope` attribute is not used). A file without RA and Dec is matched
+without the shift, and one warning counts such files; pass `--no-doppler`
+to match observed frequencies. A file whose `/observation` records
+barycentric sample times is never shifted: its frequencies are barycentric
+already. In Python: `libloki.io.sift(files, options)`,
 `loki.sift.match_groups(result, catalog, doppler=...)` and
-`loki.sift.astropy_doppler(ra, dec, lat, lon, height)`.
+`loki.sift.astropy_doppler(ra, dec[, lat, lon, height])`.
 
 ## PulsarX conversion
 

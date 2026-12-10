@@ -477,6 +477,22 @@ against the model. On CUDA the host residual is not the quantity the limit
 checks: `max_process_memory_gb` means device memory, and host memory has its
 own forecast (CUDA backend, Host memory).
 
+The late archive of EP pruning (`late_archive_top_k`, 64 by default) is
+not in the model either; it is bounded by its configuration, not by the
+tree. Each run keeps on the host, per CPU worker, the top `k` leaves of each
+level from `nsegments / 2` on: about `k * nsegments / 2` leaves of
+`(nparams + 2) * 16` bytes plus one fold (`2 * nbins` floats in the time
+domain, `2 * (nbins / 2 + 1)` complex values in the Fourier domain). The
+greedy extension at the end of the run holds about as much again, and on
+CUDA the extended leaves are copied to the device to be ascended. With
+`k = 64`, 64 segments and 128 Fourier bins that is about 2.3 MB, inside the
+reserve; with 1024 segments and 1024 bins it is about 270 MB per worker, so
+lower `late_archive_top_k` (0 turns the archive off) for such searches on a
+tight limit. On CUDA the archive finds each level's top `k` from a
+histogram of the scores; when more than `max(8 k, 8192)` leaves tie near
+the top, it copies all the level's scores to the host instead (4 bytes per
+leaf of the tree).
+
 ## Planning
 
 ### Parameter limits

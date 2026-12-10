@@ -167,15 +167,15 @@ def test_cuda_zap_matches_cpu() -> None:
 
 def test_birdies_file_and_harmonics(tmp_path) -> None:
     birds_file = tmp_path / "rfi.birds"
-    birds_file.write_text("# comment\n50.0 0.1 3\n12.5 0.02 0 1\n")
+    birds_file.write_text("# comment\n50.0 0.1 3\n12.5 0.02 2 1\n60.0 0.05 2 0 1\n")
     loaded = io.read_birdies_file(str(birds_file))
     assert len(loaded) == 2
     assert (loaded[0].freq, loaded[0].width, loaded[0].harmonics) == (50.0, 0.1, 3)
     assert loaded[0].width_grows is False
-    assert (loaded[1].harmonics, loaded[1].width_grows) == (0, True)
+    assert (loaded[1].harmonics, loaded[1].width_grows) == (2, True)
 
     zaplist = tmp_path / "rfi.zaplist"
-    zaplist.write_text("99.5 100.5\n")
+    zaplist.write_text("100.0 1.0\nB 120.0 0.1\n")
     zl = io.read_birdies_file(str(zaplist))
     assert len(zl) == 1
     assert zl[0].freq == pytest.approx(100.0)
@@ -189,7 +189,7 @@ def test_birdies_file_and_harmonics(tmp_path) -> None:
     opts = io.PreprocessOptions()
     opts.zap_mode = io.ZapMode.Zero
     opts.birdies = [io.Birdie(50.0, 0.1, harmonics=3)]
-    e_cpu, _, rep_cpu = io.preprocess(raw, TSAMP, opts, nthreads=2)
+    e_cpu, _, rep_cpu = io.preprocess(raw, TSAMP, opts, nthreads=1)
     assert rep_cpu.n_zapped > 0
     spec_raw = np.abs(np.fft.rfft(raw))
     spec = np.abs(np.fft.rfft(e_cpu))

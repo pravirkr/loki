@@ -10,8 +10,10 @@ The catalogue is a CSV file with a ``name`` column, the frequency as ``f0``
 largest fractional orbital Doppler shift of a binary, added to the
 tolerance).
 
-The Earth's Doppler shift needs the source position and the observatory;
-:func:`astropy_doppler` builds it with astropy (an optional dependency).
+The Earth's Doppler shift needs the source position (the file's
+/observation RA and Dec, or ``--ra``/``--dec``); :func:`astropy_doppler`
+builds it with astropy (an optional dependency) at the geocentre, within
+1.6e-6 of any site's, or at ``--site``.
 """
 
 from __future__ import annotations
@@ -69,114 +71,85 @@ def load_catalog(path: str | Path) -> list[KnownPulsar]:
     return out
 
 
-# Geodetic (latitude deg, longitude deg, height m) for standard pulsar
-# observatories, matching psrio's SIGPROC telescope names and common aliases.
-OBSERVATORIES: dict[str, tuple[float, float, float]] = {
-    "arecibo": (18.3442, -66.7528, 497.0),
-    "1": (18.3442, -66.7528, 497.0),
-    "askap": (-26.6970, 116.6314, 361.0),
-    "ata": (40.8178, -121.4733, 1008.0),
-    "chime": (49.3207, -119.6237, 545.0),
-    "20": (49.3207, -119.6237, 545.0),
-    "effelsberg": (50.5248, 6.8836, 319.0),
-    "8": (50.5248, 6.8836, 319.0),
-    "effelsberg lofar": (50.5248, 6.8836, 319.0),
-    "9": (50.5248, 6.8836, 319.0),
-    "emerlin": (53.2367, -2.3071, 78.0),
-    "82": (53.2367, -2.3071, 78.0),
-    "fast": (25.6529, 106.8567, 1110.0),
-    "21": (25.6529, 106.8567, 1110.0),
-    "gbt": (38.4331, -79.8398, 824.0),
-    "green bank": (38.4331, -79.8398, 824.0),
-    "6": (38.4331, -79.8398, 824.0),
-    "gmrt": (19.0965, 74.0497, 650.0),
-    "ugmrt": (19.0965, 74.0497, 650.0),
-    "7": (19.0965, 74.0497, 650.0),
-    "i-lofar": (53.0947, -7.9215, 75.0),
-    "1916": (53.0947, -7.9215, 75.0),
-    "jodrell": (53.2367, -2.3071, 78.0),
-    "jodrell bank": (53.2367, -2.3071, 78.0),
-    "lovell": (53.2367, -2.3071, 78.0),
-    "5": (53.2367, -2.3071, 78.0),
-    "kat-7": (-30.7211, 21.4110, 1054.0),
-    "65": (-30.7211, 21.4110, 1054.0),
-    "lofar": (52.9151, 6.8698, 15.0),
-    "11": (52.9151, 6.8698, 15.0),
-    "meerkat": (-30.7130, 21.4430, 1054.0),
-    "64": (-30.7130, 21.4430, 1054.0),
-    "mwa": (-26.7033, 116.6708, 377.0),
-    "30": (-26.7033, 116.6708, 377.0),
-    "nancay": (47.3765, 2.1998, 150.0),
-    "3": (47.3765, 2.1998, 150.0),
-    "ooty": (11.3806, 76.6667, 2150.0),
-    "2": (11.3806, 76.6667, 2150.0),
-    "parkes": (-32.9984, 148.2635, 415.0),
-    "murriyang": (-32.9984, 148.2635, 415.0),
-    "4": (-32.9984, 148.2635, 415.0),
-    "srt": (39.4931, 9.2452, 650.0),
-    "sardinia": (39.4931, 9.2452, 650.0),
-    "10": (39.4931, 9.2452, 650.0),
-    "utmost": (-35.3707, 149.4247, 732.0),
-    "molonglo": (-35.3707, 149.4247, 732.0),
-    "vla": (34.0787, -107.6183, 2124.0),
-    "12": (34.0787, -107.6183, 2124.0),
-    "wsrt": (52.9147, 6.6033, 15.0),
-    "westerbork": (52.9147, 6.6033, 15.0),
-}
-
-
 def resolve_site(site: str) -> tuple[float, float, float]:
-    """Parse ``lat,lon,height`` or look up a known radio observatory name."""
-    text = site.strip()
-    if "," in text:
-        parts = text.split(",")
-        if len(parts) != 3:
-            msg = f"site '{site}' must be 'lat,lon,height' or a telescope name"
-            raise ValueError(msg)
-        lat, lon, height = (float(x) for x in parts)
-        if not all(math.isfinite(x) for x in (lat, lon, height)):
-            msg = f"site coordinates must be finite: '{site}'"
-            raise ValueError(msg)
-        return lat, lon, height
-    coords = OBSERVATORIES.get(text.lower())
-    if coords is None:
-        msg = f"unknown observatory '{site}'; pass --site lat,lon,height"
+    """Parse an observatory given as ``lat,lon,height`` (deg, deg, m)."""
+    parts = site.strip().split(",")
+    if len(parts) != 3:
+        msg = f"site '{site}' must be 'lat,lon,height' (deg, deg, m)"
         raise ValueError(msg)
-    return coords
+    try:
+        lat, lon, height = (float(x) for x in parts)
+    except ValueError as exc:
+        msg = f"site '{site}' must be 'lat,lon,height' (deg, deg, m)"
+        raise ValueError(msg) from exc
+    if not all(math.isfinite(x) for x in (lat, lon, height)):
+        msg = f"site coordinates must be finite: '{site}'"
+        raise ValueError(msg)
+    return lat, lon, height
 
 
 def astropy_doppler(
     ra: str,
     dec: str,
-    lat_deg: float,
-    lon_deg: float,
-    height_m: float,
+    lat_deg: float | None = None,
+    lon_deg: float | None = None,
+    height_m: float | None = None,
 ) -> Callable[[float], float]:
-    """Return ``mjd -> f_topo / f_bary - 1`` for a source and an observatory."""
+    """Return ``mjd -> f_topo / f_bary - 1`` for a source seen from a site.
+
+    The site is ``lat_deg``, ``lon_deg``, ``height_m``; without them the
+    geocentre, which leaves out the Earth's rotation: at most 1.6e-6 in v/c.
+    """
+    given = [x is not None for x in (lat_deg, lon_deg, height_m)]
+    if any(given) and not all(given):
+        msg = "give all of lat_deg, lon_deg and height_m, or none"
+        raise ValueError(msg)
     try:
         import astropy.units as u  # noqa: PLC0415
-        from astropy.coordinates import EarthLocation, SkyCoord  # noqa: PLC0415
+        from astropy.coordinates import (  # noqa: PLC0415
+            EarthLocation,
+            SkyCoord,
+            get_body_barycentric_posvel,
+        )
         from astropy.time import Time  # noqa: PLC0415
     except ImportError as exc:
         msg = "the Earth Doppler correction needs astropy"
         raise ImportError(msg) from exc
-    site = EarthLocation(
-        lat=lat_deg * u.deg,
-        lon=lon_deg * u.deg,
-        height=height_m * u.m,
-    )
+    c_m_s = 299792458.0
     source = SkyCoord(ra, dec, unit=(u.hourangle, u.deg))
+    location = (
+        None
+        if lat_deg is None
+        else EarthLocation(
+            lat=lat_deg * u.deg,
+            lon=lon_deg * u.deg,
+            height=height_m * u.m,
+        )
+    )
+    # Unit vector to the source (ICRS), for the geocentre's velocity.
+    toward = [float(x) for x in source.icrs.cartesian.xyz.value]
     cache: dict[float, float] = {}
 
     def doppler(mjd: float) -> float:
         key = round(mjd, 3)
         if key not in cache:
-            v = source.radial_velocity_correction(
-                kind="barycentric",
-                obstime=Time(key, format="mjd"),
-                location=site,
-            )
-            cache[key] = v.to(u.m / u.s).value / 299792458.0
+            obstime = Time(key, format="mjd")
+            if location is None:
+                # Earth's barycentric velocity along the line of sight
+                # (astropy's radial_velocity_correction needs a surface site).
+                _, vel = get_body_barycentric_posvel("earth", obstime)
+                v_xyz = vel.xyz.to(u.m / u.s).value
+                cache[key] = (
+                    sum(float(v) * n for v, n in zip(v_xyz, toward, strict=True))
+                    / c_m_s
+                )
+            else:
+                v = source.radial_velocity_correction(
+                    kind="barycentric",
+                    obstime=obstime,
+                    location=location,
+                )
+                cache[key] = v.to(u.m / u.s).value / c_m_s
         return cache[key]
 
     return doppler
@@ -187,16 +160,19 @@ def metadata_doppler(
     ra: str | None = None,
     dec: str | None = None,
     site: str | None = None,
-    doppler_factory: Callable[
-        [str, str, float, float, float],
-        Callable[[float], float],
-    ] = astropy_doppler,
+    doppler_factory: Callable[..., Callable[[float], float]] = astropy_doppler,
     strict: bool = False,
 ) -> Callable[[libloki.io.SiftFile], float | None]:
-    """Build a per-file Earth Doppler resolver from CLI overrides and metadata."""
+    """Build a per-file Earth Doppler resolver from CLI overrides and metadata.
+
+    The source is ``ra``/``dec``, else the file's /observation RA and Dec;
+    the observer is ``site`` (``lat,lon,height``), else the geocentre. A file
+    without a position is left unshifted (an error when ``strict``).
+    ``doppler_factory(ra, dec[, lat_deg, lon_deg, height_m])`` builds the
+    shift, as :func:`astropy_doppler` does.
+    """
     fixed_site = resolve_site(site) if site is not None else None
-    cache: dict[tuple[str, str, float, float, float], Callable[[float], float]] = {}
-    warned_sites: set[str] = set()
+    cache: dict[tuple[str, str], Callable[[float], float]] = {}
     warned_astropy = False
 
     def resolve(file: libloki.io.SiftFile) -> float | None:
@@ -205,37 +181,23 @@ def metadata_doppler(
             return None
         file_ra = ra or file.ra
         file_dec = dec or file.dec
-        if fixed_site is not None:
-            coords = fixed_site
-        elif file.telescope:
-            try:
-                coords = resolve_site(file.telescope)
-            except ValueError:
-                if strict:
-                    raise
-                if file.telescope not in warned_sites:
-                    warned_sites.add(file.telescope)
-                    print(  # noqa: T201
-                        f"loki-sift-match: unknown telescope '{file.telescope}'; "
-                        "matching unshifted (pass --site lat,lon,height)",
-                        file=sys.stderr,
-                    )
-                return None
-        else:
-            coords = None
-        if not (file_ra and file_dec and coords is not None):
+        if not (file_ra and file_dec):
             if strict:
                 msg = (
-                    "Earth Doppler correction needs RA, Dec and site "
-                    "(from /observation metadata or --ra/--dec/--site)"
+                    "Earth Doppler correction needs RA and Dec "
+                    "(from /observation metadata or --ra/--dec)"
                 )
                 raise ValueError(msg)
             return None
-        key = (file_ra, file_dec, coords[0], coords[1], coords[2])
+        key = (file_ra, file_dec)
         fn = cache.get(key)
         if fn is None:
             try:
-                fn = doppler_factory(*key)
+                fn = (
+                    doppler_factory(file_ra, file_dec)
+                    if fixed_site is None
+                    else doppler_factory(file_ra, file_dec, *fixed_site)
+                )
             except ImportError:
                 if strict:
                     raise
@@ -251,6 +213,25 @@ def metadata_doppler(
         return fn(file.reference_mjd)
 
     return resolve
+
+
+def files_without_position(
+    result: libloki.io.SiftResult,
+    *,
+    ra: str | None = None,
+    dec: str | None = None,
+) -> int:
+    """Count the non-barycentric files the Earth Doppler shift cannot correct.
+
+    These lack a reference MJD, or an RA or Dec (from /observation or the
+    ``ra``/``dec`` overrides); their groups are matched unshifted.
+    """
+    return sum(
+        1
+        for f in result.files
+        if not f.barycentric
+        and (f.reference_mjd is None or not ((ra or f.ra) and (dec or f.dec)))
+    )
 
 
 def _ratios(nmax: int, mmax: int) -> list[Fraction]:
@@ -427,7 +408,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dec", help="override source Dec (dd:mm:ss)")
     ap.add_argument(
         "--site",
-        help="override observatory name or latitude,longitude (deg),height (m)",
+        help="observatory latitude,longitude (deg),height (m) for the Earth "
+        "Doppler shift (default: the geocentre, within 1.6e-6 of any site)",
     )
     ap.add_argument(
         "--no-doppler",
@@ -469,6 +451,16 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValueError as exc:
         ap.error(str(exc))
+    if doppler_for_file is not None:
+        n_unshifted = files_without_position(result, ra=a.ra, dec=a.dec)
+        if n_unshifted > 0:
+            print(  # noqa: T201
+                f"loki-sift-match: {n_unshifted} of {len(result.files)} "
+                "file(s) have no RA/Dec in /observation; their groups are "
+                "matched without the Earth Doppler shift (pass --ra and "
+                "--dec, or --no-doppler)",
+                file=sys.stderr,
+            )
     if a.csv is not None:
         _write_csv(a.csv, result, matches)
     print(  # noqa: T201

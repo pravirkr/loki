@@ -57,10 +57,15 @@ struct Birdie {
  * @brief Read periodic RFI birdies from a whitespace-separated text file.
  *
  * Comments (`#` to end of line) and blank lines are ignored.
- * - `.zaplist` files (PRESTO format): two columns `f_lo_hz f_hi_hz`.
+ * - `.zaplist` files (PRESTO format): `freq_hz width_hz` (centre and full
+ *   width). Barycentric lines (`B` prefix) are skipped.
  * - Other files (peasoup / PRESTO `.birds` format): `freq_hz width_hz`,
- *   optionally followed by `n_harmonics` (`0` = all up to Nyquist) and
- *   `width_grows` (`0`/`1` or `false`/`true`).
+ *   optionally followed by `n_harmonics` (at least 1), `grow` (`0`/`1` or
+ *   `false`/`true`: width scales as `k * width_hz`) and `bary`. Barycentric
+ *   lines (`bary` = 1) and pulsar lines (`P name n_harmonics`) are skipped.
+ *
+ * Skipped lines are counted in one warning: the series is searched at
+ * topocentric frequencies.
  *
  * @throws std::runtime_error if @p path cannot be opened.
  * @throws std::invalid_argument on malformed lines or out-of-range values.

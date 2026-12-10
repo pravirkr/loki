@@ -175,7 +175,7 @@ so a CUDA search does not spend its single host core on it.
 | `zap_sigma` | `8.0` | robust: zap threshold, as a Gaussian-equivalent significance |
 | `zap_whiten_bins` | `1001` | robust: running-median width of the spectrum, in bins |
 | `birdies` | `[]` | robust: `[[freq_hz, width_hz], ...]` or `[[freq_hz, width_hz, n_harmonics[, width_grows]], ...]` (`n_harmonics = 0` zaps all harmonics up to Nyquist; `width_grows = true` scales width as `k * width_hz`), always zapped |
-| `birdies_file` | unset | robust: path to a whitespace-separated birdies file (`freq_hz width_hz [n_harmonics [grow]]`, or PRESTO `.zaplist` `f_lo_hz f_hi_hz`), merged with `birdies` |
+| `birdies_file` | unset | robust: path to a whitespace-separated birdies file, merged with `birdies`: `freq_hz width_hz [n_harmonics [grow [bary]]]` (PRESTO `.birds`; `n_harmonics` at least 1), or a PRESTO `.zaplist` (`freq_hz width_hz`, centre and full width). Barycentric lines (`bary` = 1, a `.zaplist` `B` line) and `.birds` pulsar lines (`P`) are skipped with one warning, since the series is topocentric. A relative path is relative to the configuration file. A search reads the file once, before the data, and records its birdies in `config_effective` (with `birdies_file` removed), so `refold` and `publish` use the birdies the search zapped |
 | `zap_mode` | `"noise"` | robust: replacement of zapped bins: `"noise"`, `"phase_kept"` or `"zero"` |
 | `zap_seed` | unset | robust: seed of the `"noise"` fill; unset hashes the input series |
 

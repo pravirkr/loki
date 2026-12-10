@@ -1690,6 +1690,12 @@ private:
             widths.resize(rescued.count);
             m_prune_funcs->final_widths(rescued.folds, widths);
         }
+        // The injection trace is taken before the leaves move to the
+        // reporting epoch, as on the unsliced path and on CUDA.
+        std::vector<double> pre_report;
+        if (m_truth != nullptr) {
+            pre_report = rescued.leaves;
+        }
         const auto coord_mid = m_snail_scheme.get_coord(final_lvl);
         search::detail::check_report_epoch(m_cfg, coord_mid.first,
                                            "EPMultiPass::report");
@@ -1755,6 +1761,22 @@ private:
             "Late archive: rescued {} leaf/leaves across slices above "
             "threshold {:.2f} (max S/N {:.2f})",
             novel.size(), final_thresh, new_scores[0]);
+        if (m_truth != nullptr) {
+            std::vector<double> novel_pre_report(novel.size() * l_stride);
+            for (SizeType i = 0; i < novel.size(); ++i) {
+                std::copy_n(pre_report.data() + (novel[i] * l_stride), l_stride,
+                            novel_pre_report.data() + (i * l_stride));
+            }
+            // The slices' statistics become the run's in report_merged().
+            search::PruneStatsCollection rescued_stats;
+            rescued_stats.update_injection_trace(
+                search::detail::trace_rescued_leaves(
+                    *m_truth, novel_pre_report, new_scores_ep, novel.size(),
+                    m_cfg.get_nparams(), l_stride, final_lvl,
+                    m_snail_scheme.get_segment_idx(final_lvl),
+                    m_snail_scheme.get_coord(final_lvl).first, final_thresh));
+            merged.stats.merge_slice(rescued_stats, /*sum_resolved=*/false);
+        }
     }
 }; // End Prune::Impl definition
 

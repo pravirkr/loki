@@ -120,11 +120,9 @@ def test_sift_match_leaves_barycentric_files_unshifted(tmp_path) -> None:
 def test_sift_reads_ra_dec_telescope_and_resolves_doppler(tmp_path) -> None:
     from loki import sift as loki_sift  # noqa: PLC0415
 
-    assert loki_sift.resolve_site("MeerKAT") == loki_sift.OBSERVATORIES["meerkat"]
-    assert loki_sift.resolve_site("64") == loki_sift.OBSERVATORIES["meerkat"]
     assert loki_sift.resolve_site("50.5,6.8,319") == (50.5, 6.8, 319.0)
-    with pytest.raises(ValueError, match="unknown observatory"):
-        loki_sift.resolve_site("NoSuchTelescope")
+    with pytest.raises(ValueError, match="lat,lon,height"):
+        loki_sift.resolve_site("MeerKAT")
 
     topo = tmp_path / "topo.h5"
     _write(
@@ -151,10 +149,10 @@ def test_sift_reads_ra_dec_telescope_and_resolves_doppler(tmp_path) -> None:
     assert res_bare.files[0].dec is None
     assert res_bare.files[0].telescope is None
 
-    seen: list[tuple[str, str, float, float, float]] = []
+    seen: list[tuple[str, str, tuple[float, ...]]] = []
 
-    def fake_factory(ra: str, dec: str, lat: float, lon: float, height: float):
-        seen.append((ra, dec, lat, lon, height))
+    def fake_factory(ra: str, dec: str, *site: float):
+        seen.append((ra, dec, site))
         return lambda _mjd: 1e-5
 
     isolated = [loki_sift.KnownPulsar("A", 100.0)]
@@ -164,13 +162,31 @@ def test_sift_reads_ra_dec_telescope_and_resolves_doppler(tmp_path) -> None:
     )
     assert matched[0] is not None
     assert matched[0].name == "A"
-    assert seen == [("05:24:11.09", "-24:31:29.00", -30.713, 21.443, 1054.0)]
+    # The telescope name is metadata only: the default observer is the
+    # geocentre, and --site gives an exact one.
+    assert seen == [("05:24:11.09", "-24:31:29.00", ())]
+    at_site = loki_sift.metadata_doppler(
+        site="-30.7,21.4,1000", doppler_factory=fake_factory
+    )
+    assert (
+        loki_sift.match_groups(
+            res_topo, isolated, doppler_for_file=at_site, tolerance=1e-7
+        )[0]
+        is not None
+    )
+    assert seen[-1] == ("05:24:11.09", "-24:31:29.00", (-30.7, 21.4, 1000.0))
 
     # Without metadata, non-strict resolver leaves frequencies unshifted.
     unmatched = loki_sift.match_groups(
         res_bare, isolated, doppler_for_file=resolver, tolerance=1e-7
     )
     assert unmatched[0] is None
+    assert loki_sift.files_without_position(res_bare) == 1
+    assert (
+        loki_sift.files_without_position(res_bare, ra="05:24:11.09", dec="-24:31:29.00")
+        == 0
+    )
+    assert loki_sift.files_without_position(res_topo) == 0
 
 
 def test_sift_match_cli_uses_observation_metadata(tmp_path, capsys) -> None:
@@ -180,8 +196,7 @@ def test_sift_match_cli_uses_observation_metadata(tmp_path, capsys) -> None:
     ra, dec = "05:24:11.09", "-24:31:29.00"
     start_mjd = 61343.125
     ref_mjd = start_mjd + 500.0 / 86400.0
-    lat, lon, height = loki_sift.resolve_site("MeerKAT")
-    shift = loki_sift.astropy_doppler(ra, dec, lat, lon, height)(ref_mjd)
+    shift = loki_sift.astropy_doppler(ra, dec)(ref_mjd)
     f_bary = 200.0
     f_topo = f_bary * (1.0 + shift)
 
@@ -219,6 +234,17 @@ def test_sift_match_cli_uses_observation_metadata(tmp_path, capsys) -> None:
         == 0
     )
     assert "A:1" not in capsys.readouterr().out
+
+    # A file without RA/Dec is matched unshifted, with one warning.
+    bare = tmp_path / "bare.h5"
+    _write(bare, 62.25, start_mjd, [(f_topo, 12.0)], barycentric=False)
+    assert (
+        loki_sift.main([str(bare), "--catalog", str(catalog), "--match-tol", "1e-7"])
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "1 of 1 file(s) have no RA/Dec" in captured.err
+    assert "A:1" not in captured.out
 
 
 def test_sift_match_high_order_harmonics_dm_tol_glob_and_csv(tmp_path, capsys) -> None:

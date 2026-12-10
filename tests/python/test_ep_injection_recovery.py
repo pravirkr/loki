@@ -56,6 +56,20 @@ def test_pulse_inject_linear_in_snr() -> None:
     np.testing.assert_allclose(e2, 2.5 * e1, atol=1e-5)
 
 
+def test_pulse_inject_refuses_a_copy() -> None:
+    # inject writes ts_e in place: a float64 or strided array must raise
+    # rather than receive the pulse in a converted copy.
+    ts_v = np.ones(NSAMPS, dtype=np.float32)
+    mod = libloki.simulation.ModulatorParams()
+    cfg = libloki.simulation.PulseSignalConfig(
+        1.0 / 142.3, DT, NSAMPS, 10.0, 0.1, "derivative", mod, T_REF, 3
+    )
+    with pytest.raises(TypeError):
+        cfg.inject(np.zeros(NSAMPS, dtype=np.float64), ts_v, nbins=32)
+    with pytest.raises(TypeError):
+        cfg.inject(np.zeros(2 * NSAMPS, dtype=np.float32)[::2], ts_v, nbins=32)
+
+
 @pytest.mark.parametrize("freq", [141.7, 143.9])
 @pytest.mark.parametrize("backend", ["cpu", "cuda"])
 def test_ep_injection_harness_accel_band(

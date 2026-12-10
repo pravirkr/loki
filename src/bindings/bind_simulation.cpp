@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -129,18 +130,23 @@ void bind_simulation(py::module_& m) {
         .def("generate_noise", &simulation::PulseSignalConfig::generate_noise)
         .def(
             "inject",
-            [](const simulation::PulseSignalConfig& self, PyArrayT<float>& ts_e,
+            // ts_e is written in place: no conversion (noconvert below), so
+            // a float64 or strided array raises instead of filling a copy.
+            [](const simulation::PulseSignalConfig& self,
+               py::array_t<float, py::array::c_style>& ts_e,
                const PyArrayT<float>& ts_v, SizeType nbins,
                std::string_view shape, double phi0) {
-                auto ts_e_span       = to_span<float>(ts_e);
+                const auto ts_e_span = std::span<float>(
+                    ts_e.mutable_data(), static_cast<std::size_t>(ts_e.size()));
                 const auto ts_v_span = to_span<const float>(ts_v);
                 return long_call([&] {
                     return self.inject(ts_e_span, ts_v_span, nbins, shape,
                                        phi0);
                 });
             },
-            py::arg("ts_e"), py::arg("ts_v"), py::arg("nbins") = SizeType{0},
-            py::arg("shape") = "gaussian", py::arg("phi0") = 0.5)
+            py::arg("ts_e").noconvert(), py::arg("ts_v"),
+            py::arg("nbins") = SizeType{0}, py::arg("shape") = "gaussian",
+            py::arg("phi0") = 0.5)
         .def_property_readonly("period", &simulation::PulseSignalConfig::period)
         .def_property_readonly("dt", &simulation::PulseSignalConfig::dt)
         .def_property_readonly("nsamps", &simulation::PulseSignalConfig::nsamps)

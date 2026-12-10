@@ -555,6 +555,19 @@ void check_ffa_fields(const FFATomlConfig& cfg) {
     cfg.observation.validate();
 }
 
+/// A relative preprocessing.birdies_file names a file beside the
+/// configuration file @p config_path, wherever the program runs.
+void resolve_birdies_file(FFATomlConfig& cfg,
+                          const std::filesystem::path& config_path) {
+    if (!cfg.birdies_file.has_value()) {
+        return;
+    }
+    const std::filesystem::path file(*cfg.birdies_file);
+    if (file.is_relative()) {
+        cfg.birdies_file = (config_path.parent_path() / file).string();
+    }
+}
+
 void require_positive(double value, std::string_view path) {
     if (!utils::is_finite(value) || value <= 0.0) {
         throw std::invalid_argument(
@@ -647,7 +660,7 @@ zap_mode = "noise"
 # are flagged in_zap_window.
 birdies = []
 # Optional whitespace-separated birdies file (peasoup / PRESTO .birds / .zaplist),
-# merged with inline birdies above.
+# merged with inline birdies above. A relative path is relative to this file.
 # birdies_file = "birdies.txt"
 
 [search]
@@ -832,7 +845,9 @@ FFATomlConfig FFATomlConfig::from_string(std::string_view toml_content) {
 }
 
 FFATomlConfig FFATomlConfig::load(const std::filesystem::path& path) {
-    return toml_utils::load_file(path, &FFATomlConfig::from_string);
+    auto cfg = toml_utils::load_file(path, &FFATomlConfig::from_string);
+    resolve_birdies_file(cfg, path);
+    return cfg;
 }
 
 CandidateOptions FFATomlConfig::candidate_options() const {
@@ -850,6 +865,9 @@ CandidateOptions FFATomlConfig::candidate_options() const {
                 const SizeType limit =
                     b.harmonics == 0 ? std::numeric_limits<SizeType>::max()
                                      : b.harmonics;
+                // Harmonic 0 means up to Nyquist; above max_query a window
+                // matches no candidate, whatever the harmonic count.
+                const double cap = b.harmonics == 0 ? f_cap : max_query;
                 for (SizeType k = 1; k <= limit; ++k) {
                     const double fk = static_cast<double>(k) * b.freq;
                     const double wk = b.width_grows
@@ -857,11 +875,11 @@ CandidateOptions FFATomlConfig::candidate_options() const {
                                           : b.width;
                     const double lo = std::max(0.0, fk - (0.5 * wk));
                     const double hi = fk + (0.5 * wk);
-                    if (b.harmonics == 0 && lo > f_cap) {
+                    if (lo > cap) {
                         break;
                     }
                     out.zap_windows.push_back({.lo = lo, .hi = hi});
-                    if (b.harmonics == 0 && hi >= f_cap) {
+                    if (hi >= cap) {
                         break;
                     }
                 }
@@ -2533,7 +2551,7 @@ zap_mode = "noise"
 # are flagged in_zap_window.
 birdies = []
 # Optional whitespace-separated birdies file (peasoup / PRESTO .birds / .zaplist),
-# merged with inline birdies above.
+# merged with inline birdies above. A relative path is relative to this file.
 # birdies_file = "birdies.txt"
 
 [search]
@@ -2815,7 +2833,9 @@ EPTomlConfig EPTomlConfig::from_string(std::string_view toml_content) {
 }
 
 EPTomlConfig EPTomlConfig::load(const std::filesystem::path& path) {
-    return toml_utils::load_file(path, &EPTomlConfig::from_string);
+    auto cfg = toml_utils::load_file(path, &EPTomlConfig::from_string);
+    resolve_birdies_file(cfg, path);
+    return cfg;
 }
 
 EPSearchConfig

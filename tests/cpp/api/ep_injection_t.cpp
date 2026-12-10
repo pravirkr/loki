@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -12,12 +13,14 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 #include <highfive/highfive.hpp>
 
 #include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/prune.hpp"
 #include "loki/common/backend.hpp"
+#include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 #include "loki/pipelines/ep_freq_sweep.hpp"
 #include "loki/search/configs.hpp"
@@ -255,10 +258,121 @@ TEST_CASE("EPFreqSweep per-level injection tracking matches on CPU and CUDA",
                   Catch::Approx(cpu_trace[l].t_mid).margin(1e-9));
             CHECK(gpu_trace[l].dist_min ==
                   Catch::Approx(cpu_trace[l].dist_min).margin(1e-3));
-            CHECK(gpu_trace[l].n_in_box == cpu_trace[l].n_in_box);
+            // Time-domain folds vary at float level on the GPU
+            // (docs/architecture.md, rule 6): a leaf at the threshold can be
+            // kept on one backend only.
+            const auto n_cpu = static_cast<double>(cpu_trace[l].n_in_box);
+            const auto n_gpu = static_cast<double>(gpu_trace[l].n_in_box);
+            CHECK(std::abs(n_gpu - n_cpu) <= std::max(1.0, 0.05 * n_cpu));
             CHECK(gpu_trace[l].in_box_score ==
                   Catch::Approx(cpu_trace[l].in_box_score).margin(1e-2));
         }
+    }
+}
+
+TEST_CASE("Injection traces of seed slices merge into the unsliced trace",
+          "[injection][ep]") {
+    constexpr SizeType kNsamps = 1U << 16U;
+    constexpr double kDt       = 64e-6;
+    constexpr double kFreq     = 142.3;
+    constexpr double kAcc      = 5.0;
+    constexpr double kSnr      = 16.0;
+    constexpr double kTref     = 0.5 * static_cast<double>(kNsamps) * kDt;
+
+    std::mt19937_64 rng(9);
+    std::normal_distribution<float> norm(0.0F, 1.0F);
+    std::vector<float> ts_e(kNsamps);
+    std::vector<float> ts_v(kNsamps, 1.0F);
+    for (float& x : ts_e) {
+        x = norm(rng);
+    }
+    ModulatorParams mod;
+    mod.acc = kAcc;
+    const PulseSignalConfig pcfg(1.0 / kFreq, kDt, kNsamps, kSnr, 0.1,
+                                 "derivative", mod, kTref, 9);
+    pcfg.inject(ts_e, ts_v, 32, "gaussian", 0.5);
+
+    InjectionTruth truth;
+    truth.freq     = kFreq;
+    truth.t_ref    = kTref;
+    truth.snr      = kSnr;
+    truth.ducy     = 0.1;
+    truth.acc      = kAcc;
+    truth.cell_tol = 1.5;
+
+    const std::vector<loki::ParamLimit> limits = {{-10.0, 10.0},
+                                                  {140.0, 145.0}};
+    // With the archive on, its exact top-K across slices rescues the same
+    // leaves as the unsliced run, so the traces still agree.
+    const SizeType top_k = GENERATE(SizeType{0}, SizeType{64});
+    CAPTURE(top_k);
+    const auto cfg =
+        PulsarSearchConfig(kNsamps, kDt, /*nbins=*/32, /*eta=*/1.0, limits,
+                           /*ducy_max=*/0.3, /*wtsp=*/1.5,
+                           /*use_fourier=*/false, /*nthreads=*/1,
+                           /*max_process_memory_gb=*/4.0,
+                           /*region_growth_factor=*/2.0,
+                           /*nbins_max=*/1024, /*nbins_min_lossy_bf=*/64,
+                           /*bseg_brute=*/1024, /*nsegments=*/8,
+                           /*snr_min=*/5.0,
+                           /*max_passing_candidates=*/1U << 22U,
+                           /*prune_poly_order=*/2)
+            .with_late_archive_top_k(top_k);
+
+    const loki::test::TempDir dir(
+        fmt::format("loki-ep-injection-slices-{}", top_k));
+    const std::vector<SizeType> ref_segs = {4};
+    const auto whole_cache               = dir / "whole.h5";
+    const auto sliced_cache              = dir / "sliced.h5";
+    {
+        EPFreqSweep whole(cfg, /*show_progress=*/false, /*min_pd=*/0.5F,
+                          "taylor", /*ref_ducy=*/0.1F, {}, whole_cache,
+                          std::nullopt, ref_segs, loki::Exec::cpu(1));
+        whole.set_injection_truth(truth);
+        whole.execute(ts_e, ts_v, dir.path(), "whole");
+    }
+    // The same plan with three seed slices, as the planner sets them under a
+    // tight limit.
+    std::filesystem::copy_file(whole_cache, sliced_cache);
+    {
+        const HighFive::File f(sliced_cache.string(),
+                               HighFive::File::ReadWrite);
+        REQUIRE(f.getAttribute("nchunks").read<SizeType>() == 1);
+        auto chunk = f.getGroup("chunks").getGroup("chunk_0000");
+        const loki::plans::FFAPlan<float> plan(cfg.get_updated_ep_config(
+            chunk.getAttribute("nbins").read<SizeType>(),
+            chunk.getAttribute("eta").read<double>(),
+            chunk.getAttribute("actual_f_start").read<double>(),
+            chunk.getAttribute("actual_f_end").read<double>()));
+        const auto n_freq = plan.get_param_counts().back().back();
+        REQUIRE(n_freq >= 3);
+        chunk.unlink("seed_slice_edges");
+        chunk.createDataSet("seed_slice_edges",
+                            std::vector<SizeType>{0, 1, n_freq / 2, n_freq});
+    }
+    {
+        EPFreqSweep sliced(cfg, /*show_progress=*/false, /*min_pd=*/0.5F,
+                           "taylor", /*ref_ducy=*/0.1F, {}, sliced_cache,
+                           std::nullopt, ref_segs, loki::Exec::cpu(1));
+        sliced.set_injection_truth(truth);
+        sliced.execute(ts_e, ts_v, dir.path(), "sliced");
+    }
+    const auto whole_trace =
+        read_run_trace(dir / "whole_ep_results.h5", "004_00");
+    const auto sliced_trace =
+        read_run_trace(dir / "sliced_ep_results.h5", "004_00");
+    REQUIRE(whole_trace.size() == 8);
+    REQUIRE(sliced_trace.size() == whole_trace.size());
+    // Every leaf is pruned on its own, so the slices' trees at a level are
+    // the unsliced tree at that level: counts add, minima and maxima agree.
+    for (SizeType l = 0; l < whole_trace.size(); ++l) {
+        CAPTURE(l);
+        CHECK(sliced_trace[l].level == whole_trace[l].level);
+        CHECK(sliced_trace[l].seg_idx == whole_trace[l].seg_idx);
+        CHECK(sliced_trace[l].n_in_box == whole_trace[l].n_in_box);
+        CHECK(sliced_trace[l].dist_min == whole_trace[l].dist_min);
+        CHECK(sliced_trace[l].nearest_score == whole_trace[l].nearest_score);
+        CHECK(sliced_trace[l].in_box_score == whole_trace[l].in_box_score);
     }
 }
 
@@ -281,6 +395,50 @@ TEST_CASE("loki inject CLI reports recovery JSON and writes injection_trace",
     const auto trace = read_run_trace(dir / "cli_ep_results.h5", "004_00");
     REQUIRE(trace.size() == 8);
     CHECK(trace.back().n_in_box >= 1);
+}
+
+TEST_CASE("loki inject with a search config leaves the search's results file",
+          "[injection][cli]") {
+    if (std::string(LOKI_APP_PATH).empty()) {
+        SKIP("loki_app was not built (LOKI_APP_PATH undefined)");
+    }
+    const loki::test::TempDir dir("loki-cli-inject-config");
+    const auto search_h5 = dir / "loki_ep_results.h5";
+    {
+        std::ofstream out(search_h5);
+        out << "search product";
+    }
+    const auto cfg = dir / "search.toml";
+    {
+        std::ofstream out(cfg);
+        out << fmt::format("[input]\n"
+                           "nsamps = 65536\n"
+                           "tsamp = 0.000064\n"
+                           "[search]\n"
+                           "f_min = 140.0\n"
+                           "f_max = 145.0\n"
+                           "acc_min = -10.0\n"
+                           "acc_max = 10.0\n"
+                           "nbins = 32\n"
+                           "[ep]\n"
+                           "nsegments = 8\n"
+                           "[output]\n"
+                           "outdir = \"{}\"\n"
+                           "prefix = \"loki\"\n",
+                           dir.path().generic_string());
+    }
+    const auto log           = dir / "inject.log";
+    const auto [status, out] = run_cli(
+        fmt::format(
+            R"(inject -c "{}" --white-noise --nsamps 65536 --tsamp 64e-6 --fmin 140 --fmax 145 --acc-min -10 --acc-max 10 --nbins 32 --eta 1.0 --nsegments 8 --bseg-brute 1024 --prune-poly-order 2 --min-pd 0.5 --ref-segs 4 --f 142.3 --acc 5.0 --snr 16.0 --backend cpu -t 1 --json)",
+            cfg.string()),
+        log);
+    INFO(out);
+    REQUIRE(status == 0);
+    std::ifstream in(search_h5);
+    CHECK(std::string((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>()) == "search product");
+    CHECK(std::filesystem::exists(dir / "inject_ep_results.h5"));
 }
 
 TEST_CASE("Greedy top-K late archive rescues late-pruned signals on CPU and "

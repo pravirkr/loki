@@ -149,9 +149,11 @@ leaf has shape (n_params + 2, 2) as a row of an EP result's param_sets, with
 its parameters at t_ref; sample i is at time i * tsamp. model "taylor" folds
 the Taylor polynomial of its derivatives, "leaf" the search's own model
 (psr_utils.leaf_phase: a circular orbit where a five-parameter search would
-use one). S/N is the best boxcar (widths 1..nbins/2) of sum(signal) /
-sqrt(sum(variance)). A rejection test: noise also refolds near its search
-S/N. Returns a dict (see loki::search::RefoldResult); f_best = freq + df.)doc");
+use one). S/N is the best boxcar (widths 1..nbins/2) of the heteroscedastic
+GLRT (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) / V_tot), which
+subtracts the off-pulse baseline; profile is the baseline-subtracted fold
+over the root of its variance. A rejection test: noise also refolds near its
+search S/N. Returns a dict (see loki::search::RefoldResult); f_best = freq + df.)doc");
 }
 
 } // namespace loki

@@ -54,8 +54,9 @@ struct SiftFile {
     std::optional<std::string> ra;
     std::optional<std::string> dec;
     std::optional<std::string> telescope;
-    /// Effective search trial count recorded in `/search/n_trials` (unset on
-    /// older result files).
+    /// Nominal trial count of the search, `/search/n_trials` (templates times
+    /// phase bins times boxcar widths; correlated trials, so it overcounts
+    /// the independent ones). Unset on older result files.
     std::optional<double> n_trials;
     double tobs{};
     /// Index of its time segment: files with the same start MJD (or, without
@@ -98,9 +99,10 @@ struct SiftGroup {
     /// |f - p/q f_parent| * tobs of the strongest members in the shared file
     /// that confirmed the relation.
     std::optional<double> harmonic_offset_bins;
-    /// Gaussian Bonferroni upper-bound false-alarm probability of the group's
-    /// best S/N across SiftResult::total_trials (unset when trial counts are
-    /// unavailable).
+    /// Gaussian false-alarm probability 1 - exp(-N Q(s)) of the group's best
+    /// S/N s, with N = SiftResult::total_trials and Q the one-sided normal
+    /// tail; conservative, as the trials are correlated (unset when trial
+    /// counts are unavailable).
     std::optional<double> fap;
 };
 
