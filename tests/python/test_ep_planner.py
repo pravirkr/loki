@@ -667,6 +667,29 @@ def test_ep_toml_and_plan_active_segments_bindings() -> None:
     assert ep_toml_py.tree_capacity_factor == 1.0
     ep_toml_py.tree_capacity_factor = 2.0
     assert ep_toml_py.tree_capacity_factor == 2.0
+    assert ep_toml_py.eta_ladder is True
+    ep_toml_py.f_min = 10.0
+    ep_toml_py.f_max = 20.0
+    ep_toml_py.acc_min = -100.0
+    ep_toml_py.acc_max = 100.0
+    assert ep_toml_py.to_ep_search_config(1 << 16, 64e-6).eta_schedule == pytest.approx(
+        [2**-0.5, 0.5]
+    )
+    ep_toml_py.eta_ladder = False
+    assert ep_toml_py.eta_ladder is False
+    assert ep_toml_py.to_ep_search_config(1 << 16, 64e-6).eta_schedule == []
+
+    ffa_toml_py = libloki.configs.FFATomlConfig()
+    assert ffa_toml_py.eta_ladder is True
+    ffa_toml_py.f_min = 10.0
+    ffa_toml_py.f_max = 20.0
+    ffa_toml_py.acc_min = -100.0
+    ffa_toml_py.acc_max = 100.0
+    assert ffa_toml_py.to_search_config(1 << 16, 64e-6).eta_schedule == pytest.approx(
+        [1.0, 1.0, 2**-0.5, 0.5, 2**-1.5, 0.25]
+    )
+    ffa_toml_py.eta_ladder = False
+    assert ffa_toml_py.to_search_config(1 << 16, 64e-6).eta_schedule == []
 
 
 def _jerk_config(nsegments: int) -> libloki.configs.PulsarSearchConfig:

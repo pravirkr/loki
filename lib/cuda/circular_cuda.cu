@@ -126,15 +126,15 @@ kernel_analyze_and_branch_circular(const double* __restrict__ leaves_tree,
     const double d2_sig_new = dphi * dfactor * 4.0 * inv_dt2;
     const double d1_sig_new = dphi * dfactor * 1.0 * inv_dt;
     const double shift_d5 =
-        fabs(d5_sig_cur - d5_sig_new) * dt5 * nbins / (1920.0 * dfactor);
+        (d5_sig_cur - d5_sig_new) * dt5 * nbins / (1920.0 * dfactor);
     const double shift_d4 =
-        fabs(d4_sig_cur - d4_sig_new) * dt4 * nbins / (192.0 * dfactor);
+        (d4_sig_cur - d4_sig_new) * dt4 * nbins / (192.0 * dfactor);
     const double shift_d3 =
-        fabs(d3_sig_cur - d3_sig_new) * dt3 * nbins / (24.0 * dfactor);
+        (d3_sig_cur - d3_sig_new) * dt3 * nbins / (24.0 * dfactor);
     const double shift_d2 =
-        fabs(d2_sig_cur - d2_sig_new) * dt2 * nbins / (4.0 * dfactor);
+        (d2_sig_cur - d2_sig_new) * dt2 * nbins / (4.0 * dfactor);
     const double shift_d1 =
-        fabs(d1_sig_cur - d1_sig_new) * dt * nbins / (1.0 * dfactor);
+        (d1_sig_cur - d1_sig_new) * dt * nbins / (1.0 * dfactor);
 
     // Store d5 as single entry in scratch
     utils::branch_one_param_padded_crackle_device(
@@ -168,7 +168,7 @@ kernel_analyze_and_branch_circular(const double* __restrict__ leaves_tree,
     utils::flag_branch_overflow_device(branch_ws.scratch_counts, fb, kParams,
                                        branch_max, d_reduce_out);
     branch_ws.leaf_branch_count[ileaf] = c1 * c2 * c3 * c4;
-    if (shift_d5 >= (eta - utils::kFloatEps)) {
+    if (shift_d5 >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
         atomicOr(d_reduce_out, utils::kBranchFlagCrackle);
     }
 }
@@ -300,9 +300,9 @@ kernel_expand_crackle_holes(const double* __restrict__ leaves_tree,
     const double dfactor    = utils::kCval / f0;
     const double d5_sig_new = dphi * dfactor * 1920.0 * inv_dt5;
     const double shift_d5 =
-        fabs(d5_sig_parent - d5_sig_new) * dt5 * nbins / (1920.0 * dfactor);
+        (d5_sig_parent - d5_sig_new) * dt5 * nbins / (1920.0 * dfactor);
 
-    if (shift_d5 < (eta - utils::kFloatEps)) {
+    if (shift_d5 < (eta * (1.0 - utils::kBranchShiftRelTol))) {
         return;
     }
 

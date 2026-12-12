@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -81,6 +82,20 @@ constexpr std::array kTableOrder{
 };
 
 using Orbit = FFATomlConfig::OrbitLimits;
+
+// Default tolerance ratios below the top for Fourier acceleration FFA
+// searches: the top three levels keep eta (they set the chunk memory), the
+// levels below are 2^(-1/2) finer each down to eta / 4. Measured in
+// docs/performance.md ("Finer lower FFA levels").
+const std::vector<double> kAccelEtaLadder{
+    1.0, 1.0, std::numbers::sqrt2 / 2, 0.5, std::numbers::sqrt2 / 4, 0.25};
+
+// Default tolerance ratios below the EP FFA top (128 segments) for Fourier EP
+// searches: top level and pruning keep nominal eta; levels below step by
+// 2^(-1/2) down to a floor of 0.5 (avoids 4x buffer inflation on frequency-only
+// chunks while capturing ~90% of the S/N gain). Measured in
+// docs/performance.md.
+const std::vector<double> kEPEtaLadder{std::numbers::sqrt2 / 2, 0.5};
 
 const toml_utils::Schema<Orbit>& orbit_schema() {
     using toml_utils::field;
@@ -345,6 +360,8 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
             orbit_schema()),
         field<Cfg>("search", "nbins", [](auto& c) -> auto& { return c.nbins; }),
         field<Cfg>("search", "eta", [](auto& c) -> auto& { return c.eta; }),
+        field<Cfg>("search", "eta_ladder",
+                   [](auto& c) -> auto& { return c.eta_ladder; }),
         field<Cfg>("search", "ducy_max",
                    [](auto& c) -> auto& { return c.ducy_max; }),
         field<Cfg>("search", "wtsp", [](auto& c) -> auto& { return c.wtsp; }),
@@ -447,6 +464,7 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
     };
 }
 
+/// The FFA TOML schema.
 const toml_utils::Schema<FFATomlConfig>& ffa_schema() {
     static const auto schema = ffa_fields<FFATomlConfig>();
     return schema;
@@ -679,8 +697,13 @@ jerk_max = 0.0
 # Number of profile bins at shortest search period (must be >= 2)
 nbins = 64
 
-# Tolerance in bins across observation duration (typically 1.0)
+# Tolerance in bins of phase drift from the segment centre (typically 1.0)
 eta = 1.0
+
+# Finer FFA levels below the top three in Fourier acceleration searches
+# (eta / 4 at the bottom): more S/N for narrow pulses at a small extra cost.
+# Set it to false for the same eta on every level.
+eta_ladder = true
 
 # Maximum pulse duty cycle (FWTM in phase) for boxcar template width trials
 ducy_max = 0.2
@@ -1099,24 +1122,26 @@ FFATomlConfig::to_search_config(std::optional<SizeType> override_nsamps,
     const int effective_nthreads =
         nthreads <= 0 ? omp_get_max_threads() : nthreads;
 
-    return {final_nsamps,
-            final_tsamp,
-            nbins,
-            eta,
-            limits,
-            ducy_max,
-            wtsp,
-            use_fourier,
-            effective_nthreads,
-            max_process_memory_gb,
-            region_growth_factor,
-            nbins_max,
-            nbins_min_lossy_bf,
-            bseg_brute,
-            std::nullopt, // one segment: the FFA folds the whole series
-            snr_min,
-            max_passing_candidates,
-            use_boxcar_kadane};
+    FFASearchConfig cfg{final_nsamps,
+                        final_tsamp,
+                        nbins,
+                        eta,
+                        limits,
+                        ducy_max,
+                        wtsp,
+                        use_fourier,
+                        effective_nthreads,
+                        max_process_memory_gb,
+                        region_growth_factor,
+                        nbins_max,
+                        nbins_min_lossy_bf,
+                        bseg_brute,
+                        std::nullopt, // one segment: the whole series
+                        snr_min,
+                        max_passing_candidates,
+                        use_boxcar_kadane};
+    // eta_ladder = false: a uniform eta on every FFA level.
+    return eta_ladder ? cfg : cfg.with_eta_schedule({});
 }
 
 // ==============================================================================
@@ -1157,6 +1182,13 @@ constexpr DirectDftCostWeights kDirectDftWeights{
 
 class FFASearchConfig::Impl {
 public:
+    enum class EtaScheduleOrigin {
+        kDefaultFFA,
+        kDefaultAuto,
+        kExplicitFFA,
+        kExplicitEP,
+    };
+
     Impl(SizeType nsamps,
          double tsamp,
          SizeType nbins,
@@ -1175,7 +1207,9 @@ public:
          double snr_min,
          SizeType max_passing_candidates,
          bool use_boxcar_kadane,
-         std::optional<SizeType> bseg_ffa_lock = std::nullopt)
+         std::optional<SizeType> bseg_ffa_lock = std::nullopt,
+         EtaScheduleOrigin eta_schedule_origin = EtaScheduleOrigin::kDefaultFFA,
+         std::vector<double> eta_schedule_explicit = {})
         : m_nsamps(nsamps),
           m_tsamp(tsamp),
           m_nbins(nbins),
@@ -1195,7 +1229,9 @@ public:
           m_bseg_brute_explicit(bseg_brute),
           m_nsegments_explicit(nsegments),
           m_bseg_ffa_lock(bseg_brute.has_value() ? std::nullopt
-                                                 : bseg_ffa_lock) {
+                                                 : bseg_ffa_lock),
+          m_eta_schedule_origin(eta_schedule_origin),
+          m_eta_schedule_explicit(std::move(eta_schedule_explicit)) {
         if (m_param_limits.empty()) {
             throw std::runtime_error("coord_limits must be non-empty");
         }
@@ -1216,6 +1252,8 @@ public:
                                          "nsegments must be >= 1");
         error_check::check_power_of_2(m_nsegments, "nsegments");
         m_nsamps_input = m_nsamps;
+        m_eta_schedule = resolve_eta_schedule(m_eta_schedule_origin);
+        validate_eta_schedule();
         m_bseg_brute = bseg_brute.has_value() ? resolve_bseg_brute(*bseg_brute)
                                               : get_bseg_brute_default();
         if (truncating()) {
@@ -1303,16 +1341,49 @@ public:
         m_max_process_memory_gb = max_process_memory_gb;
     }
 
+    // The step rule bounds the phase drift from the segment centre for every
+    // search, so eta = 1 samples harmonic nbins / 2 at its Nyquist rate. The
+    // frequency-only merge keeps its tail-anchored shifts: a constant phase
+    // offset is common to both children and costs no S/N.
     std::vector<double> get_dparams_f(double tseg_cur) const {
-        const double t_ref = (m_nparams == 1) ? 0.0 : tseg_cur / 2.0;
+        const double t_ref = tseg_cur / 2.0;
         return psr_utils::poly_taylor_step_f(m_nparams, tseg_cur, m_nbins,
-                                             m_eta, t_ref);
+                                             m_eta * eta_ratio_at(tseg_cur),
+                                             t_ref);
     }
 
     std::vector<double> get_dparams(double tseg_cur) const {
-        const double t_ref = (m_nparams == 1) ? 0.0 : tseg_cur / 2.0;
-        return psr_utils::poly_taylor_step_d_f(m_nparams, tseg_cur, m_nbins,
-                                               m_eta, m_f_max, t_ref);
+        return get_dparams_at(tseg_cur, eta_ratio_at(tseg_cur));
+    }
+
+    const std::vector<double>& get_eta_schedule() const {
+        return m_eta_schedule;
+    }
+
+    [[nodiscard]] EtaScheduleOrigin eta_schedule_origin() const noexcept {
+        return m_eta_schedule_origin;
+    }
+
+    FFASearchConfig with_eta_schedule(std::vector<double> ratios) const {
+        return make_config(m_nbins, m_eta, m_param_limits, m_nsegments_explicit,
+                           m_bseg_ffa_lock, EtaScheduleOrigin::kExplicitFFA,
+                           std::move(ratios));
+    }
+
+    FFASearchConfig with_ep_eta_schedule(std::vector<double> ratios) const {
+        return make_config(m_nbins, m_eta, m_param_limits, m_nsegments_explicit,
+                           m_bseg_ffa_lock, EtaScheduleOrigin::kExplicitEP,
+                           std::move(ratios));
+    }
+
+    FFASearchConfig with_eta_origin(EtaScheduleOrigin next) const {
+        if (resolve_eta_schedule(next) == m_eta_schedule) {
+            auto copy                   = std::make_unique<Impl>(*this);
+            copy->m_eta_schedule_origin = next;
+            return FFASearchConfig(std::move(copy));
+        }
+        return make_config(m_nbins, m_eta, m_param_limits, m_nsegments_explicit,
+                           m_bseg_ffa_lock, next, m_eta_schedule_explicit);
     }
 
     std::vector<double> get_dparams_actual(double tseg_cur) const {
@@ -1328,7 +1399,13 @@ public:
     }
 
     std::vector<SizeType> get_param_grid_count(double tseg_cur) const {
-        const std::vector<double> dparams = get_dparams(tseg_cur);
+        return get_param_grid_count_at(tseg_cur, eta_ratio_at(tseg_cur));
+    }
+
+    /// Grid counts at segment length tseg_cur with tolerance ratio * eta.
+    std::vector<SizeType> get_param_grid_count_at(double tseg_cur,
+                                                  double ratio) const {
+        const std::vector<double> dparams = get_dparams_at(tseg_cur, ratio);
         std::vector<SizeType> count(m_nparams);
         for (SizeType iparam = 0; iparam < m_nparams; ++iparam) {
             count[iparam] = psr_utils::range_param_count(
@@ -1388,12 +1465,106 @@ private:
                 std::span<const ParamLimit> param_limits,
                 std::optional<SizeType> nsegments,
                 std::optional<SizeType> bseg_ffa_lock = std::nullopt) const {
+        return make_config(nbins, eta, param_limits, nsegments, bseg_ffa_lock,
+                           m_eta_schedule_origin, m_eta_schedule_explicit);
+    }
+
+    FFASearchConfig
+    make_config(SizeType nbins,
+                double eta,
+                std::span<const ParamLimit> param_limits,
+                std::optional<SizeType> nsegments,
+                std::optional<SizeType> bseg_ffa_lock,
+                EtaScheduleOrigin eta_schedule_origin,
+                std::vector<double> eta_schedule_explicit) const {
         return FFASearchConfig(std::make_unique<Impl>(
             m_nsamps_input, m_tsamp, nbins, eta, param_limits, m_ducy_max,
             m_wtsp, m_use_fourier, m_nthreads, m_max_process_memory_gb,
             m_region_growth_factor, m_nbins_max, m_nbins_min_lossy_bf,
             m_bseg_brute_explicit, nsegments, m_snr_min,
-            m_max_passing_candidates, m_use_boxcar_kadane, bseg_ffa_lock));
+            m_max_passing_candidates, m_use_boxcar_kadane, bseg_ffa_lock,
+            eta_schedule_origin, std::move(eta_schedule_explicit)));
+    }
+
+    [[nodiscard]] std::vector<double>
+    resolve_eta_schedule(EtaScheduleOrigin origin) const {
+        switch (origin) {
+        case EtaScheduleOrigin::kExplicitFFA:
+        case EtaScheduleOrigin::kExplicitEP:
+            return m_eta_schedule_explicit;
+        case EtaScheduleOrigin::kDefaultFFA:
+            return (m_use_fourier && m_nparams == 2) ? kAccelEtaLadder
+                                                     : std::vector<double>{};
+        case EtaScheduleOrigin::kDefaultAuto:
+            if (m_nsegments > 1) {
+                return (m_use_fourier && m_nparams >= 2)
+                           ? kEPEtaLadder
+                           : std::vector<double>{};
+            }
+            return (m_use_fourier && m_nparams == 2) ? kAccelEtaLadder
+                                                     : std::vector<double>{};
+        }
+        return {};
+    }
+
+    std::vector<double> get_dparams_at(double tseg_cur, double ratio) const {
+        const double t_ref = tseg_cur / 2.0;
+        return psr_utils::poly_taylor_step_d_f(m_nparams, tseg_cur, m_nbins,
+                                               m_eta * ratio, m_f_max, t_ref);
+    }
+
+    /// Tolerance ratio of the level `level_from_top` levels below the top
+    /// (0 = top). Levels past the end of the schedule repeat its last entry.
+    [[nodiscard]] double schedule_ratio(SizeType level_from_top) const {
+        if (level_from_top == 0 || m_eta_schedule.empty()) {
+            return 1.0;
+        }
+        return m_eta_schedule[std::min(level_from_top, m_eta_schedule.size()) -
+                              1];
+    }
+
+    /// Ratio for a segment length: the schedule applies only to the levels
+    /// of this config's tree (segments of bseg_brute << i samples, computed
+    /// as FFAPlan does); any other length (e.g. tobs) gets the nominal eta.
+    [[nodiscard]] double eta_ratio_at(double tseg_cur) const {
+        if (m_eta_schedule.empty()) {
+            return 1.0;
+        }
+        for (SizeType i_level = 0; i_level < m_niters_ffa; ++i_level) {
+            const SizeType seg_len = m_bseg_brute * (SizeType{1} << i_level);
+            const double tseg      = static_cast<double>(seg_len) * m_tsamp;
+            if (!(tseg < tseg_cur) && !(tseg > tseg_cur)) {
+                return schedule_ratio(m_niters_ffa - i_level);
+            }
+        }
+        return 1.0;
+    }
+
+    /// Levels between a candidate brute segment length and the top, for the
+    /// brute-length selection (before m_niters_ffa is known).
+    [[nodiscard]] SizeType levels_below_top(SizeType bseg_k) const {
+        const SizeType nseg = truncating() ? std::bit_floor(m_nsamps / bseg_k)
+                                           : nsegments_init_for(bseg_k);
+        const auto lz       = static_cast<SizeType>(std::countr_zero(nseg));
+        const auto lt = static_cast<SizeType>(std::countr_zero(m_nsegments));
+        return lz > lt ? lz - lt : 0;
+    }
+
+    void validate_eta_schedule() const {
+        double child_of = 1.0; // ratio of the level above
+        for (const double r : m_eta_schedule) {
+            if (!utils::is_finite(r) || !(r > 0.0)) {
+                throw std::invalid_argument(
+                    "eta_schedule entries must be finite and positive");
+            }
+            if (child_of > 2.0 * r) {
+                throw std::invalid_argument(fmt::format(
+                    "eta_schedule: a level may be at most 2x finer than the "
+                    "level above it (got {} below {})",
+                    r, child_of));
+            }
+            child_of = r;
+        }
     }
 
     /// Samples analysed: the input, or its leading whole segments when
@@ -1420,6 +1591,13 @@ private:
     std::optional<SizeType> m_nsegments_explicit;
     /// Segment length a chunk config must keep (default bseg_brute only).
     std::optional<SizeType> m_bseg_ffa_lock;
+    /// Whether m_eta_schedule comes from an FFA/EP default or an explicit call.
+    EtaScheduleOrigin m_eta_schedule_origin{EtaScheduleOrigin::kDefaultFFA};
+    /// Schedule passed to with_eta_schedule / with_ffa_eta_schedule.
+    std::vector<double> m_eta_schedule_explicit;
+    /// Tolerance ratio to eta per FFA level below the top (index 0 = one
+    /// below the top); empty = uniform eta.
+    std::vector<double> m_eta_schedule;
 
     SizeType m_bseg_brute{};
     SizeType m_nsegments{};
@@ -1562,7 +1740,8 @@ private:
     /// frequency grid, i.e. a single trial for every higher-order parameter.
     [[nodiscard]] bool level0_is_frequency_only(SizeType bseg_k) const {
         const auto c0 =
-            get_param_grid_count(static_cast<double>(bseg_k) * m_tsamp);
+            get_param_grid_count_at(static_cast<double>(bseg_k) * m_tsamp,
+                                    schedule_ratio(levels_below_top(bseg_k)));
         return std::all_of(c0.begin(), c0.end() - 1,
                            [](SizeType count) { return count == 1; });
     }
@@ -1671,9 +1850,10 @@ private:
         for (SizeType idx = 0; idx < n_cands; ++idx) {
             const SizeType bseg_k = cands[idx];
             const double tseg     = static_cast<double>(bseg_k) * m_tsamp;
-            const auto counts     = get_param_grid_count(tseg);
-            nfreqs0[idx]          = counts.back();
-            double ncoords        = 1.0;
+            const auto counts     = get_param_grid_count_at(
+                tseg, schedule_ratio(levels_below_top(bseg_k)));
+            nfreqs0[idx]   = counts.back();
+            double ncoords = 1.0;
             for (const auto c : counts) {
                 ncoords *= static_cast<double>(c);
             }
@@ -2046,6 +2226,13 @@ FFASearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
     return m_impl->with_ep_default_nsegments(target_n_segs);
 }
 
+std::vector<double> FFASearchConfig::get_eta_schedule() const {
+    return m_impl->get_eta_schedule();
+}
+FFASearchConfig
+FFASearchConfig::with_eta_schedule(std::vector<double> ratios) const {
+    return m_impl->with_eta_schedule(std::move(ratios));
+}
 FFASearchConfig FFASearchConfig::with_nsegments(SizeType nsegments) const {
     return m_impl->with_nsegments(nsegments);
 }
@@ -2166,24 +2353,27 @@ EPSearchConfig::EPSearchConfig(SizeType nsamps,
                                bool use_boxcar_kadane,
                                std::optional<double> target_snr,
                                double overflow_keep_fraction)
-    : FFASearchConfig(nsamps,
-                      tsamp,
-                      nbins,
-                      eta,
-                      param_limits,
-                      ducy_max,
-                      wtsp,
-                      use_fourier,
-                      nthreads,
-                      max_process_memory_gb,
-                      region_growth_factor,
-                      nbins_max,
-                      nbins_min_lossy_bf,
-                      bseg_brute,
-                      nsegments,
-                      snr_min,
-                      max_passing_candidates,
-                      use_boxcar_kadane),
+    : FFASearchConfig(
+          std::make_unique<Impl>(nsamps,
+                                 tsamp,
+                                 nbins,
+                                 eta,
+                                 param_limits,
+                                 ducy_max,
+                                 wtsp,
+                                 use_fourier,
+                                 nthreads,
+                                 max_process_memory_gb,
+                                 region_growth_factor,
+                                 nbins_max,
+                                 nbins_min_lossy_bf,
+                                 bseg_brute,
+                                 nsegments,
+                                 snr_min,
+                                 max_passing_candidates,
+                                 use_boxcar_kadane,
+                                 std::nullopt,
+                                 Impl::EtaScheduleOrigin::kDefaultAuto)),
       m_ep_impl(std::make_unique<EPImpl>(prune_poly_order,
                                          p_orb_min,
                                          m_c_max,
@@ -2194,6 +2384,29 @@ EPSearchConfig::EPSearchConfig(SizeType nsamps,
                                          get_nparams(),
                                          target_snr,
                                          overflow_keep_fraction)) {}
+
+void FFASearchConfig::use_ep_eta_default() {
+    // Reject a non-empty schedule explicitly set on an FFASearchConfig before
+    // wrapping it in EP (use EPSearchConfig::with_ffa_eta_schedule instead).
+    // An explicit empty schedule (e.g. from TOML eta_ladder = false) stays
+    // uniform; an implicit schedule uses the FFA default at nsegments == 1 and
+    // kEPEtaLadder once segmented for EP (nsegments > 1).
+    switch (m_impl->eta_schedule_origin()) {
+    case Impl::EtaScheduleOrigin::kExplicitFFA:
+        if (!m_impl->get_eta_schedule().empty()) {
+            throw std::invalid_argument(
+                "eta_schedule is supported for FFA searches only, not EP");
+        }
+        *this = m_impl->with_eta_origin(Impl::EtaScheduleOrigin::kExplicitEP);
+        return;
+    case Impl::EtaScheduleOrigin::kDefaultFFA:
+        *this = m_impl->with_eta_origin(Impl::EtaScheduleOrigin::kDefaultAuto);
+        return;
+    case Impl::EtaScheduleOrigin::kDefaultAuto:
+    case Impl::EtaScheduleOrigin::kExplicitEP:
+        return;
+    }
+}
 
 EPSearchConfig::EPSearchConfig(FFASearchConfig ffa_cfg,
                                SizeType prune_poly_order,
@@ -2215,7 +2428,26 @@ EPSearchConfig::EPSearchConfig(FFASearchConfig ffa_cfg,
                                          use_conservative_tile,
                                          get_nparams(),
                                          target_snr,
-                                         overflow_keep_fraction)) {}
+                                         overflow_keep_fraction)) {
+    use_ep_eta_default();
+}
+
+EPSearchConfig::EPSearchConfig(FFASearchConfig ffa_cfg, const EPImpl& ep_impl)
+    : FFASearchConfig(std::move(ffa_cfg)),
+      m_ep_impl(std::make_unique<EPImpl>(ep_impl.m_prune_poly_order,
+                                         ep_impl.m_p_orb_min,
+                                         ep_impl.m_m_c_max,
+                                         ep_impl.m_m_p_min,
+                                         ep_impl.m_propagator_significance,
+                                         ep_impl.m_validation_significance,
+                                         ep_impl.m_use_conservative_tile,
+                                         get_nparams(),
+                                         ep_impl.m_target_snr_override,
+                                         ep_impl.m_overflow_keep_fraction)) {
+    m_ep_impl->m_p_orb_max            = ep_impl.m_p_orb_max;
+    m_ep_impl->m_tree_capacity_factor = ep_impl.m_tree_capacity_factor;
+    m_ep_impl->m_late_archive_top_k   = ep_impl.m_late_archive_top_k;
+}
 
 EPSearchConfig::~EPSearchConfig()                                    = default;
 EPSearchConfig::EPSearchConfig(EPSearchConfig&&) noexcept            = default;
@@ -2276,52 +2508,25 @@ EPSearchConfig EPSearchConfig::get_updated_ep_config(
     SizeType nbins,
     double eta,
     std::span<const ParamLimit> param_limits) const {
-    auto ffa = get_updated_config(nbins, eta, param_limits);
-    auto out = EPSearchConfig(
-        std::move(ffa), m_ep_impl->m_prune_poly_order, m_ep_impl->m_p_orb_min,
-        m_ep_impl->m_m_c_max, m_ep_impl->m_m_p_min,
-        m_ep_impl->m_propagator_significance,
-        m_ep_impl->m_validation_significance,
-        m_ep_impl->m_use_conservative_tile, m_ep_impl->m_target_snr_override,
-        m_ep_impl->m_overflow_keep_fraction);
-    out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
-    out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
-    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
-    return out;
+    return {get_updated_config(nbins, eta, param_limits), *m_ep_impl};
 }
 
 EPSearchConfig EPSearchConfig::get_updated_ep_config(SizeType nbins,
                                                      double eta,
                                                      double f_min,
                                                      double f_max) const {
-    auto ffa = get_updated_config(nbins, eta, f_min, f_max);
-    auto out = EPSearchConfig(
-        std::move(ffa), m_ep_impl->m_prune_poly_order, m_ep_impl->m_p_orb_min,
-        m_ep_impl->m_m_c_max, m_ep_impl->m_m_p_min,
-        m_ep_impl->m_propagator_significance,
-        m_ep_impl->m_validation_significance,
-        m_ep_impl->m_use_conservative_tile, m_ep_impl->m_target_snr_override,
-        m_ep_impl->m_overflow_keep_fraction);
-    out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
-    out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
-    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
-    return out;
+    return {get_updated_config(nbins, eta, f_min, f_max), *m_ep_impl};
 }
 
 EPSearchConfig
 EPSearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
-    auto ffa = FFASearchConfig::with_ep_default_nsegments(target_n_segs);
-    auto out = EPSearchConfig(
-        std::move(ffa), m_ep_impl->m_prune_poly_order, m_ep_impl->m_p_orb_min,
-        m_ep_impl->m_m_c_max, m_ep_impl->m_m_p_min,
-        m_ep_impl->m_propagator_significance,
-        m_ep_impl->m_validation_significance,
-        m_ep_impl->m_use_conservative_tile, m_ep_impl->m_target_snr_override,
-        m_ep_impl->m_overflow_keep_fraction);
-    out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
-    out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
-    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
-    return out;
+    return {FFASearchConfig::with_ep_default_nsegments(target_n_segs),
+            *m_ep_impl};
+}
+
+EPSearchConfig
+EPSearchConfig::with_ffa_eta_schedule(std::vector<double> ratios) const {
+    return {m_impl->with_ep_eta_schedule(std::move(ratios)), *m_ep_impl};
 }
 
 EPSearchConfig
@@ -2572,8 +2777,13 @@ jerk_max = 0.0
 # Number of profile bins at shortest search period (must be >= 2)
 nbins = 64
 
-# Tolerance in bins across observation duration (typically 1.0)
+# Tolerance in bins of phase drift from the segment centre (typically 1.0)
 eta = 1.0
+
+# Finer FFA levels below the EP segment top in Fourier searches (eta / 2 at the
+# bottom; top segment level and pruning keep nominal eta). Set to false for a
+# uniform eta on every FFA level.
+eta_ladder = true
 
 # Maximum pulse duty cycle (FWTM in phase) for boxcar template width trials
 ducy_max = 0.2
@@ -2851,11 +3061,13 @@ EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
     }
     // With neither set, the CLI defaults to 16 runs (clamped to the
     // reference-segment pool); the library prunes every pool segment.
-    auto ffa = to_search_config(override_nsamps, override_tsamp);
-    ffa =
-        nsegments.has_value()
-            ? ffa.with_nsegments(*nsegments)
-            : ffa.with_ep_default_nsegments(EPSearchConfig::kDefaultEPSegments);
+    // Switch to the EP default eta policy before segmenting so bseg_brute,
+    // whole-segment truncation, and tobs reflect the EP FFA schedule.
+    const EPSearchConfig base_ep(
+        to_search_config(override_nsamps, override_tsamp));
+    auto ffa = nsegments.has_value() ? base_ep.with_nsegments(*nsegments)
+                                     : base_ep.with_ep_default_nsegments(
+                                           EPSearchConfig::kDefaultEPSegments);
     if (ffa.get_nparams() < 2) {
         throw std::invalid_argument(
             "frequency-only EP is unsupported: set a search range in "

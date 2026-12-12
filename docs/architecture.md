@@ -220,11 +220,12 @@ Domains are `algorithms`, `common`, `detection`, `io`, `pipelines`, `search`,
   `if (!loki::is_available(Backend::kCUDA)) { SKIP("..."); }`. Use
   `#ifdef LOKI_ENABLE_CUDA` only when a test needs internal CUDA types
   (the `*_cuda_t.cpp` files, which nvcc compiles).
-- GPU results are compared to the CPU or to an owning instance bit for bit
-  where the kernel is deterministic. The time-domain brute fold accumulates
-  with float `atomicAdd`, so its outputs and anything derived from them
-  (time-domain FFA folds, scores, `level_stats.score_max`) vary from run to
-  run at the float32 rounding level. Compare those with a tolerance.
+- GPU results are compared to an owning instance bit for bit where the
+  kernel is deterministic, and to the CPU within floating-point accumulation
+  tolerance. The GPU time-domain brute fold adds each frequency's samples in
+  a fixed order and is bit-reproducible run to run (the CPU folds phase runs
+  via `double` prefix sums, and the standalone GPU engine folds long segments
+  in ordered parts).
 
 ### 7. Namespaces
 
@@ -332,9 +333,8 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   cuRANDDx on `sm_70`+, stock cuRAND Philox below that or with
   `LOKI_FORCE_CURAND_RNG`. The CUDA `DynamicThresholdScheme` numbers its work
   items per batch, so its results are reproducible per (seed, `batch_size`).
-- On the GPU, the time-domain brute fold accumulates with float `atomicAdd`
-  and is not bit-reproducible run to run (rule 6). The CUDA EP search in the
-  Fourier domain is not bit-reproducible on real data either: two identical
+- On the GPU, the CUDA EP search in the Fourier domain is not
+  bit-reproducible on real data: two identical
   runs of a 2^26-sample jerk search (2026-11, L40) gave final-leaf S/N that
   differed by up to 7.6e-6 (absolute, below 1e-6 relative), and so slightly
   different leaf sets near `snr_min`; the cause has not been investigated.

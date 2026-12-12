@@ -141,6 +141,8 @@ __global__ void kernel_snr_boxcar_warp(const float* __restrict__ folds,
         // Total sum up to this chunk
         running_sum = __shfl_sync(0xFFFFFFFF, val, kWarpSize - 1);
     }
+    // Lanes read prefix sums that other lanes wrote: order the shared stores.
+    __syncwarp();
 
     // Find max SNR across all widths
     const float total_sum = running_sum;
@@ -377,6 +379,8 @@ kernel_snr_boxcar_filter_warp(const float* __restrict__ folds,
         // Total sum up to this chunk
         running_sum = __shfl_sync(0xFFFFFFFF, val, kWarpSize - 1);
     }
+    // Lanes read prefix sums that other lanes wrote: order the shared stores.
+    __syncwarp();
 
     // Find max SNR across all widths
     const float total_sum = running_sum;

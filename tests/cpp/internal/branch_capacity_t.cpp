@@ -47,23 +47,23 @@ std::vector<double> make_leaves(SizeType n_leaves, double ratio) {
     return leaves;
 }
 
-// The rectangular box from the overflow reproduction: 2^22 samples at 100 us,
-// 64 segments, 64 bins, order 3.
+// A wide-band circular box (2^22 samples at 64 us, 32 segments, 64 bins,
+// order 5) whose crackle hole expansion puts the worst leaf above both twice
+// the peak mean and the old floor of 32.
 loki::search::PulsarSearchConfig overflow_config() {
     constexpr SizeType kNsamps = 1U << 22U;
-    constexpr SizeType kNseg   = 64;
+    constexpr SizeType kNseg   = 32;
     const std::vector<loki::ParamLimit> limits{
-        {-146.0, 146.0},
-        {-9743.0, 9743.0},
-        {98.09, 114.94},
+        {-3e-3, 3e-3},   {-0.01, 0.01},  {-2.0, 2.0},
+        {-500.0, 500.0}, {120.0, 240.0},
     };
     return {
         kNsamps,
-        1.0e-4,
+        64e-6,
         kNbins,
         kEta,
         limits,
-        /*ducy_max=*/0.5,
+        /*ducy_max=*/0.3,
         /*wtsp=*/1.2,
         /*use_fourier=*/true,
         /*nthreads=*/1,
@@ -71,11 +71,14 @@ loki::search::PulsarSearchConfig overflow_config() {
         /*region_growth_factor=*/2.0,
         /*nbins_max=*/1024,
         /*nbins_min_lossy_bf=*/64,
-        /*bseg_brute=*/kNsamps / kNseg / 16,
+        /*bseg_brute=*/std::nullopt,
         /*nsegments=*/kNseg,
-        /*snr_min=*/5.0,
+        /*snr_min=*/6.0,
         /*max_passing_candidates=*/1U << 22U,
-        /*prune_poly_order=*/3,
+        /*prune_poly_order=*/5,
+        /*p_orb_min=*/1e-5,
+        /*m_c_max=*/10.0,
+        /*m_p_min=*/1.4,
     };
 }
 

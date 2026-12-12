@@ -219,23 +219,24 @@ SizeType circ_taylor_branch_batch(std::span<const double> leaves_tree,
         dparam_new_ptr[fb + 3] = d2_sig_new;
         dparam_new_ptr[fb + 4] = d1_sig_new;
 
-        shift_bins_ptr[fb + 0] = std::abs(d5_sig_cur - d5_sig_new) * dt5 *
-                                 nbins_d / (1920.0 * dfactor);
-        shift_bins_ptr[fb + 1] = std::abs(d4_sig_cur - d4_sig_new) * dt4 *
-                                 nbins_d / (192.0 * dfactor);
-        shift_bins_ptr[fb + 2] = std::abs(d3_sig_cur - d3_sig_new) * dt3 *
-                                 nbins_d / (24.0 * dfactor);
+        shift_bins_ptr[fb + 0] =
+            (d5_sig_cur - d5_sig_new) * dt5 * nbins_d / (1920.0 * dfactor);
+        shift_bins_ptr[fb + 1] =
+            (d4_sig_cur - d4_sig_new) * dt4 * nbins_d / (192.0 * dfactor);
+        shift_bins_ptr[fb + 2] =
+            (d3_sig_cur - d3_sig_new) * dt3 * nbins_d / (24.0 * dfactor);
         shift_bins_ptr[fb + 3] =
-            std::abs(d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
+            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
         shift_bins_ptr[fb + 4] =
-            std::abs(d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
+            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
     }
 
     // EXIT A — no branching at all: fast memcpy path
     {
         bool any_branching = false;
         for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-            if (shift_bins_ptr[i] >= (eta - utils::kFloatEps)) {
+            if (shift_bins_ptr[i] >=
+                (eta * (1.0 - utils::kBranchShiftRelTol))) {
                 any_branching = true;
                 break;
             }
@@ -344,7 +345,8 @@ SizeType circ_taylor_branch_batch(std::span<const double> leaves_tree,
     {
         bool any_crackle = false;
         for (SizeType i = 0; i < n_leaves; ++i) {
-            if (shift_bins_ptr[(i * kParams) + 0] >= (eta - utils::kFloatEps)) {
+            if (shift_bins_ptr[(i * kParams) + 0] >=
+                (eta * (1.0 - utils::kBranchShiftRelTol))) {
                 any_crackle = true;
                 break;
             }
@@ -372,7 +374,7 @@ SizeType circ_taylor_branch_batch(std::span<const double> leaves_tree,
             is_in_hole(leaf[2], leaf[3], leaf[4], leaf[5], leaf[6], leaf[7],
                        propagator_significance);
         const bool need_branching =
-            shift_bins_ptr[fb + 0] >= (eta - utils::kFloatEps);
+            shift_bins_ptr[fb + 0] >= (eta * (1.0 - utils::kBranchShiftRelTol));
         if (!in_hole || !need_branching || n_d5 == 1) [[likely]] {
             continue;
         }
@@ -1157,7 +1159,8 @@ generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
         for (SizeType i = 0; i < n_freqs; ++i) {
             for (SizeType j = 1; j < n_params; ++j) {
                 const auto idx = (i * n_params) + j;
-                if (shift_bins_batch[idx] < (eta - utils::kFloatEps)) {
+                if (shift_bins_batch[idx] <
+                    (eta * (1.0 - utils::kBranchShiftRelTol))) {
                     dparam_cur_next[idx] = dparam_cur_batch[idx];
                     continue;
                 }
@@ -1184,7 +1187,8 @@ generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
             const double sig_cur   = dparam_cur_batch[idx0];
             const double sig_new   = dparam_new_batch[idx0];
             SizeType crackle_count = 1;
-            if (shift_bins_batch[idx0] >= (eta - utils::kFloatEps) &&
+            if (shift_bins_batch[idx0] >=
+                    (eta * (1.0 - utils::kBranchShiftRelTol)) &&
                 sig_cur > 0.0 && sig_new > 0.0) {
                 const double ratio = sig_cur / sig_new;
                 crackle_count      = std::max(

@@ -8,6 +8,7 @@
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/cuda/kernel_utils.cuh"
+#include "lib/cuda/kernels_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 
 namespace loki::core {
@@ -127,55 +128,6 @@ __global__ void kernel_brute_fold_phase_map(const double* __restrict__ freqs,
         utils::get_phase_idx_device(proper_time, freqs[ifreq], nbins, 0.0);
     const uint32_t shift = __float2uint_rz(phase + 0.5F);
     phase_map[idx]       = (shift == nbins) ? 0 : shift;
-}
-
-// Time-domain brute fold, one block per segment. The block's profiles for
-// up to freqs_per_pass frequencies accumulate in shared memory (shared
-// atomics), so each sample is read once per pass, and the profiles are
-// written out contiguously: fold is [segment][freq][e, v][nbins].
-__global__ void
-kernel_brute_fold_segment(const float* __restrict__ ts_e,
-                          const float* __restrict__ ts_v,
-                          const uint32_t* __restrict__ phase_map,
-                          float* __restrict__ fold,
-                          uint32_t nfreqs,
-                          uint32_t segment_len,
-                          uint32_t nbins,
-                          uint32_t freqs_per_pass,
-                          size_t nsamps) {
-    extern __shared__ float s_prof[]; // NOLINT
-    const size_t iseg     = blockIdx.x;
-    const size_t seg_base = iseg * segment_len;
-    const uint32_t valid_len =
-        (seg_base >= nsamps)
-            ? 0U
-            : static_cast<uint32_t>(
-                  min(static_cast<size_t>(segment_len), nsamps - seg_base));
-    const uint32_t stride = 2 * nbins;
-    for (uint32_t f0 = 0; f0 < nfreqs; f0 += freqs_per_pass) {
-        const uint32_t nf    = min(freqs_per_pass, nfreqs - f0);
-        const uint32_t nelem = nf * stride;
-        for (uint32_t j = threadIdx.x; j < nelem; j += blockDim.x) {
-            s_prof[j] = 0.0F;
-        }
-        __syncthreads();
-        for (uint32_t i = threadIdx.x; i < valid_len; i += blockDim.x) {
-            const float e = ts_e[seg_base + i];
-            const float v = ts_v[seg_base + i];
-            for (uint32_t f = 0; f < nf; ++f) {
-                const uint32_t bin =
-                    phase_map[(static_cast<size_t>(f0 + f) * segment_len) + i];
-                atomicAdd(&s_prof[(f * stride) + bin], e);
-                atomicAdd(&s_prof[(f * stride) + nbins + bin], v);
-            }
-        }
-        __syncthreads();
-        float* out = fold + (((iseg * nfreqs) + f0) * stride);
-        for (uint32_t j = threadIdx.x; j < nelem; j += blockDim.x) {
-            out[j] = s_prof[j];
-        }
-        __syncthreads();
-    }
 }
 
 struct FreqLvlC {
@@ -458,26 +410,10 @@ void brute_fold_segment_cuda(const float* ts_e,
                              SizeType nbins,
                              cudaStream_t stream,
                              SizeType nsamps) {
-    if (nsegments == 0 || nfreqs == 0) {
-        return;
-    }
-    const size_t total_samps =
-        (nsamps == 0) ? (nsegments * segment_len) : nsamps;
-    constexpr SizeType kSmemBudget = 32U * 1024U;
-    const SizeType per_freq        = 2 * nbins * sizeof(float);
-    const SizeType freqs_per_pass =
-        std::clamp<SizeType>(kSmemBudget / per_freq, 1, nfreqs);
-    const SizeType smem    = freqs_per_pass * per_freq;
-    const SizeType threads = std::clamp<SizeType>(segment_len, 32, 256);
-    const dim3 grid(static_cast<uint32_t>(nsegments));
-    cuda_utils::check_kernel_launch_params(grid, dim3(threads), smem);
-    kernel_brute_fold_segment<<<grid, static_cast<uint32_t>(threads), smem,
-                                stream>>>(
-        ts_e, ts_v, phase_map, fold, static_cast<uint32_t>(nfreqs),
-        static_cast<uint32_t>(segment_len), static_cast<uint32_t>(nbins),
-        static_cast<uint32_t>(freqs_per_pass), total_samps);
-    cuda_utils::check_last_cuda_error(
-        "kernel_brute_fold_segment launch failed");
+    // No split: the searches' memory plan has no room for partial folds.
+    brute_fold_ts_cuda(ts_e, ts_v, fold, phase_map, nsegments, nfreqs,
+                       segment_len, nbins, stream, nsamps,
+                       /*split_long_segments=*/false);
 }
 
 void ffa_complex_iter_sweep_cuda(const ComplexTypeCUDA* __restrict__ fold_in,

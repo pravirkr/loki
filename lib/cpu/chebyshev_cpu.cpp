@@ -551,17 +551,15 @@ poly_chebyshev_branch_accel_batch(std::span<double> leaves_tree,
         dparam_new_ptr[fb + 1] = base_step;
 
         // Compute shift bins
-        const double inv_base = nbins_d / dfactor;
-        shift_bins_ptr[fb + 0] =
-            std::abs(alpha_2_sig_cur - base_step) * inv_base;
-        shift_bins_ptr[fb + 1] =
-            std::abs(alpha_1_sig_cur - base_step) * inv_base;
+        const double inv_base  = nbins_d / dfactor;
+        shift_bins_ptr[fb + 0] = (alpha_2_sig_cur - base_step) * inv_base;
+        shift_bins_ptr[fb + 1] = (alpha_1_sig_cur - base_step) * inv_base;
     }
 
     // Early Exit: Check if any leaf needs branching
     bool any_branching = false;
     for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta - utils::kFloatEps)) {
+        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
             any_branching = true;
             break;
         }
@@ -703,19 +701,16 @@ poly_chebyshev_branch_jerk_batch(std::span<double> leaves_tree,
         dparam_new_ptr[fb + 2] = base_step;
 
         // Compute shift bins
-        const double inv_base = nbins_d / dfactor;
-        shift_bins_ptr[fb + 0] =
-            std::abs(alpha_3_sig_cur - base_step) * inv_base;
-        shift_bins_ptr[fb + 1] =
-            std::abs(alpha_2_sig_cur - base_step) * inv_base;
-        shift_bins_ptr[fb + 2] =
-            std::abs(alpha_1_sig_cur - base_step) * inv_base;
+        const double inv_base  = nbins_d / dfactor;
+        shift_bins_ptr[fb + 0] = (alpha_3_sig_cur - base_step) * inv_base;
+        shift_bins_ptr[fb + 1] = (alpha_2_sig_cur - base_step) * inv_base;
+        shift_bins_ptr[fb + 2] = (alpha_1_sig_cur - base_step) * inv_base;
     }
 
     // Early Exit: Check if any leaf needs branching
     bool any_branching = false;
     for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta - utils::kFloatEps)) {
+        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
             any_branching = true;
             break;
         }
@@ -871,21 +866,17 @@ poly_chebyshev_branch_snap_batch(std::span<double> leaves_tree,
         dparam_new_ptr[fb + 3] = base_step;
 
         // Compute shift bins
-        const double inv_base = nbins_d / dfactor;
-        shift_bins_ptr[fb + 0] =
-            std::abs(alpha_4_sig_cur - base_step) * inv_base;
-        shift_bins_ptr[fb + 1] =
-            std::abs(alpha_3_sig_cur - base_step) * inv_base;
-        shift_bins_ptr[fb + 2] =
-            std::abs(alpha_2_sig_cur - base_step) * inv_base;
-        shift_bins_ptr[fb + 3] =
-            std::abs(alpha_1_sig_cur - base_step) * inv_base;
+        const double inv_base  = nbins_d / dfactor;
+        shift_bins_ptr[fb + 0] = (alpha_4_sig_cur - base_step) * inv_base;
+        shift_bins_ptr[fb + 1] = (alpha_3_sig_cur - base_step) * inv_base;
+        shift_bins_ptr[fb + 2] = (alpha_2_sig_cur - base_step) * inv_base;
+        shift_bins_ptr[fb + 3] = (alpha_1_sig_cur - base_step) * inv_base;
     }
 
     // Early Exit: Check if any leaf needs branching
     bool any_branching = false;
     for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta - utils::kFloatEps)) {
+        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
             any_branching = true;
             break;
         }
@@ -1882,7 +1873,8 @@ generate_bp_poly_chebyshev(std::span<const std::vector<double>> param_arr,
         for (SizeType i = 0; i < n_freqs; ++i) {
             for (SizeType j = 0; j < n_params; ++j) {
                 const auto idx = (i * n_params) + j;
-                if (shift_bins_batch[idx] < (eta - utils::kFloatEps)) {
+                if (shift_bins_batch[idx] <
+                    (eta * (1.0 - utils::kBranchShiftRelTol))) {
                     dparam_cur_next[idx] = dparam_cur_batch[idx];
                     continue;
                 }

@@ -108,7 +108,10 @@ constexpr SizeType ep_cuda_batch_for_nbins(SizeType nbins,
 ///     when the replanned sweep does not fit.
 /// 20: the circular forecast no longer halves a frequency's branching at its
 ///     first snap split.
-constexpr std::uint32_t kEPMemoryModelVersion = 20U;
+/// 21: symmetric zero-centred derivative ranges use odd grid counts (keeping
+///     zero on a cell centre) and EP branching uses kBranchShiftRelTol to
+///     avoid 2^7 vs 3^4 frequency-split bifurcation.
+constexpr std::uint32_t kEPMemoryModelVersion = 21U;
 
 /// Worst-case size of the per-run harvest store (see PruneRFIConfig).
 /// Normalised: all fields are zero/false when harvesting is disabled.

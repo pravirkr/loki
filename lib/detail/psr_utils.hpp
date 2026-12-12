@@ -195,7 +195,8 @@ inline void branch_one_param_padded(SizeType p,
                                     SizeType branch_max) {
     const SizeType pad_offset = (flat_base + p) * branch_max;
 
-    if (shift_bins_ptr[flat_base + p] >= (eta - utils::kFloatEps)) {
+    if (shift_bins_ptr[flat_base + p] >=
+        (eta * (1.0 - utils::kBranchShiftRelTol))) {
         const auto slice =
             std::span<double>(scratch_params_ptr + pad_offset, branch_max);
         auto [dparam_act, count] = branch_param_padded(
@@ -223,7 +224,8 @@ branch_one_param_padded_crackle(SizeType p,
                                 SizeType branch_max) {
     const SizeType pad_offset = (flat_base + p) * branch_max;
 
-    if (shift_bins_ptr[flat_base + p] >= (eta - utils::kFloatEps)) {
+    if (shift_bins_ptr[flat_base + p] >=
+        (eta * (1.0 - utils::kBranchShiftRelTol))) {
         auto [dparam_act, count] = branch_dparam_crackle(
             sig_cur, dparam_new_ptr[flat_base + p], branch_max);
         scratch_dparams_ptr[flat_base + p] = dparam_act;
@@ -242,7 +244,14 @@ inline SizeType range_param_count(double vmin, double vmax, double dv) {
     if (dv >= (vmax - vmin)) {
         return 1;
     }
-    return static_cast<SizeType>(std::ceil((vmax - vmin) / dv));
+    auto n = static_cast<SizeType>(std::ceil((vmax - vmin) / dv));
+    // Keep zero on a cell centre for symmetric zero-centred ranges [-X, +X]
+    // (e.g. acceleration, jerk), so isolated pulsars never sit half a cell off.
+    if (vmin < 0.0 && vmax > 0.0 &&
+        std::abs(vmin + vmax) <= 1e-12 * (vmax - vmin) && (n % 2 == 0)) {
+        ++n;
+    }
+    return n;
 }
 
 /**
@@ -261,7 +270,7 @@ inline std::vector<double> range_param(double vmin, double vmax, double dv) {
     if (dv >= (vmax - vmin)) {
         return {(vmax + vmin) / 2.0};
     }
-    const auto npoints = static_cast<SizeType>(std::ceil((vmax - vmin) / dv));
+    const auto npoints     = range_param_count(vmin, vmax, dv);
     const double dv_actual = (vmax - vmin) / static_cast<double>(npoints);
 
     std::vector<double> result(npoints);

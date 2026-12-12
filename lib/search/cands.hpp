@@ -337,6 +337,8 @@ struct FFAResultMetadata {
     SizeType nbins_max{};
     double region_growth_factor{};
     double eta{};
+    /// Tolerance ratios below the top FFA level (empty = uniform eta).
+    std::vector<double> eta_schedule;
     bool use_fourier{};
     std::optional<SizeType> bseg_brute;
     std::optional<SizeType> bseg_ffa;

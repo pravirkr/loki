@@ -76,8 +76,10 @@ def test_ffa_freq(
         use_fourier=use_fourier,
         **default_params,
     )
+    # pyloki measures frequency-only drift from the segment start, loki from
+    # the centre: pyloki's eta 1 is loki's eta 0.5 (the same grid).
     cfg_cpp = libloki.configs.PulsarSearchConfig(
-        eta=1,
+        eta=0.5,
         param_limits=param_limits,
         use_fourier=use_fourier,
         nthreads=8,
@@ -114,8 +116,10 @@ def test_ffa_freq_fourier_return_to_time(
         use_fourier=True,
         **default_params,
     )
+    # pyloki measures frequency-only drift from the segment start, loki from
+    # the centre: pyloki's eta 1 is loki's eta 0.5 (the same grid).
     cfg_cpp = libloki.configs.PulsarSearchConfig(
-        eta=1,
+        eta=0.5,
         param_limits=param_limits,
         use_fourier=True,
         nthreads=8,
@@ -144,7 +148,9 @@ def test_ffa_accel(
     use_fourier: bool,
 ) -> None:
     ts_e, ts_v = mock_data
-    param_limits = np.array([[-50.0, 50.0], [143.5, 144.0]], dtype=np.float64)
+    # Asymmetric accel limits: loki keeps odd counts on symmetric zero-centred
+    # ranges, whereas pyloki still uses plain ceil().
+    param_limits = np.array([[-50.0, 49.0], [143.5, 144.0]], dtype=np.float64)
 
     cfg_py = PulsarSearchConfig(
         eta=2,
@@ -152,13 +158,14 @@ def test_ffa_accel(
         use_fourier=use_fourier,
         **default_params,
     )
+    # pyloki uses a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=2,
         param_limits=param_limits,
         use_fourier=use_fourier,
         nthreads=8,
         **default_params,
-    )
+    ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
 
     if use_fourier:
@@ -183,7 +190,9 @@ def test_ffa_accel_fourier_return_to_time(
     default_params: dict[str, Any],
 ) -> None:
     ts_e, ts_v = mock_data
-    param_limits = np.array([[-50.0, 50.0], [143.5, 144.0]], dtype=np.float64)
+    # Asymmetric accel limits: loki keeps odd counts on symmetric zero-centred
+    # ranges, whereas pyloki still uses plain ceil().
+    param_limits = np.array([[-50.0, 49.0], [143.5, 144.0]], dtype=np.float64)
 
     cfg_py = PulsarSearchConfig(
         eta=2,
@@ -191,13 +200,14 @@ def test_ffa_accel_fourier_return_to_time(
         use_fourier=True,
         **default_params,
     )
+    # pyloki uses a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=2,
         param_limits=param_limits,
         use_fourier=True,
         nthreads=8,
         **default_params,
-    )
+    ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
     out_py_time = np.fft.irfft(out_py).astype(np.float32)
     out_cpp, _ = libloki.ffa.compute_ffa_fourier_return_to_time(
@@ -227,21 +237,28 @@ def test_ffa_jerk(
         (-1, 1),
         default_params["nsamps"] * default_params["tsamp"],
     )
+    # Asymmetric jerk/accel limits: loki keeps odd counts on symmetric
+    # zero-centred ranges, whereas pyloki still uses plain ceil().
+    limits = param_limits.limits.copy()
+    limits[0, 1] -= 0.01
+    limits[1, 1] -= 1.0
 
     cfg_py = PulsarSearchConfig(
         eta=4,
-        param_limits=param_limits.limits,
+        param_limits=limits,
         use_fourier=use_fourier,
         **default_params,
     )
 
+    # 3-parameter FFA defaults to a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=4,
-        param_limits=param_limits.limits,
+        param_limits=limits,
         use_fourier=use_fourier,
         nthreads=8,
         **default_params,
     )
+    assert cfg_cpp.eta_schedule == []
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
 
     if use_fourier:
@@ -272,21 +289,28 @@ def test_ffa_jerk_fourier_return_to_time(
         (-1, 1),
         default_params["nsamps"] * default_params["tsamp"],
     )
+    # Asymmetric jerk/accel limits: loki keeps odd counts on symmetric
+    # zero-centred ranges, whereas pyloki still uses plain ceil().
+    limits = param_limits.limits.copy()
+    limits[0, 1] -= 0.01
+    limits[1, 1] -= 1.0
 
     cfg_py = PulsarSearchConfig(
         eta=4,
-        param_limits=param_limits.limits,
+        param_limits=limits,
         use_fourier=True,
         **default_params,
     )
 
+    # 3-parameter FFA defaults to a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=4,
-        param_limits=param_limits.limits,
+        param_limits=limits,
         use_fourier=True,
         nthreads=8,
         **default_params,
     )
+    assert cfg_cpp.eta_schedule == []
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
     out_py_time = np.fft.irfft(out_py).astype(np.float32)
     out_cpp, _ = libloki.ffa.compute_ffa_fourier_return_to_time(

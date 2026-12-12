@@ -256,3 +256,51 @@ TEST_CASE("BruteFold CUDA Fourier parity: reference time and long segments",
         }
     }
 }
+
+TEST_CASE("BruteFold CUDA time domain is reproducible and matches the CPU",
+          "[fold][cuda]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    // 8192 bins are too large for the shared-memory profiles, so they take the
+    // global-memory path; 4096-sample segments test an unsplit partial tail,
+    // 10000-sample segments a split partial tail, and 13288 a single split
+    // segment.
+    constexpr double kTsamp    = 64e-6;
+    constexpr SizeType kNsamps = (3 * 4096) + 1000;
+    const SizeType seg_len =
+        GENERATE(SizeType{4096}, SizeType{10000}, SizeType{13288});
+    const SizeType nbins = GENERATE(SizeType{32}, SizeType{8192});
+    // At 32 bins, 32 KiB shared memory fits 128 frequencies per pass; 300
+    // frequencies exercise multi-pass shared-memory folding across split parts.
+    const SizeType nfreqs =
+        (nbins == 32) ? GENERATE(SizeType{40}, SizeType{300}) : SizeType{40};
+    std::vector<double> freqs;
+    for (SizeType i = 0; i < nfreqs; ++i) {
+        freqs.push_back(1.3 + (2.45 * static_cast<double>(i)));
+    }
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    std::vector<float> ts_e(kNsamps);
+    std::vector<float> ts_v(kNsamps);
+    for (SizeType i = 0; i < kNsamps; ++i) {
+        ts_e[i] = nd(rng);
+        ts_v[i] = 1.0F + (0.1F * std::abs(nd(rng)));
+    }
+    const double t_ref = 0.5 * static_cast<double>(seg_len) * kTsamp;
+    BruteFold<float> bf_cpu(freqs, seg_len, nbins, kNsamps, kTsamp, t_ref,
+                            Exec::cpu(1));
+    BruteFold<float> bf_cuda(freqs, seg_len, nbins, kNsamps, kTsamp, t_ref,
+                             Exec::cuda(0));
+    std::vector<float> fold_cpu(bf_cpu.get_fold_size());
+    std::vector<float> fold_a(bf_cuda.get_fold_size(), -1.0F);
+    std::vector<float> fold_b(bf_cuda.get_fold_size(), -2.0F);
+    bf_cpu.execute(ts_e, ts_v, fold_cpu);
+    bf_cuda.execute(ts_e, ts_v, fold_a);
+    bf_cuda.execute(ts_e, ts_v, fold_b);
+    REQUIRE(fold_a == fold_b);
+    REQUIRE(fold_cpu.size() == fold_a.size());
+    for (SizeType i = 0; i < fold_cpu.size(); ++i) {
+        REQUIRE(fold_a[i] == Approx(fold_cpu[i]).margin(1e-4F));
+    }
+}

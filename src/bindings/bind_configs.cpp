@@ -166,6 +166,13 @@ void bind_configs(py::module_& m) {
              py::arg("target_n_segs") = 128)
         .def("with_nsegments", &FFASearchConfig::with_nsegments,
              py::arg("nsegments"))
+        .def("with_eta_schedule", &FFASearchConfig::with_eta_schedule,
+             py::arg("ratios"),
+             "FFA searches only: tolerance ratio per level below the top "
+             "(index 0 = one below the top; the last entry repeats; [] = "
+             "uniform eta, overriding the Fourier acceleration default).")
+        .def_property_readonly("eta_schedule",
+                               &FFASearchConfig::get_eta_schedule)
         .def_static("from_toml", &FFASearchConfig::from_toml, py::arg("path"),
                     py::arg("nsamps") = std::nullopt,
                     py::arg("tsamp")  = std::nullopt)
@@ -288,6 +295,12 @@ void bind_configs(py::module_& m) {
         .def("with_ep_default_nsegments",
              &PulsarSearchConfig::with_ep_default_nsegments,
              py::arg("target_n_segs") = PulsarSearchConfig::kDefaultEPSegments)
+        .def("with_ffa_eta_schedule",
+             &PulsarSearchConfig::with_ffa_eta_schedule, py::arg("ratios"),
+             "Per-level tolerance ratio for the EP FFA stage below the top "
+             "segment level (index 0 = one below the top; last entry repeats; "
+             "top level and pruning keep nominal eta; Fourier EP defaults to "
+             "[2^-0.5, 0.5]; [] = uniform).")
         .def_static("from_toml", &PulsarSearchConfig::from_toml,
                     py::arg("path"), py::arg("nsamps") = std::nullopt,
                     py::arg("tsamp") = std::nullopt)
@@ -329,6 +342,7 @@ void bind_configs(py::module_& m) {
         .def_readwrite("orbit", &FTC::orbit)
         .def_readwrite("nbins", &FTC::nbins)
         .def_readwrite("eta", &FTC::eta)
+        .def_readwrite("eta_ladder", &FTC::eta_ladder)
         .def_readwrite("ducy_max", &FTC::ducy_max)
         .def_readwrite("wtsp", &FTC::wtsp)
         .def_readwrite("snr_min", &FTC::snr_min)

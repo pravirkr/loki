@@ -772,6 +772,7 @@ FFAResultMetadata::FFAResultMetadata(const search::FFASearchConfig& cfg,
       nbins_max(cfg.get_nbins_max()),
       region_growth_factor(cfg.get_region_growth_factor()),
       eta(cfg.get_eta()),
+      eta_schedule(cfg.get_eta_schedule()),
       use_fourier(cfg.get_use_fourier()),
       bseg_brute(cfg.get_bseg_brute()),
       bseg_ffa(cfg.get_bseg_ffa()) {}
@@ -800,6 +801,10 @@ void FFAResultWriter::write_metadata(const FFAResultMetadata& metadata) {
     h5_file().createAttribute("region_growth_factor",
                               metadata.region_growth_factor);
     h5_file().createAttribute("eta", metadata.eta);
+    // Ratios to eta on the levels below the top; {1} = uniform eta.
+    h5_file().createAttribute("eta_schedule", metadata.eta_schedule.empty()
+                                                  ? std::vector<double>{1.0}
+                                                  : metadata.eta_schedule);
     // Duty-cycle resolution of the grid: eta / nbins turns in every region.
     h5_file().createAttribute("phase_tolerance",
                               metadata.nbins_min > 0
@@ -836,6 +841,10 @@ void FFAResultWriter::write_regions(std::span<const FFASearchConfig> configs) {
         region.createAttribute("source_region", static_cast<std::uint64_t>(i));
         region.createAttribute("nbins", cfg.get_nbins());
         region.createAttribute("eta", cfg.get_eta());
+        const auto schedule = cfg.get_eta_schedule();
+        region.createAttribute("eta_schedule", schedule.empty()
+                                                   ? std::vector<double>{1.0}
+                                                   : schedule);
         region.createAttribute("f_min", cfg.get_f_min());
         region.createAttribute("f_max", cfg.get_f_max());
         region.createAttribute("n_trials", region_trials);

@@ -372,6 +372,10 @@ public:
         file.createAttribute("f_max", m_base_cfg.get_f_max());
         file.createAttribute("nbins", m_base_cfg.get_nbins());
         file.createAttribute("eta", m_base_cfg.get_eta());
+        if (!m_base_cfg.get_eta_schedule().empty()) {
+            file.createAttribute("ffa_eta_schedule",
+                                 m_base_cfg.get_eta_schedule());
+        }
         file.createAttribute("nparams", m_base_cfg.get_nparams());
         file.createAttribute("ducy_max", m_base_cfg.get_ducy_max());
         file.createAttribute("wtsp", m_base_cfg.get_wtsp());
@@ -609,6 +613,19 @@ public:
                 "EPRegionPlanner: cache file '{}' was planned with "
                 "tree_capacity_factor 1, not {}",
                 filepath.string(), m_base_cfg.get_tree_capacity_factor()));
+        }
+        const auto expected_schedule = m_base_cfg.get_eta_schedule();
+        if (file.hasAttribute("ffa_eta_schedule")) {
+            std::vector<double> file_schedule;
+            file.getAttribute("ffa_eta_schedule").read(file_schedule);
+            if (file_schedule != expected_schedule) {
+                throw std::invalid_argument(
+                    "EPRegionPlanner: cache mismatch for 'ffa_eta_schedule'");
+            }
+        } else if (!expected_schedule.empty()) {
+            throw std::invalid_argument(
+                "EPRegionPlanner: cache file was planned with a uniform FFA "
+                "eta, not a non-empty ffa_eta_schedule");
         }
         int file_nthreads{};
         file.getAttribute("nthreads").read(file_nthreads);

@@ -91,15 +91,15 @@ SizeType poly_taylor_branch_accel_batch(std::span<const double> leaves_tree,
 
         // Compute shift bins
         shift_bins_ptr[fb + 0] =
-            std::abs(d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
+            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
         shift_bins_ptr[fb + 1] =
-            std::abs(d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
+            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
     }
 
     // Early Exit: Check if any leaf needs branching
     bool any_branching = false;
     for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta - utils::kFloatEps)) {
+        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
             any_branching = true;
             break;
         }
@@ -235,18 +235,18 @@ SizeType poly_taylor_branch_jerk_batch(std::span<const double> leaves_tree,
         dparam_new_ptr[fb + 1] = d2_sig_new;
         dparam_new_ptr[fb + 2] = d1_sig_new;
 
-        shift_bins_ptr[fb + 0] = std::abs(d3_sig_cur - d3_sig_new) * dt3 *
-                                 nbins_d / (24.0 * dfactor);
+        shift_bins_ptr[fb + 0] =
+            (d3_sig_cur - d3_sig_new) * dt3 * nbins_d / (24.0 * dfactor);
         shift_bins_ptr[fb + 1] =
-            std::abs(d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
+            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
         shift_bins_ptr[fb + 2] =
-            std::abs(d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
+            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
     }
 
     // Early Exit: Check if any leaf needs branching
     bool any_branching = false;
     for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta - utils::kFloatEps)) {
+        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
             any_branching = true;
             break;
         }
@@ -398,20 +398,20 @@ SizeType poly_taylor_branch_snap_batch(std::span<const double> leaves_tree,
         dparam_new_ptr[fb + 2] = d2_sig_new;
         dparam_new_ptr[fb + 3] = d1_sig_new;
 
-        shift_bins_ptr[fb + 0] = std::abs(d4_sig_cur - d4_sig_new) * dt4 *
-                                 nbins_d / (192.0 * dfactor);
-        shift_bins_ptr[fb + 1] = std::abs(d3_sig_cur - d3_sig_new) * dt3 *
-                                 nbins_d / (24.0 * dfactor);
+        shift_bins_ptr[fb + 0] =
+            (d4_sig_cur - d4_sig_new) * dt4 * nbins_d / (192.0 * dfactor);
+        shift_bins_ptr[fb + 1] =
+            (d3_sig_cur - d3_sig_new) * dt3 * nbins_d / (24.0 * dfactor);
         shift_bins_ptr[fb + 2] =
-            std::abs(d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
+            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
         shift_bins_ptr[fb + 3] =
-            std::abs(d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
+            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
     }
 
     // Early Exit: Check if any leaf needs branching
     bool any_branching = false;
     for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta - utils::kFloatEps)) {
+        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
             any_branching = true;
             break;
         }
@@ -1343,7 +1343,8 @@ poly_taylor_branch_batch_generic(std::span<const double> leaves_batch,
             const SizeType pad_offset =
                 (i * n_params * branch_max) + (j * branch_max);
 
-            if (shift_bins_batch[flat_idx] >= (eta - utils::kFloatEps)) {
+            if (shift_bins_batch[flat_idx] >=
+                (eta * (1.0 - utils::kBranchShiftRelTol))) {
                 std::span<double> const slice_span =
                     pad_branched_params.subspan(pad_offset, branch_max);
                 auto [dparam_act, count] = psr_utils::branch_param_padded(
@@ -1717,7 +1718,8 @@ generate_bp_poly_taylor(std::span<const std::vector<double>> param_arr,
         for (SizeType i = 0; i < n_freqs; ++i) {
             for (SizeType j = 0; j < n_params; ++j) {
                 const auto idx = (i * n_params) + j;
-                if (shift_bins_batch[idx] < (eta - utils::kFloatEps)) {
+                if (shift_bins_batch[idx] <
+                    (eta * (1.0 - utils::kBranchShiftRelTol))) {
                     dparam_cur_next[idx] = dparam_cur_batch[idx];
                     continue;
                 }

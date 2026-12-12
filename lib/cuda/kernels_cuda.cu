@@ -1,6 +1,8 @@
 #include "lib/cuda/kernels_cuda.cuh"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -382,129 +384,131 @@ __global__ void kernel_ffa_freq_iter(const float* __restrict__ fold_in,
         fold_in[head_offset + idx_add + nbins];
 }
 
-// CUDA kernel for folding operation with 1D block configuration
-__global__ void kernel_fold_time_1d(const float* __restrict__ ts_e,
-                                    const float* __restrict__ ts_v,
-                                    const uint32_t* __restrict__ phase_map,
-                                    float* __restrict__ fold,
-                                    uint32_t nfreqs,
-                                    uint32_t nsegments,
-                                    uint32_t segment_len,
-                                    uint32_t nbins,
-                                    size_t nsamps) {
-    const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
-    // Total (segment, sample) pairs
-    const uint32_t total_work = nsegments * segment_len;
-
-    if (tid >= total_work || static_cast<size_t>(tid) >= nsamps) {
-        return;
+// Samples of part ipart of a segment split into nsplit parts of sub_len
+// samples: its first sample and its length (0 past the series end).
+__device__ __forceinline__ uint32_t fold_part_len(size_t ipart,
+                                                  uint32_t nsplit,
+                                                  uint32_t segment_len,
+                                                  uint32_t sub_len,
+                                                  size_t nsamps,
+                                                  size_t& seg_base,
+                                                  uint32_t& offset) {
+    const size_t iseg = ipart / nsplit;
+    offset   = static_cast<uint32_t>(ipart - (iseg * nsplit)) * sub_len;
+    seg_base = (iseg * segment_len) + offset;
+    if (offset >= segment_len || seg_base >= nsamps) {
+        return 0U;
     }
-
-    // Decode thread ID to (segment, sample)
-    const uint32_t iseg  = tid / segment_len;
-    const uint32_t isamp = tid - (iseg * segment_len);
-
-    // Process all frequencies for this (segment, sample) pair
-    for (uint32_t ifreq = 0; ifreq < nfreqs; ++ifreq) {
-        const size_t phase_idx =
-            (static_cast<size_t>(ifreq) * segment_len) + isamp;
-        const uint32_t phase_bin = phase_map[phase_idx];
-        const size_t ts_idx = (static_cast<size_t>(iseg) * segment_len) + isamp;
-        const size_t fold_base_idx =
-            (static_cast<size_t>(iseg) * nfreqs + ifreq) * (2U * nbins);
-
-        // Atomic add (but much less contention now!)
-        atomicAdd(&fold[fold_base_idx + phase_bin], ts_e[ts_idx]);
-        atomicAdd(&fold[fold_base_idx + nbins + phase_bin], ts_v[ts_idx]);
-    }
+    return static_cast<uint32_t>(
+        min(static_cast<size_t>(min(sub_len, segment_len - offset)),
+            nsamps - seg_base));
 }
 
-// CUDA kernel for folding operation with 2D block configuration
-__global__ void kernel_fold_time_2d(const float* __restrict__ ts_e,
-                                    const float* __restrict__ ts_v,
-                                    const uint32_t* __restrict__ phase_map,
-                                    float* __restrict__ fold,
-                                    uint32_t nfreqs,
-                                    uint32_t nsegments,
-                                    uint32_t segment_len,
-                                    uint32_t nbins,
-                                    size_t nsamps) {
-    const uint32_t isamp = (blockIdx.x * blockDim.x) + threadIdx.x;
-    if (isamp >= segment_len) {
-        return;
-    }
-    // gridDim.y is capped at 65535, so frequencies stride over it.
-    for (uint32_t ifreq = blockIdx.y; ifreq < nfreqs; ifreq += gridDim.y) {
-        const size_t phase_idx =
-            (static_cast<size_t>(ifreq) * segment_len) + isamp;
-        const uint32_t phase_bin = phase_map[phase_idx];
-        for (uint32_t iseg = 0; iseg < nsegments; ++iseg) {
-            const size_t ts_idx =
-                (static_cast<size_t>(iseg) * segment_len) + isamp;
-            if (ts_idx >= nsamps) {
-                break;
-            }
-            const size_t fold_base_idx =
-                (static_cast<size_t>(iseg) * nfreqs + ifreq) * (2U * nbins);
-
-            atomicAdd(&fold[fold_base_idx + phase_bin], ts_e[ts_idx]);
-            atomicAdd(&fold[fold_base_idx + nbins + phase_bin], ts_v[ts_idx]);
+// Time-domain brute fold, one block per segment part (the whole segment
+// unless it is split). The block's profiles for up to freqs_per_pass
+// frequencies accumulate in shared memory, one thread per frequency adding
+// the part's samples in index order (a fixed summation order, so the fold is
+// reproducible run to run), and are written out contiguously: fold is
+// [part][freq][e, v][nbins].
+__global__ void kernel_fold_time_segment(const float* __restrict__ ts_e,
+                                         const float* __restrict__ ts_v,
+                                         const uint32_t* __restrict__ phase_map,
+                                         float* __restrict__ fold,
+                                         uint32_t nfreqs,
+                                         uint32_t segment_len,
+                                         uint32_t sub_len,
+                                         uint32_t nsplit,
+                                         uint32_t nbins,
+                                         uint32_t freqs_per_pass,
+                                         size_t nsamps) {
+    extern __shared__ float s_prof[]; // NOLINT
+    const size_t ipart       = blockIdx.x;
+    size_t seg_base          = 0;
+    uint32_t offset          = 0;
+    const uint32_t valid_len = fold_part_len(ipart, nsplit, segment_len,
+                                             sub_len, nsamps, seg_base, offset);
+    const uint32_t stride    = 2 * nbins;
+    for (size_t f0 = 0; f0 < nfreqs; f0 += freqs_per_pass) {
+        const auto nf =
+            static_cast<uint32_t>(min(static_cast<size_t>(freqs_per_pass),
+                                      static_cast<size_t>(nfreqs) - f0));
+        const uint32_t nelem = nf * stride;
+        for (uint32_t j = threadIdx.x; j < nelem; j += blockDim.x) {
+            s_prof[j] = 0.0F;
         }
+        __syncthreads();
+        for (uint32_t f = threadIdx.x; f < nf; f += blockDim.x) {
+            const uint32_t* map = phase_map + ((f0 + f) * segment_len) + offset;
+            float* prof         = s_prof + (f * stride);
+            for (uint32_t i = 0; i < valid_len; ++i) {
+                const uint32_t bin = map[i];
+                prof[bin] += ts_e[seg_base + i];
+                prof[nbins + bin] += ts_v[seg_base + i];
+            }
+        }
+        __syncthreads();
+        float* out = fold + (((ipart * nfreqs) + f0) * stride);
+        for (uint32_t j = threadIdx.x; j < nelem; j += blockDim.x) {
+            out[j] = s_prof[j];
+        }
+        __syncthreads();
     }
 }
 
-// One block per (segment, frequency). Block size stays 256, so each sample
-// is atomic-added by the same thread as the old serial-over-segments loop.
-// Segments do not share bins.
-__global__ void kernel_fold_time_shmem(const float* __restrict__ ts_e,
-                                       const float* __restrict__ ts_v,
-                                       const uint32_t* __restrict__ phase_map,
-                                       float* __restrict__ fold,
-                                       uint32_t nfreqs,
-                                       uint32_t nsegments,
-                                       uint32_t segment_len,
-                                       uint32_t nbins,
-                                       size_t nsamps) {
-    extern __shared__ float shared_bins[];
-    float* shared_e = shared_bins;
-    float* shared_v = shared_bins + nbins;
-
-    const uint32_t tid               = threadIdx.x;
-    const uint32_t ifreq             = blockIdx.y;
-    const uint32_t iseg              = blockIdx.x;
-    const uint32_t threads_per_block = blockDim.x;
-    if (ifreq >= nfreqs || iseg >= nsegments) {
+// The same fold for profiles too large for shared memory: one thread per
+// (segment part, frequency) adds the samples in index order into the zeroed
+// fold.
+__global__ void kernel_fold_time_global(const float* __restrict__ ts_e,
+                                        const float* __restrict__ ts_v,
+                                        const uint32_t* __restrict__ phase_map,
+                                        float* __restrict__ fold,
+                                        uint32_t nfreqs,
+                                        size_t nparts,
+                                        uint32_t segment_len,
+                                        uint32_t sub_len,
+                                        uint32_t nsplit,
+                                        uint32_t nbins,
+                                        size_t nsamps) {
+    const size_t tid =
+        (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (tid >= nparts * nfreqs) {
         return;
     }
-
-    for (uint32_t bin = tid; bin < nbins; bin += threads_per_block) {
-        shared_e[bin] = 0.0F;
-        shared_v[bin] = 0.0F;
+    const size_t ipart       = tid / nfreqs;
+    const size_t ifreq       = tid - (ipart * nfreqs);
+    size_t seg_base          = 0;
+    uint32_t offset          = 0;
+    const uint32_t valid_len = fold_part_len(ipart, nsplit, segment_len,
+                                             sub_len, nsamps, seg_base, offset);
+    const uint32_t* map      = phase_map + (ifreq * segment_len) + offset;
+    float* prof              = fold + (tid * 2U * nbins);
+    for (uint32_t i = 0; i < valid_len; ++i) {
+        const uint32_t bin = map[i];
+        prof[bin] += ts_e[seg_base + i];
+        prof[nbins + bin] += ts_v[seg_base + i];
     }
-    __syncthreads();
+}
 
-    const size_t seg_start = static_cast<size_t>(iseg) * segment_len;
-    const uint32_t valid_len =
-        (seg_start >= nsamps)
-            ? 0U
-            : static_cast<uint32_t>(
-                  min(static_cast<size_t>(segment_len), nsamps - seg_start));
-    for (uint32_t isamp = tid; isamp < valid_len; isamp += threads_per_block) {
-        const size_t phase_idx =
-            (static_cast<size_t>(ifreq) * segment_len) + isamp;
-        const uint32_t phase_bin = phase_map[phase_idx];
-        const size_t ts_idx      = seg_start + isamp;
-        atomicAdd(&shared_e[phase_bin], ts_e[ts_idx]);
-        atomicAdd(&shared_v[phase_bin], ts_v[ts_idx]);
+// Sums the parts of each split segment in index order: fold[seg][i] =
+// sum over p of parts[seg * nsplit + p][i], i over [freq][e, v][nbins].
+__global__ void kernel_fold_time_sum_parts(const float* __restrict__ parts,
+                                           float* __restrict__ fold,
+                                           size_t nsegments,
+                                           size_t seg_elems,
+                                           uint32_t nsplit) {
+    const size_t tid =
+        (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (tid >= nsegments * seg_elems) {
+        return;
     }
-    __syncthreads();
-
-    const size_t fold_base_idx =
-        (static_cast<size_t>(iseg) * nfreqs + ifreq) * (2U * nbins);
-    for (uint32_t bin = tid; bin < nbins; bin += threads_per_block) {
-        fold[fold_base_idx + bin]         = shared_e[bin];
-        fold[fold_base_idx + nbins + bin] = shared_v[bin];
+    const size_t iseg = tid / seg_elems;
+    const size_t j    = tid - (iseg * seg_elems);
+    const float* src  = parts + (iseg * nsplit * seg_elems) + j;
+    float acc         = 0.0F;
+    for (uint32_t p = 0; p < nsplit; ++p) {
+        acc += src[p * seg_elems];
     }
+    fold[tid] = acc;
 }
 
 // =============================================================================
@@ -849,59 +853,99 @@ void brute_fold_ts_cuda(const float* __restrict__ ts_e,
                         SizeType segment_len,
                         SizeType nbins,
                         cudaStream_t stream,
-                        SizeType nsamps) {
+                        SizeType nsamps,
+                        bool split_long_segments) {
+    if (nsegments == 0 || nfreqs == 0 || segment_len == 0) {
+        return;
+    }
+    constexpr auto kU32Max =
+        static_cast<SizeType>(std::numeric_limits<uint32_t>::max());
+    error_check::check_less_equal(
+        segment_len, kU32Max,
+        "brute_fold_ts_cuda: segment_len exceeds 32-bit index");
+    error_check::check_less_equal(
+        nfreqs, kU32Max, "brute_fold_ts_cuda: nfreqs exceeds 32-bit index");
+    error_check::check_less_equal(
+        nbins, kU32Max / 2, "brute_fold_ts_cuda: nbins exceeds 32-bit index");
     const size_t total_samps =
         (nsamps == 0) ? (nsegments * segment_len) : nsamps;
-    // The atomic kernels accumulate into the fold, so they need it zeroed.
-    // The shared-memory kernel writes every element.
-    const auto zero_fold = [&] {
-        cuda_utils::check_cuda_call(
-            cudaMemsetAsync(fold, 0,
-                            nsegments * nfreqs * 2 * nbins * sizeof(float),
-                            stream),
-            "brute_fold_ts_cuda: memset fold failed");
-    };
-    // Use 1D block configuration for small nfreqs
-    if (nfreqs <= 64) {
-        const auto total_work               = nsegments * segment_len;
-        constexpr SizeType kThreadsPerBlock = 512;
-        const auto blocks_per_grid =
-            (total_work + kThreadsPerBlock - 1) / kThreadsPerBlock;
-        check_u32_threads(blocks_per_grid, kThreadsPerBlock,
-                          "kernel_fold_time_1d");
-        const dim3 block_dim(kThreadsPerBlock);
-        const dim3 grid_dim(blocks_per_grid);
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-        zero_fold();
-        kernel_fold_time_1d<<<grid_dim, block_dim, 0, stream>>>(
-            ts_e, ts_v, phase_map, fold, nfreqs, nsegments, segment_len, nbins,
-            total_samps);
-    } else if (nbins <= 512 && nfreqs <= 65535) {
-        // Use shared memory for small bin counts
-        constexpr SizeType kThreadsPerBlock = 256;
-        const dim3 block_dim(kThreadsPerBlock);
-        const dim3 grid_dim(static_cast<unsigned>(nsegments),
-                            static_cast<unsigned>(nfreqs));
-        const auto shmem_size = 2 * nbins * sizeof(float);
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
-        kernel_fold_time_shmem<<<grid_dim, block_dim, shmem_size, stream>>>(
-            ts_e, ts_v, phase_map, fold, nfreqs, nsegments, segment_len, nbins,
-            total_samps);
+    constexpr SizeType kSmemBudget = 32U * 1024U;
+    const SizeType per_freq        = 2 * nbins * sizeof(float);
+    const SizeType seg_elems       = nfreqs * 2 * nbins;
+    // Each part's samples are added serially, so long segments with few
+    // segments are split into parts of at least kMinPart samples, summed in
+    // a fixed order afterwards (at most kMaxPartsBytes of partial folds,
+    // outside any caller's memory plan: the searches do not split).
+    constexpr SizeType kMinPart       = 4096;
+    constexpr SizeType kTargetParts   = 1024;
+    constexpr SizeType kMaxPartsBytes = SizeType{1} << 30U;
+    SizeType nsplit                   = 1;
+    if (split_long_segments && segment_len > 2 * kMinPart &&
+        nsegments < kTargetParts) {
+        nsplit = std::min((kTargetParts + nsegments - 1) / nsegments,
+                          segment_len / kMinPart);
+        nsplit = std::min(
+            nsplit,
+            std::max<SizeType>(1, kMaxPartsBytes /
+                                      (nsegments * seg_elems * sizeof(float))));
+    }
+    const SizeType sub_len = (segment_len + nsplit - 1) / nsplit;
+    nsplit                 = (segment_len + sub_len - 1) / sub_len;
+    const SizeType nparts  = nsegments * nsplit;
+    cuda_utils::DeviceVectorNoInit<float> parts_d(
+        nsplit > 1 ? nparts * seg_elems : 0);
+    float* out = nsplit > 1 ? thrust::raw_pointer_cast(parts_d.data()) : fold;
+    if (per_freq <= kSmemBudget) {
+        const SizeType freqs_per_pass =
+            std::clamp<SizeType>(kSmemBudget / per_freq, 1, nfreqs);
+        const SizeType smem = freqs_per_pass * per_freq;
+        const SizeType threads =
+            std::clamp<SizeType>(((freqs_per_pass + 31) / 32) * 32, 32, 256);
+        error_check::check_less_equal(
+            nparts, kU32Max,
+            "kernel_fold_time_segment: grid size exceeds 32-bit limit");
+        const dim3 grid(static_cast<uint32_t>(nparts));
+        cuda_utils::check_kernel_launch_params(grid, dim3(threads), smem);
+        kernel_fold_time_segment<<<grid, static_cast<uint32_t>(threads), smem,
+                                   stream>>>(
+            ts_e, ts_v, phase_map, out, static_cast<uint32_t>(nfreqs),
+            static_cast<uint32_t>(segment_len), static_cast<uint32_t>(sub_len),
+            static_cast<uint32_t>(nsplit), static_cast<uint32_t>(nbins),
+            static_cast<uint32_t>(freqs_per_pass), total_samps);
     } else {
-        // Use 2D block configuration for large nfreqs
-        constexpr SizeType kThreadsPerBlock = 256;
-        const auto blocks_per_grid_x =
-            (segment_len + kThreadsPerBlock - 1) / kThreadsPerBlock;
-        constexpr SizeType kMaxGridY = 65535;
-        const dim3 block_dim(kThreadsPerBlock);
-        const dim3 grid_dim(blocks_per_grid_x, std::min(nfreqs, kMaxGridY), 1);
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-        zero_fold();
-        kernel_fold_time_2d<<<grid_dim, block_dim, 0, stream>>>(
-            ts_e, ts_v, phase_map, fold, nfreqs, nsegments, segment_len, nbins,
+        cuda_utils::check_cuda_call(
+            cudaMemsetAsync(out, 0, nparts * seg_elems * sizeof(float), stream),
+            "brute_fold_ts_cuda: memset fold failed");
+        constexpr SizeType kThreadsPerBlock = 128;
+        const SizeType blocks =
+            ((nparts * nfreqs) + kThreadsPerBlock - 1) / kThreadsPerBlock;
+        check_u32_threads(blocks, kThreadsPerBlock, "kernel_fold_time_global");
+        const dim3 grid(static_cast<uint32_t>(blocks));
+        cuda_utils::check_kernel_launch_params(grid, dim3(kThreadsPerBlock));
+        kernel_fold_time_global<<<grid, kThreadsPerBlock, 0, stream>>>(
+            ts_e, ts_v, phase_map, out, static_cast<uint32_t>(nfreqs), nparts,
+            static_cast<uint32_t>(segment_len), static_cast<uint32_t>(sub_len),
+            static_cast<uint32_t>(nsplit), static_cast<uint32_t>(nbins),
             total_samps);
     }
-    cuda_utils::check_last_cuda_error("kernel_fold launch failed");
+    if (nsplit > 1) {
+        cuda_utils::check_last_cuda_error("brute_fold_ts_cuda launch failed");
+        constexpr SizeType kThreadsPerBlock = 256;
+        const SizeType blocks =
+            ((nsegments * seg_elems) + kThreadsPerBlock - 1) / kThreadsPerBlock;
+        check_u32_threads(blocks, kThreadsPerBlock,
+                          "kernel_fold_time_sum_parts");
+        const dim3 grid(static_cast<uint32_t>(blocks));
+        cuda_utils::check_kernel_launch_params(grid, dim3(kThreadsPerBlock));
+        kernel_fold_time_sum_parts<<<grid, kThreadsPerBlock, 0, stream>>>(
+            out, fold, nsegments, seg_elems, static_cast<uint32_t>(nsplit));
+        cuda_utils::check_last_cuda_error("brute_fold_ts_cuda launch failed");
+        // The partial folds are freed on return.
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "brute_fold_ts_cuda: sync failed");
+        return;
+    }
+    cuda_utils::check_last_cuda_error("brute_fold_ts_cuda launch failed");
 }
 
 void brute_fold_ts_complex_cuda(const float* __restrict__ ts_e,
