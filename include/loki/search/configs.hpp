@@ -63,6 +63,9 @@ struct FFATomlConfig {
 
     SizeType nbins{64};
     double eta{1.0};
+    /// FFA only: the default finer lower levels of Fourier acceleration
+    /// searches (FFASearchConfig::with_eta_schedule); false = uniform eta.
+    bool eta_ladder{true};
     double ducy_max{0.2};
     double wtsp{1.5};
     /// Minimum candidate SNR written to final FFA/EP HDF5. Candidate-enabled
@@ -243,6 +246,19 @@ public:
     /// The same config with @p nsegments FFA output segments.
     [[nodiscard]] FFASearchConfig with_nsegments(SizeType nsegments) const;
 
+    /// FFA searches only: the same config with a tolerance per FFA level
+    /// below the top. `ratios[k]` scales eta on the level k + 1 below the
+    /// top; levels past the end repeat the last entry; the top level (the
+    /// final grid) keeps eta. Each level may be at most 2x finer than the
+    /// level above it. Empty = uniform eta. Unset, Fourier acceleration
+    /// searches (two parameters) use {1, 1, 2^-1/2, 1/2, 2^-3/2, 1/4} and
+    /// every other search a uniform eta. EP configs take a uniform eta and
+    /// reject a non-empty schedule.
+    [[nodiscard]] FFASearchConfig
+    with_eta_schedule(std::vector<double> ratios) const;
+    /// The schedule in use (set, else the default); empty = uniform eta.
+    [[nodiscard]] std::vector<double> get_eta_schedule() const;
+
     // --- TOML Helpers ---
     static FFASearchConfig
     from_toml(const std::filesystem::path& path,
@@ -260,6 +276,8 @@ public:
 protected:
     class Impl;
     explicit FFASearchConfig(std::unique_ptr<Impl> impl);
+    /// For EP: throws on a set schedule and drops the default one.
+    void use_uniform_eta_for_ep();
     std::unique_ptr<Impl> m_impl;
 };
 

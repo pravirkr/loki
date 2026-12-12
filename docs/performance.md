@@ -135,6 +135,55 @@ the FFA and EP workloads and the comparison tools).
   narrow pulses (noise-free, nbins 64, 2^23 samples: S/N² kept 0.45 / 0.65 /
   0.94 → 0.29 / 0.45 / 0.78 at duty cycle 0.01 / 0.02 / 0.05; golden run
   best S/N 29.1 → 28.2). `eta = 0.5` reproduces the old default.
+- Finer lower FFA levels in Fourier acceleration searches (default,
+  `[search] eta_ladder`, `FFASearchConfig::with_eta_schedule`): the top three
+  levels keep `eta`, the levels below are 2^(-1/2) finer each down to
+  `eta / 4`. Each merge snaps to its level's grid and the phase errors add
+  over the levels; the lower levels are cheap, so a finer grid there buys
+  S/N without touching the final grid (same trials, same threshold).
+  Measured on 2^23–2^25 samples of 64 µs, 50–150 Hz, ±300 m/s², nbins 64,
+  RTX 6000 Ada:
+  - full `FFAFreqSweep`, 24 injected pulsars (S/N 25, duty 0.03): mean S/N
+    19.7 → 23.1 (2^23), 19.2 → 22.5 (2^25), for +6 % GPU time at 2^25 (78
+    chunks either way, two runs each); on the CPU (8 threads) +14 % at 2^23
+    (13.0 → 14.8 s) and none measurable at 2^25 (842 → 838 s, one run
+    each); nbins 32 14.8 → 17.4, nbins 96 22.0 → 24.0, ±40 m/s² 19.9 →
+    23.2;
+  - S/N kept against an exact proper-time fold at the truth (noise-free,
+    2^21–2^22 samples, ±60–150 m/s²): uniform 0.79 / 0.78, ladder 0.87 /
+    0.85 at duty 0.03 (2^21 / 2^22); at duty 0.01 (2^21) 0.69 → 0.80;
+  - issue #9 (one bright pulsar per range; `snr_min` 5 at ±40 and 10 at
+    ±300 m/s²): on a uniform grid the pulsar (S/N about 750–790) leaks into
+    a true alias at 2 % of its S/N; with the ladder the strongest unrelated
+    cluster is 0.7–1.4 % and not an alias, and unrelated clusters drop from
+    885–1060 to 32–239. Period-only searches (no ladder) keep the 2 % alias;
+  - noise: the null maximum is unchanged (paired −0.002 ± 0.013), and the
+    detection probability of narrow pulses (duty 0.02) at a 5 % false alarm
+    is 0.22 / 0.43 / 0.67 → 0.48 / 0.70 / 0.89 at injected S/N 6 / 7 / 8;
+  - noise-free swept truths (acceleration up to ±270 m/s², nbins 32–128):
+    the full ladder below gives the S/N of uniform `eta / 2` at every duty
+    cycle.
+  Not kept: the ladder from the level below the top gains a little more
+  (S/N 24.1 at 2^25) but makes the levels that set the chunk memory finer:
+  588 chunks with 58 % overlap, 2.6× the GPU time, and no minimum chunk at a
+  16 GB budget. Gentler floors (`eta / 2`, `eta / 2^(1/2)`) cost as much and
+  gain less. Uniform `eta / 2` costs 7–10× for the same S/N. The time-domain
+  fold gains ≤ 0.03 in S/N² (its loss is the shifts rounded to whole bins),
+  and frequency-only searches spend the same on every level, so both keep a
+  uniform `eta`; EP keeps a uniform `eta` (to be measured separately).
+  Reaching `eta / 4` two levels sooner (`[1, 1, 0.555, 2^(-3/2), 1/4]`,
+  same peak memory) gains +2–5 % S/N² for +6 % time and nothing at
+  nbins 96. Least-squares interpolation of the final grid from 3 nodes,
+  read out at the true parameters (an upper bound), adds 0.00–0.03 to the
+  S/N kept on the ladder, against 0.03–0.04 when the ladder starts one
+  level below the top: not worth a denser final readout. Finer lower levels
+  on the frequency axis only (acceleration keeping the default) cost +16–39
+  % GPU time at 2^25 for +0.2–0.6 S/N, no better than starting the ladder
+  one level higher on both axes. Explicit longer brute segments gain
+  nothing with the ladder (2^23: S/N 22.9–23.1 against 23.05 for the
+  automatic 32–128 samples, up to 2.4× the time); without it, 16384-sample
+  segments give +1.3 S/N for +40 % time.
+  Result files record the schedule in `eta_schedule` (`{1}` = uniform).
 - **Reproducible CUDA brute fold** (2026-12, RTX 6000 Ada): the time-domain
   brute fold (`BruteFold`, and the FFA searches' time-domain folds and
   Fourier chunks above `nbins_min_lossy_bf`) added samples with float
@@ -158,7 +207,7 @@ the FFA and EP workloads and the comparison tools).
 | FP16 / BF16 tree folds | Science change; needs a recovery study |
 | CPU intra-run threading | Workers are `min(nthreads, n_runs)`; with 16 runs a large node idles in the pruning stage. Medium effort, exact numerics required. Measure the pruning share of a CPU production run first. |
 | CUDA seed index list in the memory model (4 B per FFA coordinate, allocated by sliced or masked runs; counted only with RFI control) | About 100 kB per chunk at 25k coordinates, inside the 0.5 GiB unmodelled reserve. Counting it moves chunk edges wherever the limit binds (2026-11-26, 8 CUDA configs: identical at 30 GB; at 4 GB 8 and 11 of 27 chunks of two wide searches moved, edges by up to 3.7 Hz). Add it with the next memory-model version bump. |
-| S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | One mechanism, three reports. Needs an injection and refold harness before any kernel-math change; the 2.5-bin figure has no recorded reproduction. |
+| S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | Measured and reduced for Fourier acceleration FFA searches by the finer lower levels above. Open: EP, period-only searches (a bright pulsar still leaks 2 % into an alias), and the S/N kept in the threshold schemes (issue #39); the 2.5-bin figure has no recorded reproduction. |
 
 ## Measured production profile (2026-11, L40, 2^25 samples, jerk, 16 runs)
 
@@ -297,6 +346,12 @@ where nbins is the same: the chunk extent changes the seed grid and the
 thresholds. Pulses narrower than the phase tolerance are lost at every
 factor (a 0.25 ms pulse below 100 Hz); lower eta, or split the band into
 searches with their own nbins, to search narrower duty cycles. Default 1.5.
+
+FFA acceleration sweep (2^25 samples, 50–150 Hz, ±300 m/s², nbins 64,
+finer lower levels, 40 GB, RTX 6000 Ada, 24 injected pulsars at S/N 25,
+duty 0.03): mean S/N 22.17 / 22.50 / 22.44 and GPU wall 97 / 86 / 49 s
+at factor 1.25 / 1.5 / 2.0. The factor sets the time resolution across a
+region, not the duty-cycle resolution, and stays a user setting.
 
 ### Spectral zap modes
 

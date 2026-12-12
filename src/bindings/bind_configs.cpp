@@ -166,6 +166,13 @@ void bind_configs(py::module_& m) {
              py::arg("target_n_segs") = 128)
         .def("with_nsegments", &FFASearchConfig::with_nsegments,
              py::arg("nsegments"))
+        .def("with_eta_schedule", &FFASearchConfig::with_eta_schedule,
+             py::arg("ratios"),
+             "FFA searches only: tolerance ratio per level below the top "
+             "(index 0 = one below the top; the last entry repeats; [] = "
+             "uniform eta, overriding the Fourier acceleration default).")
+        .def_property_readonly("eta_schedule",
+                               &FFASearchConfig::get_eta_schedule)
         .def_static("from_toml", &FFASearchConfig::from_toml, py::arg("path"),
                     py::arg("nsamps") = std::nullopt,
                     py::arg("tsamp")  = std::nullopt)
