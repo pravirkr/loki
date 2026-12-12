@@ -241,8 +241,24 @@ TEST_CASE("EP chunking charges the input series", "[ep_chunking]") {
     const auto plan_with =
         plan_chunks<float>(cfg, "taylor", designs, 0.0, kLimitGb, big_inputs);
     check_plan_fits(plan_with, big_inputs, kLimitGb);
-    CHECK(count_nbins(plan_with, designs[0].nbins) >
-          count_nbins(plan_without, designs[0].nbins));
+    // The plan built without charging ts_e + ts_v must overflow once those
+    // inputs are charged; charging them forces tighter chunks or more slices.
+    CHECK(ep_sweep_peak_gb<float>(plan_without.chunk_cfgs, big_inputs) >
+          kLimitGb);
+    auto total_slices = [](const loki::algorithms::detail::ChunkPlan& plan,
+                           SizeType nbins) {
+        SizeType total = 0;
+        for (const auto& c : plan.chunk_cfgs) {
+            if (c.cfg.get_nbins() == nbins) {
+                total += c.seed_slice_edges.size() > 1
+                             ? c.seed_slice_edges.size() - 1
+                             : SizeType{1};
+            }
+        }
+        return total;
+    };
+    CHECK(total_slices(plan_with, designs[0].nbins) >
+          total_slices(plan_without, designs[0].nbins));
 }
 
 TEST_CASE("EP chunking charges only the workers that run", "[ep_chunking]") {

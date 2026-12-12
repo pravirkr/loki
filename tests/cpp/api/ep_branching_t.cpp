@@ -182,11 +182,96 @@ TEST_CASE("FFAPlan preserves use_conservative_tile without slicing",
 
     const auto forecast_cons = cons_plan.forecast_branching("taylor", 0U);
     const auto forecast_flat = flat_plan.forecast_branching("taylor", 0U);
-    REQUIRE(forecast_cons.max_children >= forecast_flat.max_children);
+    // Single-stage max_children is not monotone in tile width because an
+    // earlier split on the conservative tile can avoid a larger combined split
+    // later; both forecasts must bound their own per-stage sequence.
+    REQUIRE(forecast_cons.max_children >=
+            static_cast<SizeType>(
+                std::llround(*std::ranges::max_element(approx_cons))));
+    REQUIRE(forecast_flat.max_children >=
+            static_cast<SizeType>(
+                std::llround(*std::ranges::max_element(approx_flat))));
     // Mean branching for threshold solving uses the non-conservative tile.
     REQUIRE(forecast_cons.mean == forecast_flat.mean);
     REQUIRE(cons_plan.get_branching_pattern("taylor", 0U) ==
             flat_plan.get_branching_pattern("taylor", 0U));
+}
+
+TEST_CASE("Symmetric zero-centred derivative ranges keep odd counts",
+          "[ep_branching]") {
+    // At eta = 2, [-50, 50] has ceil(100 / da) = 28 (even); symmetric ranges
+    // bump to odd (29) so zero is an exact cell centre at every FFA level.
+    const std::vector<ParamLimit> sym_limits{
+        {.min = -50.0, .max = 50.0},
+        {.min = 143.5, .max = 144.0},
+    };
+    const loki::search::PulsarSearchConfig sym_cfg(
+        /*nsamps=*/1U << 23U, /*tsamp=*/64e-6, /*nbins=*/64, /*eta=*/2.0,
+        sym_limits, /*ducy_max=*/0.3, /*wtsp=*/1.5, /*use_fourier=*/true,
+        /*nthreads=*/1, /*max_process_memory_gb=*/8.0,
+        /*region_growth_factor=*/2.0, /*nbins_max=*/1024,
+        /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/1024);
+    const loki::plans::FFAPlan<loki::ComplexType> sym_plan(sym_cfg);
+    for (SizeType lvl = 0; lvl < sym_plan.get_n_levels(); ++lvl) {
+        const SizeType na = sym_plan.get_param_counts()[lvl][0];
+        REQUIRE((na % 2U) == 1U);
+        const auto grid = sym_plan.compute_param_grid(lvl);
+        REQUIRE(grid[0].size() == na);
+        CHECK(std::abs(grid[0][na / 2U]) <= 1e-12);
+    }
+    // Asymmetric derivative ranges are not forced odd.
+    const std::vector<ParamLimit> asym_limits{
+        {.min = -50.0, .max = 49.0},
+        {.min = 143.5, .max = 144.0},
+    };
+    const loki::search::PulsarSearchConfig asym_cfg(
+        /*nsamps=*/1U << 23U, /*tsamp=*/64e-6, /*nbins=*/64, /*eta=*/2.0,
+        asym_limits, /*ducy_max=*/0.3, /*wtsp=*/1.5, /*use_fourier=*/true,
+        /*nthreads=*/1, /*max_process_memory_gb=*/8.0,
+        /*region_growth_factor=*/2.0, /*nbins_max=*/1024,
+        /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/1024);
+    const loki::plans::FFAPlan<loki::ComplexType> asym_plan(asym_cfg);
+    CHECK((asym_plan.get_param_counts().back()[0] % 2U) == 0U);
+}
+
+TEST_CASE("EP frequency branching stays dyadic across chunk widths",
+          "[ep_branching]") {
+    // Adjacent and nudged chunks whose ceil-quantized seed frequency step sits
+    // just below nominal must all take the 2^7 = 128 dyadic split ladder
+    // instead of bifurcating into 3^4 = 81.
+    constexpr SizeType kNsamps = 1U << 26U;
+    constexpr SizeType kNseg   = 128U;
+    const std::vector<ParamLimit> chunks{
+        {.min = 676.0, .max = 818.0},
+        {.min = 804.0, .max = 1013.0},
+        {.min = 804.0, .max = 1013.123},
+        {.min = 895.3, .max = 905.3},
+    };
+    for (const auto& freq : chunks) {
+        const std::vector<ParamLimit> limits{
+            {.min = -1e-6, .max = 1e-6},
+            freq,
+        };
+        const loki::search::PulsarSearchConfig cfg(
+            kNsamps, /*tsamp=*/60.235e-6, /*nbins=*/16, /*eta=*/1.5, limits,
+            /*ducy_max=*/0.3, /*wtsp=*/1.5, /*use_fourier=*/true,
+            /*nthreads=*/1, /*max_process_memory_gb=*/32.0,
+            /*region_growth_factor=*/1.5, /*nbins_max=*/16,
+            /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/32,
+            /*nsegments=*/kNseg);
+        const loki::plans::FFAPlan<loki::ComplexType> plan(cfg);
+        for (const std::string_view basis : {"taylor", "chebyshev"}) {
+            const auto bp = plan.get_branching_pattern(basis, 0U);
+            REQUIRE(bp.size() == kNseg - 1U);
+            double prod = 1.0;
+            for (const double v : bp) {
+                prod *= v;
+            }
+            INFO("chunk [" << freq.min << ", " << freq.max << "] basis "
+                           << basis);
+            CHECK(std::abs(prod - static_cast<double>(kNseg)) <= 1e-6);
+        }
+    }
 }
 
 TEST_CASE("Circular branching forecast does not halve on the first snap split",

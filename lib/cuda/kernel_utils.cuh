@@ -267,12 +267,19 @@ branch_param_generate_points_device(double* __restrict__ out_values,
                                     double dparam_cur,
                                     double dparam_new) {
     const double ratio = dparam_cur / dparam_new;
-    uint32_t num_points;
     if (ratio <= 1.0) {
-        num_points = 1;
-    } else {
-        num_points =
-            static_cast<uint32_t>(cuda::std::ceil(ratio - utils::kFloatEps));
+        if (out_size > 0) {
+            out_values[0] = param_cur;
+        }
+        return {dparam_cur, 1};
+    }
+    const uint32_t num_points =
+        static_cast<uint32_t>(cuda::std::ceil(ratio - utils::kFloatEps));
+    if (num_points <= 1) {
+        if (out_size > 0) {
+            out_values[0] = param_cur;
+        }
+        return {dparam_cur, 1};
     }
     // Exact physical span of the newly created child cells
     const double dparam_new_actual =
@@ -327,7 +334,7 @@ branch_one_param_padded_device(uint32_t p,
     // DECISION LOGIC:
     // 1. Is the shift significant? (shift >= eta)
     // 2. Is the new step size physically possible? (sig_new <= range)
-    if (shift >= (eta - utils::kFloatEps)) {
+    if (shift >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
         auto [dparam_act, count] = branch_param_generate_points_device(
             scratch_params + pad_offset, branch_max, cur, sig_cur, sig_new);
         scratch_dparams[flat_base + p] = dparam_act;
@@ -353,7 +360,7 @@ branch_one_param_padded_crackle_device(uint32_t p,
                                        uint32_t flat_base,
                                        uint32_t branch_max) {
     const uint32_t pad_offset = (flat_base + p) * branch_max;
-    if (shift >= (eta - utils::kFloatEps)) {
+    if (shift >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
         const double ratio = sig_cur / sig_new;
         uint32_t num_points;
         if (ratio <= 1.0) {

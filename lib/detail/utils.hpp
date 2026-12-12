@@ -22,6 +22,15 @@ inline constexpr double kInvCval = 3.3356409519815204e-09; // s/m
 inline constexpr double kGMsunOneThird = 5.10078726793173e6;
 // To match the Python output for bitwise consistency
 inline constexpr double kFloatEps = 1e-6; // half-up rounding
+/// Relative margin on the EP branching trigger:
+/// `shift >= eta * (1 - kBranchShiftRelTol)` (ratio >= 1.95).
+/// Absorbs the `ceil` quantization shrink `1 / n_seed` of the initial FFA cell
+/// width down to narrow chunks (`n_seed >= 40`, where `2 * d_act / d_init
+/// >= 1.95`) so chunks consistently follow the dyadic 2, 4, 8, ... split ladder
+/// rather than bifurcating into 3, 9, 27, 81, while never double-splitting at
+/// stage 3
+/// (`3 / 2 = 1.5 < 1.95`).
+inline constexpr double kBranchShiftRelTol = 5e-2;
 /// Bytes per "GB" in every memory limit, getter and log: 2^30 (binary, the
 /// convention of Slurm's `--mem`, top and htop), so `max_process_memory_gb
 /// = 16` is the same amount as `--mem=16G`. See docs/memory.md.

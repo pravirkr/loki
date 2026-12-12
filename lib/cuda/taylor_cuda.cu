@@ -103,9 +103,9 @@ kernel_analyze_and_branch_accel(const double* __restrict__ leaves_tree,
     const double d2_sig_new = dphi * dfactor * 4.0 * inv_dt2;
     const double d1_sig_new = dphi * dfactor * 1.0 * inv_dt;
     const double shift_d2 =
-        fabs(d2_sig_cur - d2_sig_new) * dt2 * nbins / (4.0 * dfactor);
+        (d2_sig_cur - d2_sig_new) * dt2 * nbins / (4.0 * dfactor);
     const double shift_d1 =
-        fabs(d1_sig_cur - d1_sig_new) * dt * nbins / (1.0 * dfactor);
+        (d1_sig_cur - d1_sig_new) * dt * nbins / (1.0 * dfactor);
 
     utils::branch_one_param_padded_device(
         0, d2_cur, d2_sig_cur, d2_sig_new, eta, shift_d2,
@@ -168,13 +168,13 @@ kernel_analyze_and_branch_jerk(const double* __restrict__ leaves_tree,
         double shift;
         if (p == 0) {
             sig_new = dphi * dfactor * 24.0 * inv_dt3;
-            shift   = fabs(sig_cur - sig_new) * dt3 * nbins / (24.0 * dfactor);
+            shift   = (sig_cur - sig_new) * dt3 * nbins / (24.0 * dfactor);
         } else if (p == 1) {
             sig_new = dphi * dfactor * 4.0 * inv_dt2;
-            shift   = fabs(sig_cur - sig_new) * dt2 * nbins / (4.0 * dfactor);
+            shift   = (sig_cur - sig_new) * dt2 * nbins / (4.0 * dfactor);
         } else {
             sig_new = dphi * dfactor * 1.0 * inv_dt;
-            shift   = fabs(sig_cur - sig_new) * dt * nbins / (1.0 * dfactor);
+            shift   = (sig_cur - sig_new) * dt * nbins / (1.0 * dfactor);
         }
         utils::branch_one_param_padded_device(
             p, cur, sig_cur, sig_new, eta, shift, branch_ws.scratch_params,
@@ -240,13 +240,13 @@ kernel_analyze_and_branch_snap(const double* __restrict__ leaves_tree,
     const double d2_sig_new = dphi * dfactor * 4.0 * inv_dt2;
     const double d1_sig_new = dphi * dfactor * 1.0 * inv_dt;
     const double shift_d4 =
-        fabs(d4_sig_cur - d4_sig_new) * dt4 * nbins / (192.0 * dfactor);
+        (d4_sig_cur - d4_sig_new) * dt4 * nbins / (192.0 * dfactor);
     const double shift_d3 =
-        fabs(d3_sig_cur - d3_sig_new) * dt3 * nbins / (24.0 * dfactor);
+        (d3_sig_cur - d3_sig_new) * dt3 * nbins / (24.0 * dfactor);
     const double shift_d2 =
-        fabs(d2_sig_cur - d2_sig_new) * dt2 * nbins / (4.0 * dfactor);
+        (d2_sig_cur - d2_sig_new) * dt2 * nbins / (4.0 * dfactor);
     const double shift_d1 =
-        fabs(d1_sig_cur - d1_sig_new) * dt * nbins / (1.0 * dfactor);
+        (d1_sig_cur - d1_sig_new) * dt * nbins / (1.0 * dfactor);
 
     utils::branch_one_param_padded_device(
         0, d4_cur, d4_sig_cur, d4_sig_new, eta, shift_d4,

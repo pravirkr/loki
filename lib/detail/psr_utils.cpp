@@ -101,7 +101,8 @@ bool split_f(double df_old,
     const auto factor     = std::pow(dt, k + 1) * nbins /
                             math::factorial(static_cast<double>(k + 1));
     const auto factor_opt = factor / std::pow(2.0, k);
-    return std::abs(df_old - df_new) * factor_opt > (eta - utils::kFloatEps);
+    return (df_old - df_new) * factor_opt >
+           (eta * (1.0 - utils::kBranchShiftRelTol));
 }
 
 std::vector<double> poly_taylor_shift_d(std::span<const double> dparam_old,
@@ -118,8 +119,8 @@ std::vector<double> poly_taylor_shift_d(std::span<const double> dparam_old,
         const auto factor =
             std::pow(dt, i + 1) * static_cast<double>(nbins) /
             (math::factorial(static_cast<double>(i + 1)) * orth_factor);
-        shift[n_params - 1 - i] = std::abs(dparam_old[i] - dparam_new[i]) *
-                                  factor * (f_cur / utils::kCval);
+        shift[n_params - 1 - i] =
+            (dparam_old[i] - dparam_new[i]) * factor * (f_cur / utils::kCval);
     }
     return shift;
 }
@@ -159,7 +160,7 @@ void poly_taylor_shift_d_vec(std::span<const double> dparam_old,
         const auto scale_factor = factor_opt / utils::kCval;
         for (SizeType batch_idx = 0; batch_idx < nbatch; ++batch_idx) {
             const SizeType idx    = (batch_idx * nparams) + i;
-            const double diff     = std::abs(dparam_old[idx] - dparam_new[idx]);
+            const double diff     = dparam_old[idx] - dparam_new[idx];
             shift_bins_batch[idx] = diff * scale_factor * f_cur[batch_idx];
         }
     }
@@ -198,7 +199,7 @@ void poly_cheb_shift_vec(std::span<const double> dparam_old,
         const auto scale_factor = nbins_d / utils::kCval;
         for (SizeType batch_idx = 0; batch_idx < nbatch; ++batch_idx) {
             const SizeType idx    = (batch_idx * nparams) + i;
-            const double diff     = std::abs(dparam_old[idx] - dparam_new[idx]);
+            const double diff     = dparam_old[idx] - dparam_new[idx];
             shift_bins_batch[idx] = diff * scale_factor * f_cur[batch_idx];
         }
     }
@@ -217,6 +218,9 @@ branch_param(double param_cur, double dparam_cur, double dparam_new) {
     const double ratio        = dparam_cur / dparam_new;
     const SizeType num_points = std::max(
         1UL, static_cast<SizeType>(std::ceil(ratio - utils::kFloatEps)));
+    if (num_points == 1) {
+        return {{param_cur}, dparam_cur};
+    }
     // Exact physical span of the newly created child cells
     const double dparam_new_actual =
         dparam_cur / static_cast<double>(num_points);
@@ -253,6 +257,10 @@ std::pair<double, SizeType> branch_param_padded(std::span<double> out_values,
     error_check::check_less_equal(num_points, branch_max,
                                   "num_points must be less than or equal to "
                                   "branch_max");
+    if (num_points == 1) {
+        out_values[0] = param_cur;
+        return {dparam_cur, 1};
+    }
     // Exact physical span of the newly created child cells
     const double dparam_new_actual =
         dparam_cur / static_cast<double>(num_points);
