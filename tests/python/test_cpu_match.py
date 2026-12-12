@@ -76,8 +76,10 @@ def test_ffa_freq(
         use_fourier=use_fourier,
         **default_params,
     )
+    # pyloki measures frequency-only drift from the segment start, loki from
+    # the centre: pyloki's eta 1 is loki's eta 0.5 (the same grid).
     cfg_cpp = libloki.configs.PulsarSearchConfig(
-        eta=1,
+        eta=0.5,
         param_limits=param_limits,
         use_fourier=use_fourier,
         nthreads=8,
@@ -114,8 +116,10 @@ def test_ffa_freq_fourier_return_to_time(
         use_fourier=True,
         **default_params,
     )
+    # pyloki measures frequency-only drift from the segment start, loki from
+    # the centre: pyloki's eta 1 is loki's eta 0.5 (the same grid).
     cfg_cpp = libloki.configs.PulsarSearchConfig(
-        eta=1,
+        eta=0.5,
         param_limits=param_limits,
         use_fourier=True,
         nthreads=8,

@@ -122,6 +122,19 @@ the FFA and EP workloads and the comparison tools).
   A 0.25 Hz pulse with duty cycle 0.3 (2^16 samples of 4 ms) refolded at
   S/N 11.7 against 35.1 without preprocessing; with the window raised to 10
   periods of the lowest `--f`, as the searches raise it, S/N 28.7.
+- One meaning of `eta` for every FFA search: the grid step bounds the phase
+  drift from the segment centre, so `eta = 1` samples harmonic `nbins / 2`
+  at its Nyquist rate. Frequency-only searches measured it from the segment
+  start, which gave them a grid twice as dense at the same `eta`. Only the
+  step changed: the frequency-only merge keeps its tail-anchored shifts (a
+  constant phase common to both children costs no S/N), and the new `eta`
+  equals the old `2 * eta` bit for bit (grids at 3 lengths including
+  non-dyadic ones, both fold domains; golden FFA runs identical apart from
+  the `eta` attributes on CPU and CUDA). At the default `eta = 1` a
+  frequency-only search now has half the trials and keeps less S/N for
+  narrow pulses (noise-free, nbins 64, 2^23 samples: S/N² kept 0.45 / 0.65 /
+  0.94 → 0.29 / 0.45 / 0.78 at duty cycle 0.01 / 0.02 / 0.05; golden run
+  best S/N 29.1 → 28.2). `eta = 0.5` reproduces the old default.
 - **Reproducible CUDA brute fold** (2026-12, RTX 6000 Ada): the time-domain
   brute fold (`BruteFold`, and the FFA searches' time-domain folds and
   Fourier chunks above `nbins_min_lossy_bf`) added samples with float

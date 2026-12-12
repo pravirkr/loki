@@ -679,7 +679,7 @@ jerk_max = 0.0
 # Number of profile bins at shortest search period (must be >= 2)
 nbins = 64
 
-# Tolerance in bins across observation duration (typically 1.0)
+# Tolerance in bins of phase drift from the segment centre (typically 1.0)
 eta = 1.0
 
 # Maximum pulse duty cycle (FWTM in phase) for boxcar template width trials
@@ -1303,14 +1303,18 @@ public:
         m_max_process_memory_gb = max_process_memory_gb;
     }
 
+    // The step rule bounds the phase drift from the segment centre for every
+    // search, so eta = 1 samples harmonic nbins / 2 at its Nyquist rate. The
+    // frequency-only merge keeps its tail-anchored shifts: a constant phase
+    // offset is common to both children and costs no S/N.
     std::vector<double> get_dparams_f(double tseg_cur) const {
-        const double t_ref = (m_nparams == 1) ? 0.0 : tseg_cur / 2.0;
+        const double t_ref = tseg_cur / 2.0;
         return psr_utils::poly_taylor_step_f(m_nparams, tseg_cur, m_nbins,
                                              m_eta, t_ref);
     }
 
     std::vector<double> get_dparams(double tseg_cur) const {
-        const double t_ref = (m_nparams == 1) ? 0.0 : tseg_cur / 2.0;
+        const double t_ref = tseg_cur / 2.0;
         return psr_utils::poly_taylor_step_d_f(m_nparams, tseg_cur, m_nbins,
                                                m_eta, m_f_max, t_ref);
     }
@@ -2572,7 +2576,7 @@ jerk_max = 0.0
 # Number of profile bins at shortest search period (must be >= 2)
 nbins = 64
 
-# Tolerance in bins across observation duration (typically 1.0)
+# Tolerance in bins of phase drift from the segment centre (typically 1.0)
 eta = 1.0
 
 # Maximum pulse duty cycle (FWTM in phase) for boxcar template width trials
