@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <numbers>
 #include <random>
@@ -8,12 +10,17 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <highfive/highfive.hpp>
 
+#include "loki/algorithms/ep_regions.hpp"
 #include "loki/algorithms/ffa.hpp"
+#include "loki/algorithms/prune.hpp"
 #include "loki/common/backend.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
+
+#include "temp_dir.hpp"
 
 using Catch::Approx;
 using loki::Backend;
@@ -23,8 +30,11 @@ using loki::ParamLimit;
 using loki::SizeType;
 using loki::algorithms::compute_ffa;
 using loki::algorithms::compute_ffa_scores;
+using loki::algorithms::EPMultiPass;
+using loki::algorithms::EPRegionPlanner;
 using loki::plans::FFAPlan;
 using loki::search::EPSearchConfig;
+using loki::search::EPTomlConfig;
 using loki::search::FFASearchConfig;
 using loki::search::FFATomlConfig;
 
@@ -183,17 +193,156 @@ TEST_CASE("EP configs reject an eta schedule", "[ffa][eta_schedule][ep]") {
     REQUIRE_NOTHROW(make_ep(ffa));
     REQUIRE_THROWS_AS(make_ep(ffa.with_eta_schedule({0.5})),
                       std::invalid_argument);
-    // The FFA-search default is dropped: an EP run from a default config is
-    // the run from an explicitly uniform one.
-    const auto ep_default = make_ep(ffa);
-    const auto ep_uniform = make_ep(ffa.with_eta_schedule({}));
+    // Fourier multi-parameter EP replaces the FFA-search default with the
+    // shallower EP ladder {2^-0.5, 0.5}; an explicitly uniform FFA stays
+    // uniform; time-domain EP stays uniform.
+    const std::vector<double> ep_ladder = {std::numbers::sqrt2 / 2, 0.5};
+    const auto ep_default               = make_ep(ffa);
+    const auto ep_uniform               = make_ep(ffa.with_eta_schedule({}));
+    const auto ep_time                  = make_ep(accel_config(1.0, false));
     REQUIRE(!ffa.get_eta_schedule().empty());
-    REQUIRE(ep_default.get_eta_schedule().empty());
-    REQUIRE(ep_default.get_bseg_brute() == ep_uniform.get_bseg_brute());
-    REQUIRE(counts_of(ep_default) == counts_of(ep_uniform));
-    REQUIRE(
-        counts_of(ep_default.get_updated_ep_config(32, 1.0, 479.5, 480.5)) ==
-        counts_of(ep_uniform.get_updated_ep_config(32, 1.0, 479.5, 480.5)));
+    REQUIRE(ep_default.get_eta_schedule() == ep_ladder);
+    REQUIRE(ep_uniform.get_eta_schedule().empty());
+    REQUIRE(ep_time.get_eta_schedule().empty());
+    REQUIRE(ep_default.with_ffa_eta_schedule({}).get_bseg_brute() ==
+            ep_uniform.get_bseg_brute());
+    REQUIRE(counts_of(ep_default.with_ffa_eta_schedule({})) ==
+            counts_of(ep_uniform));
+    REQUIRE(counts_of(ep_default.get_updated_ep_config(32, 1.0, 479.5, 480.5)
+                          .with_ffa_eta_schedule({})) ==
+            counts_of(ep_uniform.get_updated_ep_config(32, 1.0, 479.5, 480.5)));
+}
+
+TEST_CASE("EP FFA eta schedule default keeps top grid and propagates",
+          "[ffa][eta_schedule][ep]") {
+    const std::vector<double> ep_ladder   = {std::numbers::sqrt2 / 2, 0.5};
+    const std::vector<double> full_ladder = {std::numbers::sqrt2 / 2, 0.5,
+                                             std::numbers::sqrt2 / 4, 0.25};
+    const auto ffa = accel_config(1.0, true).with_nsegments(8);
+    const EPSearchConfig base(ffa, /*prune_poly_order=*/2,
+                              /*p_orb_min=*/7200.0, /*m_c_max=*/0.5,
+                              /*m_p_min=*/1.2,
+                              /*propagator_significance=*/3.0,
+                              /*validation_significance=*/4.0,
+                              /*use_conservative_tile=*/false);
+    const auto uniform   = base.with_ffa_eta_schedule({});
+    const auto scheduled = base.with_ffa_eta_schedule(full_ladder);
+    REQUIRE(base.get_eta_schedule() == ep_ladder);
+    REQUIRE(uniform.get_eta_schedule().empty());
+    REQUIRE(scheduled.get_eta_schedule() == full_ladder);
+    REQUIRE(base.get_bseg_ffa() == uniform.get_bseg_ffa());
+    REQUIRE(scheduled.get_bseg_ffa() == uniform.get_bseg_ffa());
+
+    const FFAPlan<ComplexType> plan_uniform(uniform);
+    const FFAPlan<ComplexType> plan_base(base);
+    const FFAPlan<ComplexType> plan_sched(scheduled);
+    REQUIRE(plan_base.get_ncoords().back() ==
+            plan_uniform.get_ncoords().back());
+    REQUIRE(plan_base.get_dparams_actual().back() ==
+            plan_uniform.get_dparams_actual().back());
+    REQUIRE(plan_sched.get_ncoords().back() ==
+            plan_uniform.get_ncoords().back());
+    REQUIRE(plan_sched.get_dparams_actual().back() ==
+            plan_uniform.get_dparams_actual().back());
+    // At least one level below the top is strictly finer than uniform.
+    bool has_finer      = false;
+    const auto n_levels = std::min(plan_uniform.get_ncoords().size(),
+                                   plan_base.get_ncoords().size());
+    for (SizeType lvl = 0; lvl + 1 < n_levels; ++lvl) {
+        if (plan_base.get_ncoords()[lvl] > plan_uniform.get_ncoords()[lvl]) {
+            has_finer = true;
+        }
+    }
+    REQUIRE(has_finer);
+
+    // Propagates through get_updated_ep_config and with_ep_default_nsegments.
+    const auto updated = base.get_updated_ep_config(32, 1.0, 479.5, 480.5);
+    REQUIRE(updated.get_eta_schedule() == ep_ladder);
+    REQUIRE(updated.get_bseg_ffa() == base.get_bseg_ffa());
+    const auto with_segs = base.with_ep_default_nsegments(16);
+    REQUIRE(with_segs.get_eta_schedule() == ep_ladder);
+
+    // Explicitly clearing back to uniform stays uniform across updates.
+    const auto cleared = scheduled.with_ffa_eta_schedule({});
+    REQUIRE(cleared.get_eta_schedule().empty());
+    REQUIRE(counts_of(cleared) == counts_of(uniform));
+    REQUIRE(cleared.get_updated_ep_config(32, 1.0, 479.5, 480.5)
+                .get_eta_schedule()
+                .empty());
+
+    // Plan cache distinguishes default ladder vs uniform vs custom EP plans.
+    const loki::test::TempDir dir("loki-ep-eta-sched-cache");
+    const auto cache_path = dir / "plan_cache.h5";
+    const EPRegionPlanner<ComplexType> planned_base(
+        base, /*min_pd=*/0.1F, "taylor", /*ref_ducy=*/0.1F, cache_path, {},
+        /*n_workers=*/1, Exec::cpu(1));
+    REQUIRE(planned_base.get_nchunks() >= 1);
+    REQUIRE_NOTHROW(EPRegionPlanner<ComplexType>(
+        base, /*min_pd=*/0.1F, "taylor", /*ref_ducy=*/0.1F, cache_path, {},
+        /*n_workers=*/1, Exec::cpu(1)));
+    REQUIRE_THROWS_AS(EPRegionPlanner<ComplexType>(
+                          uniform, /*min_pd=*/0.1F, "taylor", /*ref_ducy=*/0.1F,
+                          cache_path, {}, /*n_workers=*/1, Exec::cpu(1)),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        EPRegionPlanner<ComplexType>(scheduled, /*min_pd=*/0.1F, "taylor",
+                                     /*ref_ducy=*/0.1F, cache_path, {},
+                                     /*n_workers=*/1, Exec::cpu(1)),
+        std::invalid_argument);
+}
+
+TEST_CASE("EP FFA eta schedule default and override run on CPU and CUDA",
+          "[ffa][eta_schedule][ep][cuda]") {
+    const std::vector<double> ep_ladder = {std::numbers::sqrt2 / 2, 0.5};
+    const auto ts_e                     = noise(kNsamps, 11);
+    const std::vector<float> ts_v(kNsamps, 1.0F);
+    const std::vector<ParamLimit> limits = {{.min = -10.0, .max = 10.0},
+                                            {.min = 140.0, .max = 142.0}};
+    const EPSearchConfig base(kNsamps, kTsamp, /*nbins=*/32, /*eta=*/1.0,
+                              limits, /*ducy_max=*/0.2, /*wtsp=*/1.5,
+                              /*use_fourier=*/true, /*nthreads=*/1,
+                              /*max_process_memory_gb=*/4.0,
+                              /*region_growth_factor=*/1.5, /*nbins_max=*/1024,
+                              /*nbins_min_lossy_bf=*/64,
+                              /*bseg_brute=*/std::nullopt, /*nsegments=*/8,
+                              /*snr_min=*/5.0);
+    const auto explicit_def = base.with_ffa_eta_schedule(ep_ladder);
+    const auto cleared      = base.with_ffa_eta_schedule({});
+    const std::vector<float> thresholds(8, 0.0F);
+    const std::vector<SizeType> ref_segs = {0};
+    const loki::test::TempDir dir("loki-ep-eta-sched-run");
+
+    auto run_ep = [&](const EPSearchConfig& cfg, const std::string& prefix,
+                      Exec exec) {
+        EPMultiPass<ComplexType> mp(
+            cfg, thresholds, /*n_runs=*/std::nullopt, ref_segs,
+            /*ascend_levels=*/{}, /*max_sugg=*/1U << 16U, /*batch_size=*/1024,
+            "taylor", /*show_progress=*/false, {}, exec);
+        mp.execute(ts_e, ts_v, dir.path(), prefix);
+        const auto h5_path = dir / (prefix + "_pruning_nstages_8_results.h5");
+        const HighFive::File file(h5_path.string(), HighFive::File::ReadOnly);
+        return file.getDataSet("runs/000_00/scores").read<std::vector<float>>();
+    };
+
+    const auto cpu_base  = run_ep(base, "cpu_base", Exec::cpu(1));
+    const auto cpu_expl  = run_ep(explicit_def, "cpu_expl", Exec::cpu(1));
+    const auto cpu_clear = run_ep(cleared, "cpu_clear", Exec::cpu(1));
+    REQUIRE(!cpu_base.empty());
+    REQUIRE(cpu_expl == cpu_base);
+    REQUIRE(!cpu_clear.empty());
+    const float cpu_max = *std::max_element(cpu_base.begin(), cpu_base.end());
+
+    if (loki::is_available(Backend::kCUDA)) {
+        const auto gpu_base  = run_ep(base, "gpu_base", Exec::cuda(0));
+        const auto gpu_expl  = run_ep(explicit_def, "gpu_expl", Exec::cuda(0));
+        const auto gpu_clear = run_ep(cleared, "gpu_clear", Exec::cuda(0));
+        REQUIRE(!gpu_base.empty());
+        REQUIRE(gpu_expl == gpu_base);
+        REQUIRE(!gpu_clear.empty());
+        const float gpu_max =
+            *std::max_element(gpu_base.begin(), gpu_base.end());
+        REQUIRE(gpu_max == Approx(cpu_max).margin(1.0e-2F));
+    }
 }
 
 TEST_CASE("eta schedule default: Fourier acceleration searches only",
@@ -240,6 +389,29 @@ TEST_CASE("TOML eta_ladder switches the default off", "[ffa][eta_schedule]") {
     off.acc_min = -100.0;
     off.acc_max = 100.0;
     REQUIRE(off.to_search_config(kNsamps, kTsamp).get_eta_schedule().empty());
+
+    // EP TOML [search] eta_ladder switches the EP default {2^-0.5, 0.5} off.
+    const std::vector<double> ep_ladder = {std::numbers::sqrt2 / 2, 0.5};
+    std::string ep_text(EPTomlConfig::default_toml_string());
+    auto ep_toml = EPTomlConfig::from_string(ep_text);
+    REQUIRE(ep_toml.eta_ladder);
+    ep_toml.f_min   = 10.0;
+    ep_toml.f_max   = 20.0;
+    ep_toml.acc_min = -100.0;
+    ep_toml.acc_max = 100.0;
+    REQUIRE(ep_toml.to_ep_search_config(kNsamps, kTsamp).get_eta_schedule() ==
+            ep_ladder);
+    const auto ep_pos = ep_text.find(on);
+    REQUIRE(ep_pos != std::string::npos);
+    ep_text.replace(ep_pos, on.size(), "eta_ladder = false");
+    auto ep_off = EPTomlConfig::from_string(ep_text);
+    REQUIRE(!ep_off.eta_ladder);
+    ep_off.f_min   = 10.0;
+    ep_off.f_max   = 20.0;
+    ep_off.acc_min = -100.0;
+    ep_off.acc_max = 100.0;
+    REQUIRE(
+        ep_off.to_ep_search_config(kNsamps, kTsamp).get_eta_schedule().empty());
 }
 
 // A level below the top larger than the top (acceleration unresolved on the

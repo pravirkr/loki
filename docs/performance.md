@@ -170,7 +170,8 @@ the FFA and EP workloads and the comparison tools).
   gain less. Uniform `eta / 2` costs 7–10× for the same S/N. The time-domain
   fold gains ≤ 0.03 in S/N² (its loss is the shifts rounded to whole bins),
   and frequency-only searches spend the same on every level, so both keep a
-  uniform `eta`; EP keeps a uniform `eta` (to be measured separately).
+  uniform `eta`; Fourier EP uses its own two-step ladder below the EP FFA top
+  (see "EP FFA tolerance ladder" below).
   Reaching `eta / 4` two levels sooner (`[1, 1, 0.555, 2^(-3/2), 1/4]`,
   same peak memory) gains +2–5 % S/N² for +6 % time and nothing at
   nbins 96. Least-squares interpolation of the final grid from 3 nodes,
@@ -1490,3 +1491,66 @@ Measured 2026-12-08 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
 |---|---|---|
 | 685–1000 Hz (`nbins = 16`, 2 runs) | 2 chunks (13 + 5 slices), peak 97.7 % / 124.5 % of `max_sugg`, 231.0 s | 2 chunks (34 + 9 slices), 0 overloads, peak 38.9 % / 51.3 %, 232.7 s (+0.7 %) |
 | 515–685 Hz (`nbins = 24`, per run) | 2 chunks (35 + 26 slices), 4–6 overloads/run at L11 (147/32 runs), 325.8 s/run | 3 chunks (64 + 58 + 21 slices), 0 overloads, peak 38.5–42.2 %, 326.7 s/run (+0.3 %) |
+
+### EP FFA tolerance ladder (`[search] eta_ladder`, `EPSearchConfig::with_ffa_eta_schedule`)
+
+Fourier EP searches fold 128 base segments with an internal FFA before pruning.
+By default (`[search] eta_ladder = true`), the EP FFA top level and the pruning
+tree keep nominal `eta` (leaving seed counts, branching patterns, and DTS
+thresholds unchanged), while the FFA levels below the EP top step by `2^(-1/2)`
+down to a floor of `0.5` (`{2^(-1/2), 0.5}`). Time-domain EP keeps a uniform
+`eta`.
+
+Because low-frequency and moderate-acceleration EP chunks have `n_accel_top = 1`
+(frequency-only FFA trees), dropping the floor to `0.25`
+(`{2^(-1/2), 0.5, 2^(-3/2), 0.25}`) inflates `max_ffa_buf` by 2.8–3.8x on those
+chunks (splitting a 16 GB `2^25` acceleration plan from 4 to 7 chunks, peak
+5.79 → 15.05 GB; growing `jerk_10_720_2p26` peak 5.78 → 10.81 GB). Capping the
+floor at `0.5` avoids chunk splits (`acc_2p25`: 4 chunks, 9.92 GB;
+`jerk_10_720_2p26`: 11 chunks, 6.56 GB; M79 Band D `circD_2p26`: +0.00 GB)
+while keeping 85–95 % of the S/N gain and beating both uniform and the `0.25`
+floor on cost per detection `L_run = sweep_time / Pd_run`.
+
+Measured 2026-12-11 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+12.4.131, GCC 12.4, Release build, 16 runs per injection, `min_pd = 0.1`):
+
+| Workload | Uniform (`Pd_run`, sweep, `L_run`, VRAM) | Default `{2^-0.5, 0.5}` (`Pd_run`, sweep, `L_run`, VRAM) | Floor `0.25` (`Pd_run`, sweep, `L_run`, VRAM) |
+|---|---|---|---|
+| Accel `2^25`, 64 bins, `eta=1`, `ducy=0.10`, S/N 11 (192 runs) | 0.375, 0.643 s, 1.72 s, 1.06 GB | 0.396, 0.658 s, 1.66 s (-3.5 %), 1.49 GB | 0.406, 0.683 s, 1.68 s (-2.3 %), 2.52 GB |
+| Accel `2^25`, 64 bins, `eta=1`, `ducy=2/64`, S/N 12 (192 runs) | 0.193, 0.625 s, 3.24 s, 1.06 GB | 0.260, 0.642 s, 2.47 s (-23.8 %), 1.49 GB | 0.255, 0.667 s, 2.61 s (-19.4 %), 2.52 GB |
+| Jerk `2^25`, 64 bins, `eta=1`, `ducy=0.10`, S/N 13.5 (192 runs) | 0.641, 0.850 s, 1.33 s, 1.17 GB | 0.708, 0.873 s, 1.23 s (-7.5 %), 1.53 GB | 0.698, 0.898 s, 1.29 s (-3.0 %), 2.56 GB |
+| Jerk `2^25`, 64 bins, `eta=1`, `ducy=2/64`, S/N 14.5 (192 runs) | 0.333, 0.805 s, 2.42 s, 1.17 GB | 0.380, 0.824 s, 2.17 s (-10.3 %), 1.53 GB | 0.380, 0.848 s, 2.23 s (-7.9 %), 2.56 GB |
+| Circular M79 Band D `2^26`, 16 bins, `eta=1.5`, `ducy=0.10`, S/N 32 (160 runs) | 0.094 (4/10 src), 33.27 s, 354.9 s, 14.89 GB | 0.181 (8/10 src), 33.91 s, 187.1 s (-47.3 %), 14.89 GB | 0.194 (7/10 src), 33.90 s, 175.0 s (-50.7 %), 14.89 GB |
+
+Across `2^24` sweeps (`nbins = 16, 64, 128`, `eta = 1.0–1.5`, narrow `2/nbins`
+pulses, 320 run trials/point, CUDA FFA share 5–10 %), the `{2^-0.5, 0.5}`
+ladder cuts `L_run` by 7–41 % in acceleration and 12–40 % in jerk; at equal
+`Pd_run`, `{2^-0.5, 0.5}` at `eta = 1.25` matches `uniform` at `eta = 1.0`
+faster (0.671 vs 0.729 s at 64 bins, accel). On CPU (`2^22`, 16 runs, 4
+threads, `eta = 1.0`), it cuts `L_run` by 5.3 % (`o3_n64`) and 11.5 %
+(`o3_n128`). Plan caches validate the `"ffa_eta_schedule"` attribute; `m_bseg_ffa_lock`
+had 0 failures across 9 production plans (power-of-two and non-power-of-two
+lengths).
+
+Residual retention and grid-free DTS `P_d` (issue #39; DTS stays grid-free,
+measured with `{2^-0.5, 0.5}` active, `2^23`, 16 runs, `min_pd = 0.10`,
+`ref_ducy = 0.10`, default `target_snr = 8.5` accel / `9.2` jerk, 384 runs/pt):
+
+- Canonical `ducy = 0.10` at `nbins = 64, 128` (`>= 6.4` bins wide): residual
+  `rho_fin = 0.80–0.98`, and grid-free DTS delivers `Pd_run = 0.13–0.21`
+  (`>= min_pd = 0.10`) at `target_snr`.
+- Narrow-in-bins regimes (`nbins = 16` even at `ducy = 0.10` = `1.6` bins, or
+  `ducy = 2/nbins` at any `nbins`): `rho_seed = 0.80–0.90`,
+  `rho_fin = 0.52–0.75` (`eta = 1.0`) and `0.42–0.64` (`eta = 1.5`). At
+  default `target_snr`, `Pd_run` drops to `0.018–0.044` (accel, `eta = 1.0`),
+  `0.005–0.034` (jerk, `eta = 1.0`), and `0.000–0.008` (`eta = 1.5`).
+  `Pd_run = 0.10` is reached near `1.25–1.35 * target_snr` (governed by
+  early-level retention rather than `rho_fin`; scaling by `1 / rho_fin`
+  overshoots to `Pd_run = 0.28–0.51`).
+
+Do not retry:
+
+| Idea | Why not |
+|---|---|
+| Uncapped `{2^-0.5, 0.5, 2^-1.5, 0.25}` as universal EP FFA default | Inflates `max_ffa_buf` 2.8–3.8x on `n_accel_top = 1` chunks, splitting 16 GB acceleration plans (`4 -> 7` chunks) and adding ~1 GB VRAM at `2^25` with worse `L_run` than the `0.5` floor. |
+| Snap-compensated lookups in EP Taylor jerk resolve (`poly_taylor_resolve_jerk_batch`) | Confirmed `c_jerk = 4/21` in multi-level FFA jerk (`+6.3 sigma` / `+4.3 %` S/N at 3 jerk levels when absorbing `(dt^2/10) * dj` into `v_new` and `(dt^2/6) * da` into `d_new`, not kept because FFA never runs jerk searches). In EP pruning, base segments are `128x` shorter than `T_obs`, so `j * (T_seg/2)^3 / 6` is `O(10^-3)` bins and `da` offsets average out across 128 segments: across `n_accel_init = 1, 2, 13, 19`, `dR` is within `+/-0.002` (`|z| < 0.85`), noisy `Pd_run` is unchanged, and pruning wall time is 1.5–15 % slower. |

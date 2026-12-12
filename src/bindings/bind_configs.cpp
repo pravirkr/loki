@@ -295,6 +295,12 @@ void bind_configs(py::module_& m) {
         .def("with_ep_default_nsegments",
              &PulsarSearchConfig::with_ep_default_nsegments,
              py::arg("target_n_segs") = PulsarSearchConfig::kDefaultEPSegments)
+        .def("with_ffa_eta_schedule",
+             &PulsarSearchConfig::with_ffa_eta_schedule, py::arg("ratios"),
+             "Per-level tolerance ratio for the EP FFA stage below the top "
+             "segment level (index 0 = one below the top; last entry repeats; "
+             "top level and pruning keep nominal eta; Fourier EP defaults to "
+             "[2^-0.5, 0.5]; [] = uniform).")
         .def_static("from_toml", &PulsarSearchConfig::from_toml,
                     py::arg("path"), py::arg("nsamps") = std::nullopt,
                     py::arg("tsamp") = std::nullopt)

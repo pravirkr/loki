@@ -276,8 +276,9 @@ public:
 protected:
     class Impl;
     explicit FFASearchConfig(std::unique_ptr<Impl> impl);
-    /// For EP: throws on a set schedule and drops the default one.
-    void use_uniform_eta_for_ep();
+    /// For EP: throws on a set schedule and applies the EP FFA default ladder
+    /// (Fourier multi-parameter searches) or uniform eta (time-domain / 1D).
+    void use_ep_eta_default();
     std::unique_ptr<Impl> m_impl;
 };
 
@@ -390,6 +391,14 @@ public:
     [[nodiscard]] EPSearchConfig with_ep_default_nsegments(
         SizeType target_n_segs = kDefaultEPSegments) const;
 
+    /// Per-level tolerance ratio for the EP FFA stage below the top segment
+    /// level (`ratios[k]` scales eta on level k + 1 below the top; levels past
+    /// the end repeat the last entry; the top level and pruning keep nominal
+    /// eta). Fourier multi-parameter EP defaults to {2^-0.5, 0.5}; empty =
+    /// uniform eta.
+    [[nodiscard]] EPSearchConfig
+    with_ffa_eta_schedule(std::vector<double> ratios) const;
+
     /// This configuration with the longest orbital period a circular-orbit
     /// (five-parameter) search keeps, in seconds; empty keeps every period.
     /// The validation kills a leaf whose cell, widened by
@@ -425,6 +434,7 @@ public:
 
 private:
     class EPImpl;
+    EPSearchConfig(FFASearchConfig ffa_cfg, const EPImpl& ep_impl);
     std::unique_ptr<EPImpl> m_ep_impl;
 };
 

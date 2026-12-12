@@ -90,6 +90,13 @@ using Orbit = FFATomlConfig::OrbitLimits;
 const std::vector<double> kAccelEtaLadder{
     1.0, 1.0, std::numbers::sqrt2 / 2, 0.5, std::numbers::sqrt2 / 4, 0.25};
 
+// Default tolerance ratios below the EP FFA top (128 segments) for Fourier EP
+// searches: top level and pruning keep nominal eta; levels below step by
+// 2^(-1/2) down to a floor of 0.5 (avoids 4x buffer inflation on frequency-only
+// chunks while capturing ~90% of the S/N gain). Measured in
+// docs/performance.md.
+const std::vector<double> kEPEtaLadder{std::numbers::sqrt2 / 2, 0.5};
+
 const toml_utils::Schema<Orbit>& orbit_schema() {
     using toml_utils::field;
     static const toml_utils::Schema<Orbit> schema{
@@ -353,6 +360,8 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
             orbit_schema()),
         field<Cfg>("search", "nbins", [](auto& c) -> auto& { return c.nbins; }),
         field<Cfg>("search", "eta", [](auto& c) -> auto& { return c.eta; }),
+        field<Cfg>("search", "eta_ladder",
+                   [](auto& c) -> auto& { return c.eta_ladder; }),
         field<Cfg>("search", "ducy_max",
                    [](auto& c) -> auto& { return c.ducy_max; }),
         field<Cfg>("search", "wtsp", [](auto& c) -> auto& { return c.wtsp; }),
@@ -455,15 +464,9 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
     };
 }
 
-/// The FFA keys, with the FFA-only [search] eta_ladder.
+/// The FFA TOML schema.
 const toml_utils::Schema<FFATomlConfig>& ffa_schema() {
-    static const auto schema = [] {
-        auto fields = ffa_fields<FFATomlConfig>();
-        fields.push_back(toml_utils::field<FFATomlConfig>(
-            "search", "eta_ladder",
-            [](auto& c) -> auto& { return c.eta_ladder; }));
-        return fields;
-    }();
+    static const auto schema = ffa_fields<FFATomlConfig>();
     return schema;
 }
 
@@ -2332,19 +2335,25 @@ EPSearchConfig::EPSearchConfig(SizeType nsamps,
                                          get_nparams(),
                                          target_snr,
                                          overflow_keep_fraction)) {
-    use_uniform_eta_for_ep();
+    use_ep_eta_default();
 }
 
-void FFASearchConfig::use_uniform_eta_for_ep() {
-    // The per-level tolerance is for FFA searches only: an EP run builds its
-    // FFA plan per segment and keeps a uniform eta.
+void FFASearchConfig::use_ep_eta_default() {
+    // Reject a non-empty schedule explicitly set on an FFASearchConfig before
+    // wrapping it in EP (use EPSearchConfig::with_ffa_eta_schedule instead).
+    // An explicit empty schedule (e.g. from TOML eta_ladder = false) stays
+    // uniform; otherwise Fourier multi-parameter EP defaults to kEPEtaLadder.
     if (m_impl->has_explicit_eta_schedule() &&
         !m_impl->get_eta_schedule().empty()) {
         throw std::invalid_argument(
             "eta_schedule is supported for FFA searches only, not EP");
     }
-    if (!m_impl->get_eta_schedule().empty()) {
-        *this = with_eta_schedule({});
+    if (!m_impl->has_explicit_eta_schedule()) {
+        if (m_impl->get_use_fourier() && m_impl->get_nparams() >= 2) {
+            *this = with_eta_schedule(kEPEtaLadder);
+        } else {
+            *this = with_eta_schedule({});
+        }
     }
 }
 
@@ -2369,7 +2378,24 @@ EPSearchConfig::EPSearchConfig(FFASearchConfig ffa_cfg,
                                          get_nparams(),
                                          target_snr,
                                          overflow_keep_fraction)) {
-    use_uniform_eta_for_ep();
+    use_ep_eta_default();
+}
+
+EPSearchConfig::EPSearchConfig(FFASearchConfig ffa_cfg, const EPImpl& ep_impl)
+    : FFASearchConfig(std::move(ffa_cfg)),
+      m_ep_impl(std::make_unique<EPImpl>(ep_impl.m_prune_poly_order,
+                                         ep_impl.m_p_orb_min,
+                                         ep_impl.m_m_c_max,
+                                         ep_impl.m_m_p_min,
+                                         ep_impl.m_propagator_significance,
+                                         ep_impl.m_validation_significance,
+                                         ep_impl.m_use_conservative_tile,
+                                         get_nparams(),
+                                         ep_impl.m_target_snr_override,
+                                         ep_impl.m_overflow_keep_fraction)) {
+    m_ep_impl->m_p_orb_max            = ep_impl.m_p_orb_max;
+    m_ep_impl->m_tree_capacity_factor = ep_impl.m_tree_capacity_factor;
+    m_ep_impl->m_late_archive_top_k   = ep_impl.m_late_archive_top_k;
 }
 
 EPSearchConfig::~EPSearchConfig()                                    = default;
@@ -2431,52 +2457,25 @@ EPSearchConfig EPSearchConfig::get_updated_ep_config(
     SizeType nbins,
     double eta,
     std::span<const ParamLimit> param_limits) const {
-    auto ffa = get_updated_config(nbins, eta, param_limits);
-    auto out = EPSearchConfig(
-        std::move(ffa), m_ep_impl->m_prune_poly_order, m_ep_impl->m_p_orb_min,
-        m_ep_impl->m_m_c_max, m_ep_impl->m_m_p_min,
-        m_ep_impl->m_propagator_significance,
-        m_ep_impl->m_validation_significance,
-        m_ep_impl->m_use_conservative_tile, m_ep_impl->m_target_snr_override,
-        m_ep_impl->m_overflow_keep_fraction);
-    out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
-    out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
-    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
-    return out;
+    return {get_updated_config(nbins, eta, param_limits), *m_ep_impl};
 }
 
 EPSearchConfig EPSearchConfig::get_updated_ep_config(SizeType nbins,
                                                      double eta,
                                                      double f_min,
                                                      double f_max) const {
-    auto ffa = get_updated_config(nbins, eta, f_min, f_max);
-    auto out = EPSearchConfig(
-        std::move(ffa), m_ep_impl->m_prune_poly_order, m_ep_impl->m_p_orb_min,
-        m_ep_impl->m_m_c_max, m_ep_impl->m_m_p_min,
-        m_ep_impl->m_propagator_significance,
-        m_ep_impl->m_validation_significance,
-        m_ep_impl->m_use_conservative_tile, m_ep_impl->m_target_snr_override,
-        m_ep_impl->m_overflow_keep_fraction);
-    out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
-    out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
-    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
-    return out;
+    return {get_updated_config(nbins, eta, f_min, f_max), *m_ep_impl};
 }
 
 EPSearchConfig
 EPSearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
-    auto ffa = FFASearchConfig::with_ep_default_nsegments(target_n_segs);
-    auto out = EPSearchConfig(
-        std::move(ffa), m_ep_impl->m_prune_poly_order, m_ep_impl->m_p_orb_min,
-        m_ep_impl->m_m_c_max, m_ep_impl->m_m_p_min,
-        m_ep_impl->m_propagator_significance,
-        m_ep_impl->m_validation_significance,
-        m_ep_impl->m_use_conservative_tile, m_ep_impl->m_target_snr_override,
-        m_ep_impl->m_overflow_keep_fraction);
-    out.m_ep_impl->m_p_orb_max            = m_ep_impl->m_p_orb_max;
-    out.m_ep_impl->m_tree_capacity_factor = m_ep_impl->m_tree_capacity_factor;
-    out.m_ep_impl->m_late_archive_top_k   = m_ep_impl->m_late_archive_top_k;
-    return out;
+    return {FFASearchConfig::with_ep_default_nsegments(target_n_segs),
+            *m_ep_impl};
+}
+
+EPSearchConfig
+EPSearchConfig::with_ffa_eta_schedule(std::vector<double> ratios) const {
+    return {FFASearchConfig::with_eta_schedule(std::move(ratios)), *m_ep_impl};
 }
 
 EPSearchConfig
@@ -2729,6 +2728,11 @@ nbins = 64
 
 # Tolerance in bins of phase drift from the segment centre (typically 1.0)
 eta = 1.0
+
+# Finer FFA levels below the EP segment top in Fourier searches (eta / 2 at the
+# bottom; top segment level and pruning keep nominal eta). Set to false for a
+# uniform eta on every FFA level.
+eta_ladder = true
 
 # Maximum pulse duty cycle (FWTM in phase) for boxcar template width trials
 ducy_max = 0.2

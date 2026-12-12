@@ -156,13 +156,14 @@ def test_ffa_accel(
         use_fourier=use_fourier,
         **default_params,
     )
+    # pyloki uses a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=2,
         param_limits=param_limits,
         use_fourier=use_fourier,
         nthreads=8,
         **default_params,
-    )
+    ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
 
     if use_fourier:
@@ -195,13 +196,14 @@ def test_ffa_accel_fourier_return_to_time(
         use_fourier=True,
         **default_params,
     )
+    # pyloki uses a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=2,
         param_limits=param_limits,
         use_fourier=True,
         nthreads=8,
         **default_params,
-    )
+    ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
     out_py_time = np.fft.irfft(out_py).astype(np.float32)
     out_cpp, _ = libloki.ffa.compute_ffa_fourier_return_to_time(
@@ -239,13 +241,14 @@ def test_ffa_jerk(
         **default_params,
     )
 
+    # pyloki uses a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=4,
         param_limits=param_limits.limits,
         use_fourier=use_fourier,
         nthreads=8,
         **default_params,
-    )
+    ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
 
     if use_fourier:
@@ -284,13 +287,14 @@ def test_ffa_jerk_fourier_return_to_time(
         **default_params,
     )
 
+    # pyloki uses a uniform eta on every FFA level.
     cfg_cpp = libloki.configs.PulsarSearchConfig(
         eta=4,
         param_limits=param_limits.limits,
         use_fourier=True,
         nthreads=8,
         **default_params,
-    )
+    ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
     out_py_time = np.fft.irfft(out_py).astype(np.float32)
     out_cpp, _ = libloki.ffa.compute_ffa_fourier_return_to_time(
