@@ -28,8 +28,9 @@ the FFA and EP workloads and the comparison tools).
   by under 0.1 %.
 - A change that moves chunk widths or parameter trials needs an injection
   study at 2^25 samples.
-- Time-domain GPU outputs jitter run to run (float atomics in the brute
-  fold): compare against the old-vs-old jitter, not against zero.
+- CUDA FFA outputs are bit-reproducible run to run; the CUDA EP search in
+  the Fourier domain is not (`docs/architecture.md`): compare EP against the
+  old-vs-old jitter, not against zero.
 - Kernel math, RNG streams and output formats never change as a side effect
   of a layout or API change.
 
@@ -121,6 +122,19 @@ the FFA and EP workloads and the comparison tools).
   A 0.25 Hz pulse with duty cycle 0.3 (2^16 samples of 4 ms) refolded at
   S/N 11.7 against 35.1 without preprocessing; with the window raised to 10
   periods of the lowest `--f`, as the searches raise it, S/N 28.7.
+- **Reproducible CUDA brute fold** (2026-12, RTX 6000 Ada): the time-domain
+  brute fold (`BruteFold`, and the FFA searches' time-domain folds and
+  Fourier chunks above `nbins_min_lossy_bf`) added samples with float
+  atomics, so repeated FFA runs differed by up to 2e-5 relative S/N. One
+  thread per frequency now adds the segment's samples in index order (in
+  global memory above 4096 bins): repeated runs are bit-identical, and the
+  sweep's kernel goes from
+  10.7 to 34.9 ms of 1149 ms of kernel time in a 2^23 acceleration sweep
+  (sweep wall 1.83 vs 1.87 s). In standalone `BruteFold`, long segments
+  with few segments are folded in parts of at least 4096 samples, summed in
+  a fixed order: one 2^22-sample segment at 4 frequencies takes 4.8 ms (8.7
+  ms with atomics, 215 ms serial), at 64 frequencies and 256 bins 29.9 ms
+  (22.7 ms with atomics).
 
 ## Deferred, with the reason
 

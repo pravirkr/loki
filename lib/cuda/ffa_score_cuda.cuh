@@ -202,8 +202,9 @@ void brute_fold_phase_map_cuda(const double* freqs,
                                uint32_t* phase_map,
                                cudaStream_t stream);
 
-/// Time-domain brute fold, one block per segment with all frequencies'
-/// profiles in shared memory. Writes every element of the fold.
+/// Time-domain brute fold (brute_fold_ts_cuda without splitting long
+/// segments, so no memory beyond the fold): reproducible run to run. Writes
+/// every element of the fold.
 void brute_fold_segment_cuda(const float* ts_e,
                              const float* ts_v,
                              const uint32_t* phase_map,

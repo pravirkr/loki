@@ -27,7 +27,8 @@ void brute_fold_ts_cuda(const float* __restrict__ ts_e,
                         SizeType segment_len,
                         SizeType nbins,
                         cudaStream_t stream,
-                        SizeType nsamps = 0);
+                        SizeType nsamps          = 0,
+                        bool split_long_segments = true);
 
 void brute_fold_ts_complex_cuda(const float* __restrict__ ts_e,
                                 const float* __restrict__ ts_v,
