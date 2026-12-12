@@ -212,6 +212,8 @@ TEST_CASE("Symmetric zero-centred derivative ranges keep odd counts",
         /*region_growth_factor=*/2.0, /*nbins_max=*/1024,
         /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/1024);
     const loki::plans::FFAPlan<loki::ComplexType> sym_plan(sym_cfg);
+    // Brute level has da >> span (degenerate single-cell symmetric count = 1).
+    REQUIRE(sym_plan.get_param_counts().front()[0] == 1U);
     for (SizeType lvl = 0; lvl < sym_plan.get_n_levels(); ++lvl) {
         const SizeType na = sym_plan.get_param_counts()[lvl][0];
         REQUIRE((na % 2U) == 1U);
@@ -219,6 +221,51 @@ TEST_CASE("Symmetric zero-centred derivative ranges keep odd counts",
         REQUIRE(grid[0].size() == na);
         CHECK(std::abs(grid[0][na / 2U]) <= 1e-12);
     }
+    // Small symmetric range with ceil(span / da) = 2 bumps to 3 centred on 0,
+    // sub-step symmetric [-1e-9, 1e-9] stays 1 centred on 0, zero-width [0, 0]
+    // is rejected when building a grid, and positive frequency ranges stay
+    // even.
+    const auto top_dparams = sym_cfg.get_dparams(sym_cfg.get_tobs());
+    const double a_half    = 0.75 * top_dparams[0];
+    const double f_even_hi = 143.5 + (1.5 * top_dparams[1]);
+    const loki::search::PulsarSearchConfig small_sym_cfg(
+        /*nsamps=*/1U << 23U, /*tsamp=*/64e-6, /*nbins=*/64, /*eta=*/2.0,
+        std::vector<ParamLimit>{{.min = -a_half, .max = a_half},
+                                {.min = 143.5, .max = f_even_hi}},
+        /*ducy_max=*/0.3, /*wtsp=*/1.5, /*use_fourier=*/true,
+        /*nthreads=*/1, /*max_process_memory_gb=*/8.0,
+        /*region_growth_factor=*/2.0, /*nbins_max=*/1024,
+        /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/1024);
+    const loki::plans::FFAPlan<loki::ComplexType> small_sym_plan(small_sym_cfg);
+    const auto top_idx  = small_sym_plan.get_n_levels() - 1U;
+    const auto top_grid = small_sym_plan.compute_param_grid(top_idx);
+    REQUIRE(small_sym_plan.get_param_counts()[top_idx][0] == 3U);
+    CHECK(std::abs(top_grid[0][1]) <= 1e-12);
+    CHECK(small_sym_plan.get_param_counts()[top_idx][1] == 2U);
+
+    const loki::search::PulsarSearchConfig single_cell_cfg(
+        /*nsamps=*/1U << 23U, /*tsamp=*/64e-6, /*nbins=*/64, /*eta=*/2.0,
+        std::vector<ParamLimit>{{.min = -1e-9, .max = 1e-9},
+                                {.min = 143.5, .max = 144.0}},
+        /*ducy_max=*/0.3, /*wtsp=*/1.5, /*use_fourier=*/true,
+        /*nthreads=*/1, /*max_process_memory_gb=*/8.0,
+        /*region_growth_factor=*/2.0, /*nbins_max=*/1024,
+        /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/1024);
+    const loki::plans::FFAPlan<loki::ComplexType> single_plan(single_cell_cfg);
+    REQUIRE(single_plan.get_param_counts().back()[0] == 1U);
+    CHECK(std::abs(single_plan.compute_param_grid(single_plan.get_n_levels() -
+                                                  1U)[0][0]) <= 1e-18);
+
+    const loki::search::PulsarSearchConfig zero_width_cfg(
+        /*nsamps=*/1U << 23U, /*tsamp=*/64e-6, /*nbins=*/64, /*eta=*/2.0,
+        std::vector<ParamLimit>{{.min = 0.0, .max = 0.0},
+                                {.min = 143.5, .max = 144.0}},
+        /*ducy_max=*/0.3, /*wtsp=*/1.5, /*use_fourier=*/true,
+        /*nthreads=*/1, /*max_process_memory_gb=*/8.0,
+        /*region_growth_factor=*/2.0, /*nbins_max=*/1024,
+        /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/1024);
+    REQUIRE_THROWS(loki::plans::FFAPlan<loki::ComplexType>(zero_width_cfg));
+
     // Asymmetric derivative ranges are not forced odd.
     const std::vector<ParamLimit> asym_limits{
         {.min = -50.0, .max = 49.0},

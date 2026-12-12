@@ -28,9 +28,11 @@ the FFA and EP workloads and the comparison tools).
   by under 0.1 %.
 - A change that moves chunk widths or parameter trials needs an injection
   study at 2^25 samples.
-- CUDA FFA outputs are bit-reproducible run to run; the CUDA EP search in
-  the Fourier domain is not (`docs/architecture.md`): compare EP against the
-  old-vs-old jitter, not against zero.
+- CUDA FFA folds, scores, and candidate sets are bit-reproducible run to run
+  (within-chunk candidate row order in `FFAFreqSweep` uses atomic slot
+  claiming); the CUDA EP search in the Fourier domain is not
+  (`docs/architecture.md`): compare EP against the old-vs-old jitter, not
+  against zero.
 - Kernel math, RNG streams and output formats never change as a side effect
   of a layout or API change.
 
@@ -208,7 +210,7 @@ the FFA and EP workloads and the comparison tools).
 | FP16 / BF16 tree folds | Science change; needs a recovery study |
 | CPU intra-run threading | Workers are `min(nthreads, n_runs)`; with 16 runs a large node idles in the pruning stage. Medium effort, exact numerics required. Measure the pruning share of a CPU production run first. |
 | CUDA seed index list in the memory model (4 B per FFA coordinate, allocated by sliced or masked runs; counted only with RFI control) | About 100 kB per chunk at 25k coordinates, inside the 0.5 GiB unmodelled reserve. Counting it moves chunk edges wherever the limit binds (2026-11-26, 8 CUDA configs: identical at 30 GB; at 4 GB 8 and 11 of 27 chunks of two wide searches moved, edges by up to 3.7 Hz). Add it with the next memory-model version bump. |
-| S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | Measured and reduced for Fourier acceleration FFA searches by the finer lower levels above. Open: EP, period-only searches (a bright pulsar still leaks 2 % into an alias), and the S/N kept in the threshold schemes (issue #39); the 2.5-bin figure has no recorded reproduction. |
+| S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | Measured and reduced for Fourier acceleration FFA searches and Fourier multi-parameter EP searches (see EP FFA tolerance ladder below, with residual retention and grid-free DTS `P_d` measurements for issue #39). Open: period-only searches (a bright pulsar still leaks 2 % into an alias); the 2.5-bin figure has no recorded reproduction. |
 
 ## Measured production profile (2026-11, L40, 2^25 samples, jerk, 16 runs)
 

@@ -271,8 +271,12 @@ TEST_CASE("BruteFold CUDA time domain is reproducible and matches the CPU",
     const SizeType seg_len =
         GENERATE(SizeType{4096}, SizeType{10000}, SizeType{13288});
     const SizeType nbins = GENERATE(SizeType{32}, SizeType{8192});
+    // At 32 bins, 32 KiB shared memory fits 128 frequencies per pass; 300
+    // frequencies exercise multi-pass shared-memory folding across split parts.
+    const SizeType nfreqs =
+        (nbins == 32) ? GENERATE(SizeType{40}, SizeType{300}) : SizeType{40};
     std::vector<double> freqs;
-    for (SizeType i = 0; i < 40; ++i) {
+    for (SizeType i = 0; i < nfreqs; ++i) {
         freqs.push_back(1.3 + (2.45 * static_cast<double>(i)));
     }
     std::mt19937 rng(7);

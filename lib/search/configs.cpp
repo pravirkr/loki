@@ -1182,6 +1182,13 @@ constexpr DirectDftCostWeights kDirectDftWeights{
 
 class FFASearchConfig::Impl {
 public:
+    enum class EtaScheduleOrigin {
+        kDefaultFFA,
+        kDefaultAuto,
+        kExplicitFFA,
+        kExplicitEP,
+    };
+
     Impl(SizeType nsamps,
          double tsamp,
          SizeType nbins,
@@ -1200,8 +1207,9 @@ public:
          double snr_min,
          SizeType max_passing_candidates,
          bool use_boxcar_kadane,
-         std::optional<SizeType> bseg_ffa_lock           = std::nullopt,
-         std::optional<std::vector<double>> eta_schedule = std::nullopt)
+         std::optional<SizeType> bseg_ffa_lock = std::nullopt,
+         EtaScheduleOrigin eta_schedule_origin = EtaScheduleOrigin::kDefaultFFA,
+         std::vector<double> eta_schedule_explicit = {})
         : m_nsamps(nsamps),
           m_tsamp(tsamp),
           m_nbins(nbins),
@@ -1222,7 +1230,8 @@ public:
           m_nsegments_explicit(nsegments),
           m_bseg_ffa_lock(bseg_brute.has_value() ? std::nullopt
                                                  : bseg_ffa_lock),
-          m_eta_schedule_explicit(std::move(eta_schedule)) {
+          m_eta_schedule_origin(eta_schedule_origin),
+          m_eta_schedule_explicit(std::move(eta_schedule_explicit)) {
         if (m_param_limits.empty()) {
             throw std::runtime_error("coord_limits must be non-empty");
         }
@@ -1243,9 +1252,7 @@ public:
                                          "nsegments must be >= 1");
         error_check::check_power_of_2(m_nsegments, "nsegments");
         m_nsamps_input = m_nsamps;
-        m_eta_schedule = m_eta_schedule_explicit.value_or(
-            (m_use_fourier && m_nparams == 2) ? kAccelEtaLadder
-                                              : std::vector<double>{});
+        m_eta_schedule = resolve_eta_schedule(m_eta_schedule_origin);
         validate_eta_schedule();
         m_bseg_brute = bseg_brute.has_value() ? resolve_bseg_brute(*bseg_brute)
                                               : get_bseg_brute_default();
@@ -1353,15 +1360,30 @@ public:
         return m_eta_schedule;
     }
 
-    /// Whether the schedule was set (with_eta_schedule, the TOML key) rather
-    /// than taken from the default.
-    [[nodiscard]] bool has_explicit_eta_schedule() const {
-        return m_eta_schedule_explicit.has_value();
+    [[nodiscard]] EtaScheduleOrigin eta_schedule_origin() const noexcept {
+        return m_eta_schedule_origin;
     }
 
     FFASearchConfig with_eta_schedule(std::vector<double> ratios) const {
         return make_config(m_nbins, m_eta, m_param_limits, m_nsegments_explicit,
-                           m_bseg_ffa_lock, std::move(ratios));
+                           m_bseg_ffa_lock, EtaScheduleOrigin::kExplicitFFA,
+                           std::move(ratios));
+    }
+
+    FFASearchConfig with_ep_eta_schedule(std::vector<double> ratios) const {
+        return make_config(m_nbins, m_eta, m_param_limits, m_nsegments_explicit,
+                           m_bseg_ffa_lock, EtaScheduleOrigin::kExplicitEP,
+                           std::move(ratios));
+    }
+
+    FFASearchConfig with_eta_origin(EtaScheduleOrigin next) const {
+        if (resolve_eta_schedule(next) == m_eta_schedule) {
+            auto copy                   = std::make_unique<Impl>(*this);
+            copy->m_eta_schedule_origin = next;
+            return FFASearchConfig(std::move(copy));
+        }
+        return make_config(m_nbins, m_eta, m_param_limits, m_nsegments_explicit,
+                           m_bseg_ffa_lock, next, m_eta_schedule_explicit);
     }
 
     std::vector<double> get_dparams_actual(double tseg_cur) const {
@@ -1444,7 +1466,7 @@ private:
                 std::optional<SizeType> nsegments,
                 std::optional<SizeType> bseg_ffa_lock = std::nullopt) const {
         return make_config(nbins, eta, param_limits, nsegments, bseg_ffa_lock,
-                           m_eta_schedule_explicit);
+                           m_eta_schedule_origin, m_eta_schedule_explicit);
     }
 
     FFASearchConfig
@@ -1453,14 +1475,36 @@ private:
                 std::span<const ParamLimit> param_limits,
                 std::optional<SizeType> nsegments,
                 std::optional<SizeType> bseg_ffa_lock,
-                std::optional<std::vector<double>> eta_schedule) const {
+                EtaScheduleOrigin eta_schedule_origin,
+                std::vector<double> eta_schedule_explicit) const {
         return FFASearchConfig(std::make_unique<Impl>(
             m_nsamps_input, m_tsamp, nbins, eta, param_limits, m_ducy_max,
             m_wtsp, m_use_fourier, m_nthreads, m_max_process_memory_gb,
             m_region_growth_factor, m_nbins_max, m_nbins_min_lossy_bf,
             m_bseg_brute_explicit, nsegments, m_snr_min,
             m_max_passing_candidates, m_use_boxcar_kadane, bseg_ffa_lock,
-            std::move(eta_schedule)));
+            eta_schedule_origin, std::move(eta_schedule_explicit)));
+    }
+
+    [[nodiscard]] std::vector<double>
+    resolve_eta_schedule(EtaScheduleOrigin origin) const {
+        switch (origin) {
+        case EtaScheduleOrigin::kExplicitFFA:
+        case EtaScheduleOrigin::kExplicitEP:
+            return m_eta_schedule_explicit;
+        case EtaScheduleOrigin::kDefaultFFA:
+            return (m_use_fourier && m_nparams == 2) ? kAccelEtaLadder
+                                                     : std::vector<double>{};
+        case EtaScheduleOrigin::kDefaultAuto:
+            if (m_nsegments > 1) {
+                return (m_use_fourier && m_nparams >= 2)
+                           ? kEPEtaLadder
+                           : std::vector<double>{};
+            }
+            return (m_use_fourier && m_nparams == 2) ? kAccelEtaLadder
+                                                     : std::vector<double>{};
+        }
+        return {};
     }
 
     std::vector<double> get_dparams_at(double tseg_cur, double ratio) const {
@@ -1547,8 +1591,10 @@ private:
     std::optional<SizeType> m_nsegments_explicit;
     /// Segment length a chunk config must keep (default bseg_brute only).
     std::optional<SizeType> m_bseg_ffa_lock;
-    /// Set by with_eta_schedule (empty = uniform); unset = the default.
-    std::optional<std::vector<double>> m_eta_schedule_explicit;
+    /// Whether m_eta_schedule comes from an FFA/EP default or an explicit call.
+    EtaScheduleOrigin m_eta_schedule_origin{EtaScheduleOrigin::kDefaultFFA};
+    /// Schedule passed to with_eta_schedule / with_ffa_eta_schedule.
+    std::vector<double> m_eta_schedule_explicit;
     /// Tolerance ratio to eta per FFA level below the top (index 0 = one
     /// below the top); empty = uniform eta.
     std::vector<double> m_eta_schedule;
@@ -2307,24 +2353,27 @@ EPSearchConfig::EPSearchConfig(SizeType nsamps,
                                bool use_boxcar_kadane,
                                std::optional<double> target_snr,
                                double overflow_keep_fraction)
-    : FFASearchConfig(nsamps,
-                      tsamp,
-                      nbins,
-                      eta,
-                      param_limits,
-                      ducy_max,
-                      wtsp,
-                      use_fourier,
-                      nthreads,
-                      max_process_memory_gb,
-                      region_growth_factor,
-                      nbins_max,
-                      nbins_min_lossy_bf,
-                      bseg_brute,
-                      nsegments,
-                      snr_min,
-                      max_passing_candidates,
-                      use_boxcar_kadane),
+    : FFASearchConfig(
+          std::make_unique<Impl>(nsamps,
+                                 tsamp,
+                                 nbins,
+                                 eta,
+                                 param_limits,
+                                 ducy_max,
+                                 wtsp,
+                                 use_fourier,
+                                 nthreads,
+                                 max_process_memory_gb,
+                                 region_growth_factor,
+                                 nbins_max,
+                                 nbins_min_lossy_bf,
+                                 bseg_brute,
+                                 nsegments,
+                                 snr_min,
+                                 max_passing_candidates,
+                                 use_boxcar_kadane,
+                                 std::nullopt,
+                                 Impl::EtaScheduleOrigin::kDefaultAuto)),
       m_ep_impl(std::make_unique<EPImpl>(prune_poly_order,
                                          p_orb_min,
                                          m_c_max,
@@ -2334,26 +2383,28 @@ EPSearchConfig::EPSearchConfig(SizeType nsamps,
                                          use_conservative_tile,
                                          get_nparams(),
                                          target_snr,
-                                         overflow_keep_fraction)) {
-    use_ep_eta_default();
-}
+                                         overflow_keep_fraction)) {}
 
 void FFASearchConfig::use_ep_eta_default() {
     // Reject a non-empty schedule explicitly set on an FFASearchConfig before
     // wrapping it in EP (use EPSearchConfig::with_ffa_eta_schedule instead).
     // An explicit empty schedule (e.g. from TOML eta_ladder = false) stays
-    // uniform; otherwise Fourier multi-parameter EP defaults to kEPEtaLadder.
-    if (m_impl->has_explicit_eta_schedule() &&
-        !m_impl->get_eta_schedule().empty()) {
-        throw std::invalid_argument(
-            "eta_schedule is supported for FFA searches only, not EP");
-    }
-    if (!m_impl->has_explicit_eta_schedule()) {
-        if (m_impl->get_use_fourier() && m_impl->get_nparams() >= 2) {
-            *this = with_eta_schedule(kEPEtaLadder);
-        } else {
-            *this = with_eta_schedule({});
+    // uniform; an implicit schedule uses the FFA default at nsegments == 1 and
+    // kEPEtaLadder once segmented for EP (nsegments > 1).
+    switch (m_impl->eta_schedule_origin()) {
+    case Impl::EtaScheduleOrigin::kExplicitFFA:
+        if (!m_impl->get_eta_schedule().empty()) {
+            throw std::invalid_argument(
+                "eta_schedule is supported for FFA searches only, not EP");
         }
+        *this = m_impl->with_eta_origin(Impl::EtaScheduleOrigin::kExplicitEP);
+        return;
+    case Impl::EtaScheduleOrigin::kDefaultFFA:
+        *this = m_impl->with_eta_origin(Impl::EtaScheduleOrigin::kDefaultAuto);
+        return;
+    case Impl::EtaScheduleOrigin::kDefaultAuto:
+    case Impl::EtaScheduleOrigin::kExplicitEP:
+        return;
     }
 }
 
@@ -2475,7 +2526,7 @@ EPSearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
 
 EPSearchConfig
 EPSearchConfig::with_ffa_eta_schedule(std::vector<double> ratios) const {
-    return {FFASearchConfig::with_eta_schedule(std::move(ratios)), *m_ep_impl};
+    return {m_impl->with_ep_eta_schedule(std::move(ratios)), *m_ep_impl};
 }
 
 EPSearchConfig
@@ -3010,11 +3061,13 @@ EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
     }
     // With neither set, the CLI defaults to 16 runs (clamped to the
     // reference-segment pool); the library prunes every pool segment.
-    auto ffa = to_search_config(override_nsamps, override_tsamp);
-    ffa =
-        nsegments.has_value()
-            ? ffa.with_nsegments(*nsegments)
-            : ffa.with_ep_default_nsegments(EPSearchConfig::kDefaultEPSegments);
+    // Switch to the EP default eta policy before segmenting so bseg_brute,
+    // whole-segment truncation, and tobs reflect the EP FFA schedule.
+    const EPSearchConfig base_ep(
+        to_search_config(override_nsamps, override_tsamp));
+    auto ffa = nsegments.has_value() ? base_ep.with_nsegments(*nsegments)
+                                     : base_ep.with_ep_default_nsegments(
+                                           EPSearchConfig::kDefaultEPSegments);
     if (ffa.get_nparams() < 2) {
         throw std::invalid_argument(
             "frequency-only EP is unsupported: set a search range in "

@@ -342,6 +342,7 @@ void bind_configs(py::module_& m) {
         .def_readwrite("orbit", &FTC::orbit)
         .def_readwrite("nbins", &FTC::nbins)
         .def_readwrite("eta", &FTC::eta)
+        .def_readwrite("eta_ladder", &FTC::eta_ladder)
         .def_readwrite("ducy_max", &FTC::ducy_max)
         .def_readwrite("wtsp", &FTC::wtsp)
         .def_readwrite("snr_min", &FTC::snr_min)

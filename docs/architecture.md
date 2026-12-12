@@ -220,11 +220,12 @@ Domains are `algorithms`, `common`, `detection`, `io`, `pipelines`, `search`,
   `if (!loki::is_available(Backend::kCUDA)) { SKIP("..."); }`. Use
   `#ifdef LOKI_ENABLE_CUDA` only when a test needs internal CUDA types
   (the `*_cuda_t.cpp` files, which nvcc compiles).
-- GPU results are compared to the CPU or to an owning instance bit for bit
-  where the kernel is deterministic. The time-domain brute fold adds each
-  frequency's samples in a fixed order and is reproducible run to run: in
-  index order, as the CPU does, except that the standalone engine folds a
-  long segment in parts and adds the parts in order.
+- GPU results are compared to an owning instance bit for bit where the
+  kernel is deterministic, and to the CPU within floating-point accumulation
+  tolerance. The GPU time-domain brute fold adds each frequency's samples in
+  a fixed order and is bit-reproducible run to run (the CPU folds phase runs
+  via `double` prefix sums, and the standalone GPU engine folds long segments
+  in ordered parts).
 
 ### 7. Namespaces
 

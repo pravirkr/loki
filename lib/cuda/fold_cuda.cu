@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -197,6 +198,17 @@ private:
     }
 
     void compute_phase() {
+        constexpr auto kU32Max =
+            static_cast<SizeType>(std::numeric_limits<uint32_t>::max());
+        error_check::check_less_equal(
+            m_segment_len, kU32Max,
+            "BruteFold segment length does not fit in a 32-bit phase index");
+        error_check::check_less_equal(
+            m_nfreqs, kU32Max,
+            "BruteFold frequency count does not fit in a 32-bit index");
+        error_check::check_less_equal(
+            m_nbins, kU32Max / 2,
+            "BruteFold bin count does not fit in a 32-bit index");
         auto first = thrust::counting_iterator<SizeType>(0);
         auto last =
             thrust::counting_iterator<SizeType>(m_nfreqs * m_segment_len);

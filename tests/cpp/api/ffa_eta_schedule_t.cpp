@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
-#include <limits>
 #include <numbers>
 #include <random>
 #include <stdexcept>
@@ -169,9 +169,10 @@ TEST_CASE("eta schedule validation", "[ffa][eta_schedule]") {
     REQUIRE(cfg.get_eta_schedule().empty());
     REQUIRE_THROWS_AS(cfg.with_eta_schedule({0.0}), std::invalid_argument);
     REQUIRE_THROWS_AS(cfg.with_eta_schedule({-0.5}), std::invalid_argument);
-    REQUIRE_THROWS_AS(
-        cfg.with_eta_schedule({std::numeric_limits<double>::infinity()}),
-        std::invalid_argument);
+    std::vector<double> non_finite(1, 0.0);
+    const std::uint64_t inf_bits = 0x7FF0000000000000ULL;
+    std::memcpy(non_finite.data(), &inf_bits, sizeof(inf_bits));
+    REQUIRE_THROWS_AS(cfg.with_eta_schedule(non_finite), std::invalid_argument);
     // At most 2x finer than the level above (the top is 1).
     REQUIRE_THROWS_AS(cfg.with_eta_schedule({0.4}), std::invalid_argument);
     REQUIRE_THROWS_AS(cfg.with_eta_schedule({1.0, 0.45}),
@@ -211,6 +212,12 @@ TEST_CASE("EP configs reject an eta schedule", "[ffa][eta_schedule][ep]") {
     REQUIRE(counts_of(ep_default.get_updated_ep_config(32, 1.0, 479.5, 480.5)
                           .with_ffa_eta_schedule({})) ==
             counts_of(ep_uniform.get_updated_ep_config(32, 1.0, 479.5, 480.5)));
+    // Round-tripping an EPSearchConfig through EPSearchConfig(FFASearchConfig,
+    // ...) preserves both the implicit EP default and an explicit EP schedule.
+    REQUIRE(make_ep(ep_default).get_eta_schedule() == ep_ladder);
+    REQUIRE(
+        make_ep(ep_default.with_ffa_eta_schedule({0.5})).get_eta_schedule() ==
+        std::vector<double>{0.5});
 }
 
 TEST_CASE("EP FFA eta schedule default keeps top grid and propagates",
@@ -364,6 +371,8 @@ TEST_CASE("eta schedule default: Fourier acceleration searches only",
                 .empty());
     // Period-only and jerk searches keep a uniform eta.
     const std::vector<ParamLimit> period = {{.min = 479.0, .max = 481.0}};
+    const std::vector<ParamLimit> accel  = {{.min = -100.0, .max = 100.0},
+                                            {.min = 479.0, .max = 481.0}};
     const std::vector<ParamLimit> jerk   = {{.min = -1.0, .max = 1.0},
                                             {.min = -100.0, .max = 100.0},
                                             {.min = 479.0, .max = 481.0}};
@@ -371,6 +380,28 @@ TEST_CASE("eta schedule default: Fourier acceleration searches only",
         const FFASearchConfig cfg(kNsamps, kTsamp, 32, 1.0, limits);
         REQUIRE(cfg.get_eta_schedule().empty());
     }
+    // PulsarSearchConfig / EPSearchConfig with nsegments unset (1 segment)
+    // configures pure FFA searches, so 2-param Fourier uses the FFA ladder and
+    // 1-param / 3-param / time-domain stay uniform; once segmented for EP
+    // (nsegments > 1), Fourier multi-parameter searches switch to {2^-0.5,
+    // 0.5}.
+    const std::vector<double> ep_ladder = {std::numbers::sqrt2 / 2, 0.5};
+    const EPSearchConfig psr_accel(kNsamps, kTsamp, 32, 1.0, accel);
+    const EPSearchConfig psr_jerk(kNsamps, kTsamp, 32, 1.0, jerk);
+    const EPSearchConfig psr_period(kNsamps, kTsamp, 32, 1.0, period);
+    const EPSearchConfig psr_time(kNsamps, kTsamp, 32, 1.0, accel, 0.2, 1.5,
+                                  /*use_fourier=*/false);
+    REQUIRE(psr_accel.get_eta_schedule() == ladder);
+    REQUIRE(psr_jerk.get_eta_schedule().empty());
+    REQUIRE(psr_period.get_eta_schedule().empty());
+    REQUIRE(psr_time.get_eta_schedule().empty());
+    REQUIRE(psr_accel.with_ep_default_nsegments(8).get_eta_schedule() ==
+            ep_ladder);
+    REQUIRE(psr_accel.with_nsegments(8).get_eta_schedule() == ep_ladder);
+    REQUIRE(psr_jerk.with_ep_default_nsegments(8).get_eta_schedule() ==
+            ep_ladder);
+    REQUIRE(psr_period.with_ep_default_nsegments(8).get_eta_schedule().empty());
+    REQUIRE(psr_time.with_ep_default_nsegments(8).get_eta_schedule().empty());
 }
 
 TEST_CASE("TOML eta_ladder switches the default off", "[ffa][eta_schedule]") {

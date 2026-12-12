@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -427,17 +428,17 @@ __global__ void kernel_fold_time_segment(const float* __restrict__ ts_e,
     const uint32_t valid_len = fold_part_len(ipart, nsplit, segment_len,
                                              sub_len, nsamps, seg_base, offset);
     const uint32_t stride    = 2 * nbins;
-    for (uint32_t f0 = 0; f0 < nfreqs; f0 += freqs_per_pass) {
-        const uint32_t nf    = min(freqs_per_pass, nfreqs - f0);
+    for (size_t f0 = 0; f0 < nfreqs; f0 += freqs_per_pass) {
+        const auto nf =
+            static_cast<uint32_t>(min(static_cast<size_t>(freqs_per_pass),
+                                      static_cast<size_t>(nfreqs) - f0));
         const uint32_t nelem = nf * stride;
         for (uint32_t j = threadIdx.x; j < nelem; j += blockDim.x) {
             s_prof[j] = 0.0F;
         }
         __syncthreads();
         for (uint32_t f = threadIdx.x; f < nf; f += blockDim.x) {
-            const uint32_t* map = phase_map +
-                                  (static_cast<size_t>(f0 + f) * segment_len) +
-                                  offset;
+            const uint32_t* map = phase_map + ((f0 + f) * segment_len) + offset;
             float* prof         = s_prof + (f * stride);
             for (uint32_t i = 0; i < valid_len; ++i) {
                 const uint32_t bin = map[i];
@@ -857,6 +858,15 @@ void brute_fold_ts_cuda(const float* __restrict__ ts_e,
     if (nsegments == 0 || nfreqs == 0 || segment_len == 0) {
         return;
     }
+    constexpr auto kU32Max =
+        static_cast<SizeType>(std::numeric_limits<uint32_t>::max());
+    error_check::check_less_equal(
+        segment_len, kU32Max,
+        "brute_fold_ts_cuda: segment_len exceeds 32-bit index");
+    error_check::check_less_equal(
+        nfreqs, kU32Max, "brute_fold_ts_cuda: nfreqs exceeds 32-bit index");
+    error_check::check_less_equal(
+        nbins, kU32Max / 2, "brute_fold_ts_cuda: nbins exceeds 32-bit index");
     const size_t total_samps =
         (nsamps == 0) ? (nsegments * segment_len) : nsamps;
     constexpr SizeType kSmemBudget = 32U * 1024U;
@@ -888,8 +898,12 @@ void brute_fold_ts_cuda(const float* __restrict__ ts_e,
     if (per_freq <= kSmemBudget) {
         const SizeType freqs_per_pass =
             std::clamp<SizeType>(kSmemBudget / per_freq, 1, nfreqs);
-        const SizeType smem    = freqs_per_pass * per_freq;
-        const SizeType threads = std::clamp<SizeType>(segment_len, 32, 256);
+        const SizeType smem = freqs_per_pass * per_freq;
+        const SizeType threads =
+            std::clamp<SizeType>(((freqs_per_pass + 31) / 32) * 32, 32, 256);
+        error_check::check_less_equal(
+            nparts, kU32Max,
+            "kernel_fold_time_segment: grid size exceeds 32-bit limit");
         const dim3 grid(static_cast<uint32_t>(nparts));
         cuda_utils::check_kernel_launch_params(grid, dim3(threads), smem);
         kernel_fold_time_segment<<<grid, static_cast<uint32_t>(threads), smem,
