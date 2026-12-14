@@ -201,3 +201,19 @@ def test_birdies_file_and_harmonics(tmp_path) -> None:
     if "cuda" in libloki.available_backends():
         _, _, rep_gpu = io.preprocess(raw, TSAMP, opts, backend="cuda")
         assert rep_gpu.n_zapped == rep_cpu.n_zapped
+
+
+def test_red_noise_gate_table_version() -> None:
+    raw = _noise(1 << 18, seed=29)
+    opts = io.PreprocessOptions()
+    opts.filter_window = 100.0
+    opts.red_noise = io.RedNoiseMode.PowerLaw
+    _, _, rep = io.preprocess(raw, TSAMP, opts, nthreads=1)
+    assert rep.red_noise is not None
+    assert rep.red_noise.status == io.RedNoiseStatus.GateClosed
+    assert rep.red_noise.gate_table_version == "v2-k-varnorm-2026-12-13"
+
+    opts.red_noise_gate_threshold = 20.0
+    _, _, rep_manual = io.preprocess(raw, TSAMP, opts, nthreads=1)
+    assert rep_manual.red_noise is not None
+    assert rep_manual.red_noise.gate_table_version == ""

@@ -19,6 +19,7 @@
 #include "loki/io/preprocess.hpp"
 
 #include "lib/io/preprocess_robust.hpp"
+#include "lib/io/rednoise.hpp"
 
 namespace loki::io::detail {
 
@@ -49,6 +50,14 @@ void block_medians(std::span<const float> x,
                    std::span<std::uint8_t> usable,
                    std::span<float> good,
                    int nthreads);
+
+/// octave_variances() (rednoise.hpp) on @p nthreads threads: the same
+/// result, bit for bit, for every thread count.
+[[nodiscard]] OctaveStats
+octave_variances_cpu(std::span<const float> z,
+                     std::span<const std::uint8_t> mask,
+                     double max_scale,
+                     int nthreads);
 
 /**
  * @brief Robust variance (Gaussian-consistent MAD squared, with a

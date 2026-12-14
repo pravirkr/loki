@@ -10,6 +10,7 @@
 #include <numbers>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <omp.h>
@@ -17,6 +18,7 @@
 #include "loki/common/types.hpp"
 
 #include "lib/cpu/preprocess_kernels.hpp"
+#include "lib/detail/keyed_rng.hpp"
 #include "lib/detail/math.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/io/preprocess_engine.hpp"
@@ -320,15 +322,107 @@ void mask_blocks_cpu(const BlockGrid& g,
     }
 }
 
+/// Red-noise whitening variant: evaluates sqrt and division in double so GCC
+/// under -ffast-math emits exact vsqrtsd/vdivsd matching CUDA bit-for-bit.
+void whiten_exact(std::span<const float> x,
+                  const BlockGrid& grid,
+                  std::span<const float> mu,
+                  std::span<const float> var,
+                  std::span<float> z,
+                  int nthreads) {
+    const SizeType block = grid.block;
+    nthreads             = std::max(nthreads, 1);
+#pragma omp parallel num_threads(nthreads) default(none) shared(grid)          \
+    firstprivate(x, mu, var, z, block) if (grid.n >= kParallelThreshold)
+    {
+        std::vector<float> mub(block);
+        std::vector<float> varb(block);
+#pragma omp for schedule(static)
+        for (SizeType b = 0; b < grid.nblocks; ++b) {
+            interpolate_block(grid, mu, b, mub.data());
+            interpolate_block(grid, var, b, varb.data());
+            const SizeType i0  = grid.begin(b);
+            const SizeType len = grid.end(b) - i0;
+            for (SizeType j = 0; j < len; ++j) {
+                z[i0 + j] =
+                    static_cast<float>(static_cast<double>(x[i0 + j] - mub[j]) /
+                                       std::sqrt(static_cast<double>(varb[j])));
+            }
+        }
+    }
+}
+
 /// The per-sample passes of the robust method on the CPU, in place on ts_e
 /// (x) and ts_v (z).
+/// diff_block_median() over the blocks of @p grid.
+void diff_block_medians_cpu(std::span<const float> x,
+                            std::span<const std::uint8_t> mask,
+                            const BlockGrid& grid,
+                            std::span<float> med,
+                            std::span<std::uint8_t> usable,
+                            int nthreads) {
+    nthreads = std::max(nthreads, 1);
+#pragma omp parallel num_threads(nthreads) default(none) shared(grid)          \
+    firstprivate(x, mask, med, usable) if (grid.n >= kParallelThreshold)
+    {
+        std::vector<float> scratch(grid.block);
+#pragma omp for schedule(static)
+        for (SizeType b = 0; b < grid.nblocks; ++b) {
+            diff_block_median(x, mask, grid, b, scratch.data(), med, usable);
+        }
+    }
+}
+
+/// local_clip_block() over the blocks of @p g.
+void local_clip_cpu(std::span<const float> z,
+                    std::span<std::uint8_t> mask,
+                    const BlockGrid& g,
+                    float clip,
+                    int nthreads) {
+    nthreads = std::max(nthreads, 1);
+#pragma omp parallel num_threads(nthreads) default(none) shared(g)             \
+    firstprivate(z, mask, clip) if (g.n >= kParallelThreshold)
+    {
+        std::vector<float> scratch(g.block);
+#pragma omp for schedule(static)
+        for (SizeType b = 0; b < g.nblocks; ++b) {
+            local_clip_block(z, mask, g, b, clip, scratch.data());
+        }
+    }
+}
+
+/// subtract_lowpass_block() over the blocks of @p grid.
+void subtract_lowpass_cpu(std::span<float> x,
+                          std::span<float> z,
+                          const BlockGrid& grid,
+                          std::span<const float> var,
+                          SizeType block,
+                          std::span<const double> lb,
+                          int nthreads) {
+    nthreads = std::max(nthreads, 1);
+#pragma omp parallel num_threads(nthreads) default(none) shared(grid)          \
+    firstprivate(x, z, var, block, lb) if (grid.n >= kParallelThreshold)
+    {
+        std::vector<float> scratch(grid.block);
+#pragma omp for schedule(static)
+        for (SizeType b = 0; b < grid.nblocks; ++b) {
+            subtract_lowpass_block(x, z, grid, var, block, lb, b,
+                                   scratch.data());
+        }
+    }
+}
+
 class CpuRobustStages final : public RobustStages {
 public:
-    CpuRobustStages(std::span<float> x, std::span<float> z, int nthreads)
+    CpuRobustStages(std::span<float> x,
+                    std::span<float> z,
+                    int nthreads,
+                    bool exact_whiten)
         : m_x(x),
           m_z(z),
           m_mask(x.size(), 1U),
-          m_nthreads(nthreads) {}
+          m_nthreads(nthreads),
+          m_exact_whiten(exact_whiten) {}
 
     void check_finite() override { check_finite_cpu(m_x, m_nthreads); }
 
@@ -361,7 +455,11 @@ public:
     void whiten(const BlockGrid& grid,
                 std::span<const float> mu,
                 std::span<const float> var) override {
-        detail::whiten(m_x, grid, mu, var, m_z, m_nthreads);
+        if (m_exact_whiten) {
+            whiten_exact(m_x, grid, mu, var, m_z, m_nthreads);
+        } else {
+            detail::whiten(m_x, grid, mu, var, m_z, m_nthreads);
+        }
     }
 
     void flag_sums(const BlockGrid& g,
@@ -411,6 +509,41 @@ public:
                    n_mask, m_nthreads);
     }
 
+    void diff_block_medians(const BlockGrid& grid,
+                            std::span<float> med,
+                            std::span<std::uint8_t> usable) override {
+        diff_block_medians_cpu(m_x, m_mask, grid, med, usable, m_nthreads);
+    }
+
+    void local_clip(const BlockGrid& g, float clip) override {
+        local_clip_cpu(m_z, m_mask, g, clip, m_nthreads);
+    }
+
+    OctaveStats octaves(double max_scale) override {
+        return octave_variances_cpu(m_z, m_mask, max_scale, m_nthreads);
+    }
+
+    void subtract_lowpass(const BlockGrid& grid,
+                          std::span<const float> var,
+                          SizeType block,
+                          std::span<const double> lb) override {
+        subtract_lowpass_cpu(m_x, m_z, grid, var, block, lb, m_nthreads);
+    }
+
+    void add_dither(float q, std::uint64_t key, float sign) override {
+        const SizeType n = m_x.size();
+        const float sq   = sign * q;
+        auto x           = m_x;
+#pragma omp parallel for num_threads(m_nthreads)                               \
+    schedule(static) default(none)                                             \
+    firstprivate(n, sq, key, x) if (n > kParallelThreshold)
+        for (SizeType i = 0; i < n; ++i) {
+            x[i] = math::fused_add(x[i], sq, math::keyed_dither(key, i));
+        }
+    }
+
+    std::span<const float> host_input() const override { return m_x; }
+
     SizeType nsamps() const override { return m_x.size(); }
 
     SizeType longest_zero_run() override {
@@ -423,6 +556,7 @@ private:
     std::vector<std::uint8_t> m_mask;
     std::vector<std::uint8_t> m_flagged; // zapped Fourier bins
     int m_nthreads;
+    bool m_exact_whiten;
 };
 
 PreprocessReport preprocess_robust(std::span<float> x,
@@ -431,7 +565,8 @@ PreprocessReport preprocess_robust(std::span<float> x,
                                    const PreprocessOptions& o,
                                    int nthreads) {
     // ts_v doubles as the whitened-residual scratch until the output pass.
-    CpuRobustStages stages(x, ts_v, nthreads);
+    CpuRobustStages stages(x, ts_v, nthreads,
+                           o.red_noise != RedNoiseMode::kOff);
     return run_robust(stages, tsamp, o);
 }
 
@@ -471,6 +606,218 @@ void interpolate_block(const BlockGrid& grid,
     } else {
         std::fill(out + j_hi, out + len, values[b]);
     }
+}
+
+namespace {
+
+/// Squared normalised second differences of the valid triples of a level of
+/// @p m samples, packed into @p d2 in index order; returns their count.
+SizeType octave_level_d2(const double* cur,
+                         const double* valid,
+                         SizeType m,
+                         double* d2,
+                         int nthreads) {
+    const SizeType ntri = m - 2;
+    std::vector<SizeType> offs(static_cast<SizeType>(nthreads) + 1, 0);
+    int team = 1;
+#pragma omp parallel num_threads(nthreads) default(none)                       \
+    firstprivate(cur, valid, ntri, d2)                                         \
+    shared(offs, team) if (ntri >= kParallelThreshold)
+    {
+        const auto t      = static_cast<SizeType>(omp_get_thread_num());
+        const auto nt     = static_cast<SizeType>(omp_get_num_threads());
+        const SizeType lo = (ntri * t) / nt;
+        const SizeType hi = (ntri * (t + 1)) / nt;
+        SizeType c        = 0;
+        for (SizeType i = lo; i < hi; ++i) {
+            c += octave_triple_valid(valid, i) ? 1 : 0;
+        }
+        offs[t + 1] = c;
+#pragma omp barrier
+#pragma omp single
+        {
+            team = static_cast<int>(nt);
+            for (SizeType k = 0; k < nt; ++k) {
+                offs[k + 1] += offs[k];
+            }
+        }
+        SizeType o = offs[t];
+        for (SizeType i = lo; i < hi; ++i) {
+            if (octave_triple_valid(valid, i)) {
+                d2[o++] = octave_triple_d2(cur, valid, i);
+            }
+        }
+    }
+    return offs[static_cast<SizeType>(team)];
+}
+
+/// Top 16 bits of a non-negative double: they sort as the values do.
+SizeType octave_key(double x) noexcept {
+    return static_cast<SizeType>(std::bit_cast<std::uint64_t>(x) >> 48U);
+}
+
+/// Copies the values of @p v with octave_key() @p bucket into @p sel (sized
+/// to their count), in no particular order.
+void gather_bucket(std::span<const double> v,
+                   SizeType bucket,
+                   std::span<double> sel,
+                   int nthreads) {
+    const SizeType n = v.size();
+    std::vector<SizeType> offs(static_cast<SizeType>(nthreads) + 1, 0);
+#pragma omp parallel num_threads(nthreads) default(none)                       \
+    firstprivate(v, n, bucket, sel) shared(offs)
+    {
+        const auto t      = static_cast<SizeType>(omp_get_thread_num());
+        const auto nt     = static_cast<SizeType>(omp_get_num_threads());
+        const SizeType lo = (n * t) / nt;
+        const SizeType hi = (n * (t + 1)) / nt;
+        SizeType c        = 0;
+        for (SizeType i = lo; i < hi; ++i) {
+            c += octave_key(v[i]) == bucket ? 1 : 0;
+        }
+        offs[t + 1] = c;
+#pragma omp barrier
+#pragma omp single
+        {
+            for (SizeType k = 0; k < nt; ++k) {
+                offs[k + 1] += offs[k];
+            }
+        }
+        SizeType o = offs[t];
+        for (SizeType i = lo; i < hi; ++i) {
+            if (octave_key(v[i]) == bucket) {
+                sel[o++] = v[i];
+            }
+        }
+    }
+}
+
+/// Median of @p v (the mean of the two middle values for even sizes): the
+/// value of the serial nth_element median for every thread count. The
+/// values are non-negative, so their bit patterns sort as they do; a
+/// histogram of the top 16 bits finds the bucket of each middle rank, and
+/// only that bucket is selected. Reorders v.
+double octave_median(std::span<double> v, int nthreads) {
+    const SizeType n = v.size();
+    const SizeType h = n / 2;
+    if (n < kParallelThreshold || nthreads <= 1) {
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h),
+                         v.end());
+        const double hi = v[h];
+        if (n % 2 == 1) {
+            return hi;
+        }
+        const double lo = *std::max_element(
+            v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h));
+        return 0.5 * (lo + hi);
+    }
+    constexpr SizeType kBuckets = SizeType{1} << 16U;
+    const auto nt               = static_cast<SizeType>(nthreads);
+    std::vector<SizeType> hist(nt * kBuckets, 0);
+    const double* pv = v.data();
+#pragma omp parallel num_threads(nthreads) default(none) firstprivate(pv, n)   \
+    shared(hist)
+    {
+        const auto t  = static_cast<SizeType>(omp_get_thread_num());
+        SizeType* hst = hist.data() + (t * kBuckets);
+#pragma omp for schedule(static)
+        for (SizeType i = 0; i < n; ++i) {
+            ++hst[octave_key(pv[i])];
+        }
+    }
+    // Bucket of rank r and the rank within it.
+    std::vector<SizeType> total(kBuckets, 0);
+    for (SizeType t = 0; t < nt; ++t) {
+        for (SizeType k = 0; k < kBuckets; ++k) {
+            total[k] += hist[(t * kBuckets) + k];
+        }
+    }
+    const auto locate = [&total](SizeType r) {
+        SizeType cum = 0;
+        SizeType k   = 0;
+        while (cum + total[k] <= r) {
+            cum += total[k];
+            ++k;
+        }
+        return std::pair<SizeType, SizeType>{k, r - cum};
+    };
+    const auto select = [&](SizeType bucket, SizeType rank) {
+        std::vector<double> sel(total[bucket]);
+        gather_bucket(v, bucket, sel, nthreads);
+        std::nth_element(sel.begin(),
+                         sel.begin() + static_cast<std::ptrdiff_t>(rank),
+                         sel.end());
+        return sel[rank];
+    };
+    const auto [bh, rh] = locate(h);
+    const double hi     = select(bh, rh);
+    if (n % 2 == 1) {
+        return hi;
+    }
+    const auto [bl, rl] = locate(h - 1);
+    const double lo     = select(bl, rl);
+    return 0.5 * (lo + hi);
+}
+
+} // namespace
+
+OctaveStats octave_variances_cpu(std::span<const float> z,
+                                 std::span<const std::uint8_t> mask,
+                                 double max_scale,
+                                 int nthreads) {
+    nthreads         = std::max(nthreads, 1);
+    const SizeType n = z.size();
+    // Three buffers of n, as the serial octave_variances(): level 0 in a
+    // (values) and v (weights), d^2 in c; each coarser level goes into the
+    // two halves of the free buffer once its d^2 are taken.
+    std::vector<double> a(n);
+    std::vector<double> v(n);
+    std::vector<double> c(n);
+    double* pa     = a.data();
+    double* pw     = v.data();
+    const auto* pz = z.data();
+    const auto* pm = mask.data();
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    firstprivate(n, pa, pw, pz, pm) if (n >= kParallelThreshold)
+    for (SizeType i = 0; i < n; ++i) {
+        const bool ok = pm[i] != 0U;
+        pa[i]         = ok ? static_cast<double>(pz[i]) : 0.0;
+        pw[i]         = ok ? 1.0 : 0.0;
+    }
+    OctaveStats out;
+    double* cur   = pa;
+    double* valid = pw;
+    double* d2    = c.data();
+    bool level0   = true;
+    SizeType m    = n;
+    double b      = 1.0;
+    while (m >= kOctaveMinLevel && b <= max_scale) {
+        const SizeType cnt = octave_level_d2(cur, valid, m, d2, nthreads);
+        if (cnt >= kOctaveMinTriples) {
+            out.scale.push_back(b);
+            out.var.push_back(octave_var_from_median(
+                b, octave_median(std::span<double>(d2, cnt), nthreads)));
+            out.count.push_back(static_cast<double>(cnt));
+        }
+        const SizeType h = m / 2;
+        double* ncur     = d2;
+        double* nval     = d2 + h;
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    firstprivate(h, cur, valid, ncur, nval) if (h >= kParallelThreshold)
+        for (SizeType i = 0; i < h; ++i) {
+            octave_coarsen_pair(cur, valid, i, ncur[i], nval[i]);
+        }
+        d2    = cur; // the old level's buffer is free
+        cur   = ncur;
+        valid = nval;
+        if (level0) {
+            std::vector<double>().swap(v); // level-0 weights no longer used
+            level0 = false;
+        }
+        m = h;
+        b *= 2.0;
+    }
+    return out;
 }
 
 void block_medians(std::span<const float> x,

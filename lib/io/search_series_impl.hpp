@@ -7,6 +7,7 @@
  */
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -44,6 +45,8 @@ public:
     std::vector<float> host_e;
     std::vector<float> host_v;
     std::unique_ptr<detail::SeriesDeviceStorage> device;
+    /// Red-noise model the series was whitened with, if any.
+    std::optional<PsdModel> psd_model;
 };
 
 namespace detail {

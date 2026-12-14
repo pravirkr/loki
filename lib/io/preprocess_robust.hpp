@@ -21,6 +21,8 @@
 #include "loki/common/types.hpp"
 #include "loki/io/preprocess.hpp"
 
+#include "lib/io/rednoise.hpp"
+
 namespace loki::io::detail {
 
 /// Smallest statistics block; robust block estimates need a few samples.
@@ -284,11 +286,84 @@ public:
                         bool mult,
                         std::span<SizeType> n_clip,
                         std::span<SizeType> n_mask) = 0;
+    // --- Red-noise whitening (PreprocessOptions::red_noise). A backend
+    // without them throws std::runtime_error. ---
+
+    /// Median of `|x[i+1] - x[i]|` over the pairs of valid samples whose
+    /// first sample lies in each block; `usable` where more than 8 pairs.
+    virtual void diff_block_medians(const BlockGrid& grid,
+                                    std::span<float> med,
+                                    std::span<std::uint8_t> usable);
+    /// Masks the samples with `|z - m| > clip`, m the median of all `z` of
+    /// their block of @p g (masked samples included).
+    virtual void local_clip(const BlockGrid& g, float clip);
+    /// octave_variances() (rednoise.hpp) of the valid `z`.
+    [[nodiscard]] virtual OctaveStats octaves(double max_scale);
+    /**
+     * @brief Subtracts the block-rate low-pass @p lb (block centres of the
+     * full blocks of @p block samples, end values beyond) from `z`, and sets
+     * `x = sqrt(var) * z` with @p var interpolated on @p grid: the
+     * whitened residual in input units, about a zero baseline.
+     */
+    virtual void subtract_lowpass(const BlockGrid& grid,
+                                  std::span<const float> var,
+                                  SizeType block,
+                                  std::span<const double> lb);
+
+    /// `x += sign * q * keyed_dither(key, i)` for every sample i (one fused
+    /// rounding, the same bits on every backend).
+    virtual void add_dither(float q, std::uint64_t key, float sign) = 0;
+    /// The input series in host memory, as given (before any pass).
+    [[nodiscard]] virtual std::span<const float> host_input() const = 0;
+
     /// Number of samples of the series.
     [[nodiscard]] virtual SizeType nsamps() const = 0;
     /// Longest run of zero-weight samples of ts_v, after output().
     [[nodiscard]] virtual SizeType longest_zero_run() = 0;
 };
+
+// --- Red-noise per-block passes on host memory, the CPU backend's steps of
+// the RobustStages members of the same names. Each call reads and writes one
+// block only (`scratch` holds a block), so the CPU runs the blocks in
+// parallel with the same bits for every thread count.
+
+/// diff_block_medians() for block @p b of @p grid.
+void diff_block_median(std::span<const float> x,
+                       std::span<const std::uint8_t> mask,
+                       const BlockGrid& grid,
+                       SizeType b,
+                       float* scratch,
+                       std::span<float> med,
+                       std::span<std::uint8_t> usable);
+/// local_clip() for block @p b of @p g.
+void local_clip_block(std::span<const float> z,
+                      std::span<std::uint8_t> mask,
+                      const BlockGrid& g,
+                      SizeType b,
+                      float clip,
+                      float* scratch);
+/// subtract_lowpass() for block @p b of @p grid.
+void subtract_lowpass_block(std::span<float> x,
+                            std::span<float> z,
+                            const BlockGrid& grid,
+                            std::span<const float> var,
+                            SizeType block,
+                            std::span<const double> lb,
+                            SizeType b,
+                            float* scratch);
+
+/**
+ * @brief Step of the value lattice of @p x, or 0 for continuous data.
+ *
+ * On up to 2^20 evenly spread adjacent differences: q0 is the 1 % quantile
+ * of the nonzero |differences|; the step is the first of q0 / k, k = 1..4,
+ * that holds at least 99 % of the differences within 1e-3 q of a multiple.
+ * The series counts as quantised when that step exists, is at least 64
+ * float ulps of max |x| (a dither of one step survives float rounding),
+ * and the noise is below 64 steps (sigma from the grouped median of
+ * |difference|).
+ */
+[[nodiscard]] double detect_quantisation(std::span<const float> x);
 
 /// The robust method over the series held by @p stages.
 PreprocessReport

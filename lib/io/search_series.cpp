@@ -50,6 +50,18 @@ double SearchSeries::tsamp() const noexcept {
 
 Exec SearchSeries::exec() const { return impl().exec; }
 
+namespace {
+
+std::optional<PsdModel> whitened_model(const PreprocessReport& rep) {
+    if (rep.red_noise && rep.red_noise->status ==
+                             PreprocessReport::RedNoise::Status::kWhitened) {
+        return rep.red_noise->model;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 std::pair<SearchSeries, PreprocessReport>
 SearchSeries::preprocess(std::span<const float> raw,
                          double tsamp,
@@ -62,8 +74,9 @@ SearchSeries::preprocess(std::span<const float> raw,
     if (exec.backend == Backend::kCPU) {
         impl->host_e.resize(raw.size());
         impl->host_v.resize(raw.size());
-        auto rep = io::preprocess(raw, tsamp, impl->host_e, impl->host_v,
-                                  options, exec);
+        auto rep        = io::preprocess(raw, tsamp, impl->host_e, impl->host_v,
+                                         options, exec);
+        impl->psd_model = whitened_model(rep);
         return {SearchSeries(std::move(impl)), std::move(rep)};
     }
 #ifdef LOKI_ENABLE_GPU
@@ -88,7 +101,8 @@ SearchSeries::preprocess(std::span<const float> raw,
         options.validate();
         auto [storage, rep] =
             detail::preprocess_gpu_resident(raw, tsamp, options, exec.device);
-        impl->device = std::move(storage);
+        impl->device    = std::move(storage);
+        impl->psd_model = whitened_model(rep);
         return {SearchSeries(std::move(impl)), std::move(rep)};
     }
 #endif
