@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "loki/io/preprocess.hpp"
+
 namespace loki::search {
 
 /// @brief How a results file was produced.
@@ -65,5 +67,25 @@ struct RunStats {
 /// @throws std::runtime_error if the file cannot be opened for writing.
 void write_run_stats(const std::filesystem::path& results_file,
                      const RunStats& stats);
+
+/// @brief Writes the red-noise whitening report of the run's preprocessing
+/// (io::PreprocessReport::red_noise) as the group `/processing/red_noise` of
+/// @p results_file, replacing an existing one: attributes `status` ("whitened",
+/// "gate closed", "bound guard", "gate unavailable", "insufficient data" or
+/// "design failed"), `gate_stat`, `gate_threshold`, `gate_table_version`,
+/// `f_knee` (Hz), `alpha`, `dec_block` (samples), `f_hp` (Hz),
+/// `design_error` and `n_first_pass`, and the datasets `octave_scale`,
+/// `octave_var` and `octave_count`.
+/// @throws std::runtime_error if the file cannot be opened for writing.
+void write_red_noise_report(const std::filesystem::path& results_file,
+                            const io::PreprocessReport::RedNoise& report);
+
+/// @brief The group `/processing/red_noise` of @p results_file
+/// (write_red_noise_report()); empty when the file has none, i.e. the run
+/// did not whiten red noise.
+/// @throws std::runtime_error if the file cannot be read or the group is
+/// malformed.
+[[nodiscard]] std::optional<io::PreprocessReport::RedNoise>
+read_red_noise_report(const std::filesystem::path& results_file);
 
 } // namespace loki::search

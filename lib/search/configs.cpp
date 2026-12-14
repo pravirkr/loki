@@ -188,6 +188,10 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
         std::pair{std::string_view{"multiplicative"},
                   io::GainModel::kMultiplicative},
     };
+    constexpr std::array kRedNoiseModes{
+        std::pair{std::string_view{"off"}, io::RedNoiseMode::kOff},
+        std::pair{std::string_view{"power_law"}, io::RedNoiseMode::kPowerLaw},
+    };
     constexpr std::array kZapModes{
         std::pair{std::string_view{"noise"}, io::ZapMode::kNoise},
         std::pair{std::string_view{"phase_kept"}, io::ZapMode::kPhaseKept},
@@ -256,6 +260,10 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
             [](auto& c) -> auto& { return c.preprocessing.min_good_fraction; }),
         field<Cfg>("preprocessing", "clip_sigma",
                    [](auto& c) -> auto& { return c.preprocessing.clip_sigma; }),
+        choice<Cfg>(
+            "preprocessing", "red_noise",
+            [](auto& c) -> auto& { return c.preprocessing.red_noise; },
+            kRedNoiseModes),
         field<Cfg>(
             "preprocessing", "zap_periodic",
             [](auto& c) -> auto& { return c.preprocessing.zap_periodic; }),
@@ -658,6 +666,10 @@ min_good_fraction = 0.3
 
 # Robust: zero samples beyond this many local sigmas (0 disables)
 clip_sigma = 6.0
+
+# Robust: whiten power-law red noise, "off" or "power_law" (additive gain
+# only; see docs/preprocessing.md)
+red_noise = "off"
 
 # Robust: zap periodic RFI in the whitened power spectrum. Off by default:
 # a bright pulsar's harmonics can exceed the threshold.
@@ -2736,6 +2748,10 @@ min_good_fraction = 0.3
 
 # Robust: zero samples beyond this many local sigmas (0 disables)
 clip_sigma = 6.0
+
+# Robust: whiten power-law red noise, "off" or "power_law" (additive gain
+# only; see docs/preprocessing.md)
+red_noise = "off"
 
 # Robust: zap periodic RFI in the whitened power spectrum. Off by default:
 # a bright pulsar's harmonics can exceed the threshold.

@@ -1,15 +1,22 @@
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <numbers>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
 #include "loki/common/types.hpp"
+#include "loki/io/preprocess.hpp"
+#include "loki/io/timeseries.hpp"
+#include "loki/search/provenance.hpp"
 #include "loki/simulation/modulate.hpp"
 #include "loki/simulation/pulse.hpp"
 
@@ -128,4 +135,81 @@ TEST_CASE("refold CLI keeps a slow pulse out of the baseline", "[cli]") {
     REQUIRE(raw_status == 0);
     CHECK(std::stod(json_field(text, "snr")) >
           0.6 * std::stod(json_field(raw, "snr")));
+}
+
+TEST_CASE("search stores the red-noise report and refold checks it against "
+          "its own fit",
+          "[cli]") {
+    if (std::string(LOKI_APP_PATH).empty()) {
+        SKIP("loki_app was not built (LOKI_APP_PATH undefined)");
+    }
+    const loki::test::TempDir base("loki-cli-rednoise");
+    // 2^19 samples of 1 ms: white noise plus alpha = 2 red noise with a
+    // 2 Hz knee (an integrated AR(1) process), which the gate whitens, and a
+    // 10 Hz pulse for the search to find.
+    constexpr loki::SizeType kN = loki::SizeType{1} << 19U;
+    constexpr double kDt        = 1e-3;
+    std::mt19937_64 rng(91);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const double rho = std::exp(-2.0 * std::numbers::pi * 0.01 * kDt);
+    const double w_k = 2.0 * std::numbers::pi * 2.0 * kDt;
+    std::vector<float> x(kN);
+    double y = 0.0;
+    for (loki::SizeType i = 0; i < kN; ++i) {
+        y             = (rho * y) + nd(rng);
+        const bool on = (i % 100) < 5;
+        x[i] =
+            static_cast<float>(10.0 + nd(rng) + (w_k * y) + (on ? 0.5 : 0.0));
+    }
+    const auto series = base / "red.tim";
+    loki::io::TimeSeries(x, std::vector<float>(kN, 1.0F), kDt).write(series);
+
+    const auto config = [&](std::string_view name, std::string_view red) {
+        const auto path = base / fmt::format("{}.toml", name);
+        std::ofstream(path) << fmt::format(
+            "[input]\ntimeseries = \"{}\"\n[preprocessing]\nfilter_window "
+            "= 20.0\nred_noise = \"{}\"\n[search]\nf_min = 9.9\nf_max = "
+            "10.1\nnbins = 64\n[performance]\nnthreads = 1\nbackend = "
+            "\"cpu\"\n[output]\noutdir = \"{}\"\nprefix = \"{}\"\n",
+            series.string(), red, base.path().string(), name);
+        return path;
+    };
+    const auto on  = config("on", "power_law");
+    const auto off = config("off", "off");
+    const auto log = base / "run.log";
+    REQUIRE(
+        run_cli(fmt::format(R"(search ffa --config "{}")", on.string()), log)
+            .first == 0);
+    REQUIRE(
+        run_cli(fmt::format(R"(search ffa --config "{}")", off.string()), log)
+            .first == 0);
+
+    const auto result = base / "on_ffa_results.h5";
+    const auto stored = loki::search::read_red_noise_report(result);
+    REQUIRE(stored.has_value());
+    CHECK(stored->status ==
+          loki::io::PreprocessReport::RedNoise::Status::kWhitened);
+    CHECK(stored->model.f_knee > 0.0);
+    CHECK(!stored->octave_var.empty());
+    CHECK_FALSE(loki::search::read_red_noise_report(base / "off_ffa_results.h5")
+                    .has_value());
+
+    // The result file's own configuration refits the same model: no warning.
+    const auto [same_status, same] =
+        run_cli(fmt::format(R"(refold "{}" --result "{}" --top 1 -t 1 --json)",
+                            series.string(), result.string()),
+                log);
+    INFO(same);
+    REQUIRE(same_status == 0);
+    CHECK(same.find("Red-noise whitening") == std::string::npos);
+    CHECK(same.find("red noise") == std::string::npos);
+
+    // A configuration without whitening does not see the searched series.
+    const auto [diff_status, diff] = run_cli(
+        fmt::format(R"(refold "{}" --result "{}" -c "{}" --top 1 -t 1 --json)",
+                    series.string(), result.string(), off.string()),
+        log);
+    INFO(diff);
+    REQUIRE(diff_status == 0);
+    CHECK(diff.find("refold's preprocessing does not") != std::string::npos);
 }

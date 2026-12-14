@@ -102,6 +102,20 @@ birdies_file = "birdies.txt"
     REQUIRE(o.birdies[2].width_grows);
 }
 
+TEST_CASE("FFATomlConfig reads and writes [preprocessing] red_noise",
+          "[config][ffa]") {
+    using loki::search::FFATomlConfig;
+    REQUIRE(FFATomlConfig::from_string("").preprocessing.red_noise ==
+            loki::io::RedNoiseMode::kOff);
+    const auto cfg = FFATomlConfig::from_string(
+        "[preprocessing]\nred_noise = \"power_law\"\n");
+    REQUIRE(cfg.preprocessing.red_noise == loki::io::RedNoiseMode::kPowerLaw);
+    const auto text = cfg.to_toml_string();
+    REQUIRE(text.find("red_noise = \"power_law\"") != std::string::npos);
+    REQUIRE(FFATomlConfig::from_string(text).preprocessing.red_noise ==
+            loki::io::RedNoiseMode::kPowerLaw);
+}
+
 TEST_CASE("FFATomlConfig rejects bad [preprocessing] values", "[config][ffa]") {
     const auto bad = GENERATE(
         as<std::string>{}, //
@@ -113,7 +127,10 @@ TEST_CASE("FFATomlConfig rejects bad [preprocessing] values", "[config][ffa]") {
         "birdies = [[50.0, 0.1, -1]]", "birdies = [[50.0, 0.1, 1.5]]",
         "birdies = [[50.0, 0.1, 2, 2]]", "birdies = [[50.0, 0.1, 2, true, 1]]",
         "birdies_file = \"\"", "zap_periodic = 1", "zap_mode = \"soft\"",
-        "n_iter = 1.5", "unknown = 1");
+        "red_noise = \"on\"", "red_noise = true",
+        "red_noise = \"power_law\"\ngain_model = \"multiplicative\"",
+        "red_noise = \"power_law\"\nmethod = \"zscore\"", "n_iter = 1.5",
+        "unknown = 1");
     CAPTURE(bad);
     REQUIRE_THROWS_AS(loki::search::FFATomlConfig::from_string(
                           "[preprocessing]\n" + bad + "\n"),

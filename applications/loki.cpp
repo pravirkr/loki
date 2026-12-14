@@ -182,17 +182,36 @@ void record_provenance(const std::filesystem::path& result_file,
                       .publish_command_line = {}});
 }
 
+/// Records the red-noise report of the run's preprocessing in
+/// `/processing/red_noise` of @p result_file when whitening ran. Never fails
+/// the run.
+void record_red_noise(const std::filesystem::path& result_file,
+                      const std::optional<loki::io::PreprocessReport>& report) {
+    if (!report || !report->red_noise ||
+        !std::filesystem::exists(result_file)) {
+        return;
+    }
+    try {
+        loki::search::write_red_noise_report(result_file, *report->red_noise);
+    } catch (const std::exception& ex) {
+        SPDLOG_WARN("Could not record the red-noise report in {}: {}",
+                    result_file.string(), ex.what());
+    }
+}
+
 /// Runs @p execute, a search that keeps `<spool>` when its post-processing
 /// fails. If it fails after keeping a new spool, records the provenance of
 /// the search there (as record_provenance) so `loki publish` can recover the
 /// configuration, then rethrows the original error.
 template <typename TomlConfig, typename Execute>
-void execute_recording_spool(Execute&& execute,
-                             const std::filesystem::path& spool,
-                             const TomlConfig& cfg,
-                             loki::SizeType nsamps,
-                             double tsamp,
-                             std::string_view config_toml = {}) {
+void execute_recording_spool(
+    Execute&& execute,
+    const std::filesystem::path& spool,
+    const TomlConfig& cfg,
+    loki::SizeType nsamps,
+    double tsamp,
+    std::string_view config_toml                            = {},
+    const std::optional<loki::io::PreprocessReport>& report = std::nullopt) {
     std::error_code error;
     const auto before =
         std::filesystem::exists(spool, error)
@@ -206,6 +225,7 @@ void execute_recording_spool(Execute&& execute,
                 (!before ||
                  std::filesystem::last_write_time(spool, error) != *before)) {
                 record_provenance(spool, cfg, nsamps, tsamp, config_toml);
+                record_red_noise(spool, report);
             }
         } catch (const std::exception& e) {
             spdlog::warn("could not record the configuration in '{}': {}",
@@ -665,12 +685,13 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
                           config_toml, observation);
         },
         outdir_path / fmt::format("{}_ffa_spool.h5", toml_cfg.prefix), toml_cfg,
-        actual_nsamps, dt);
+        actual_nsamps, dt, {}, loaded.report);
     const double search_s = seconds_since(search_start);
 
     const auto result_file =
         outdir_path / fmt::format("{}_ffa_results.h5", toml_cfg.prefix);
     record_provenance(result_file, toml_cfg, actual_nsamps, dt);
+    record_red_noise(result_file, loaded.report);
     record_run_stats(result_file,
                      {.timing_s    = {{"load", loaded.load_s},
                                       {"preprocess", loaded.preprocess_s},
@@ -1516,12 +1537,13 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
                           observation);
         },
         outdir_path / fmt::format("{}_ep_spool.h5", toml_cfg.prefix), toml_cfg,
-        actual_nsamps, dt, config_toml);
+        actual_nsamps, dt, config_toml, loaded.report);
     const double execute_s = seconds_since(search_start);
 
     const auto result_file =
         outdir_path / fmt::format("{}_ep_results.h5", toml_cfg.prefix);
     record_provenance(result_file, toml_cfg, actual_nsamps, dt, config_toml);
+    record_red_noise(result_file, loaded.report);
     record_run_stats(result_file,
                      ep_run_stats(result_file, loaded, plan_s, execute_s,
                                   seconds_since(run_start)));
@@ -2444,6 +2466,71 @@ struct RefoldItem {
     std::optional<loki::io::CandidateRow> candidate;
 };
 
+/// Compares the red-noise whitening of a refold's preprocessing with the
+/// report the search stored in @p result (`/processing/red_noise`) and warns
+/// when they differ: the refold then does not see the series the search
+/// searched.
+void check_red_noise_refit(
+    const std::filesystem::path& result,
+    const std::optional<loki::io::PreprocessReport>& refit) {
+    std::optional<loki::io::PreprocessReport::RedNoise> stored;
+    try {
+        stored = loki::search::read_red_noise_report(result);
+    } catch (const std::exception& ex) {
+        SPDLOG_WARN("Could not read the red-noise report of {}: {}",
+                    result.string(), ex.what());
+        return;
+    }
+    const auto* now  = refit && refit->red_noise ? &*refit->red_noise : nullptr;
+    using Status     = loki::io::PreprocessReport::RedNoise::Status;
+    const auto label = [](Status st) -> std::string_view {
+        switch (st) {
+        case Status::kWhitened:
+            return "whitened";
+        case Status::kGateClosed:
+            return "gate closed";
+        case Status::kBoundGuard:
+            return "bound guard";
+        case Status::kGateUnavailable:
+            return "gate unavailable";
+        case Status::kInsufficientData:
+            return "insufficient data";
+        case Status::kDesignFailed:
+            return "design failed";
+        }
+        return "unknown";
+    };
+    if (!stored && now == nullptr) {
+        return;
+    }
+    if (!stored) {
+        SPDLOG_WARN("Red-noise whitening is on here but {} records none: the "
+                    "search did not whiten",
+                    result.string());
+        return;
+    }
+    if (now == nullptr) {
+        SPDLOG_WARN("The search whitened red noise (recorded in {}) but this "
+                    "refold's preprocessing does not",
+                    result.string());
+        return;
+    }
+    if (stored->status != now->status ||
+        stored->model.f_knee != now->model.f_knee ||
+        stored->model.alpha != now->model.alpha) {
+        SPDLOG_WARN("Red-noise whitening differs from the search's: f_knee "
+                    "{:.6g} Hz, alpha {:.6g} ({}) here against f_knee "
+                    "{:.6g} Hz, alpha {:.6g} ({}) in {}",
+                    now->model.f_knee, now->model.alpha, label(now->status),
+                    stored->model.f_knee, stored->model.alpha,
+                    label(stored->status), result.string());
+        return;
+    }
+    SPDLOG_INFO("Red-noise whitening matches the search's (f_knee {:.4g} Hz, "
+                "alpha {:.3g})",
+                now->model.f_knee, now->model.alpha);
+}
+
 /// Preprocessing of a refold: the search configuration's (a result file's
 /// config_effective, or -c), else the defaults.
 struct RefoldSetup {
@@ -2753,9 +2840,13 @@ int run_refold(RefoldCli cli) {
     read_opts.preprocess = false;
     read_opts.nthreads   = nthreads;
     auto ts              = loki::io::TimeSeries::read(cli.series, read_opts);
+    std::optional<loki::io::PreprocessReport> preprocess_report;
     if (setup.preprocess) {
-        static_cast<void>(
-            ts.preprocess(setup.options, loki::Exec::cpu(nthreads)));
+        preprocess_report =
+            ts.preprocess(setup.options, loki::Exec::cpu(nthreads));
+    }
+    if (!cli.result.empty()) {
+        check_red_noise_refit(cli.result, preprocess_report);
     }
     const double tsamp = ts.get_dt();
     auto nsamps        = ts.get_nsamps();
@@ -3155,6 +3246,16 @@ int publish_as(const PublishCli& cli, const PublishSource& src) {
                   .loki_version         = LOKI_VERSION,
                   .config_toml          = src.config_toml.value_or(""),
                   .publish_command_line = run_command_line()});
+
+    // The red-noise report of the search's preprocessing, if it whitened.
+    try {
+        if (const auto rn = loki::search::read_red_noise_report(cli.file)) {
+            loki::search::write_red_noise_report(staging, *rn);
+        }
+    } catch (const std::exception& ex) {
+        SPDLOG_WARN("Could not copy the red-noise report of {}: {}",
+                    cli.file.string(), ex.what());
+    }
 
     // Run statistics: the search's timings, if it recorded any, and this
     // publish; the counts (overloads, harvests) come from the copied runs.

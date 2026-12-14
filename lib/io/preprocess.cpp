@@ -193,7 +193,9 @@ void PreprocessOptions::validate() const {
         require(o.method == PreprocessMethod::kRobust,
                 "red_noise needs the robust method");
         require(o.gain_model == GainModel::kAdditive,
-                "red_noise needs the additive gain model");
+                "red_noise needs gain_model \"additive\": the whitening "
+                "models red noise added to the signal, not a gain that "
+                "scales it");
     }
     if (o.red_noise_model) {
         const auto& m = *o.red_noise_model;
