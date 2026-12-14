@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,7 +18,18 @@
 #include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 #include <fmt/format.h>
+#include <thrust/copy.h>
+#include <thrust/count.h>
 #include <thrust/device_vector.h>
+#include <thrust/execution_policy.h>
+#include <thrust/functional.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/reverse_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/reduce.h>
+#include <thrust/reverse.h>
+#include <thrust/scan.h>
+#include <thrust/sort.h>
 
 #include "loki/common/types.hpp"
 
@@ -26,6 +38,7 @@
 #include "lib/cuda/search_series_cuda.cuh"
 #include "lib/cuda/types_cuda.cuh"
 #include "lib/detail/keyed_rng.hpp"
+#include "lib/io/lowpass_scan.hpp"
 #include "lib/io/preprocess_engine.hpp"
 #include "lib/io/preprocess_robust.hpp"
 
@@ -34,7 +47,8 @@ namespace loki::io::detail {
 namespace {
 
 // One CUDA block per statistics block (or running-median window).
-constexpr int kThreads = 128;
+constexpr int kThreads  = 128;
+constexpr double kSqrt2 = 1.4142135623730951;
 // Values staged in shared memory per row; longer rows use global scratch.
 constexpr SizeType kSmemCap = 4096;
 
@@ -1096,7 +1110,7 @@ __global__ void
 kernel_octave_radix_pass(const float* __restrict__ z,
                          const uint8_t* __restrict__ mask,
                          SizeType n,
-                         OctPassParams params,
+                         const OctPassParams* __restrict__ pp,
                          unsigned long long* __restrict__ d_hist,
                          unsigned long long* __restrict__ d_lo,
                          unsigned long long* __restrict__ d_hi,
@@ -1109,8 +1123,16 @@ kernel_octave_radix_pass(const float* __restrict__ z,
     __shared__ uint32_t s_hist[kOctMaxJ][256];
     __shared__ unsigned long long s_lo[kOctMaxJ];
     __shared__ unsigned long long s_hi[kOctMaxJ];
+    __shared__ OctPassParams params;
 
     const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        params = *pp;
+    }
+    __syncthreads();
+    if (!params.write_coarse && params.active_max_j < 0) {
+        return; // every level is done
+    }
     for (int j = 0; j < params.j_cut; ++j) {
         if (params.mode[j] == kOctHist) {
             for (int b = tid; b < 256; b += kOctThreads) {
@@ -1268,14 +1290,728 @@ kernel_octave_radix_pass(const float* __restrict__ z,
     }
 }
 
+/// Radix-select state of the fine octave levels between passes.
+struct OctState {
+    SizeType cnt[kOctMaxJ];
+    SizeType r_lo[kOctMaxJ];
+    SizeType r_hi[kOctMaxJ];
+    unsigned long long lo_key[kOctMaxJ];
+    unsigned long long hi_key[kOctMaxJ];
+};
+
+/// The bookkeeping after radix pass @p pass (one thread): reads the pass's
+/// histograms and min/max keys, narrows each level's key prefix, and sets
+/// up the next pass (its shift, active levels and min/max seeds).
+__global__ void kernel_octave_step(int pass,
+                                   const unsigned long long* __restrict__ hist,
+                                   unsigned long long* __restrict__ d_lo,
+                                   unsigned long long* __restrict__ d_hi,
+                                   OctPassParams* __restrict__ pp,
+                                   OctState* __restrict__ st) {
+    if (gtid() != 0) {
+        return;
+    }
+    OctPassParams& params = *pp;
+    const int j_cut       = params.j_cut;
+    const auto shift_u    = static_cast<unsigned int>(params.shift);
+    for (int j = 0; j < j_cut; ++j) {
+        if (params.mode[j] == kOctSplitMinMax ||
+            params.mode[j] == kOctSameMinMax) {
+            st->lo_key[j]  = d_lo[j];
+            st->hi_key[j]  = d_hi[j];
+            params.mode[j] = kOctDone;
+            continue;
+        }
+        if (params.mode[j] != kOctHist) {
+            continue;
+        }
+        const unsigned long long* hj = hist + (j * 256);
+        if (pass == 0) {
+            SizeType total = 0;
+            for (int b = 0; b < 256; ++b) {
+                total += static_cast<SizeType>(hj[b]);
+            }
+            st->cnt[j] = total;
+            if (total < kOctMinTriple) {
+                params.mode[j] = kOctDone;
+                continue;
+            }
+            st->r_lo[j] = (total - 1) / 2;
+            st->r_hi[j] = total / 2;
+        }
+        SizeType cum      = 0;
+        SizeType d_lo_bin = 0;
+        SizeType d_hi_bin = 0;
+        SizeType below_lo = 0;
+        SizeType below_hi = 0;
+        bool found_lo     = false;
+        for (SizeType b = 0; b < 256; ++b) {
+            const auto c = static_cast<SizeType>(hj[b]);
+            if (!found_lo && cum + c > st->r_lo[j]) {
+                d_lo_bin = b;
+                below_lo = cum;
+                found_lo = true;
+            }
+            if (cum + c > st->r_hi[j]) {
+                d_hi_bin = b;
+                below_hi = cum;
+                break;
+            }
+            cum += c;
+        }
+        if (pass == 7) {
+            st->lo_key[j] =
+                params.prefix_lo[j] | static_cast<unsigned long long>(d_lo_bin);
+            st->hi_key[j] =
+                params.prefix_lo[j] | static_cast<unsigned long long>(d_hi_bin);
+            params.mode[j] = kOctDone;
+        } else {
+            const unsigned long long next_mask =
+                params.pmask[j] | (0xFFULL << shift_u);
+            if (d_lo_bin == d_hi_bin) {
+                params.prefix_lo[j] |=
+                    (static_cast<unsigned long long>(d_hi_bin) << shift_u);
+                params.pmask[j] = next_mask;
+                st->r_lo[j] -= below_lo;
+                st->r_hi[j] -= below_hi;
+                if (st->r_lo[j] == 0 &&
+                    st->r_hi[j] + 1 == static_cast<SizeType>(hj[d_hi_bin])) {
+                    params.mode[j] = kOctSameMinMax;
+                }
+            } else {
+                params.prefix_hi[j] =
+                    params.prefix_lo[j] |
+                    (static_cast<unsigned long long>(d_hi_bin) << shift_u);
+                params.prefix_lo[j] |=
+                    (static_cast<unsigned long long>(d_lo_bin) << shift_u);
+                params.pmask[j] = next_mask;
+                params.mode[j]  = kOctSplitMinMax;
+            }
+        }
+    }
+    // Set up pass + 1.
+    int max_j = -1;
+    for (int j = 0; j < j_cut; ++j) {
+        if (params.mode[j] != kOctDone) {
+            max_j = j;
+        }
+        if (params.mode[j] == kOctSplitMinMax) {
+            d_lo[j] = 0ULL;
+            d_hi[j] = ~0ULL;
+        } else if (params.mode[j] == kOctSameMinMax) {
+            d_lo[j] = ~0ULL;
+            d_hi[j] = 0ULL;
+        } else {
+            d_lo[j] = 0ULL;
+            d_hi[j] = 0ULL;
+        }
+    }
+    params.shift        = 56 - (8 * (pass + 1));
+    params.active_max_j = max_j;
+    params.write_coarse = false;
+}
+
+/// Squared normalised second differences of the valid triples of a coarse
+/// octave level (flag 1), in the order of octave_triple_d2().
+__global__ void kernel_octave_tail_d2(const double* __restrict__ cur,
+                                      const double* __restrict__ val,
+                                      SizeType m,
+                                      double* __restrict__ d2,
+                                      uint8_t* __restrict__ flag) {
+    for (SizeType i = gtid(); i + 2 < m; i += gstride()) {
+        const double v0 = val[i];
+        const double v1 = val[i + 1];
+        const double v2 = val[i + 2];
+        const bool ok   = v0 > 0.5 && v1 > 0.5 && v2 > 0.5;
+        flag[i]         = ok ? 1U : 0U;
+        if (!ok) {
+            d2[i] = 0.0;
+            continue;
+        }
+        const double num   = __dsub_rn(__dadd_rn(cur[i + 2], cur[i]),
+                                       __dmul_rn(2.0, cur[i + 1]));
+        const double denom = __dsqrt_rn(
+            __dadd_rn(__dadd_rn(__ddiv_rn(4.0, v1), __ddiv_rn(1.0, v2)),
+                      __ddiv_rn(1.0, v0)));
+        const double d = __ddiv_rn(num, denom);
+        d2[i]          = __dmul_rn(d, d);
+    }
+}
+
+/// The next coarse octave level: validity-weighted pair means.
+__global__ void kernel_octave_tail_coarsen(const double* __restrict__ cur,
+                                           const double* __restrict__ val,
+                                           SizeType h,
+                                           double* __restrict__ cur_out,
+                                           double* __restrict__ val_out) {
+    for (SizeType i = gtid(); i < h; i += gstride()) {
+        coarsen_pair(cur[2 * i], val[2 * i], cur[(2 * i) + 1], val[(2 * i) + 1],
+                     cur_out[i], val_out[i]);
+    }
+}
+
+// --- Block-level steps (host reference: the functions of the same names in
+// lib/io/preprocess_robust.cpp; every expression rounds as the host's does) --
+
+__global__ void kernel_white_level(float* __restrict__ med,
+                                   uint8_t* __restrict__ usable,
+                                   SizeType n) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        // The host compiles med * kMadScale / sqrt(2) to one multiply.
+        constexpr double kScale = kMadScale / kSqrt2;
+        const float m =
+            __double2float_rn(__dmul_rn(static_cast<double>(med[i]), kScale));
+        med[i] = m;
+        if (usable[i] == 0U || m <= 0.0F) {
+            usable[i] = 0U;
+        }
+    }
+}
+
+__global__ void kernel_floor_values(float* __restrict__ v,
+                                    SizeType n,
+                                    float floor,
+                                    bool square) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        float a = v[i] < floor ? floor : v[i];
+        if (square) {
+            a = __fmul_rn(a, a);
+        }
+        v[i] = a;
+    }
+}
+
+__global__ void kernel_multiply(float* __restrict__ v,
+                                const float* __restrict__ w,
+                                SizeType n) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        v[i] = __fmul_rn(v[i], w[i]);
+    }
+}
+
+__global__ void
+kernel_undither_variance(float* __restrict__ var, SizeType n, double q2) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        const auto vd  = static_cast<double>(var[i]);
+        const double a = __dsub_rn(vd, q2);
+        const double b = __dmul_rn(0.25, vd);
+        var[i]         = __double2float_rn(a < b ? b : a);
+    }
+}
+
+/// Index scans for fill_holes(): prev1 = 1 + index of the entry itself
+/// when it has a value (0 otherwise), next = its index (n otherwise).
+__global__ void kernel_hole_index(const uint8_t* __restrict__ have,
+                                  SizeType n,
+                                  SizeType* __restrict__ prev1,
+                                  SizeType* __restrict__ next) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        const bool h = have[i] != 0U;
+        prev1[i]     = h ? i + 1 : 0;
+        next[i]      = h ? i : n;
+    }
+}
+
+__global__ void kernel_fill_holes(float* __restrict__ v,
+                                  const uint8_t* __restrict__ have,
+                                  const SizeType* __restrict__ prev1,
+                                  const SizeType* __restrict__ next,
+                                  SizeType n) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        if (have[i] != 0U) {
+            continue;
+        }
+        const SizeType p1 = prev1[i];
+        const SizeType q  = next[i];
+        if (p1 == 0) {
+            v[i] = v[q];
+        } else if (q == n) {
+            v[i] = v[p1 - 1];
+        } else {
+            const SizeType p = p1 - 1;
+            const auto a     = static_cast<double>(v[p]);
+            const double d   = __dsub_rn(static_cast<double>(v[q]), a);
+            // The host's compiled form: a + (i - p) * (d * (1 / span)).
+            const double inv = __ddiv_rn(1.0, static_cast<double>(q - p));
+            v[i]             = __double2float_rn(
+                __fma_rn(static_cast<double>(i - p), __dmul_rn(d, inv), a));
+        }
+    }
+}
+
+/// reflected_running_mean(): the prefix sums of the reflected series, in
+/// the host's order (one thread).
+__global__ void kernel_reflect_prefix(const float* __restrict__ v,
+                                      std::int64_t n,
+                                      std::int64_t half,
+                                      double* __restrict__ prefix) {
+    if (gtid() != 0) {
+        return;
+    }
+    const auto v0 = static_cast<double>(v[0]);
+    const auto vn = static_cast<double>(v[n - 1]);
+    double acc    = 0.0;
+    prefix[0]     = 0.0;
+    for (std::int64_t j = -half; j < n + half; ++j) {
+        double a = 0.0;
+        if (j < 0) {
+            const std::int64_t m = -j < n - 1 ? -j : n - 1;
+            a = __dsub_rn(__dmul_rn(2.0, v0), static_cast<double>(v[m]));
+        } else if (j >= n) {
+            std::int64_t m = (2 * (n - 1)) - j;
+            m              = m > 0 ? m : 0;
+            a = __dsub_rn(__dmul_rn(2.0, vn), static_cast<double>(v[m]));
+        } else {
+            a = static_cast<double>(v[j]);
+        }
+        acc                  = __dadd_rn(acc, a);
+        prefix[j + half + 1] = acc;
+    }
+}
+
+__global__ void kernel_reflect_out(const double* __restrict__ prefix,
+                                   SizeType n,
+                                   SizeType half,
+                                   double inv_k,
+                                   float* __restrict__ out) {
+    // The host multiplies by the reciprocal of the window length.
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        out[i] = __double2float_rn(
+            __dmul_rn(__dsub_rn(prefix[i + (2 * half) + 1], prefix[i]), inv_k));
+    }
+}
+
+/// masked_running_mean(): prefix sums and counts of the usable entries, in
+/// the host's order (one thread).
+__global__ void kernel_masked_prefix(const float* __restrict__ v,
+                                     const uint8_t* __restrict__ usable,
+                                     SizeType n,
+                                     double* __restrict__ sum,
+                                     SizeType* __restrict__ cnt) {
+    if (gtid() != 0) {
+        return;
+    }
+    double s   = 0.0;
+    SizeType c = 0;
+    sum[0]     = 0.0;
+    cnt[0]     = 0;
+    for (SizeType i = 0; i < n; ++i) {
+        const bool ok = usable[i] != 0U;
+        s             = __dadd_rn(s, ok ? static_cast<double>(v[i]) : 0.0);
+        c += ok ? 1 : 0;
+        sum[i + 1] = s;
+        cnt[i + 1] = c;
+    }
+}
+
+__global__ void kernel_masked_mean_out(const double* __restrict__ sum,
+                                       const SizeType* __restrict__ cnt,
+                                       SizeType n,
+                                       SizeType half,
+                                       float* __restrict__ out,
+                                       uint8_t* __restrict__ have) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        const SizeType lo = i >= half ? i - half : 0;
+        const SizeType hi = i + half + 1 < n ? i + half + 1 : n;
+        const SizeType c  = cnt[hi] - cnt[lo];
+        have[i]           = c > 0 ? 1U : 0U;
+        out[i] = c > 0
+                     ? __double2float_rn(__ddiv_rn(__dsub_rn(sum[hi], sum[lo]),
+                                                   static_cast<double>(c)))
+                     : 0.0F;
+    }
+}
+
+/// norm_median() values: g^2 / var of the blocks with good > 0 (flag 1).
+__global__ void kernel_norm_info(const float* __restrict__ mu,
+                                 const float* __restrict__ var,
+                                 const float* __restrict__ good,
+                                 SizeType n,
+                                 bool mult,
+                                 double* __restrict__ info,
+                                 uint8_t* __restrict__ flag) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        const double g = mult ? static_cast<double>(mu[i]) : 1.0;
+        info[i] = __ddiv_rn(__dmul_rn(g, g), static_cast<double>(var[i]));
+        flag[i] = good[i] > 0.0F ? 1U : 0U;
+    }
+}
+
+/// 2 / 9 of the Wilson-Hilferty statistics, as the host folds it.
+constexpr double kTwoNinths = 2.0 / 9.0;
+
+/// flag_decisions() statistics; `ok` = 1 for blocks with enough samples.
+__global__ void kernel_flag_stats(GridDev g,
+                                  const SizeType* __restrict__ cnt,
+                                  const double* __restrict__ s1,
+                                  const double* __restrict__ s2,
+                                  double min_good,
+                                  double* __restrict__ stat_m,
+                                  double* __restrict__ stat_v,
+                                  uint8_t* __restrict__ ok,
+                                  uint8_t* __restrict__ bad) {
+    for (SizeType b = gtid(); b < g.nblocks; b += gstride()) {
+        const SizeType len = g.end(b) - g.begin(b);
+        if (cnt[b] == 0 || static_cast<double>(cnt[b]) <
+                               __dmul_rn(min_good, static_cast<double>(len))) {
+            bad[b]    = 1U;
+            ok[b]     = 0U;
+            stat_m[b] = 0.0;
+            stat_v[b] = 0.0;
+            continue;
+        }
+        bad[b] = 0U;
+        ok[b]  = 1U;
+        // The host's compiled form: one reciprocal of the count.
+        const auto c    = static_cast<double>(cnt[b]);
+        const double ic = __ddiv_rn(1.0, c);
+        stat_m[b]       = __dmul_rn(__dmul_rn(s1[b], ic), __dsqrt_rn(c));
+        const double wh = __dmul_rn(kTwoNinths, ic);
+        const double q  = __dmul_rn(s2[b], ic);
+        stat_v[b]       = __ddiv_rn(
+            __dsub_rn(portable_cbrt(q < 0.0 ? 0.0 : q), __dsub_rn(1.0, wh)),
+            __dsqrt_rn(wh));
+    }
+}
+
+__global__ void kernel_flag_final(const double* __restrict__ stat_m,
+                                  const double* __restrict__ stat_v,
+                                  SizeType n,
+                                  double cm,
+                                  double cv,
+                                  double lim_m,
+                                  double lim_v,
+                                  uint8_t* __restrict__ bad) {
+    for (SizeType b = gtid(); b < n; b += gstride()) {
+        if (bad[b] == 0U && (fabs(__dsub_rn(stat_m[b], cm)) > lim_m ||
+                             fabs(__dsub_rn(stat_v[b], cv)) > lim_v)) {
+            bad[b] = 1U;
+        }
+    }
+}
+
+/// central_decisions() statistics; `ok` = good.
+__global__ void kernel_central_stats(GridDev g,
+                                     const SizeType* __restrict__ cnt,
+                                     const double* __restrict__ s1,
+                                     const double* __restrict__ s2,
+                                     double min_good,
+                                     double* __restrict__ st,
+                                     uint8_t* __restrict__ ok) {
+    for (SizeType b = gtid(); b < g.nblocks; b += gstride()) {
+        const auto len  = static_cast<double>(g.end(b) - g.begin(b));
+        const auto c    = static_cast<double>(cnt[b]);
+        ok[b]           = c >= __dmul_rn(min_good, len) && cnt[b] > 0 ? 1U : 0U;
+        const double c1 = c < 2.0 ? 2.0 : c;
+        double m2 = __dsub_rn(s2[b], __ddiv_rn(__dmul_rn(s1[b], s1[b]), c1));
+        m2        = __ddiv_rn(m2 < 0.0 ? 0.0 : m2, __dsub_rn(c1, 1.0));
+        const double wh = __ddiv_rn(kTwoNinths, c1); // host: (2 / 9) / c1
+        st[b] = __ddiv_rn(__dsub_rn(portable_cbrt(m2), __dsub_rn(1.0, wh)),
+                          __dsqrt_rn(wh));
+    }
+}
+
+__global__ void kernel_central_final(const double* __restrict__ st,
+                                     const uint8_t* __restrict__ ok,
+                                     SizeType n,
+                                     double med,
+                                     double lim,
+                                     uint8_t* __restrict__ bad) {
+    for (SizeType b = gtid(); b < n; b += gstride()) {
+        bad[b] = ok[b] == 0U || fabs(__dsub_rn(st[b], med)) > lim ? 1U : 0U;
+    }
+}
+
+/// lowpass_remove() scan (lowpass_scan.hpp): the end-line values a, b.
+__global__ void kernel_scan_pivots(LowpassScan sc,
+                                   const double* __restrict__ zb,
+                                   double* __restrict__ ab) {
+    const SizeType t = gtid();
+    if (t < 2) {
+        ab[t] = scan_pivot(sc, zb, t == 1);
+    }
+}
+
+/// The padded block series.
+__global__ void kernel_scan_pad(LowpassScan sc,
+                                const double* __restrict__ zb,
+                                const double* __restrict__ ab,
+                                double* __restrict__ y) {
+    const double a   = ab[0];
+    const double b   = ab[1];
+    const SizeType m = sc.size();
+    for (SizeType i = gtid(); i < m; i += gstride()) {
+        y[i] = scan_padded(sc, zb, a, b, i);
+    }
+}
+
+/// Step 1 of one section: end states of chunks [0, nc - 1).
+__global__ void kernel_scan_ends(ScanSection s,
+                                 const double* __restrict__ y,
+                                 SizeType m,
+                                 SizeType nc,
+                                 double* __restrict__ ends) {
+    const double a = y[0];
+    for (SizeType c = gtid(); c + 1 < nc; c += gstride()) {
+        scan_chunk_end(s, y, m, c, a, ends);
+    }
+}
+
+/// Step 2 (one thread): start states, and the anchor y[0] kept in
+/// ends[2 nc] before step 3 overwrites it.
+__global__ void kernel_scan_carry(ScanSection s,
+                                  const double* __restrict__ y,
+                                  double* __restrict__ ends,
+                                  SizeType nc) {
+    if (gtid() != 0) {
+        return;
+    }
+    ends[2 * nc] = y[0];
+    scan_carry(s, ends, nc);
+}
+
+/// Step 3: every chunk in place from its start state.
+__global__ void kernel_scan_apply(ScanSection s,
+                                  double* __restrict__ y,
+                                  SizeType m,
+                                  SizeType nc,
+                                  const double* __restrict__ ends) {
+    const double a = ends[2 * nc];
+    for (SizeType c = gtid(); c < nc; c += gstride()) {
+        scan_chunk_apply(s, y, m, c, a, ends);
+    }
+}
+
+/// lb = zb - (filtered series at the blocks).
+__global__ void kernel_scan_out(const double* __restrict__ zb,
+                                const double* __restrict__ y,
+                                SizeType n,
+                                SizeType npad,
+                                double* __restrict__ lb) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        lb[i] = scan_sub(zb[i], y[npad + i]);
+    }
+}
+
+/// lowpass_input(): block means of the valid z and whether a block has
+/// enough samples (>= need).
+__global__ void kernel_lowpass_means(const SizeType* __restrict__ cnt,
+                                     const double* __restrict__ s1,
+                                     SizeType nbk,
+                                     SizeType need,
+                                     double* __restrict__ zb,
+                                     uint8_t* __restrict__ have) {
+    for (SizeType b = gtid(); b < nbk; b += gstride()) {
+        const SizeType c = cnt[b] > 1 ? cnt[b] : 1;
+        zb[b]            = __ddiv_rn(s1[b], static_cast<double>(c));
+        have[b]          = cnt[b] >= need ? 1U : 0U;
+    }
+}
+
+/// anchored_fill() (rednoise.hpp): every entry of a run without a value
+/// gets the line through the means of up to 8 valid neighbours within 32
+/// entries on each side, accumulated in the host's order.
+__global__ void kernel_anchored_fill(double* __restrict__ v,
+                                     const uint8_t* __restrict__ have,
+                                     const SizeType* __restrict__ prev1,
+                                     const SizeType* __restrict__ next,
+                                     SizeType n) {
+    constexpr SizeType kAnchors = 8;
+    constexpr SizeType kReach   = 4 * kAnchors;
+    for (SizeType j = gtid(); j < n; j += gstride()) {
+        if (have[j] != 0U) {
+            continue;
+        }
+        const SizeType a = prev1[j]; // first entry of the run
+        const SizeType b = next[j] - 1;
+        double lsum = 0.0, lpos = 0.0, rsum = 0.0, rpos = 0.0;
+        SizeType nl = 0, nr = 0;
+        for (SizeType k = a; k-- > 0 && a - k <= kReach && nl < kAnchors;) {
+            if (have[k] != 0U) {
+                lsum = __dadd_rn(lsum, v[k]);
+                lpos = __dadd_rn(lpos, static_cast<double>(k));
+                ++nl;
+            }
+        }
+        for (SizeType k = b + 1; k < n && k - b <= kReach && nr < kAnchors;
+             ++k) {
+            if (have[k] != 0U) {
+                rsum = __dadd_rn(rsum, v[k]);
+                rpos = __dadd_rn(rpos, static_cast<double>(k));
+                ++nr;
+            }
+        }
+        if (nl == 0 && nr == 0) {
+            continue;
+        }
+        if (nl == 0) {
+            v[j] = __ddiv_rn(rsum, static_cast<double>(nr));
+        } else if (nr == 0) {
+            v[j] = __ddiv_rn(lsum, static_cast<double>(nl));
+        } else {
+            const double x0    = __ddiv_rn(lpos, static_cast<double>(nl));
+            const double x1    = __ddiv_rn(rpos, static_cast<double>(nr));
+            const double y0    = __ddiv_rn(lsum, static_cast<double>(nl));
+            const double y1    = __ddiv_rn(rsum, static_cast<double>(nr));
+            const double inv   = __ddiv_rn(1.0, __dsub_rn(x1, x0));
+            const double slope = __dmul_rn(__dsub_rn(y1, y0), inv);
+            v[j] = __fma_rn(__dsub_rn(static_cast<double>(j), x0), slope, y0);
+        }
+    }
+}
+
+/// First and last entries with usable != 0 (out = {n, 0} on entry).
+__global__ void kernel_first_last(const uint8_t* __restrict__ usable,
+                                  SizeType n,
+                                  unsigned long long* __restrict__ out) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        if (usable[i] != 0U) {
+            atomicMin(&out[0], static_cast<unsigned long long>(i));
+            atomicMax(&out[1], static_cast<unsigned long long>(i));
+        }
+    }
+}
+
+/// Longest zero run from the per-chunk leading, trailing and inner runs of
+/// kernel_zero_runs(), combined in order (one thread).
+__global__ void kernel_combine_zero_runs(const SizeType* __restrict__ h,
+                                         SizeType n,
+                                         SizeType chunk,
+                                         SizeType nchunks,
+                                         SizeType* __restrict__ out) {
+    if (gtid() != 0) {
+        return;
+    }
+    SizeType best = 0;
+    SizeType run  = 0;
+    for (SizeType c = 0; c < nchunks; ++c) {
+        const SizeType len  = chunk < n - (c * chunk) ? chunk : n - (c * chunk);
+        const SizeType lead = h[c];
+        if (lead == len) {
+            run += len;
+            continue;
+        }
+        const SizeType inner = h[(2 * nchunks) + c];
+        best                 = best > run + lead ? best : run + lead;
+        best                 = best > inner ? best : inner;
+        run                  = h[nchunks + c];
+    }
+    out[0] = best > run ? best : run;
+}
+
+/// |v - med| of n values.
+__global__ void kernel_abs_dev(const double* __restrict__ v,
+                               SizeType n,
+                               double med,
+                               double* __restrict__ out) {
+    for (SizeType i = gtid(); i < n; i += gstride()) {
+        out[i] = fabs(__dsub_rn(v[i], med));
+    }
+}
+
 template <typename T> using DVec = cuda_utils::DeviceVectorNoInit<T>;
 
 template <typename T> T* ptr(DVec<T>& v) {
     return thrust::raw_pointer_cast(v.data());
 }
 
+/// Thrust scratch from the stream-ordered pool of one stream: no
+/// device-wide synchronisation per algorithm call (cudaMalloc/cudaFree).
+struct StreamScratch {
+    using value_type = char;
+    cudaStream_t stream{nullptr};
+    char* allocate(std::ptrdiff_t n) {
+        void* p = nullptr;
+        cuda_utils::check_cuda_call(
+            cudaMallocAsync(&p, static_cast<std::size_t>(n), stream),
+            "preprocess: scratch allocation failed");
+        return static_cast<char*>(p);
+    }
+    void deallocate(char* p, std::size_t /*n*/) noexcept {
+        (void)cudaFreeAsync(p, stream);
+    }
+};
+
+/// Thrust policy on @p stream with scratch from @p alloc.
+inline auto on_stream(StreamScratch& alloc, cudaStream_t stream) {
+    return thrust::cuda::par(alloc).on(stream);
+}
+
+struct NonZero {
+    __host__ __device__ bool operator()(std::uint8_t f) const {
+        return f != 0U;
+    }
+};
+
+/// Bin k >= 1 starts a run of flagged bins.
+struct RunStart {
+    const std::uint8_t* flags;
+    __host__ __device__ bool operator()(SizeType k) const {
+        return flags[k] != 0U && (k == 1 || flags[k - 1] == 0U);
+    }
+};
+
+/// Bin k >= 2 (k = nf past the end) ends a run of flagged bins.
+struct RunEnd {
+    const std::uint8_t* flags;
+    SizeType nf;
+    __host__ __device__ bool operator()(SizeType k) const {
+        return flags[k - 1] != 0U && (k == nf || flags[k] == 0U);
+    }
+};
+
+struct ToDouble {
+    __host__ __device__ double operator()(float v) const {
+        return static_cast<double>(v);
+    }
+};
+
+/// A BlockArray in device memory, allocated and freed in the order of the
+/// stages' stream (so a kernel that still reads it never sees it freed).
+template <typename T> class DevBlocks final : public BlockArray<T> {
+public:
+    DevBlocks(SizeType n, cudaStream_t stream) : m_n(n), m_stream(stream) {
+        if (n > 0) {
+            cuda_utils::check_cuda_call(
+                cudaMallocAsync(&m_p, n * sizeof(T), stream),
+                "preprocess: block array allocation failed");
+            const cudaError_t err =
+                cudaMemsetAsync(m_p, 0, n * sizeof(T), stream);
+            if (err != cudaSuccess) {
+                (void)cudaFreeAsync(m_p, stream);
+                m_p = nullptr;
+                cuda_utils::check_cuda_call(
+                    err, "preprocess: block array clear failed");
+            }
+        }
+    }
+    ~DevBlocks() override {
+        if (m_p != nullptr) {
+            cudaFreeAsync(m_p, m_stream);
+        }
+    }
+    DevBlocks(const DevBlocks&)            = delete;
+    DevBlocks& operator=(const DevBlocks&) = delete;
+    DevBlocks(DevBlocks&&)                 = delete;
+    DevBlocks& operator=(DevBlocks&&)      = delete;
+
+    [[nodiscard]] SizeType size() const noexcept override { return m_n; }
+    [[nodiscard]] T* data() const noexcept { return m_p; }
+
+private:
+    SizeType m_n;
+    T* m_p{nullptr};
+    cudaStream_t m_stream;
+};
+
+/// The device pointer of a DevBlocks made by the GPU stages.
+template <typename T> T* dptr(const BlockArray<T>& a) {
+    return static_cast<const DevBlocks<T>&>(a).data();
+}
+
 /// The robust passes on one device. The series stays on the device from
-/// the upload of the input to the download of ts_e and ts_v.
+/// the upload of the input to the download of ts_e and ts_v; block-level
+/// arrays are DevBlocks.
 class GpuRobustStages final : public RobustStages {
 public:
     GpuRobustStages(std::span<const float> raw,
@@ -1295,8 +2031,9 @@ public:
         cuda_utils::check_cuda_call(
             cudaStreamCreateWithFlags(&m_stream, cudaStreamNonBlocking),
             "preprocess: cudaStreamCreate failed");
-        int sms = 1;
-        int dev = 0;
+        m_scratch_alloc.stream = m_stream;
+        int sms                = 1;
+        int dev                = 0;
         cuda_utils::check_cuda_call(cudaGetDevice(&dev));
         cuda_utils::check_cuda_call(
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
@@ -1306,6 +2043,7 @@ public:
 
     ~GpuRobustStages() override {
         release_zap();
+        (void)cudaStreamSynchronize(m_stream);
         cudaStreamDestroy(m_stream);
     }
 
@@ -1334,155 +2072,122 @@ public:
             cudaMemsetAsync(ptr(m_mask), 1, m_n, m_stream));
     }
 
+    // --- Block arrays ---
+    BlockPtr<float> blocks_f(SizeType n) override {
+        return std::make_unique<DevBlocks<float>>(n, m_stream);
+    }
+    BlockPtr<std::uint8_t> blocks_u8(SizeType n) override {
+        return std::make_unique<DevBlocks<std::uint8_t>>(n, m_stream);
+    }
+    BlockPtr<double> blocks_d(SizeType n) override {
+        return std::make_unique<DevBlocks<double>>(n, m_stream);
+    }
+    BlockPtr<SizeType> blocks_n(SizeType n) override {
+        return std::make_unique<DevBlocks<SizeType>>(n, m_stream);
+    }
+    std::vector<float> to_host(const BlocksF& a) override { return down(a); }
+    std::vector<std::uint8_t> to_host(const BlocksU8& a) override {
+        return down(a);
+    }
+    std::vector<double> to_host(const BlocksD& a) override { return down(a); }
+    std::vector<SizeType> to_host(const BlocksN& a) override { return down(a); }
+    void from_host(std::span<const float> h, BlocksF& a) override { up(h, a); }
+    void from_host(std::span<const std::uint8_t> h, BlocksU8& a) override {
+        up(h, a);
+    }
+    void from_host(std::span<const double> h, BlocksD& a) override { up(h, a); }
+    void from_host(std::span<const SizeType> h, BlocksN& a) override {
+        up(h, a);
+    }
+
     void block_medians(const BlockGrid& grid,
                        double min_good,
-                       std::span<float> med,
-                       std::span<std::uint8_t> usable,
-                       std::span<float> good) override {
+                       BlocksF& med,
+                       BlocksU8& usable,
+                       BlocksF& good) override {
         const SizeType nb = grid.nblocks;
-        auto& f           = block_buffers(nb);
         const Rows rows   = rows_for(grid.block, nb, 1);
         kernel_block_medians<<<rows.grid, kThreads, rows.smem, m_stream>>>(
             ptr(m_x), ptr(m_mask), to_dev(grid), min_good,
-            std::min<SizeType>(grid.block, 3), ptr(f.a), ptr(f.u), ptr(f.b),
-            rows.scratch, rows.cap);
+            std::min<SizeType>(grid.block, 3), dptr(med), dptr(usable),
+            dptr(good), rows.scratch, rows.cap);
         cuda_utils::check_last_cuda_error("preprocess: block_medians");
-        copy_down(ptr(f.a), med.data(), nb);
-        copy_down(ptr(f.u), usable.data(), nb);
-        copy_down(ptr(f.b), good.data(), nb);
     }
 
-    std::vector<float> running_median(std::span<const float> v,
-                                      std::span<const std::uint8_t> usable,
-                                      SizeType k) override {
+    void running_median(const BlocksF& v,
+                        const BlocksU8& usable,
+                        SizeType k,
+                        BlocksF& out) override {
         const SizeType nb = v.size();
-        SizeType first    = 0;
-        while (first < nb && usable[first] == 0U) {
-            ++first;
-        }
-        if (first == nb) {
+        std::array<unsigned long long, 2> fl{nb, 0};
+        DVec<unsigned long long> d_fl(2);
+        copy_up(fl.data(), ptr(d_fl), 2);
+        kernel_first_last<<<grid_for(nb), 256, 0, m_stream>>>(dptr(usable), nb,
+                                                              ptr(d_fl));
+        cuda_utils::check_last_cuda_error("preprocess: first/last");
+        copy_down(ptr(d_fl), fl.data(), 2);
+        if (fl[0] == nb) {
             throw std::invalid_argument(
                 "preprocess: no usable block statistics");
         }
-        SizeType last = nb - 1;
-        while (usable[last] == 0U) {
-            --last;
-        }
-        auto& f = block_buffers(nb);
-        copy_up(v.data(), ptr(f.a), nb);
-        copy_up(usable.data(), ptr(f.u), nb);
-        const SizeType half = k / 2;
-        const Rows rows     = rows_for((2 * half) + 1, nb, 1);
+        const SizeType first = fl[0];
+        const SizeType last  = fl[1];
+        auto have            = blocks_u8(nb);
+        const SizeType half  = k / 2;
+        const Rows rows      = rows_for((2 * half) + 1, nb, 1);
         kernel_running_median<<<rows.grid, kThreads, rows.smem, m_stream>>>(
-            ptr(f.a), ptr(f.u), nb, half, first, last, ptr(f.b), ptr(f.u2),
-            rows.scratch, rows.cap);
+            dptr(v), dptr(usable), nb, half, first, last, dptr(out),
+            dptr(*have), rows.scratch, rows.cap);
         cuda_utils::check_last_cuda_error("preprocess: running_median");
-        std::vector<float> out(nb);
-        std::vector<std::uint8_t> have(nb);
-        copy_down(ptr(f.b), out.data(), nb);
-        copy_down(ptr(f.u2), have.data(), nb);
-        fill_holes(out, have);
-        return out;
+        fill_holes(out, *have);
     }
 
     void block_variances(const BlockGrid& grid,
-                         std::span<const float> mu,
+                         const BlocksF& mu,
                          double min_good,
-                         std::span<float> var,
-                         std::span<std::uint8_t> usable) override {
+                         BlocksF& var,
+                         BlocksU8& usable) override {
         const SizeType nb = grid.nblocks;
-        auto& f           = block_buffers(nb);
-        copy_up(mu.data(), ptr(f.a), nb);
-        const Rows rows = rows_for(grid.block, nb, 2);
+        const Rows rows   = rows_for(grid.block, nb, 2);
         kernel_block_variances<<<rows.grid, kThreads, rows.smem, m_stream>>>(
-            ptr(m_x), ptr(m_mask), to_dev(grid), ptr(f.a), min_good, ptr(f.b),
-            ptr(f.u), rows.scratch, rows.cap);
+            ptr(m_x), ptr(m_mask), to_dev(grid), dptr(mu), min_good, dptr(var),
+            dptr(usable), rows.scratch, rows.cap);
         cuda_utils::check_last_cuda_error("preprocess: block_variances");
-        copy_down(ptr(f.b), var.data(), nb);
-        copy_down(ptr(f.u), usable.data(), nb);
     }
 
     void whiten(const BlockGrid& grid,
-                std::span<const float> mu,
-                std::span<const float> var) override {
+                const BlocksF& mu,
+                const BlocksF& var) override {
         const SizeType nb = grid.nblocks;
-        auto& f           = block_buffers(nb);
-        copy_up(mu.data(), ptr(f.a), nb);
-        copy_up(var.data(), ptr(f.b), nb);
         kernel_whiten<<<grid_blocks(nb), kThreads, 0, m_stream>>>(
-            ptr(m_x), to_dev(grid), ptr(f.a), ptr(f.b), ptr(m_z),
+            ptr(m_x), to_dev(grid), dptr(mu), dptr(var), ptr(m_z),
             m_exact_whiten);
         cuda_utils::check_last_cuda_error("preprocess: whiten");
     }
 
     void flag_sums(const BlockGrid& g,
                    float clip,
-                   std::span<SizeType> cnt,
-                   std::span<double> s1,
-                   std::span<double> s2) override {
-        constexpr SizeType kMaxFlagChunk = SizeType{1} << 18U; // 6 MB scratch
-        const SizeType nb                = g.nblocks;
-        if (nb == 1 && m_n > 4096) {
-            // Single-block full-series reduction (e.g. count_valid in red-noise
-            // preprocessing): chunk across blocks so all SMs participate.
-            const BlockGrid chunk_grid(m_n, 4096);
-            const SizeType nc = chunk_grid.nblocks;
-            std::vector<SizeType> hc(nc);
-            std::vector<double> h1(nc);
-            std::vector<double> h2(nc);
-            flag_sums(chunk_grid, clip, hc, h1, h2);
-            SizeType c_tot = 0;
-            double s1_tot  = 0.0;
-            double s2_tot  = 0.0;
-            for (SizeType i = 0; i < nc; ++i) {
-                c_tot += hc[i];
-                s1_tot += h1[i];
-                s2_tot += h2[i];
-            }
-            cnt[0] = c_tot;
-            s1[0]  = s1_tot;
-            s2[0]  = s2_tot;
-            return;
-        }
-        const SizeType cap = std::min(nb, kMaxFlagChunk);
-        if (m_cnt.size() < cap) {
-            m_cnt.resize(cap);
-            m_s1.resize(cap);
-            m_s2.resize(cap);
-        }
-        const GridDev gd = to_dev(g);
-        for (SizeType b0 = 0; b0 < nb; b0 += kMaxFlagChunk) {
-            const SizeType b1 = std::min(nb, b0 + kMaxFlagChunk);
-            const SizeType k  = b1 - b0;
-            kernel_flag_sums<<<grid_for(k), kThreads, 0, m_stream>>>(
-                ptr(m_z), ptr(m_mask), gd, b0, b1, clip, ptr(m_cnt), ptr(m_s1),
-                ptr(m_s2));
-            cuda_utils::check_last_cuda_error("preprocess: flag_sums");
-            copy_down(ptr(m_cnt), cnt.data() + b0, k);
-            copy_down(ptr(m_s1), s1.data() + b0, k);
-            copy_down(ptr(m_s2), s2.data() + b0, k);
-        }
+                   BlocksN& cnt,
+                   BlocksD& s1,
+                   BlocksD& s2) override {
+        const SizeType nb = g.nblocks;
+        kernel_flag_sums<<<grid_for(nb), kThreads, 0, m_stream>>>(
+            ptr(m_z), ptr(m_mask), to_dev(g), 0, nb, clip, dptr(cnt), dptr(s1),
+            dptr(s2));
+        cuda_utils::check_last_cuda_error("preprocess: flag_sums");
     }
 
-    void mask_blocks(const BlockGrid& g,
-                     std::span<const std::uint8_t> bad) override {
-        if (std::ranges::none_of(bad, [](std::uint8_t v) { return v != 0; })) {
-            return;
-        }
-        if (m_bad.size() < g.nblocks) {
-            m_bad.resize(g.nblocks);
-        }
-        copy_up(bad.data(), ptr(m_bad), g.nblocks);
+    SizeType count_valid() override { return count_eq(ptr(m_mask), m_n, 1U); }
+
+    void mask_blocks(const BlockGrid& g, const BlocksU8& bad) override {
         kernel_mask_blocks<<<grid_for(m_n), 256, 0, m_stream>>>(
-            ptr(m_mask), m_n, g.block, ptr(m_bad));
+            ptr(m_mask), m_n, g.block, dptr(bad));
         cuda_utils::check_last_cuda_error("preprocess: mask_blocks");
-        // The caller's flags may die on return: finish the upload first.
-        sync("preprocess: mask_blocks sync failed");
     }
 
     SizeType zap(const BlockGrid& grid,
-                 std::span<const float> mu,
-                 std::span<const float> var,
+                 const BlocksF& mu,
+                 const BlocksF& var,
                  double tsamp,
                  const PreprocessOptions& o) override {
         const SizeType n     = m_n;
@@ -1523,13 +2228,9 @@ public:
                                 cudaMemcpyDeviceToDevice, m_stream),
                 "preprocess: zap unpad copy");
         }
-        // whiten() and the spectrum's medians reused the block buffers.
         const SizeType nb = grid.nblocks;
-        auto& f           = block_buffers(nb);
-        copy_up(mu.data(), ptr(f.a), nb);
-        copy_up(var.data(), ptr(f.b), nb);
         kernel_zap_restore<<<grid_blocks(nb), kThreads, 0, m_stream>>>(
-            ptr(m_x), ptr(m_z), ptr(m_mask), to_dev(grid), ptr(f.a), ptr(f.b),
+            ptr(m_x), ptr(m_z), ptr(m_mask), to_dev(grid), dptr(mu), dptr(var),
             n_zapped > 0);
         cuda_utils::check_last_cuda_error("preprocess: zap_restore");
         return n_zapped;
@@ -1620,31 +2321,24 @@ public:
         return out;
     }
 
-    void output(const BlockGrid& grid,
-                std::span<const float> mu,
-                std::span<const float> var,
-                float cf,
-                float clip2,
-                bool mult,
-                std::span<SizeType> n_clip,
-                std::span<SizeType> n_mask) override {
+    std::pair<SizeType, SizeType> output(const BlockGrid& grid,
+                                         const BlocksF& mu,
+                                         const BlocksF& var,
+                                         float cf,
+                                         float clip2,
+                                         bool mult) override {
         const SizeType nb = grid.nblocks;
-        auto& f           = block_buffers(nb);
-        copy_up(mu.data(), ptr(f.a), nb);
-        copy_up(var.data(), ptr(f.b), nb);
-        if (m_cnt.size() < 2 * nb) {
-            m_cnt.resize(2 * nb);
-        }
+        auto counts       = blocks_n(2 * nb);
         kernel_output<<<grid_blocks(nb), kThreads, 0, m_stream>>>(
-            ptr(m_x), ptr(m_z), ptr(m_mask), to_dev(grid), ptr(f.a), ptr(f.b),
-            cf, clip2, mult, ptr(m_cnt), ptr(m_cnt) + nb);
+            ptr(m_x), ptr(m_z), ptr(m_mask), to_dev(grid), dptr(mu), dptr(var),
+            cf, clip2, mult, dptr(*counts), dptr(*counts) + nb);
         cuda_utils::check_last_cuda_error("preprocess: output");
-        copy_down(ptr(m_cnt), n_clip.data(), nb);
-        copy_down(ptr(m_cnt) + nb, n_mask.data(), nb);
+        const auto sums = sum_pairs(dptr(*counts), nb);
         if (!m_resident) {
             copy_down(ptr(m_x), m_ts_e.data(), m_n);
             copy_down(ptr(m_z), m_ts_v.data(), m_n);
         }
+        return sums;
     }
 
     /// The output (ts_e, ts_v) of a resident engine, moved out after
@@ -1654,17 +2348,14 @@ public:
     }
 
     void diff_block_medians(const BlockGrid& grid,
-                            std::span<float> med,
-                            std::span<std::uint8_t> usable) override {
+                            BlocksF& med,
+                            BlocksU8& usable) override {
         const SizeType nb = grid.nblocks;
-        auto& f           = block_buffers(nb);
         const Rows rows   = rows_for(grid.block, nb, 1);
         kernel_diff_block_medians<<<rows.grid, kThreads, rows.smem, m_stream>>>(
-            ptr(m_x), ptr(m_mask), to_dev(grid), ptr(f.a), ptr(f.u),
+            ptr(m_x), ptr(m_mask), to_dev(grid), dptr(med), dptr(usable),
             rows.scratch, rows.cap);
         cuda_utils::check_last_cuda_error("preprocess: diff_block_medians");
-        copy_down(ptr(f.a), med.data(), nb);
-        copy_down(ptr(f.u), usable.data(), nb);
     }
 
     void local_clip(const BlockGrid& g, float clip) override {
@@ -1683,274 +2374,377 @@ public:
         const bool need_coarse  = k_total > j_cut;
         const SizeType m_coarse = need_coarse ? (m_n >> j_cut) : SizeType{0};
 
-        DVec<double> d_coarse_cur(m_coarse);
-        DVec<double> d_coarse_val(m_coarse);
-        DVec<unsigned long long> d_hist(j_cut * 256);
-        DVec<unsigned long long> d_lo(j_cut);
-        DVec<unsigned long long> d_hi(j_cut);
+        auto coarse_cur = blocks_d(m_coarse);
+        auto coarse_val = blocks_d(m_coarse);
+        auto d_hist     = blocks_n(j_cut * 256);
+        auto d_lo       = blocks_n(j_cut);
+        auto d_hi       = blocks_n(j_cut);
+        DVec<OctPassParams> d_params(1);
+        DVec<OctState> d_state(1);
 
         OctPassParams params{};
         params.j_cut        = static_cast<int>(j_cut);
         params.active_max_j = static_cast<int>(j_cut) - 1;
-        for (SizeType j = 0; j < j_cut; ++j) {
-            params.prefix_lo[j] = 0ULL;
-            params.prefix_hi[j] = 0ULL;
-            params.pmask[j]     = 0ULL;
-            params.mode[j]      = kOctHist;
+        params.shift        = 56;
+        params.write_coarse = need_coarse;
+        for (SizeType j = 0; j < kOctMaxJ; ++j) {
+            params.mode[j] = j < j_cut ? kOctHist : kOctDone;
         }
-        for (SizeType j = j_cut; j < kOctMaxJ; ++j) {
-            params.mode[j] = kOctDone;
-        }
+        copy_up(&params, ptr(d_params), 1);
+        cuda_utils::check_cuda_call(
+            cudaMemsetAsync(ptr(d_state), 0, sizeof(OctState), m_stream));
 
-        std::array<SizeType, kOctMaxJ> cnt{};
-        std::array<SizeType, kOctMaxJ> r_lo{};
-        std::array<SizeType, kOctMaxJ> r_hi{};
-        std::array<unsigned long long, kOctMaxJ> lo_key{};
-        std::array<unsigned long long, kOctMaxJ> hi_key{};
-        std::vector<unsigned long long> h_hist(j_cut * 256);
-        std::vector<unsigned long long> h_lo(j_cut);
-        std::vector<unsigned long long> h_hi(j_cut);
-
+        static_assert(sizeof(SizeType) == sizeof(unsigned long long));
+        auto* hist = reinterpret_cast<unsigned long long*>(dptr(*d_hist));
+        auto* lo   = reinterpret_cast<unsigned long long*>(dptr(*d_lo));
+        auto* hi   = reinterpret_cast<unsigned long long*>(dptr(*d_hi));
         const SizeType n_tiles = (m_n + kOctTile - 1) / kOctTile;
         const auto grid =
             static_cast<unsigned int>(std::min<SizeType>(n_tiles, 4 * m_sms));
-
+        // Eight 8-bit passes; the bookkeeping between them runs on the
+        // device, so the passes queue without a round trip.
         for (int pass = 0; pass < 8; ++pass) {
-            int max_j       = -1;
-            bool any_hist   = false;
-            bool any_minmax = false;
-            for (SizeType j = 0; j < j_cut; ++j) {
-                if (params.mode[j] != kOctDone) {
-                    max_j = static_cast<int>(j);
-                }
-                if (params.mode[j] == kOctHist) {
-                    any_hist = true;
-                } else if (params.mode[j] == kOctSplitMinMax) {
-                    any_minmax = true;
-                    h_lo[j]    = 0ULL;
-                    h_hi[j]    = ~0ULL;
-                } else if (params.mode[j] == kOctSameMinMax) {
-                    any_minmax = true;
-                    h_lo[j]    = ~0ULL;
-                    h_hi[j]    = 0ULL;
-                } else {
-                    h_lo[j] = 0ULL;
-                    h_hi[j] = 0ULL;
-                }
-            }
-            if (max_j < 0 && !(pass == 0 && need_coarse)) {
-                break;
-            }
-            params.shift        = 56 - (8 * pass);
-            params.active_max_j = max_j;
-            params.write_coarse = (pass == 0) && need_coarse;
-
-            if (any_hist) {
-                cuda_utils::check_cuda_call(cudaMemsetAsync(
-                    ptr(d_hist), 0, j_cut * 256 * sizeof(unsigned long long),
-                    m_stream));
-            }
-            if (any_minmax) {
-                copy_up(h_lo.data(), ptr(d_lo), j_cut);
-                copy_up(h_hi.data(), ptr(d_hi), j_cut);
-            }
+            cuda_utils::check_cuda_call(cudaMemsetAsync(
+                hist, 0, j_cut * 256 * sizeof(unsigned long long), m_stream));
             kernel_octave_radix_pass<<<grid, kOctThreads, 0, m_stream>>>(
-                ptr(m_z), ptr(m_mask), m_n, params, ptr(d_hist), ptr(d_lo),
-                ptr(d_hi), need_coarse ? ptr(d_coarse_cur) : nullptr,
-                need_coarse ? ptr(d_coarse_val) : nullptr);
+                ptr(m_z), ptr(m_mask), m_n, ptr(d_params), hist, lo, hi,
+                need_coarse ? dptr(*coarse_cur) : nullptr,
+                need_coarse ? dptr(*coarse_val) : nullptr);
+            kernel_octave_step<<<1, 1, 0, m_stream>>>(
+                pass, hist, lo, hi, ptr(d_params), ptr(d_state));
             cuda_utils::check_last_cuda_error("preprocess: octave_variances");
-
-            if (any_hist) {
-                copy_down(ptr(d_hist), h_hist.data(), j_cut * 256);
-            }
-            if (any_minmax) {
-                copy_down(ptr(d_lo), h_lo.data(), j_cut);
-                copy_down(ptr(d_hi), h_hi.data(), j_cut);
-            }
-
-            const auto shift_u = static_cast<unsigned int>(params.shift);
-            for (SizeType j = 0; j < j_cut; ++j) {
-                if (params.mode[j] == kOctSplitMinMax ||
-                    params.mode[j] == kOctSameMinMax) {
-                    lo_key[j]      = h_lo[j];
-                    hi_key[j]      = h_hi[j];
-                    params.mode[j] = kOctDone;
-                    continue;
-                }
-                if (params.mode[j] != kOctHist) {
-                    continue;
-                }
-                const unsigned long long* hj = &h_hist[j * 256];
-                if (pass == 0) {
-                    SizeType total = 0;
-                    for (SizeType b = 0; b < 256; ++b) {
-                        total += static_cast<SizeType>(hj[b]);
-                    }
-                    cnt[j] = total;
-                    if (total < kOctMinTriple) {
-                        params.mode[j] = kOctDone;
-                        continue;
-                    }
-                    r_lo[j] = (total - 1) / 2;
-                    r_hi[j] = total / 2;
-                }
-                SizeType cum      = 0;
-                SizeType d_lo_bin = 0;
-                SizeType d_hi_bin = 0;
-                SizeType below_lo = 0;
-                SizeType below_hi = 0;
-                bool found_lo     = false;
-                for (SizeType b = 0; b < 256; ++b) {
-                    const auto c = static_cast<SizeType>(hj[b]);
-                    if (!found_lo && cum + c > r_lo[j]) {
-                        d_lo_bin = b;
-                        below_lo = cum;
-                        found_lo = true;
-                    }
-                    if (cum + c > r_hi[j]) {
-                        d_hi_bin = b;
-                        below_hi = cum;
-                        break;
-                    }
-                    cum += c;
-                }
-                if (pass == 7) {
-                    lo_key[j]      = params.prefix_lo[j] |
-                                     static_cast<unsigned long long>(d_lo_bin);
-                    hi_key[j]      = params.prefix_lo[j] |
-                                     static_cast<unsigned long long>(d_hi_bin);
-                    params.mode[j] = kOctDone;
-                } else {
-                    const unsigned long long next_mask =
-                        params.pmask[j] | (0xFFULL << shift_u);
-                    if (d_lo_bin == d_hi_bin) {
-                        params.prefix_lo[j] |=
-                            (static_cast<unsigned long long>(d_hi_bin)
-                             << shift_u);
-                        params.pmask[j] = next_mask;
-                        r_lo[j] -= below_lo;
-                        r_hi[j] -= below_hi;
-                        if (r_lo[j] == 0 &&
-                            r_hi[j] + 1 ==
-                                static_cast<SizeType>(hj[d_hi_bin])) {
-                            params.mode[j] = kOctSameMinMax;
-                        }
-                    } else {
-                        params.prefix_hi[j] =
-                            params.prefix_lo[j] |
-                            (static_cast<unsigned long long>(d_hi_bin)
-                             << shift_u);
-                        params.prefix_lo[j] |=
-                            (static_cast<unsigned long long>(d_lo_bin)
-                             << shift_u);
-                        params.pmask[j] = next_mask;
-                        params.mode[j]  = kOctSplitMinMax;
-                    }
-                }
-            }
         }
+        OctState state{};
+        copy_down(ptr(d_state), &state, 1);
 
         OctaveStats out;
         for (SizeType j = 0; j < j_cut; ++j) {
-            if (cnt[j] < kOctMinTriple) {
+            if (state.cnt[j] < kOctMinTriple) {
                 continue;
             }
-            const double lo =
-                std::bit_cast<double>(static_cast<std::uint64_t>(lo_key[j]));
-            const double hi =
-                std::bit_cast<double>(static_cast<std::uint64_t>(hi_key[j]));
-            const double med = (cnt[j] % 2 == 1) ? hi : (0.5 * (lo + hi));
+            const double lo_v = std::bit_cast<double>(
+                static_cast<std::uint64_t>(state.lo_key[j]));
+            const double hi_v = std::bit_cast<double>(
+                static_cast<std::uint64_t>(state.hi_key[j]));
+            const double med =
+                (state.cnt[j] % 2 == 1) ? hi_v : (0.5 * (lo_v + hi_v));
             const auto b = static_cast<double>(SizeType{1}
                                                << static_cast<unsigned int>(j));
             out.scale.push_back(b);
             out.var.push_back(octave_var_from_median(b, med));
-            out.count.push_back(static_cast<double>(cnt[j]));
+            out.count.push_back(static_cast<double>(state.cnt[j]));
         }
-
         if (need_coarse) {
-            std::vector<double> cur(m_coarse);
-            std::vector<double> valid(m_coarse);
-            copy_down(ptr(d_coarse_cur), cur.data(), m_coarse);
-            copy_down(ptr(d_coarse_val), valid.data(), m_coarse);
-            const auto start_scale = static_cast<double>(SizeType{1} << j_cut);
-            octave_variances_from_level(cur, valid, start_scale, max_scale,
-                                        out);
+            octave_tail(*coarse_cur, *coarse_val,
+                        static_cast<double>(SizeType{1} << j_cut), max_scale,
+                        out);
         }
         return out;
     }
 
+    /// octave_variances_from_level() on the device: the levels from
+    /// (@p cur, @p val) at @p start_scale samples; only each level's
+    /// median and count come to the host.
+    void octave_tail(BlocksD& cur,
+                     BlocksD& val,
+                     double start_scale,
+                     double max_scale,
+                     OctaveStats& out) {
+        SizeType m = cur.size();
+        auto cur2  = blocks_d(m / 2);
+        auto val2  = blocks_d(m / 2);
+        auto d2    = blocks_d(m);
+        auto flag  = blocks_u8(m);
+        auto keep  = blocks_d(m);
+        double* pc = dptr(cur);
+        double* pv = dptr(val);
+        double* qc = dptr(*cur2);
+        double* qv = dptr(*val2);
+        double b   = start_scale;
+        while (m >= kOctaveMinLevel && b <= max_scale) {
+            if (m > 2) {
+                kernel_octave_tail_d2<<<grid_for(m), 256, 0, m_stream>>>(
+                    pc, pv, m, dptr(*d2), dptr(*flag));
+                cuda_utils::check_last_cuda_error("preprocess: octave tail");
+                const SizeType cnt =
+                    select(dptr(*d2), dptr(*flag), m - 2, dptr(*keep));
+                if (cnt >= kOctaveMinTriples) {
+                    out.scale.push_back(b);
+                    out.var.push_back(octave_var_from_median(
+                        b, median_dev(dptr(*keep), cnt)));
+                    out.count.push_back(static_cast<double>(cnt));
+                }
+            }
+            const SizeType h = m / 2;
+            kernel_octave_tail_coarsen<<<grid_for(h), 256, 0, m_stream>>>(
+                pc, pv, h, qc, qv);
+            cuda_utils::check_last_cuda_error("preprocess: octave coarsen");
+            std::swap(pc, qc);
+            std::swap(pv, qv);
+            m = h;
+            b *= 2.0;
+        }
+    }
+
+    void lowpass_input(SizeType block, BlocksD& zb) override {
+        const BlockGrid gb(m_n, block);
+        const SizeType nbk = zb.size();
+        auto cnt           = blocks_n(gb.nblocks);
+        auto s1            = blocks_d(gb.nblocks);
+        auto s2            = blocks_d(gb.nblocks);
+        flag_sums(gb, 0.0F, *cnt, *s1, *s2);
+        auto have = blocks_u8(nbk);
+        kernel_lowpass_means<<<grid_for(nbk), 256, 0, m_stream>>>(
+            dptr(*cnt), dptr(*s1), nbk, std::max<SizeType>(block / 2, 1),
+            dptr(zb), dptr(*have));
+        cuda_utils::check_last_cuda_error("preprocess: lowpass means");
+        auto prev1 = blocks_n(nbk);
+        auto next  = blocks_n(nbk);
+        hole_scans(*have, *prev1, *next);
+        kernel_anchored_fill<<<grid_for(nbk), 256, 0, m_stream>>>(
+            dptr(zb), dptr(*have), dptr(*prev1), dptr(*next), nbk);
+        cuda_utils::check_last_cuda_error("preprocess: anchored fill");
+    }
+
+    void lowpass_remove(const LowpassScan& sc,
+                        const BlocksD& zb,
+                        BlocksD& lb) override {
+        const SizeType m  = sc.size();
+        const SizeType nc = sc.chunks();
+        auto ab           = blocks_d(2);
+        auto y            = blocks_d(m);
+        auto ends         = blocks_d((2 * nc) + 1);
+        kernel_scan_pivots<<<1, 32, 0, m_stream>>>(sc, dptr(zb), dptr(*ab));
+        cuda_utils::check_last_cuda_error("preprocess: scan pivots");
+        kernel_scan_pad<<<grid_for(m), 256, 0, m_stream>>>(sc, dptr(zb),
+                                                           dptr(*ab), dptr(*y));
+        cuda_utils::check_last_cuda_error("preprocess: scan pad");
+        const auto gc = static_cast<unsigned int>((nc + 63) / 64);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& s : sc.sec) {
+                kernel_scan_ends<<<gc, 64, 0, m_stream>>>(s, dptr(*y), m, nc,
+                                                          dptr(*ends));
+                kernel_scan_carry<<<1, 32, 0, m_stream>>>(s, dptr(*y),
+                                                          dptr(*ends), nc);
+                kernel_scan_apply<<<gc, 64, 0, m_stream>>>(s, dptr(*y), m, nc,
+                                                           dptr(*ends));
+                cuda_utils::check_last_cuda_error("preprocess: scan section");
+            }
+            const auto pol = on_stream(m_scratch_alloc, m_stream);
+            thrust::reverse(pol, dptr(*y), dptr(*y) + m);
+        }
+        kernel_scan_out<<<grid_for(sc.n), 256, 0, m_stream>>>(
+            dptr(zb), dptr(*y), sc.n, sc.npad, dptr(lb));
+        cuda_utils::check_last_cuda_error("preprocess: scan out");
+    }
+
     void subtract_lowpass(const BlockGrid& grid,
-                          std::span<const float> var,
+                          const BlocksF* var,
                           SizeType block,
-                          std::span<const double> lb) override {
-        const SizeType nl  = lb.size();
-        const bool zero_lb = nl == 1 && lb[0] == 0.0;
-        if (zero_lb &&
-            std::ranges::all_of(var, [](float v) { return v == 1.0F; })) {
+                          const BlocksD* lb) override {
+        if (var == nullptr && lb == nullptr) {
             cuda_utils::check_cuda_call(
                 cudaMemcpyAsync(ptr(m_x), ptr(m_z), m_n * sizeof(float),
                                 cudaMemcpyDeviceToDevice, m_stream),
                 "preprocess: subtract_lowpass copy");
             return;
         }
-        const SizeType nb = grid.nblocks;
-        auto& f           = block_buffers(nb);
-        copy_up(var.data(), ptr(f.a), nb);
-        if (zero_lb) {
-            kernel_subtract_lowpass<<<grid_for(m_n), 256, 0, m_stream>>>(
-                ptr(m_x), ptr(m_z), to_dev(grid), ptr(f.a), block, nullptr, 0,
-                0, 0, m_n);
-            cuda_utils::check_last_cuda_error("preprocess: subtract_lowpass");
-            sync("preprocess: subtract_lowpass sync failed");
+        if (var == nullptr) {
+            throw std::logic_error("preprocess: subtract_lowpass needs a "
+                                   "variance with a low-pass");
+        }
+        kernel_subtract_lowpass<<<grid_for(m_n), 256, 0, m_stream>>>(
+            ptr(m_x), ptr(m_z), to_dev(grid), dptr(*var), block,
+            lb != nullptr ? dptr(*lb) : nullptr, lb != nullptr ? lb->size() : 0,
+            0, 0, m_n);
+        cuda_utils::check_last_cuda_error("preprocess: subtract_lowpass");
+    }
+
+    // --- Block-level steps ---
+
+    void fill_holes(BlocksF& v, const BlocksU8& have) override {
+        const SizeType n = v.size();
+        if (n == 0) {
             return;
         }
-        constexpr SizeType kMaxLbChunk = SizeType{1} << 20U; // 8 MB doubles
-        if (nl <= kMaxLbChunk) {
-            DVec<double> d_lb(nl);
-            copy_up(lb.data(), ptr(d_lb), nl);
-            kernel_subtract_lowpass<<<grid_for(m_n), 256, 0, m_stream>>>(
-                ptr(m_x), ptr(m_z), to_dev(grid), ptr(f.a), block, ptr(d_lb),
-                nl, 0, 0, m_n);
-            cuda_utils::check_last_cuda_error("preprocess: subtract_lowpass");
-            sync("preprocess: subtract_lowpass sync failed");
+        auto prev1 = blocks_n(n);
+        auto next  = blocks_n(n);
+        hole_scans(have, *prev1, *next);
+        SizeType last = 0;
+        copy_down(dptr(*prev1) + (n - 1), &last, 1);
+        if (last == 0) {
+            throw std::invalid_argument(
+                "preprocess: no usable block statistics");
+        }
+        kernel_fill_holes<<<grid_for(n), 256, 0, m_stream>>>(
+            dptr(v), dptr(have), dptr(*prev1), dptr(*next), n);
+        cuda_utils::check_last_cuda_error("preprocess: fill_holes");
+    }
+    void set_all(BlocksU8& u, std::uint8_t value) override {
+        cuda_utils::check_cuda_call(
+            cudaMemsetAsync(dptr(u), value, u.size(), m_stream),
+            "preprocess: set_all");
+    }
+    void reflected_running_mean(const BlocksF& v,
+                                SizeType k,
+                                BlocksF& out) override {
+        const SizeType n    = v.size();
+        const SizeType half = k / 2;
+        if (half == 0 || n < 2) {
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(dptr(out), dptr(v), n * sizeof(float),
+                                cudaMemcpyDeviceToDevice, m_stream),
+                "preprocess: running mean copy");
             return;
         }
-        DVec<double> d_lb(kMaxLbChunk);
-        const auto bd        = static_cast<double>(block);
-        const double c_first = (0.5 * bd) - 0.5;
-        const SizeType step  = kMaxLbChunk - 3;
-        SizeType prev_i      = 0;
-        for (SizeType k0 = 0; prev_i < m_n; k0 += step) {
-            const SizeType lb_start = k0 > 0 ? k0 - 1 : 0;
-            const SizeType lb_end   = std::min(nl, k0 + step + 2);
-            const bool last         = (k0 + step >= nl - 1);
-            const SizeType i_lo     = prev_i;
-            const SizeType i_hi =
-                last ? m_n
-                     : std::min(
-                           m_n,
-                           static_cast<SizeType>(std::max(
-                               0.0, std::ceil(c_first +
-                                              (static_cast<double>(k0 + step) *
-                                               bd)))));
-            prev_i = std::max(prev_i, i_hi);
-            if (i_lo >= i_hi) {
-                if (last) {
-                    break;
-                }
-                continue;
-            }
-            copy_up(lb.data() + lb_start, ptr(d_lb), lb_end - lb_start);
-            kernel_subtract_lowpass<<<grid_for(i_hi - i_lo), 256, 0,
-                                      m_stream>>>(
-                ptr(m_x), ptr(m_z), to_dev(grid), ptr(f.a), block, ptr(d_lb),
-                nl, lb_start, i_lo, i_hi);
-            cuda_utils::check_last_cuda_error("preprocess: subtract_lowpass");
-            sync("preprocess: subtract_lowpass sync failed");
-            if (last) {
-                break;
-            }
+        auto prefix = blocks_d(n + (2 * half) + 1);
+        kernel_reflect_prefix<<<1, 1, 0, m_stream>>>(
+            dptr(v), static_cast<std::int64_t>(n),
+            static_cast<std::int64_t>(half), dptr(*prefix));
+        kernel_reflect_out<<<grid_for(n), 256, 0, m_stream>>>(
+            dptr(*prefix), n, half, 1.0 / static_cast<double>((2 * half) + 1),
+            dptr(out));
+        cuda_utils::check_last_cuda_error("preprocess: reflected mean");
+    }
+    void masked_running_mean(const BlocksF& v,
+                             const BlocksU8& usable,
+                             SizeType k,
+                             BlocksF& out) override {
+        const SizeType n = v.size();
+        auto sum         = blocks_d(n + 1);
+        auto cnt         = blocks_n(n + 1);
+        auto have        = blocks_u8(n);
+        kernel_masked_prefix<<<1, 1, 0, m_stream>>>(dptr(v), dptr(usable), n,
+                                                    dptr(*sum), dptr(*cnt));
+        kernel_masked_mean_out<<<grid_for(n), 256, 0, m_stream>>>(
+            dptr(*sum), dptr(*cnt), n, k / 2, dptr(out), dptr(*have));
+        cuda_utils::check_last_cuda_error("preprocess: masked mean");
+        fill_holes(out, *have);
+    }
+    std::optional<double> median_where(const BlocksF& v,
+                                       const BlocksU8* usable) override {
+        const SizeType n = v.size();
+        auto buf         = blocks_d(n);
+        const auto conv  = thrust::make_transform_iterator(dptr(v), ToDouble{});
+        SizeType m       = n;
+        const auto pol   = on_stream(m_scratch_alloc, m_stream);
+        if (usable != nullptr) {
+            m = static_cast<SizeType>(thrust::copy_if(pol, conv, conv + n,
+                                                      dptr(*usable), dptr(*buf),
+                                                      NonZero{}) -
+                                      dptr(*buf));
+        } else {
+            thrust::copy(pol, conv, conv + n, dptr(*buf));
         }
+        if (m == 0) {
+            return std::nullopt;
+        }
+        return median_dev(dptr(*buf), m);
+    }
+    void white_level(BlocksF& med, BlocksU8& usable) override {
+        kernel_white_level<<<grid_for(med.size()), 256, 0, m_stream>>>(
+            dptr(med), dptr(usable), med.size());
+        cuda_utils::check_last_cuda_error("preprocess: white_level");
+    }
+    void floor_values(BlocksF& v, float floor, bool square) override {
+        kernel_floor_values<<<grid_for(v.size()), 256, 0, m_stream>>>(
+            dptr(v), v.size(), floor, square);
+        cuda_utils::check_last_cuda_error("preprocess: floor_values");
+    }
+    void multiply(BlocksF& v, const BlocksF& w) override {
+        kernel_multiply<<<grid_for(v.size()), 256, 0, m_stream>>>(
+            dptr(v), dptr(w), v.size());
+        cuda_utils::check_last_cuda_error("preprocess: multiply");
+    }
+    void undither_variance(BlocksF& var, double q2) override {
+        kernel_undither_variance<<<grid_for(var.size()), 256, 0, m_stream>>>(
+            dptr(var), var.size(), q2);
+        cuda_utils::check_last_cuda_error("preprocess: undither_variance");
+    }
+    std::optional<double> norm_median(const BlocksF& mu,
+                                      const BlocksF& var,
+                                      const BlocksF& good,
+                                      bool mult) override {
+        const SizeType n = var.size();
+        auto info        = blocks_d(n);
+        auto flag        = blocks_u8(n);
+        auto buf         = blocks_d(n);
+        kernel_norm_info<<<grid_for(n), 256, 0, m_stream>>>(
+            dptr(mu), dptr(var), dptr(good), n, mult, dptr(*info), dptr(*flag));
+        cuda_utils::check_last_cuda_error("preprocess: norm info");
+        const SizeType m = select(dptr(*info), dptr(*flag), n, dptr(*buf));
+        if (m == 0) {
+            return std::nullopt;
+        }
+        return median_dev(dptr(*buf), m);
+    }
+    float min_value(const BlocksF& v) override {
+        const auto pol = on_stream(m_scratch_alloc, m_stream);
+        return thrust::reduce(pol, dptr(v), dptr(v) + v.size(),
+                              std::numeric_limits<float>::max(),
+                              thrust::minimum<float>());
+    }
+    void flag_decisions(const BlockGrid& g,
+                        const BlocksN& cnt,
+                        const BlocksD& s1,
+                        const BlocksD& s2,
+                        double nsigma,
+                        double min_good,
+                        BlocksU8& bad) override {
+        const SizeType nb = g.nblocks;
+        auto sm           = blocks_d(nb);
+        auto sv           = blocks_d(nb);
+        auto ok           = blocks_u8(nb);
+        kernel_flag_stats<<<grid_for(nb), 256, 0, m_stream>>>(
+            to_dev(g), dptr(cnt), dptr(s1), dptr(s2), min_good, dptr(*sm),
+            dptr(*sv), dptr(*ok), dptr(bad));
+        cuda_utils::check_last_cuda_error("preprocess: flag stats");
+        auto vm          = blocks_d(nb);
+        auto vv          = blocks_d(nb);
+        const SizeType m = select(dptr(*sm), dptr(*ok), nb, dptr(*vm));
+        if (m == 0) {
+            return;
+        }
+        select(dptr(*sv), dptr(*ok), nb, dptr(*vv));
+        auto scratch    = blocks_d(m);
+        const double cm = median_copy(dptr(*vm), m, dptr(*scratch));
+        const double cv = median_copy(dptr(*vv), m, dptr(*scratch));
+        const double spm =
+            std::max(spread(dptr(*vm), m, cm, dptr(*scratch)), 1.0);
+        const double spv =
+            std::max(spread(dptr(*vv), m, cv, dptr(*scratch)), 1.0);
+        kernel_flag_final<<<grid_for(nb), 256, 0, m_stream>>>(
+            dptr(*sm), dptr(*sv), nb, cm, cv, nsigma * spm, nsigma * spv,
+            dptr(bad));
+        cuda_utils::check_last_cuda_error("preprocess: flag final");
+    }
+    void central_decisions(const BlockGrid& g,
+                           const BlocksN& cnt,
+                           const BlocksD& s1,
+                           const BlocksD& s2,
+                           double nsigma,
+                           double min_good,
+                           BlocksU8& bad) override {
+        const SizeType nb = g.nblocks;
+        auto st           = blocks_d(nb);
+        auto ok           = blocks_u8(nb);
+        kernel_central_stats<<<grid_for(nb), 256, 0, m_stream>>>(
+            to_dev(g), dptr(cnt), dptr(s1), dptr(s2), min_good, dptr(*st),
+            dptr(*ok));
+        cuda_utils::check_last_cuda_error("preprocess: central stats");
+        auto v           = blocks_d(nb);
+        const SizeType m = select(dptr(*st), dptr(*ok), nb, dptr(*v));
+        if (m == 0) {
+            set_all(bad, 1U);
+            return;
+        }
+        auto scratch     = blocks_d(m);
+        const double med = median_copy(dptr(*v), m, dptr(*scratch));
+        const double sprd =
+            std::max(spread(dptr(*v), m, med, dptr(*scratch)), 1.0);
+        kernel_central_final<<<grid_for(nb), 256, 0, m_stream>>>(
+            dptr(*st), dptr(*ok), nb, med, nsigma * sprd, dptr(bad));
+        cuda_utils::check_last_cuda_error("preprocess: central final");
     }
 
     void add_dither(float q, std::uint64_t key, float sign) override {
@@ -1965,7 +2759,7 @@ public:
 
     SizeType longest_zero_run() override {
         // On the device (ts_v may stay there): per-chunk runs, combined in
-        // order on the host.
+        // order by one thread.
         constexpr SizeType kChunk = 4096;
         const SizeType nchunks    = (m_n + kChunk - 1) / kChunk;
         DVec<SizeType> d(3 * nchunks);
@@ -1973,30 +2767,16 @@ public:
             ptr(m_z), m_n, kChunk, nchunks, ptr(d), ptr(d) + nchunks,
             ptr(d) + (2 * nchunks));
         cuda_utils::check_last_cuda_error("preprocess: zero runs");
-        std::vector<SizeType> h(3 * nchunks);
-        copy_down(ptr(d), h.data(), 3 * nchunks);
+        DVec<SizeType> d_best(1);
+        kernel_combine_zero_runs<<<1, 1, 0, m_stream>>>(ptr(d), m_n, kChunk,
+                                                        nchunks, ptr(d_best));
+        cuda_utils::check_last_cuda_error("preprocess: combine zero runs");
         SizeType best = 0;
-        SizeType run  = 0;
-        for (SizeType c = 0; c < nchunks; ++c) {
-            const SizeType len  = std::min(kChunk, m_n - (c * kChunk));
-            const SizeType lead = h[c];
-            if (lead == len) {
-                run += len;
-                continue;
-            }
-            best = std::max({best, run + lead, h[(2 * nchunks) + c]});
-            run  = h[nchunks + c];
-        }
-        return std::max(best, run);
+        copy_down(ptr(d_best), &best, 1);
+        return best;
     }
 
 private:
-    struct BlockBuffers {
-        DVec<float> a;
-        DVec<float> b;
-        DVec<std::uint8_t> u;
-        DVec<std::uint8_t> u2;
-    };
     /// Launch shape of a per-row kernel.
     struct Rows {
         unsigned int grid;
@@ -2015,13 +2795,9 @@ private:
     DVec<float> m_x;
     DVec<float> m_z;
     DVec<std::uint8_t> m_mask;
-    BlockBuffers m_blocks;
     DVec<float> m_scratch;
-    DVec<SizeType> m_cnt;
-    DVec<double> m_s1;
-    DVec<double> m_s2;
-    DVec<std::uint8_t> m_bad;
     cudaStream_t m_stream{nullptr};
+    StreamScratch m_scratch_alloc;
     SizeType m_sms{1};
 
     // --- Spectral zap state: allocated by zap(), released by zap_check()
@@ -2132,6 +2908,9 @@ private:
 
     SizeType
     count_eq(const std::uint8_t* v, SizeType count, std::uint8_t value) {
+        if (m_count.empty()) {
+            m_count.resize(1);
+        }
         cuda_utils::check_cuda_call(cudaMemsetAsync(
             ptr(m_count), 0, sizeof(unsigned long long), m_stream));
         kernel_count_eq<<<grid_for(count), 256, 0, m_stream>>>(v, count, value,
@@ -2151,24 +2930,20 @@ private:
         const PowerGrid pg = power_grid(whiten_bins, nf);
         const BlockGrid fgrid(nf, pg.block);
         const SizeType nb = fgrid.nblocks;
-        auto& f           = block_buffers(nb);
+        auto med          = blocks_f(nb);
+        auto good         = blocks_f(nb);
+        auto usable       = blocks_u8(nb);
         const Rows rows   = rows_for(fgrid.block, nb, 1);
         kernel_block_medians<<<rows.grid, kThreads, rows.smem, m_stream>>>(
             ptr(m_power), valid, to_dev(fgrid), 0.0,
-            std::min<SizeType>(fgrid.block, 3), ptr(f.a), ptr(f.u), ptr(f.b),
-            rows.scratch, rows.cap);
+            std::min<SizeType>(fgrid.block, 3), dptr(*med), dptr(*usable),
+            dptr(*good), rows.scratch, rows.cap);
         cuda_utils::check_last_cuda_error("preprocess: power medians");
-        std::vector<float> med(nb);
-        std::vector<std::uint8_t> usable(nb);
-        copy_down(ptr(f.a), med.data(), nb);
-        copy_down(ptr(f.u), usable.data(), nb);
-        const auto fmean = running_median(med, usable, pg.k);
-        copy_up(fmean.data(), ptr(f.a), nb);
+        auto fmean = blocks_f(nb);
+        running_median(*med, *usable, pg.k, *fmean);
         kernel_mean_interp<<<grid_blocks(nb), kThreads, 0, m_stream>>>(
-            to_dev(fgrid), ptr(f.a), ptr(m_mean));
+            to_dev(fgrid), dptr(*fmean), ptr(m_mean));
         cuda_utils::check_last_cuda_error("preprocess: mean_interp");
-        // fmean is freed at scope end: finish its upload first.
-        sync("preprocess: mean upload sync failed");
     }
 
     /// zap_spectrum() on the device, on z_ptr (length m_n_fft) with sample
@@ -2288,25 +3063,18 @@ private:
             md[j] = static_cast<float>(cnt[j]) / static_cast<float>(block);
         }
         const GapRetention retention(md);
-        // The runs of flagged bins (host scan of the flags).
-        std::vector<std::uint8_t> zap(nf);
-        copy_down(ptr(m_zapf), zap.data(), nf);
+        // The runs of flagged bins [start, end), found on the device; only
+        // their edges come to the host.
+        const auto [starts, ends] = flagged_runs(ptr(m_zapf), nf);
         std::vector<SizeType> runs;
         std::vector<float> gains;
-        for (SizeType k = 1; k < nf;) {
-            if (zap[k] == 0U) {
-                ++k;
-                continue;
-            }
-            SizeType end = k;
-            while (end < nf && zap[end] != 0U) {
-                ++end;
-            }
-            const double r = retention(end - k);
-            runs.push_back(k);
-            runs.push_back(end);
-            gains.push_back(r > 0.0 ? static_cast<float>(1.0 / r) : 1.0F);
-            k = end;
+        runs.reserve(2 * starts.size());
+        gains.reserve(starts.size());
+        for (SizeType r = 0; r < starts.size(); ++r) {
+            const double ret = retention(ends[r] - starts[r]);
+            runs.push_back(starts[r]);
+            runs.push_back(ends[r]);
+            gains.push_back(ret > 0.0 ? static_cast<float>(1.0 / ret) : 1.0F);
         }
         if (gains.empty()) {
             return;
@@ -2319,16 +3087,6 @@ private:
             ptr(m_mean), ptr(d_runs), ptr(d_gains), gains.size());
         cuda_utils::check_last_cuda_error("preprocess: scale runs");
         cuda_utils::check_cuda_call(cudaStreamSynchronize(m_stream));
-    }
-
-    BlockBuffers& block_buffers(SizeType nb) {
-        if (m_blocks.a.size() < nb) {
-            m_blocks.a.resize(nb);
-            m_blocks.b.resize(nb);
-            m_blocks.u.resize(nb);
-            m_blocks.u2.resize(nb);
-        }
-        return m_blocks;
     }
 
     /// Rows of up to @p len values, @p arrays buffers each, for @p nrows
@@ -2368,6 +3126,122 @@ private:
             std::clamp<SizeType>(blocks, 1, 32 * m_sms));
     }
 
+    template <typename T> std::vector<T> down(const BlockArray<T>& a) {
+        std::vector<T> h(a.size());
+        if (!h.empty()) {
+            copy_down(dptr(a), h.data(), h.size());
+        }
+        return h;
+    }
+
+    template <typename T> void up(std::span<const T> h, BlockArray<T>& a) {
+        if (h.size() != a.size()) {
+            throw std::logic_error("preprocess: block array size mismatch");
+        }
+        if (!h.empty()) {
+            copy_up(h.data(), dptr(a), h.size());
+            sync("preprocess: block upload failed");
+        }
+    }
+
+    /// For each entry: 1 + the index of the last entry at or before it with
+    /// `have` (0 if none), and the index of the first at or after it (n if
+    /// none).
+    void hole_scans(const BlocksU8& have, BlocksN& prev1, BlocksN& next) {
+        const SizeType n = have.size();
+        const auto pol   = on_stream(m_scratch_alloc, m_stream);
+        kernel_hole_index<<<grid_for(n), 256, 0, m_stream>>>(
+            dptr(have), n, dptr(prev1), dptr(next));
+        cuda_utils::check_last_cuda_error("preprocess: hole index");
+        thrust::inclusive_scan(pol, dptr(prev1), dptr(prev1) + n, dptr(prev1),
+                               thrust::maximum<SizeType>());
+        const auto rb = thrust::make_reverse_iterator(dptr(next) + n);
+        const auto re = thrust::make_reverse_iterator(dptr(next));
+        thrust::inclusive_scan(pol, rb, re, rb, thrust::minimum<SizeType>());
+    }
+
+    /// Edges of the runs of nonzero flags over bins [1, nf): run starts and
+    /// (exclusive) ends, in order.
+    std::pair<std::vector<SizeType>, std::vector<SizeType>>
+    flagged_runs(const std::uint8_t* flags, SizeType nf) {
+        if (nf < 2) {
+            return {};
+        }
+        const auto pol   = on_stream(m_scratch_alloc, m_stream);
+        const auto first = thrust::make_counting_iterator<SizeType>(1);
+        const auto ns    = static_cast<SizeType>(
+            thrust::count_if(pol, first, first + (nf - 1), RunStart{flags}));
+        if (ns == 0) {
+            return {};
+        }
+        auto d_start     = blocks_n(ns);
+        auto d_end       = blocks_n(ns);
+        const auto s_end = thrust::copy_if(pol, first, first + (nf - 1),
+                                           dptr(*d_start), RunStart{flags});
+        const auto e_end =
+            thrust::copy_if(pol, thrust::make_counting_iterator<SizeType>(2),
+                            thrust::make_counting_iterator<SizeType>(nf + 1),
+                            dptr(*d_end), RunEnd{flags, nf});
+        const auto ns_copied = static_cast<SizeType>(s_end - dptr(*d_start));
+        const auto ne        = static_cast<SizeType>(e_end - dptr(*d_end));
+        if (ns_copied != ns || ne != ns) {
+            throw std::logic_error("preprocess: zap run edges do not pair");
+        }
+        std::vector<SizeType> starts(ns);
+        std::vector<SizeType> ends(ns);
+        copy_down(dptr(*d_start), starts.data(), ns);
+        copy_down(dptr(*d_end), ends.data(), ns);
+        return {std::move(starts), std::move(ends)};
+    }
+
+    /// Median of v[0, n) on the device (reorders v): the middle pair of the
+    /// sorted values, combined on the host as median_inplace() does.
+    double median_dev(double* v, SizeType n) {
+        thrust::sort(on_stream(m_scratch_alloc, m_stream), v, v + n);
+        const SizeType h = n / 2;
+        if (n % 2 == 1) {
+            double hi = 0.0;
+            copy_down(v + h, &hi, 1);
+            return hi;
+        }
+        std::array<double, 2> mid{0.0, 0.0};
+        copy_down(v + (h - 1), mid.data(), 2);
+        return 0.5 * (mid[0] + mid[1]);
+    }
+
+    /// median_dev() of a copy of v[0, n) in @p scratch.
+    double median_copy(const double* v, SizeType n, double* scratch) {
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(scratch, v, n * sizeof(double),
+                            cudaMemcpyDeviceToDevice, m_stream),
+            "preprocess: median copy");
+        return median_dev(scratch, n);
+    }
+
+    /// robust_spread() of v[0, n) about @p med (scratch: n doubles).
+    double spread(const double* v, SizeType n, double med, double* scratch) {
+        kernel_abs_dev<<<grid_for(n), 256, 0, m_stream>>>(v, n, med, scratch);
+        cuda_utils::check_last_cuda_error("preprocess: abs dev");
+        return kMadScale * median_dev(scratch, n);
+    }
+
+    /// The entries of v[0, n) with flag != 0, in order, into @p out.
+    SizeType
+    select(const double* v, const std::uint8_t* flag, SizeType n, double* out) {
+        const auto end = thrust::copy_if(on_stream(m_scratch_alloc, m_stream),
+                                         v, v + n, flag, out, NonZero{});
+        return static_cast<SizeType>(end - out);
+    }
+
+    /// Sums of v[0, nb) and of v[nb, 2 nb) on the device.
+    std::pair<SizeType, SizeType> sum_pairs(const SizeType* v, SizeType nb) {
+        const auto pol   = on_stream(m_scratch_alloc, m_stream);
+        const SizeType a = thrust::reduce(pol, v, v + nb, SizeType{0});
+        const SizeType b =
+            thrust::reduce(pol, v + nb, v + (2 * nb), SizeType{0});
+        return {a, b};
+    }
+
     template <typename T> void copy_up(const T* h, T* d, SizeType count) {
         cuda_utils::check_cuda_call(cudaMemcpyAsync(d, h, count * sizeof(T),
                                                     cudaMemcpyHostToDevice,
@@ -2403,6 +3277,12 @@ PreprocessReport preprocess_gpu(std::span<const float> raw,
     GpuRobustStages stages(raw, ts_e, ts_v,
                            options.red_noise != RedNoiseMode::kOff);
     return run_robust(stages, tsamp, options);
+}
+
+std::unique_ptr<RobustStages> make_robust_stages_gpu(std::span<const float> raw,
+                                                     bool exact_whiten) {
+    return std::make_unique<GpuRobustStages>(raw, std::span<float>{},
+                                             std::span<float>{}, exact_whiten);
 }
 
 std::pair<std::unique_ptr<SeriesDeviceStorage>, PreprocessReport>

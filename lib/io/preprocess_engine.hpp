@@ -5,6 +5,7 @@
  * @brief Backend entry points of loki::io::preprocess. Internal.
  */
 
+#include <memory>
 #include <span>
 
 #include "loki/io/preprocess.hpp"
@@ -29,5 +30,19 @@ PreprocessReport preprocess_gpu(std::span<const float> raw,
                                 std::span<float> ts_v,
                                 const PreprocessOptions& options,
                                 int device_id);
+
+class RobustStages;
+
+/// The CPU passes of the robust method on @p x (working copy, later ts_e)
+/// and @p z (scratch, later ts_v), for tests of the stages.
+std::unique_ptr<RobustStages> make_robust_stages_cpu(std::span<float> x,
+                                                     std::span<float> z,
+                                                     int nthreads,
+                                                     bool exact_whiten);
+
+/// The GPU passes of the robust method on a device copy of @p raw (kept
+/// on the device), for tests of the stages. GPU builds only.
+std::unique_ptr<RobustStages> make_robust_stages_gpu(std::span<const float> raw,
+                                                     bool exact_whiten);
 
 } // namespace loki::io::detail

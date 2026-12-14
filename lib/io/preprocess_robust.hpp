@@ -6,21 +6,29 @@
  * (loki::io::preprocess, PreprocessMethod::kRobust). Internal.
  *
  * The method alternates per-sample passes (block medians and variances,
- * whitening, bad-block sums, the output pass) with work on the block
- * statistics, which are a few hundred thousand values at most. The
- * per-sample passes are RobustStages, one implementation per backend. The
- * block-level work runs on the host for every backend, in this file, so it
- * is the same code (and the same bits) whatever the backend.
+ * whitening, bad-block sums, the output pass) with steps on the block
+ * statistics. The orchestration in preprocess_robust.cpp is the same for
+ * every backend; RobustStages runs both kinds of step where the data lives
+ * (block arrays are BlockArray handles), so on a GPU only scalars and the
+ * final report cross to the host. Each block step is written so that every
+ * backend gives the same bits: the CPU through the host functions below,
+ * the GPU through kernels in the same operation order.
  */
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "loki/common/types.hpp"
 #include "loki/io/preprocess.hpp"
 
+#include "lib/io/lowpass_scan.hpp"
 #include "lib/io/rednoise.hpp"
 
 namespace loki::io::detail {
@@ -209,12 +217,144 @@ private:
 [[nodiscard]] SizeType zap_fft_length(SizeType n) noexcept;
 
 /**
- * @brief The per-sample passes of the robust method on one backend.
+ * @brief A block-level array (one value per block of a BlockGrid) held by a
+ * RobustStages backend: host memory on the CPU, device memory on a GPU.
+ * Only the backend that made it reads or writes it; run_robust() moves the
+ * values to the host only for the report.
+ */
+template <typename T> class BlockArray {
+public:
+    BlockArray()                             = default;
+    virtual ~BlockArray()                    = default;
+    BlockArray(const BlockArray&)            = delete;
+    BlockArray& operator=(const BlockArray&) = delete;
+    BlockArray(BlockArray&&)                 = delete;
+    BlockArray& operator=(BlockArray&&)      = delete;
+
+    [[nodiscard]] virtual SizeType size() const noexcept = 0;
+};
+
+using BlocksF                        = BlockArray<float>;
+using BlocksU8                       = BlockArray<std::uint8_t>;
+using BlocksD                        = BlockArray<double>;
+using BlocksN                        = BlockArray<SizeType>;
+template <typename T> using BlockPtr = std::unique_ptr<BlockArray<T>>;
+
+/// A BlockArray in host memory (the CPU backend's).
+template <typename T> class HostBlocks final : public BlockArray<T> {
+public:
+    explicit HostBlocks(SizeType n) : v(n, T{}) {}
+    [[nodiscard]] SizeType size() const noexcept override { return v.size(); }
+    std::vector<T> v;
+};
+
+/// The values of a HostBlocks made by the CPU backend.
+template <typename T> std::vector<T>& host_values(BlockArray<T>& a) {
+    return static_cast<HostBlocks<T>&>(a).v;
+}
+template <typename T>
+const std::vector<T>& host_values(const BlockArray<T>& a) {
+    return static_cast<const HostBlocks<T>&>(a).v;
+}
+
+// --- Block-level steps on host memory. The CPU backend runs them as its
+// block-level stages; a GPU backend's kernels give the same bits. ---
+
+/// White level per block from the first-difference medians: med =
+/// med * kMadScale / sqrt(2) (in double, rounded to float); a block stays
+/// usable only with a positive level.
+void white_level(std::span<float> med, std::span<std::uint8_t> usable);
+
+/// v = max(v, floor), then v = v * v if @p square.
+void floor_values(std::span<float> v, float floor, bool square);
+
+/// Removes the rounding variance q2 = q^2 / 12 of a quantised input from
+/// block variances, never below a quarter of a block's value.
+void undither_variance(std::span<float> var, double q2);
+
+/// Median of v[b] over the blocks with `usable[b] != 0` (every block when
+/// @p usable is empty); nothing when there is none.
+[[nodiscard]] std::optional<double>
+median_where(std::span<const float> v, std::span<const std::uint8_t> usable);
+
+/// Median over the blocks with `good > 0` of g^2 / var (g = mu if @p mult,
+/// else 1); nothing when there is none.
+[[nodiscard]] std::optional<double> norm_median(std::span<const float> mu,
+                                                std::span<const float> var,
+                                                std::span<const float> good,
+                                                bool mult);
+
+/// Seed of portable_cbrt(): about a third of the bits plus two thirds of the
+/// exponent bias, within a few percent of the cube root.
+inline constexpr std::uint64_t kCbrtSeed = 0x2A9F7893782DA1CEULL;
+
+/**
+ * @brief Cube root of @p x > 0 (0 for x <= 0) for the bad-block
+ * statistics: an integer seed and five Newton steps y += (x - y^3) / y^2 / 3,
+ * each operation one IEEE rounding or one explicit fused multiply-add (so
+ * that no compiler can reorder it), so the CPU and the GPU give the same
+ * bits; std::cbrt and CUDA's cbrt differ in the last bit. Within 4 ulp of
+ * the root for normal @p x.
+ */
+LOKI_HD inline double portable_cbrt(double x) noexcept {
+    if (!(x > 0.0)) {
+        return 0.0;
+    }
+    constexpr double kThird = 1.0 / 3.0;
+#ifdef __CUDA_ARCH__
+    const auto bits = static_cast<std::uint64_t>(__double_as_longlong(x));
+    double y =
+        __longlong_as_double(static_cast<long long>((bits / 3U) + kCbrtSeed));
+    for (int k = 0; k < 5; ++k) {
+        const double y2 = __dmul_rn(y, y);
+        const double r  = __fma_rn(-y2, y, x);
+        y               = __fma_rn(__ddiv_rn(r, y2), kThird, y);
+    }
+#else
+    double y = std::bit_cast<double>((std::bit_cast<std::uint64_t>(x) / 3U) +
+                                     kCbrtSeed);
+    for (int k = 0; k < 5; ++k) {
+        const double y2 = y * y;
+        const double r  = std::fma(-y2, y, x);
+        y               = std::fma(r / y2, kThird, y);
+    }
+#endif
+    return y;
+}
+
+/// portable_cbrt() as the library's host code is compiled (for tests).
+[[nodiscard]] double portable_cbrt_host(double x) noexcept;
+
+/**
+ * @brief Bad blocks from the central second moment only (no mean test):
+ * blocks with too few valid samples, or whose Wilson-Hilferty variance
+ * statistic is beyond @p nsigma robust spreads (floored at 1).
+ */
+void central_decisions(const BlockGrid& g,
+                       std::span<const SizeType> cnt,
+                       std::span<const double> s1,
+                       std::span<const double> s2,
+                       double nsigma,
+                       double min_good,
+                       std::span<std::uint8_t> bad);
+
+/// The low-pass input of the red-noise whitening: the mean of the valid `z`
+/// of each of the first @p nbk full blocks of @p block samples (from the
+/// flag_sums() of those blocks: @p cnt, @p s1), with blocks of fewer than
+/// block / 2 valid samples filled by anchored_fill().
+void lowpass_input(std::span<const SizeType> cnt,
+                   std::span<const double> s1,
+                   SizeType block,
+                   std::span<double> zb);
+
+/**
+ * @brief The passes of the robust method on one backend.
  *
  * The series lives in the implementation: the working copy `x` (the input,
  * later the output ts_e), a scratch row `z` (whitened residuals, later the
- * output ts_v) and a sample mask (1 = valid). Block-level arrays are host
- * memory.
+ * output ts_v) and a sample mask (1 = valid). Block-level arrays are
+ * BlockArray handles of the same backend, so they stay where the series is;
+ * only scalars (medians, counts, status) and the report cross to the host.
  */
 class RobustStages {
 public:
@@ -225,6 +365,23 @@ public:
     RobustStages(RobustStages&&)                 = delete;
     RobustStages& operator=(RobustStages&&)      = delete;
 
+    // --- Block arrays (zero-filled on creation) ---
+    [[nodiscard]] virtual BlockPtr<float> blocks_f(SizeType n)         = 0;
+    [[nodiscard]] virtual BlockPtr<std::uint8_t> blocks_u8(SizeType n) = 0;
+    [[nodiscard]] virtual BlockPtr<double> blocks_d(SizeType n)        = 0;
+    [[nodiscard]] virtual BlockPtr<SizeType> blocks_n(SizeType n)      = 0;
+    [[nodiscard]] virtual std::vector<float> to_host(const BlocksF& a) = 0;
+    [[nodiscard]] virtual std::vector<std::uint8_t>
+    to_host(const BlocksU8& a)                                            = 0;
+    [[nodiscard]] virtual std::vector<double> to_host(const BlocksD& a)   = 0;
+    [[nodiscard]] virtual std::vector<SizeType> to_host(const BlocksN& a) = 0;
+    virtual void from_host(std::span<const float> h, BlocksF& a)          = 0;
+    virtual void from_host(std::span<const std::uint8_t> h, BlocksU8& a)  = 0;
+    virtual void from_host(std::span<const double> h, BlocksD& a)         = 0;
+    virtual void from_host(std::span<const SizeType> h, BlocksN& a)       = 0;
+
+    // --- Per-sample passes ---
+
     /// @throws std::invalid_argument if `x` has a non-finite value.
     virtual void check_finite() = 0;
     /// Sets every sample of the mask to valid.
@@ -232,42 +389,37 @@ public:
     /// Median of the valid samples of every block (see block_medians()).
     virtual void block_medians(const BlockGrid& grid,
                                double min_good,
-                               std::span<float> med,
-                               std::span<std::uint8_t> usable,
-                               std::span<float> good) = 0;
-    /// masked_running_median() of the block medians, holes filled.
-    [[nodiscard]] virtual std::vector<float>
-    running_median(std::span<const float> v,
-                   std::span<const std::uint8_t> usable,
-                   SizeType k) = 0;
+                               BlocksF& med,
+                               BlocksU8& usable,
+                               BlocksF& good) = 0;
     /// Robust variance of `x - mu` per block (see block_variances()).
     virtual void block_variances(const BlockGrid& grid,
-                                 std::span<const float> mu,
+                                 const BlocksF& mu,
                                  double min_good,
-                                 std::span<float> var,
-                                 std::span<std::uint8_t> usable) = 0;
+                                 BlocksF& var,
+                                 BlocksU8& usable) = 0;
     /// `z = (x - mu) / sigma` (see whiten()).
-    virtual void whiten(const BlockGrid& grid,
-                        std::span<const float> mu,
-                        std::span<const float> var) = 0;
+    virtual void
+    whiten(const BlockGrid& grid, const BlocksF& mu, const BlocksF& var) = 0;
     /// Count, sum and sum of squares of the valid `z` of every block of
     /// @p g, ignoring `|z| > clip` (0 keeps all).
     virtual void flag_sums(const BlockGrid& g,
                            float clip,
-                           std::span<SizeType> cnt,
-                           std::span<double> s1,
-                           std::span<double> s2) = 0;
+                           BlocksN& cnt,
+                           BlocksD& s1,
+                           BlocksD& s2) = 0;
+    /// Number of valid samples of the mask.
+    [[nodiscard]] virtual SizeType count_valid() = 0;
     /// Masks every sample of the blocks of @p g with `bad != 0`.
-    virtual void mask_blocks(const BlockGrid& g,
-                             std::span<const std::uint8_t> bad) = 0;
+    virtual void mask_blocks(const BlockGrid& g, const BlocksU8& bad) = 0;
     /**
      * @brief Zaps periodic RFI and birdies (PreprocessOptions::zap_periodic,
      * birdies) and updates `x`.
      * @return Number of zapped bins.
      */
     virtual SizeType zap(const BlockGrid& grid,
-                         std::span<const float> mu,
-                         std::span<const float> var,
+                         const BlocksF& mu,
+                         const BlocksF& var,
                          double tsamp,
                          const PreprocessOptions& o) = 0;
     /// Self-check of the last zap() on ts_e (after output()); see
@@ -276,39 +428,99 @@ public:
     zap_check(double /*tsamp*/, const PreprocessOptions& /*o*/) {
         return {};
     }
-    /// Output pass: ts_e into `x`, ts_v into `z`, with per-block counts of
-    /// clipped and masked samples.
-    virtual void output(const BlockGrid& grid,
-                        std::span<const float> mu,
-                        std::span<const float> var,
-                        float cf,
-                        float clip2,
-                        bool mult,
-                        std::span<SizeType> n_clip,
-                        std::span<SizeType> n_mask) = 0;
-    // --- Red-noise whitening (PreprocessOptions::red_noise). A backend
-    // without them throws std::runtime_error. ---
+    /// Output pass: ts_e into `x`, ts_v into `z`.
+    /// @return The numbers of clipped and of masked samples.
+    virtual std::pair<SizeType, SizeType> output(const BlockGrid& grid,
+                                                 const BlocksF& mu,
+                                                 const BlocksF& var,
+                                                 float cf,
+                                                 float clip2,
+                                                 bool mult) = 0;
+
+    // --- Block-level steps (see the host functions of the same names) ---
+
+    /// fill_holes() of @p v where `have == 0`.
+    virtual void fill_holes(BlocksF& v, const BlocksU8& have) = 0;
+    /// Sets every entry of @p u to @p value.
+    virtual void set_all(BlocksU8& u, std::uint8_t value) = 0;
+    /// masked_running_median() of @p v into @p out, holes filled.
+    virtual void running_median(const BlocksF& v,
+                                const BlocksU8& usable,
+                                SizeType k,
+                                BlocksF& out) = 0;
+    /// reflected_running_mean() of @p v into @p out.
+    virtual void
+    reflected_running_mean(const BlocksF& v, SizeType k, BlocksF& out) = 0;
+    /// masked_running_mean() of @p v into @p out.
+    virtual void masked_running_mean(const BlocksF& v,
+                                     const BlocksU8& usable,
+                                     SizeType k,
+                                     BlocksF& out) = 0;
+    /// median_where(); @p usable null for every block.
+    [[nodiscard]] virtual std::optional<double>
+    median_where(const BlocksF& v, const BlocksU8* usable) = 0;
+    /// white_level().
+    virtual void white_level(BlocksF& med, BlocksU8& usable) = 0;
+    /// floor_values().
+    virtual void floor_values(BlocksF& v, float floor, bool square) = 0;
+    /// v *= w.
+    virtual void multiply(BlocksF& v, const BlocksF& w) = 0;
+    /// undither_variance().
+    virtual void undither_variance(BlocksF& var, double q2) = 0;
+    /// norm_median().
+    [[nodiscard]] virtual std::optional<double> norm_median(const BlocksF& mu,
+                                                            const BlocksF& var,
+                                                            const BlocksF& good,
+                                                            bool mult) = 0;
+    /// Smallest entry of @p v.
+    [[nodiscard]] virtual float min_value(const BlocksF& v) = 0;
+    /// flag_decisions() of the sums of a flag_sums() pass over @p g.
+    virtual void flag_decisions(const BlockGrid& g,
+                                const BlocksN& cnt,
+                                const BlocksD& s1,
+                                const BlocksD& s2,
+                                double nsigma,
+                                double min_good,
+                                BlocksU8& bad) = 0;
+    /// central_decisions() of the sums of a flag_sums() pass over @p g.
+    virtual void central_decisions(const BlockGrid& g,
+                                   const BlocksN& cnt,
+                                   const BlocksD& s1,
+                                   const BlocksD& s2,
+                                   double nsigma,
+                                   double min_good,
+                                   BlocksU8& bad) = 0;
+
+    // --- Red-noise whitening (PreprocessOptions::red_noise) ---
 
     /// Median of `|x[i+1] - x[i]|` over the pairs of valid samples whose
     /// first sample lies in each block; `usable` where more than 8 pairs.
     virtual void diff_block_medians(const BlockGrid& grid,
-                                    std::span<float> med,
-                                    std::span<std::uint8_t> usable);
+                                    BlocksF& med,
+                                    BlocksU8& usable) = 0;
     /// Masks the samples with `|z - m| > clip`, m the median of all `z` of
     /// their block of @p g (masked samples included).
-    virtual void local_clip(const BlockGrid& g, float clip);
+    virtual void local_clip(const BlockGrid& g, float clip) = 0;
     /// octave_variances() (rednoise.hpp) of the valid `z`.
-    [[nodiscard]] virtual OctaveStats octaves(double max_scale);
+    [[nodiscard]] virtual OctaveStats octaves(double max_scale) = 0;
+    /// lowpass_input() of the valid `z` on blocks of @p block samples, into
+    /// @p zb (n / block entries).
+    virtual void lowpass_input(SizeType block, BlocksD& zb) = 0;
+    /// lowpass_remove() (rednoise.hpp) of @p zb as the scan @p sc
+    /// (lowpass_scan.hpp), into @p lb.
+    virtual void
+    lowpass_remove(const LowpassScan& sc, const BlocksD& zb, BlocksD& lb) = 0;
     /**
      * @brief Subtracts the block-rate low-pass @p lb (block centres of the
      * full blocks of @p block samples, end values beyond) from `z`, and sets
      * `x = sqrt(var) * z` with @p var interpolated on @p grid: the
-     * whitened residual in input units, about a zero baseline.
+     * whitened residual in input units, about a zero baseline. A null
+     * @p var stands for ones, a null @p lb for zero (then `x = sqrt(var) z`).
      */
     virtual void subtract_lowpass(const BlockGrid& grid,
-                                  std::span<const float> var,
+                                  const BlocksF* var,
                                   SizeType block,
-                                  std::span<const double> lb);
+                                  const BlocksD* lb) = 0;
 
     /// `x += sign * q * keyed_dither(key, i)` for every sample i (one fused
     /// rounding, the same bits on every backend).
@@ -320,6 +532,61 @@ public:
     [[nodiscard]] virtual SizeType nsamps() const = 0;
     /// Longest run of zero-weight samples of ts_v, after output().
     [[nodiscard]] virtual SizeType longest_zero_run() = 0;
+};
+
+/**
+ * @brief The block-level steps of RobustStages on HostBlocks, by the host
+ * functions of the same names: the CPU backend's, and the reference the
+ * GPU kernels match bit for bit.
+ */
+class HostBlockSteps : public RobustStages {
+public:
+    BlockPtr<float> blocks_f(SizeType n) override;
+    BlockPtr<std::uint8_t> blocks_u8(SizeType n) override;
+    BlockPtr<double> blocks_d(SizeType n) override;
+    BlockPtr<SizeType> blocks_n(SizeType n) override;
+    std::vector<float> to_host(const BlocksF& a) override;
+    std::vector<std::uint8_t> to_host(const BlocksU8& a) override;
+    std::vector<double> to_host(const BlocksD& a) override;
+    std::vector<SizeType> to_host(const BlocksN& a) override;
+    void from_host(std::span<const float> h, BlocksF& a) override;
+    void from_host(std::span<const std::uint8_t> h, BlocksU8& a) override;
+    void from_host(std::span<const double> h, BlocksD& a) override;
+    void from_host(std::span<const SizeType> h, BlocksN& a) override;
+
+    void fill_holes(BlocksF& v, const BlocksU8& have) override;
+    void set_all(BlocksU8& u, std::uint8_t value) override;
+    void
+    reflected_running_mean(const BlocksF& v, SizeType k, BlocksF& out) override;
+    void masked_running_mean(const BlocksF& v,
+                             const BlocksU8& usable,
+                             SizeType k,
+                             BlocksF& out) override;
+    std::optional<double> median_where(const BlocksF& v,
+                                       const BlocksU8* usable) override;
+    void white_level(BlocksF& med, BlocksU8& usable) override;
+    void floor_values(BlocksF& v, float floor, bool square) override;
+    void multiply(BlocksF& v, const BlocksF& w) override;
+    void undither_variance(BlocksF& var, double q2) override;
+    std::optional<double> norm_median(const BlocksF& mu,
+                                      const BlocksF& var,
+                                      const BlocksF& good,
+                                      bool mult) override;
+    float min_value(const BlocksF& v) override;
+    void flag_decisions(const BlockGrid& g,
+                        const BlocksN& cnt,
+                        const BlocksD& s1,
+                        const BlocksD& s2,
+                        double nsigma,
+                        double min_good,
+                        BlocksU8& bad) override;
+    void central_decisions(const BlockGrid& g,
+                           const BlocksN& cnt,
+                           const BlocksD& s1,
+                           const BlocksD& s2,
+                           double nsigma,
+                           double min_good,
+                           BlocksU8& bad) override;
 };
 
 // --- Red-noise per-block passes on host memory, the CPU backend's steps of

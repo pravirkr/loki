@@ -13,6 +13,7 @@
 #include "loki/common/types.hpp"
 
 #include "lib/detail/utils.hpp"
+#include "lib/io/lowpass_scan.hpp"
 #include "lib/io/preprocess_robust.hpp"
 
 namespace loki::io::detail {
@@ -802,6 +803,46 @@ std::vector<double> lowpass_remove(std::span<const double> zb,
     return out;
 }
 
+LowpassScan
+make_lowpass_scan(SizeType n, double dtd, double f_hp, const LowpassDesign& d) {
+    LowpassScan sc;
+    sc.n = n;
+    const auto np_ideal =
+        static_cast<SizeType>(3 * std::llround(1.0 / (f_hp * dtd)));
+    sc.npad = std::min(n - 1, np_ideal);
+    sc.k = std::min(n, std::max<SizeType>(
+                           static_cast<SizeType>(std::llround(1.0 / dtd)), 2));
+    const auto kd = static_cast<double>(sc.k);
+    sc.inv_k      = 1.0 / kd;
+    sc.c_mid      = (kd - 1.0) / 2.0;
+    if (sc.k >= 2) {
+        // sum_j (j - c)^2 = (k - 1) k (k + 1) / 12.
+        sc.w_end = sc.c_mid / ((kd - 1.0) * kd * (kd + 1.0) / 12.0);
+    }
+    for (SizeType i = 0; i < sc.sec.size(); ++i) {
+        const Biquad& q = d.sos[i];
+        ScanSection& s  = sc.sec[i];
+        s.b0            = q.b0;
+        s.b1            = q.b1;
+        s.b2            = q.b2;
+        s.na1           = -q.a1;
+        s.na2           = -q.a2;
+        s.gain          = (q.b0 + q.b1 + q.b2) / (1.0 + q.a1 + q.a2);
+        // Column j of P = A^kScanChunk: kScanChunk zero-input steps from
+        // the unit state e_j.
+        for (SizeType j = 0; j < 2; ++j) {
+            double s1 = j == 0 ? 1.0 : 0.0;
+            double s2 = j == 0 ? 0.0 : 1.0;
+            for (SizeType t = 0; t < kScanChunk; ++t) {
+                (void)scan_step(s, 0.0, s1, s2);
+            }
+            s.p[j]     = s1;
+            s.p[2 + j] = s2;
+        }
+    }
+    return sc;
+}
+
 void anchored_fill(std::span<double> v, std::span<const std::uint8_t> have) {
     constexpr SizeType kAnchors = 8;
     constexpr SizeType kReach   = 4 * kAnchors;
@@ -838,19 +879,25 @@ void anchored_fill(std::span<double> v, std::span<const std::uint8_t> have) {
         if (nl == 0 && nr == 0) {
             continue;
         }
-        for (SizeType j = a; j <= b; ++j) {
-            if (nl == 0) {
-                v[j] = rsum / static_cast<double>(nr);
-            } else if (nr == 0) {
-                v[j] = lsum / static_cast<double>(nl);
-            } else {
-                const double x0 = lpos / static_cast<double>(nl);
-                const double x1 = rpos / static_cast<double>(nr);
-                const double y0 = lsum / static_cast<double>(nl);
-                const double y1 = rsum / static_cast<double>(nr);
-                v[j] = y0 +
-                       ((y1 - y0) * (static_cast<double>(j) - x0) / (x1 - x0));
+        if (nl == 0 || nr == 0) {
+            const double fill = nl == 0 ? rsum / static_cast<double>(nr)
+                                        : lsum / static_cast<double>(nl);
+            for (SizeType j = a; j <= b; ++j) {
+                v[j] = fill;
             }
+            continue;
+        }
+        // The line through the anchor means, with its reciprocal and fused
+        // multiply-add written out, so that every target (with or without
+        // FMA) and the GPU round alike.
+        const double x0    = lpos / static_cast<double>(nl);
+        const double x1    = rpos / static_cast<double>(nr);
+        const double y0    = lsum / static_cast<double>(nl);
+        const double y1    = rsum / static_cast<double>(nr);
+        const double inv   = 1.0 / (x1 - x0);
+        const double slope = (y1 - y0) * inv;
+        for (SizeType j = a; j <= b; ++j) {
+            v[j] = std::fma(static_cast<double>(j) - x0, slope, y0);
         }
     }
 }

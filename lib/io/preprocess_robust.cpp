@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <span>
@@ -31,9 +32,9 @@ namespace {
 
 /// Block-level baseline and variance for the current mask.
 struct BlockStats {
-    std::vector<float> mu;
-    std::vector<float> var;
-    std::vector<float> good;
+    BlockPtr<float> mu;
+    BlockPtr<float> var;
+    BlockPtr<float> good;
     double median_var{0.0};
 };
 
@@ -44,35 +45,30 @@ BlockStats compute_stats(RobustStages& s,
                          double min_good) {
     const SizeType nb = grid.nblocks;
     BlockStats st;
-    st.good.resize(nb);
-    std::vector<float> med(nb);
-    std::vector<std::uint8_t> usable(nb);
-    s.block_medians(grid, min_good, med, usable, st.good);
-    st.mu = s.running_median(med, usable, k_mu);
+    st.good     = s.blocks_f(nb);
+    auto med    = s.blocks_f(nb);
+    auto usable = s.blocks_u8(nb);
+    s.block_medians(grid, min_good, *med, *usable, *st.good);
+    auto rm = s.blocks_f(nb);
+    s.running_median(*med, *usable, k_mu, *rm);
     // Median then mean: the mean removes the staircase a running median
     // leaves on a trend with superposed wander.
-    st.mu = reflected_running_mean(st.mu, blocks_per_window(k_mu, 2));
+    st.mu = s.blocks_f(nb);
+    s.reflected_running_mean(*rm, blocks_per_window(k_mu, 2), *st.mu);
 
-    std::vector<float> var(nb);
-    s.block_variances(grid, st.mu, min_good, var, usable);
-    std::vector<double> used;
-    used.reserve(nb);
-    for (SizeType b = 0; b < nb; ++b) {
-        if (usable[b] != 0U) {
-            used.push_back(var[b]);
-        }
-    }
-    if (used.empty()) {
+    auto var = s.blocks_f(nb);
+    s.block_variances(grid, *st.mu, min_good, *var, *usable);
+    const auto mv = s.median_where(*var, usable.get());
+    if (!mv) {
         throw std::invalid_argument(
             "preprocess: no block has a usable variance (constant or fully "
             "masked series)");
     }
-    st.median_var        = median_of(std::move(used));
-    st.var               = masked_running_mean(var, usable, k_var);
-    const auto floor_var = static_cast<float>(kRelVarFloor * st.median_var);
-    for (auto& v : st.var) {
-        v = std::max(v, floor_var);
-    }
+    st.median_var = *mv;
+    st.var        = s.blocks_f(nb);
+    s.masked_running_mean(*var, *usable, k_var, *st.var);
+    s.floor_values(*st.var, static_cast<float>(kRelVarFloor * st.median_var),
+                   false);
     return st;
 }
 
@@ -89,117 +85,64 @@ void flag_bad_blocks(RobustStages& s,
     for (const SizeType scale : scales) {
         const BlockGrid g(n, scale);
         const SizeType nb = g.nblocks;
-        std::vector<SizeType> cnt(nb, 0);
-        std::vector<double> s1(nb, 0.0);
-        std::vector<double> s2(nb, 0.0);
-        std::vector<std::uint8_t> bad(nb, 0U);
-        s.flag_sums(g, cl, cnt, s1, s2);
-        flag_decisions(g, cnt, s1, s2, nsigma, min_good, bad);
-        s.mask_blocks(g, bad);
+        auto cnt          = s.blocks_n(nb);
+        auto s1           = s.blocks_d(nb);
+        auto s2           = s.blocks_d(nb);
+        auto bad          = s.blocks_u8(nb);
+        s.flag_sums(g, cl, *cnt, *s1, *s2);
+        s.flag_decisions(g, *cnt, *s1, *s2, nsigma, min_good, *bad);
+        s.mask_blocks(g, *bad);
     }
-}
-
-[[noreturn]] void no_red_noise() {
-    throw std::runtime_error(
-        "preprocess: red_noise is not implemented on this backend yet");
 }
 
 // --- Red-noise whitening (PreprocessOptions::red_noise) ------------------
 
 /// Baseline of the valid samples: running median of block medians, then a
 /// running mean (as compute_stats()).
-std::vector<float> baseline(RobustStages& s,
-                            const BlockGrid& grid,
-                            SizeType k_mu,
-                            double min_good) {
+BlockPtr<float> baseline(RobustStages& s,
+                         const BlockGrid& grid,
+                         SizeType k_mu,
+                         double min_good) {
     const SizeType nb = grid.nblocks;
-    std::vector<float> med(nb);
-    std::vector<float> good(nb);
-    std::vector<std::uint8_t> usable(nb);
-    s.block_medians(grid, min_good, med, usable, good);
+    auto med          = s.blocks_f(nb);
+    auto good         = s.blocks_f(nb);
+    auto usable       = s.blocks_u8(nb);
+    s.block_medians(grid, min_good, *med, *usable, *good);
     // Gaps (masked blocks) are filled linearly before the running median, so
     // a window never drops entries: under steep wander a median over a
     // window with holes jumps as blocks enter and leave it.
-    fill_holes(med, usable);
-    std::ranges::fill(usable, std::uint8_t{1});
-    const auto mu = s.running_median(med, usable, k_mu);
-    return reflected_running_mean(mu, blocks_per_window(k_mu, 2));
+    s.fill_holes(*med, *usable);
+    s.set_all(*usable, 1U);
+    auto rm = s.blocks_f(nb);
+    s.running_median(*med, *usable, k_mu, *rm);
+    auto mu = s.blocks_f(nb);
+    s.reflected_running_mean(*rm, blocks_per_window(k_mu, 2), *mu);
+    return mu;
 }
 
 /// White-level variance per block from first differences (Gaussian
 /// MAD of the differences / sqrt 2), running median over @p k blocks. Slow
 /// wander barely moves it, unlike the block MAD of the residual.
-std::vector<float>
+BlockPtr<float>
 diff_variance(RobustStages& s, const BlockGrid& grid, SizeType k) {
     const SizeType nb = grid.nblocks;
-    std::vector<float> med(nb);
-    std::vector<std::uint8_t> usable(nb);
-    s.diff_block_medians(grid, med, usable);
-    std::vector<double> used;
-    for (SizeType b = 0; b < nb; ++b) {
-        med[b] = static_cast<float>(static_cast<double>(med[b]) * kMadScale /
-                                    std::numbers::sqrt2);
-        if (usable[b] != 0U && med[b] > 0.0F) {
-            used.push_back(med[b]);
-        } else {
-            usable[b] = 0U;
-        }
-    }
-    if (used.empty()) {
+    auto med          = s.blocks_f(nb);
+    auto usable       = s.blocks_u8(nb);
+    s.diff_block_medians(grid, *med, *usable);
+    s.white_level(*med, *usable);
+    const auto m = s.median_where(*med, usable.get());
+    if (!m) {
         throw std::invalid_argument(
             "preprocess: no block has a usable white level (constant or "
             "fully masked series)");
     }
-    const auto floor_sd =
-        static_cast<float>(std::sqrt(kRelVarFloor) * median_of(used));
-    fill_holes(med, usable);
-    std::ranges::fill(usable, std::uint8_t{1});
-    auto sd = s.running_median(med, usable, k);
-    for (auto& v : sd) {
-        v = std::max(v, floor_sd);
-        v = v * v;
-    }
+    const auto floor_sd = static_cast<float>(std::sqrt(kRelVarFloor) * *m);
+    s.fill_holes(*med, *usable);
+    s.set_all(*usable, 1U);
+    auto sd = s.blocks_f(nb);
+    s.running_median(*med, *usable, k, *sd);
+    s.floor_values(*sd, floor_sd, true);
     return sd;
-}
-
-/// Bad blocks from the central second moment only (no mean test): blocks
-/// with too few valid samples, or whose Wilson-Hilferty variance statistic
-/// is beyond @p nsigma robust spreads (floored at 1).
-void central_decisions(const BlockGrid& g,
-                       std::span<const SizeType> cnt,
-                       std::span<const double> s1,
-                       std::span<const double> s2,
-                       double nsigma,
-                       double min_good,
-                       std::span<std::uint8_t> bad) {
-    const SizeType nb = g.nblocks;
-    std::vector<double> st(nb, 0.0);
-    std::vector<std::uint8_t> good(nb, 0U);
-    std::vector<double> v;
-    v.reserve(nb);
-    for (SizeType b = 0; b < nb; ++b) {
-        const auto len  = static_cast<double>(g.end(b) - g.begin(b));
-        const auto c    = static_cast<double>(cnt[b]);
-        good[b]         = c >= min_good * len && cnt[b] > 0 ? 1U : 0U;
-        const double c1 = std::max(c, 2.0);
-        const double m2 =
-            std::max(s2[b] - (s1[b] * s1[b] / c1), 0.0) / (c1 - 1.0);
-        const double wh = 2.0 / (9.0 * c1);
-        st[b]           = (std::cbrt(m2) - (1.0 - wh)) / std::sqrt(wh);
-        if (good[b] != 0U) {
-            v.push_back(st[b]);
-        }
-    }
-    if (v.empty()) {
-        std::ranges::fill(bad, std::uint8_t{1});
-        return;
-    }
-    const double med    = median_of(v);
-    const double spread = std::max(robust_spread(v, med), 1.0);
-    for (SizeType b = 0; b < nb; ++b) {
-        bad[b] =
-            good[b] == 0U || std::abs(st[b] - med) > nsigma * spread ? 1U : 0U;
-    }
 }
 
 /// First pass, blind to slow wander, on z: a fresh mask; clip on z minus
@@ -220,23 +163,14 @@ void first_pass_flags(RobustStages& s, SizeType n, double tsamp) {
         }
         const BlockGrid g(n, len);
         const SizeType nb = g.nblocks;
-        std::vector<SizeType> cnt(nb, 0);
-        std::vector<double> s1(nb, 0.0);
-        std::vector<double> s2(nb, 0.0);
-        std::vector<std::uint8_t> bad(nb, 0U);
-        s.flag_sums(g, 0.0F, cnt, s1, s2);
-        central_decisions(g, cnt, s1, s2, kSigma, kMinFrac, bad);
-        s.mask_blocks(g, bad);
+        auto cnt          = s.blocks_n(nb);
+        auto s1           = s.blocks_d(nb);
+        auto s2           = s.blocks_d(nb);
+        auto bad          = s.blocks_u8(nb);
+        s.flag_sums(g, 0.0F, *cnt, *s1, *s2);
+        s.central_decisions(g, *cnt, *s1, *s2, kSigma, kMinFrac, *bad);
+        s.mask_blocks(g, *bad);
     }
-}
-
-SizeType count_valid(RobustStages& s, SizeType n) {
-    const BlockGrid all(n, n);
-    std::vector<SizeType> cnt(1, 0);
-    std::vector<double> s1(1, 0.0);
-    std::vector<double> s2(1, 0.0);
-    s.flag_sums(all, 0.0F, cnt, s1, s2);
-    return cnt[0];
 }
 
 using RedNoiseStatus = PreprocessReport::RedNoise::Status;
@@ -267,8 +201,8 @@ RedNoiseOutcome red_noise_whiten(RobustStages& s,
                                  const BlockGrid& grid,
                                  SizeType k_mu,
                                  SizeType w_mu,
-                                 std::vector<float>& mu,
-                                 std::vector<float>& var_d) {
+                                 BlockPtr<float>& mu,
+                                 BlockPtr<float>& var_d) {
     const SizeType n      = s.nsamps();
     const double min_good = o.min_good_fraction;
     constexpr int kRounds = 2;
@@ -276,16 +210,16 @@ RedNoiseOutcome red_noise_whiten(RobustStages& s,
     for (int r = 0; r < kRounds; ++r) {
         mu    = baseline(s, grid, k_mu, min_good);
         var_d = diff_variance(s, grid, k_mu);
-        s.whiten(grid, mu, var_d);
+        s.whiten(grid, *mu, *var_d);
         first_pass_flags(s, n, tsamp);
     }
     mu    = baseline(s, grid, k_mu, min_good);
     var_d = diff_variance(s, grid, k_mu);
-    s.whiten(grid, mu, var_d);
+    s.whiten(grid, *mu, *var_d);
 
     RedNoiseOutcome out;
     auto& rn                   = out.report;
-    rn.n_first_pass            = n - count_valid(s, n);
+    rn.n_first_pass            = n - s.count_valid();
     const double window        = static_cast<double>(w_mu) * tsamp;
     rn.f_hp                    = 3.0 / window;
     rn.dec_block               = decimation_block(tsamp);
@@ -373,28 +307,15 @@ RedNoiseOutcome red_noise_whiten(RobustStages& s,
         return out;
     }
     // Block means of the valid z on full blocks of B, anchored fill.
-    const BlockGrid gb(n, B);
-    std::vector<SizeType> cnt(gb.nblocks, 0);
-    std::vector<double> s1(gb.nblocks, 0.0);
-    std::vector<double> s2(gb.nblocks, 0.0);
-    s.flag_sums(gb, 0.0F, cnt, s1, s2);
-    std::vector<double> zb(nbk);
-    std::vector<std::uint8_t> have(nbk);
-    const SizeType need = std::max<SizeType>(B / 2, 1);
-    for (SizeType b = 0; b < nbk; ++b) {
-        zb[b]   = s1[b] / static_cast<double>(std::max<SizeType>(cnt[b], 1));
-        have[b] = cnt[b] >= need ? 1U : 0U;
-    }
-    anchored_fill(zb, have);
-    const auto lb = lowpass_remove(zb, dtd, rn.f_hp, design);
-    s.subtract_lowpass(grid, var_d, B, lb);
+    auto zb = s.blocks_d(nbk);
+    s.lowpass_input(B, *zb);
+    auto lb = s.blocks_d(nbk);
+    s.lowpass_remove(make_lowpass_scan(nbk, dtd, rn.f_hp, design), *zb, *lb);
+    s.subtract_lowpass(grid, var_d.get(), B, lb.get());
     rn.status = RedNoiseStatus::kWhitened;
     return out;
 }
 
-/// The robust method with red-noise whitening: the stages above, then the
-/// bad blocks and clip on the whitened residual, its sigma with mu frozen
-/// and the output.
 /// Key of the statistics dither of quantised input.
 constexpr std::uint64_t kDitherKey = 0x5157a7e0d17e5eedULL;
 
@@ -404,10 +325,7 @@ constexpr std::uint64_t kDitherKey = 0x5157a7e0d17e5eedULL;
 void undither(RobustStages& s, double q, BlockStats& st) {
     s.add_dither(static_cast<float>(q), kDitherKey, -1.0F);
     const double q2 = q * q / 12.0;
-    for (auto& v : st.var) {
-        const auto vd = static_cast<double>(v);
-        v             = static_cast<float>(std::max(vd - q2, 0.25 * vd));
-    }
+    s.undither_variance(*st.var, q2);
     st.median_var = std::max(st.median_var - q2, 0.25 * st.median_var);
 }
 
@@ -429,6 +347,33 @@ std::uint64_t host_data_seed(std::span<const float> x) {
     return combine_chunk_hashes(n, h);
 }
 
+/// Normalisation c = 1 / sqrt(median information) of the output pass.
+double output_norm(RobustStages& s, const BlockStats& st, bool mult) {
+    const auto m = s.norm_median(*st.mu, *st.var, *st.good, mult);
+    if (!m) {
+        throw std::invalid_argument("preprocess: every sample is masked");
+    }
+    return 1.0 / std::sqrt(*m);
+}
+
+/// The report's block arrays (host copies of the backend's).
+/// @return The block variances on the host.
+std::vector<float> report_blocks(RobustStages& s,
+                                 const BlockStats& st,
+                                 const BlocksF& mu,
+                                 PreprocessReport& rep) {
+    rep.block_mu = s.to_host(mu);
+    auto vh      = s.to_host(*st.var);
+    rep.block_sigma.resize(vh.size());
+    std::ranges::transform(vh, rep.block_sigma.begin(),
+                           [](float v) { return std::sqrt(v); });
+    rep.block_good_fraction = s.to_host(*st.good);
+    return vh;
+}
+
+/// The robust method with red-noise whitening: the stages above, then the
+/// bad blocks and clip on the whitened residual, its sigma with mu frozen
+/// and the output.
 PreprocessReport run_robust_red_noise(RobustStages& s,
                                       double tsamp,
                                       const PreprocessOptions& o,
@@ -441,26 +386,26 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
                                       double q,
                                       std::optional<std::uint64_t> zap_seed) {
     const SizeType n = s.nsamps();
-    std::vector<float> mu;
-    std::vector<float> var_d;
+    BlockPtr<float> mu;
+    BlockPtr<float> var_d;
     auto outcome = red_noise_whiten(s, tsamp, o, grid, k_mu, w_mu, mu, var_d);
-    const std::vector<double> zero{0.0};
-    const std::vector<float> ones(grid.nblocks, 1.0F);
-    const std::vector<float> zero_mu(grid.nblocks, 0.0F);
+    auto zero_mu = s.blocks_f(grid.nblocks);
     SizeType n_zapped = 0;
     if (o.zap_periodic || !o.birdies.empty()) {
+        auto ones = s.blocks_f(grid.nblocks);
+        s.floor_values(*ones, 1.0F, false);
         // Spectral zap directly on z_w (with the first-pass mask still active
         // for gap-aware alternating projection) while keeping mu frozen.
-        s.subtract_lowpass(grid, ones, 1, zero);
+        s.subtract_lowpass(grid, nullptr, 1, nullptr);
         PreprocessOptions o_zap = o;
         if (!o_zap.zap_seed && zap_seed) {
             o_zap.zap_seed = zap_seed;
         }
-        n_zapped = s.zap(grid, zero_mu, ones, tsamp, o_zap);
+        n_zapped = s.zap(grid, *zero_mu, *ones, tsamp, o_zap);
         // s.zap() zeros z at masked/outlier samples and leaves the zapped (or
         // original) z_w in x; copy x -> z before the bad-block flags and the
         // residual sigma.
-        s.whiten(grid, zero_mu, ones);
+        s.whiten(grid, *zero_mu, *ones);
     }
     if (scales.empty()) {
         s.reset_mask();
@@ -471,12 +416,10 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
     // Sigma of z_w (x = z_w); its own baseline only serves the spread. The
     // output variance is sigma_d^2 sigma_w^2 about a zero baseline (mu stays
     // frozen) on x = sigma_d z_w.
-    s.subtract_lowpass(grid, ones, 1, zero);
+    s.subtract_lowpass(grid, nullptr, 1, nullptr);
     BlockStats st = compute_stats(s, grid, k_mu, k_var, o.min_good_fraction);
-    s.subtract_lowpass(grid, var_d, 1, zero);
-    for (SizeType b = 0; b < grid.nblocks; ++b) {
-        st.var[b] *= var_d[b];
-    }
+    s.subtract_lowpass(grid, var_d.get(), 1, nullptr);
+    s.multiply(*st.var, *var_d);
     if (q > 0.0) {
         undither(s, q, st);
     }
@@ -489,26 +432,12 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
     rep.variance_window   = w_var;
     rep.block_size        = grid.block;
     rep.n_zapped          = n_zapped;
-    std::vector<double> info;
-    info.reserve(grid.nblocks);
-    for (SizeType b = 0; b < grid.nblocks; ++b) {
-        if (st.good[b] > 0.0F) {
-            info.push_back(1.0 / st.var[b]);
-        }
-    }
-    if (info.empty()) {
-        throw std::invalid_argument("preprocess: every sample is masked");
-    }
-    const double c = 1.0 / std::sqrt(median_of(std::move(info)));
-    std::vector<SizeType> n_clip(grid.nblocks, 0);
-    std::vector<SizeType> n_mask(grid.nblocks, 0);
-    const auto clip2 = static_cast<float>(o.clip_sigma * o.clip_sigma);
-    s.output(grid, zero_mu, st.var, static_cast<float>(c), clip2, false, n_clip,
-             n_mask);
-    for (SizeType b = 0; b < grid.nblocks; ++b) {
-        rep.n_clipped += n_clip[b];
-        rep.n_masked += n_mask[b];
-    }
+    const double c        = output_norm(s, st, false);
+    const auto clip2      = static_cast<float>(o.clip_sigma * o.clip_sigma);
+    const auto [n_clip, n_mask] =
+        s.output(grid, *zero_mu, *st.var, static_cast<float>(c), clip2, false);
+    rep.n_clipped = n_clip;
+    rep.n_masked  = n_mask;
     if (rep.n_masked + rep.n_clipped == n) {
         throw std::invalid_argument("preprocess: every sample is masked");
     }
@@ -516,14 +445,10 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
         rep.zap_bands = s.zap_check(tsamp, o);
     }
     rep.longest_masked_run = s.longest_zero_run();
-    rep.global_scale = std::sqrt(median_of({st.var.begin(), st.var.end()}));
-    rep.norm         = c;
-    rep.block_mu     = std::move(mu);
-    rep.block_sigma.resize(grid.nblocks);
-    std::ranges::transform(st.var, rep.block_sigma.begin(),
-                           [](float v) { return std::sqrt(v); });
-    rep.block_good_fraction = std::move(st.good);
-    rep.red_noise           = std::move(outcome.report);
+    rep.norm               = c;
+    const auto var_host    = report_blocks(s, st, *mu, rep);
+    rep.global_scale = std::sqrt(median_of({var_host.begin(), var_host.end()}));
+    rep.red_noise    = std::move(outcome.report);
     {
         static constexpr std::array<const char*, 6> kNames{
             "whitened",         "gate closed",       "bound guard",
@@ -556,20 +481,231 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
 
 } // namespace
 
-void RobustStages::diff_block_medians(const BlockGrid& /*grid*/,
-                                      std::span<float> /*med*/,
-                                      std::span<std::uint8_t> /*usable*/) {
-    no_red_noise();
+double portable_cbrt_host(double x) noexcept { return portable_cbrt(x); }
+
+// --- Block-level steps on host memory -----------------------------------
+
+void white_level(std::span<float> med, std::span<std::uint8_t> usable) {
+    constexpr double kScale = kMadScale / std::numbers::sqrt2;
+    for (SizeType b = 0; b < med.size(); ++b) {
+        med[b] = static_cast<float>(static_cast<double>(med[b]) * kScale);
+        if (usable[b] == 0U || med[b] <= 0.0F) {
+            usable[b] = 0U;
+        }
+    }
 }
-void RobustStages::local_clip(const BlockGrid& /*g*/, float /*clip*/) {
-    no_red_noise();
+
+void floor_values(std::span<float> v, float floor, bool square) {
+    for (auto& a : v) {
+        a = std::max(a, floor);
+        if (square) {
+            a = a * a;
+        }
+    }
 }
-OctaveStats RobustStages::octaves(double /*max_scale*/) { no_red_noise(); }
-void RobustStages::subtract_lowpass(const BlockGrid& /*grid*/,
-                                    std::span<const float> /*var*/,
-                                    SizeType /*block*/,
-                                    std::span<const double> /*lb*/) {
-    no_red_noise();
+
+void undither_variance(std::span<float> var, double q2) {
+    for (auto& v : var) {
+        const auto vd = static_cast<double>(v);
+        v             = static_cast<float>(std::max(vd - q2, 0.25 * vd));
+    }
+}
+
+std::optional<double> median_where(std::span<const float> v,
+                                   std::span<const std::uint8_t> usable) {
+    std::vector<double> used;
+    used.reserve(v.size());
+    for (SizeType b = 0; b < v.size(); ++b) {
+        if (usable.empty() || usable[b] != 0U) {
+            used.push_back(v[b]);
+        }
+    }
+    if (used.empty()) {
+        return std::nullopt;
+    }
+    return median_of(std::move(used));
+}
+
+std::optional<double> norm_median(std::span<const float> mu,
+                                  std::span<const float> var,
+                                  std::span<const float> good,
+                                  bool mult) {
+    std::vector<double> info;
+    info.reserve(var.size());
+    for (SizeType b = 0; b < var.size(); ++b) {
+        if (good[b] > 0.0F) {
+            const double g = mult ? mu[b] : 1.0;
+            info.push_back(g * g / var[b]);
+        }
+    }
+    if (info.empty()) {
+        return std::nullopt;
+    }
+    return median_of(std::move(info));
+}
+
+void central_decisions(const BlockGrid& g,
+                       std::span<const SizeType> cnt,
+                       std::span<const double> s1,
+                       std::span<const double> s2,
+                       double nsigma,
+                       double min_good,
+                       std::span<std::uint8_t> bad) {
+    const SizeType nb = g.nblocks;
+    std::vector<double> st(nb, 0.0);
+    std::vector<std::uint8_t> good(nb, 0U);
+    std::vector<double> v;
+    v.reserve(nb);
+    constexpr double kTwoNinths = 2.0 / 9.0;
+    for (SizeType b = 0; b < nb; ++b) {
+        const auto len  = static_cast<double>(g.end(b) - g.begin(b));
+        const auto c    = static_cast<double>(cnt[b]);
+        good[b]         = c >= min_good * len && cnt[b] > 0 ? 1U : 0U;
+        const double c1 = std::max(c, 2.0);
+        const double m2 =
+            std::max(s2[b] - (s1[b] * s1[b] / c1), 0.0) / (c1 - 1.0);
+        const double wh = kTwoNinths / c1;
+        st[b]           = (portable_cbrt(m2) - (1.0 - wh)) / std::sqrt(wh);
+        if (good[b] != 0U) {
+            v.push_back(st[b]);
+        }
+    }
+    if (v.empty()) {
+        std::ranges::fill(bad, std::uint8_t{1});
+        return;
+    }
+    const double med    = median_of(v);
+    const double spread = std::max(robust_spread(v, med), 1.0);
+    for (SizeType b = 0; b < nb; ++b) {
+        bad[b] =
+            good[b] == 0U || std::abs(st[b] - med) > nsigma * spread ? 1U : 0U;
+    }
+}
+
+void lowpass_input(std::span<const SizeType> cnt,
+                   std::span<const double> s1,
+                   SizeType block,
+                   std::span<double> zb) {
+    const SizeType nbk  = zb.size();
+    const SizeType need = std::max<SizeType>(block / 2, 1);
+    std::vector<std::uint8_t> have(nbk);
+    for (SizeType b = 0; b < nbk; ++b) {
+        zb[b]   = s1[b] / static_cast<double>(std::max<SizeType>(cnt[b], 1));
+        have[b] = cnt[b] >= need ? 1U : 0U;
+    }
+    anchored_fill(zb, have);
+}
+
+// --- HostBlockSteps -------------------------------------------------------
+
+BlockPtr<float> HostBlockSteps::blocks_f(SizeType n) {
+    return std::make_unique<HostBlocks<float>>(n);
+}
+BlockPtr<std::uint8_t> HostBlockSteps::blocks_u8(SizeType n) {
+    return std::make_unique<HostBlocks<std::uint8_t>>(n);
+}
+BlockPtr<double> HostBlockSteps::blocks_d(SizeType n) {
+    return std::make_unique<HostBlocks<double>>(n);
+}
+BlockPtr<SizeType> HostBlockSteps::blocks_n(SizeType n) {
+    return std::make_unique<HostBlocks<SizeType>>(n);
+}
+std::vector<float> HostBlockSteps::to_host(const BlocksF& a) {
+    return host_values(a);
+}
+std::vector<std::uint8_t> HostBlockSteps::to_host(const BlocksU8& a) {
+    return host_values(a);
+}
+std::vector<double> HostBlockSteps::to_host(const BlocksD& a) {
+    return host_values(a);
+}
+std::vector<SizeType> HostBlockSteps::to_host(const BlocksN& a) {
+    return host_values(a);
+}
+void HostBlockSteps::from_host(std::span<const float> h, BlocksF& a) {
+    host_values(a).assign(h.begin(), h.end());
+}
+void HostBlockSteps::from_host(std::span<const std::uint8_t> h, BlocksU8& a) {
+    host_values(a).assign(h.begin(), h.end());
+}
+void HostBlockSteps::from_host(std::span<const double> h, BlocksD& a) {
+    host_values(a).assign(h.begin(), h.end());
+}
+void HostBlockSteps::from_host(std::span<const SizeType> h, BlocksN& a) {
+    host_values(a).assign(h.begin(), h.end());
+}
+
+void HostBlockSteps::fill_holes(BlocksF& v, const BlocksU8& have) {
+    detail::fill_holes(host_values(v), host_values(have));
+}
+void HostBlockSteps::set_all(BlocksU8& u, std::uint8_t value) {
+    std::ranges::fill(host_values(u), value);
+}
+void HostBlockSteps::reflected_running_mean(const BlocksF& v,
+                                            SizeType k,
+                                            BlocksF& out) {
+    host_values(out) = detail::reflected_running_mean(host_values(v), k);
+}
+void HostBlockSteps::masked_running_mean(const BlocksF& v,
+                                         const BlocksU8& usable,
+                                         SizeType k,
+                                         BlocksF& out) {
+    host_values(out) =
+        detail::masked_running_mean(host_values(v), host_values(usable), k);
+}
+std::optional<double> HostBlockSteps::median_where(const BlocksF& v,
+                                                   const BlocksU8* usable) {
+    return detail::median_where(
+        host_values(v),
+        usable != nullptr ? std::span<const std::uint8_t>(host_values(*usable))
+                          : std::span<const std::uint8_t>{});
+}
+void HostBlockSteps::white_level(BlocksF& med, BlocksU8& usable) {
+    detail::white_level(host_values(med), host_values(usable));
+}
+void HostBlockSteps::floor_values(BlocksF& v, float floor, bool square) {
+    detail::floor_values(host_values(v), floor, square);
+}
+void HostBlockSteps::multiply(BlocksF& v, const BlocksF& w) {
+    auto& a       = host_values(v);
+    const auto& b = host_values(w);
+    for (SizeType i = 0; i < a.size(); ++i) {
+        a[i] *= b[i];
+    }
+}
+void HostBlockSteps::undither_variance(BlocksF& var, double q2) {
+    detail::undither_variance(host_values(var), q2);
+}
+std::optional<double> HostBlockSteps::norm_median(const BlocksF& mu,
+                                                  const BlocksF& var,
+                                                  const BlocksF& good,
+                                                  bool mult) {
+    return detail::norm_median(host_values(mu), host_values(var),
+                               host_values(good), mult);
+}
+float HostBlockSteps::min_value(const BlocksF& v) {
+    return *std::ranges::min_element(host_values(v));
+}
+void HostBlockSteps::flag_decisions(const BlockGrid& g,
+                                    const BlocksN& cnt,
+                                    const BlocksD& s1,
+                                    const BlocksD& s2,
+                                    double nsigma,
+                                    double min_good,
+                                    BlocksU8& bad) {
+    detail::flag_decisions(g, host_values(cnt), host_values(s1),
+                           host_values(s2), nsigma, min_good, host_values(bad));
+}
+void HostBlockSteps::central_decisions(const BlockGrid& g,
+                                       const BlocksN& cnt,
+                                       const BlocksD& s1,
+                                       const BlocksD& s2,
+                                       double nsigma,
+                                       double min_good,
+                                       BlocksU8& bad) {
+    detail::central_decisions(g, host_values(cnt), host_values(s1),
+                              host_values(s2), nsigma, min_good,
+                              host_values(bad));
 }
 
 BlockGrid::BlockGrid(SizeType n_samples, SizeType block_size)
@@ -620,12 +756,12 @@ void fill_holes(std::span<float> v, std::span<const std::uint8_t> have) {
             std::fill(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(i),
                       v[i]);
         } else if (i > prev + 1) {
-            const double a    = v[prev];
-            const double d    = static_cast<double>(v[i]) - a;
-            const auto span_d = static_cast<double>(i - prev);
+            const double a     = v[prev];
+            const double d     = static_cast<double>(v[i]) - a;
+            const double slope = d * (1.0 / static_cast<double>(i - prev));
             for (SizeType j = prev + 1; j < i; ++j) {
                 v[j] = static_cast<float>(
-                    a + (d * static_cast<double>(j - prev) / span_d));
+                    std::fma(static_cast<double>(j - prev), slope, a));
             }
         }
         prev = i;
@@ -690,10 +826,10 @@ std::vector<float> reflected_running_mean(std::span<const float> v,
         prefix[j + half + 1] = prefix[j + half] + at(j);
     }
     std::vector<float> out(v.size());
-    const auto kd = static_cast<double>((2 * half) + 1);
+    const double inv_k = 1.0 / static_cast<double>((2 * half) + 1);
     for (std::ptrdiff_t i = 0; i < n; ++i) {
-        out[i] =
-            static_cast<float>((prefix[i + (2 * half) + 1] - prefix[i]) / kd);
+        out[i] = static_cast<float>((prefix[i + (2 * half) + 1] - prefix[i]) *
+                                    inv_k);
     }
     return out;
 }
@@ -725,14 +861,16 @@ void flag_decisions(const BlockGrid& g,
             bad[b] = 1U;
             continue;
         }
-        bad[b]       = 0U;
-        const auto c = static_cast<double>(cnt[b]);
-        stat_m[b]    = (s1[b] / c) * std::sqrt(c);
+        bad[b]          = 0U;
+        const auto c    = static_cast<double>(cnt[b]);
+        const double ic = 1.0 / c;
+        stat_m[b]       = (s1[b] * ic) * std::sqrt(c);
         // Wilson-Hilferty: cbrt(chi2_c / c) is close to normal, so the
         // variance statistic is not skewed by short blocks or red noise.
-        const double wh = 2.0 / (9.0 * c);
-        stat_v[b] =
-            (std::cbrt(std::max(s2[b] / c, 0.0)) - (1.0 - wh)) / std::sqrt(wh);
+        constexpr double kTwoNinths = 2.0 / 9.0;
+        const double wh             = kTwoNinths * ic;
+        stat_v[b] = (portable_cbrt(std::max(s2[b] * ic, 0.0)) - (1.0 - wh)) /
+                    std::sqrt(wh);
     }
     std::vector<double> vm;
     std::vector<double> vv;
@@ -1076,7 +1214,7 @@ run_robust(RobustStages& s, double tsamp, const PreprocessOptions& o) {
     BlockStats st = compute_stats(s, grid, k_mu, k_var, o.min_good_fraction);
     if (!scales.empty()) {
         for (SizeType it = 0; it < o.n_iter; ++it) {
-            s.whiten(grid, st.mu, st.var);
+            s.whiten(grid, *st.mu, *st.var);
             flag_bad_blocks(s, n, scales, o.block_sigma, o.min_good_fraction,
                             o.clip_sigma);
             st = compute_stats(s, grid, k_mu, k_var, o.min_good_fraction);
@@ -1092,7 +1230,7 @@ run_robust(RobustStages& s, double tsamp, const PreprocessOptions& o) {
     rep.quantisation_step = q;
 
     if (o.zap_periodic || !o.birdies.empty()) {
-        rep.n_zapped = s.zap(grid, st.mu, st.var, tsamp, o);
+        rep.n_zapped = s.zap(grid, *st.mu, *st.var, tsamp, o);
         if (rep.n_zapped > 0) {
             st = compute_stats(s, grid, k_mu, k_var, o.min_good_fraction);
         }
@@ -1103,34 +1241,20 @@ run_robust(RobustStages& s, double tsamp, const PreprocessOptions& o) {
 
     // Normalisation and gain.
     const bool mult = o.gain_model == GainModel::kMultiplicative;
-    if (mult && *std::ranges::min_element(st.mu) <= 0.0F) {
+    if (mult && s.min_value(*st.mu) <= 0.0F) {
         throw std::invalid_argument(
             "preprocess: the multiplicative gain model needs a positive "
             "baseline (is the data already mean-subtracted?)");
     }
-    std::vector<double> info;
-    info.reserve(grid.nblocks);
-    for (SizeType b = 0; b < grid.nblocks; ++b) {
-        if (st.good[b] > 0.0F) {
-            const double g = mult ? st.mu[b] : 1.0;
-            info.push_back(g * g / st.var[b]);
-        }
-    }
-    if (info.empty()) {
-        throw std::invalid_argument("preprocess: every sample is masked");
-    }
-    const double c = 1.0 / std::sqrt(median_of(std::move(info)));
+    const double c = output_norm(s, st, mult);
 
     // Output pass: x -> ts_e, z -> ts_v.
-    std::vector<SizeType> n_clip(grid.nblocks, 0);
-    std::vector<SizeType> n_mask(grid.nblocks, 0);
     const auto cf    = static_cast<float>(c);
     const auto clip2 = static_cast<float>(o.clip_sigma * o.clip_sigma);
-    s.output(grid, st.mu, st.var, cf, clip2, mult, n_clip, n_mask);
-    for (SizeType b = 0; b < grid.nblocks; ++b) {
-        rep.n_clipped += n_clip[b];
-        rep.n_masked += n_mask[b];
-    }
+    const auto [n_clip, n_mask] =
+        s.output(grid, *st.mu, *st.var, cf, clip2, mult);
+    rep.n_clipped = n_clip;
+    rep.n_masked  = n_mask;
     if (rep.n_masked + rep.n_clipped == n) {
         throw std::invalid_argument("preprocess: every sample is masked");
     }
@@ -1140,11 +1264,7 @@ run_robust(RobustStages& s, double tsamp, const PreprocessOptions& o) {
     rep.longest_masked_run = s.longest_zero_run();
     rep.global_scale       = std::sqrt(st.median_var);
     rep.norm               = c;
-    rep.block_mu           = std::move(st.mu);
-    rep.block_sigma.resize(grid.nblocks);
-    std::ranges::transform(st.var, rep.block_sigma.begin(),
-                           [](float v) { return std::sqrt(v); });
-    rep.block_good_fraction = std::move(st.good);
+    report_blocks(s, st, *st.mu, rep);
     return rep;
 }
 

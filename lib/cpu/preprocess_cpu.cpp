@@ -7,6 +7,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -21,6 +22,7 @@
 #include "lib/detail/keyed_rng.hpp"
 #include "lib/detail/math.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/io/lowpass_scan.hpp"
 #include "lib/io/preprocess_engine.hpp"
 #include "lib/utils/fft_impl.hpp"
 
@@ -412,7 +414,61 @@ void subtract_lowpass_cpu(std::span<float> x,
     }
 }
 
-class CpuRobustStages final : public RobustStages {
+/// One section of the low-pass scan over y, chunks in parallel.
+void lowpass_scan_section_cpu(const ScanSection& s,
+                              std::span<double> y,
+                              std::span<double> ends,
+                              int nthreads) {
+    const SizeType m      = y.size();
+    const SizeType nc     = ends.size() / 2;
+    const double a        = y[0];
+    const SizeType nc_end = nc > 0 ? nc - 1 : 0;
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    shared(s) firstprivate(y, ends, m, nc_end, a) if (nc > 2)
+    for (SizeType c = 0; c < nc_end; ++c) {
+        scan_chunk_end(s, y.data(), m, c, a, ends.data());
+    }
+    scan_carry(s, ends.data(), nc);
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    shared(s) firstprivate(y, ends, m, nc, a) if (nc > 1)
+    for (SizeType c = 0; c < nc; ++c) {
+        scan_chunk_apply(s, y.data(), m, c, a, ends.data());
+    }
+}
+
+/// lowpass_remove() as the scan @p sc (lowpass_scan.hpp).
+void lowpass_remove_cpu(const LowpassScan& sc,
+                        std::span<const double> zb,
+                        std::span<double> lb,
+                        int nthreads) {
+    nthreads         = std::max(nthreads, 1);
+    const SizeType m = sc.size();
+    const SizeType n = sc.n;
+    const double a   = scan_pivot(sc, zb.data(), false);
+    const double b   = scan_pivot(sc, zb.data(), true);
+    std::vector<double> yv(m);
+    std::vector<double> ev(2 * sc.chunks(), 0.0);
+    const std::span<double> y(yv);
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    shared(sc) firstprivate(zb, y, m, a, b) if (m >= kParallelThreshold)
+    for (SizeType i = 0; i < m; ++i) {
+        y[i] = scan_padded(sc, zb.data(), a, b, i);
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& s : sc.sec) {
+            lowpass_scan_section_cpu(s, y, ev, nthreads);
+        }
+        std::ranges::reverse(yv);
+    }
+    const SizeType npad = sc.npad;
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    firstprivate(zb, lb, y, n, npad) if (n >= kParallelThreshold)
+    for (SizeType i = 0; i < n; ++i) {
+        lb[i] = scan_sub(zb[i], y[npad + i]);
+    }
+}
+
+class CpuRobustStages final : public HostBlockSteps {
 public:
     CpuRobustStages(std::span<float> x,
                     std::span<float> z,
@@ -430,58 +486,68 @@ public:
 
     void block_medians(const BlockGrid& grid,
                        double min_good,
-                       std::span<float> med,
-                       std::span<std::uint8_t> usable,
-                       std::span<float> good) override {
-        detail::block_medians(m_x, m_mask, grid, min_good, med, usable, good,
+                       BlocksF& med,
+                       BlocksU8& usable,
+                       BlocksF& good) override {
+        detail::block_medians(m_x, m_mask, grid, min_good, host_values(med),
+                              host_values(usable), host_values(good),
                               m_nthreads);
     }
 
-    std::vector<float> running_median(std::span<const float> v,
-                                      std::span<const std::uint8_t> usable,
-                                      SizeType k) override {
-        return masked_running_median(v, usable, k, m_nthreads);
+    void running_median(const BlocksF& v,
+                        const BlocksU8& usable,
+                        SizeType k,
+                        BlocksF& out) override {
+        host_values(out) = masked_running_median(
+            host_values(v), host_values(usable), k, m_nthreads);
     }
 
     void block_variances(const BlockGrid& grid,
-                         std::span<const float> mu,
+                         const BlocksF& mu,
                          double min_good,
-                         std::span<float> var,
-                         std::span<std::uint8_t> usable) override {
-        detail::block_variances(m_x, m_mask, grid, mu, min_good, var, usable,
+                         BlocksF& var,
+                         BlocksU8& usable) override {
+        detail::block_variances(m_x, m_mask, grid, host_values(mu), min_good,
+                                host_values(var), host_values(usable),
                                 m_nthreads);
     }
 
     void whiten(const BlockGrid& grid,
-                std::span<const float> mu,
-                std::span<const float> var) override {
+                const BlocksF& mu,
+                const BlocksF& var) override {
         if (m_exact_whiten) {
-            whiten_exact(m_x, grid, mu, var, m_z, m_nthreads);
+            whiten_exact(m_x, grid, host_values(mu), host_values(var), m_z,
+                         m_nthreads);
         } else {
-            detail::whiten(m_x, grid, mu, var, m_z, m_nthreads);
+            detail::whiten(m_x, grid, host_values(mu), host_values(var), m_z,
+                           m_nthreads);
         }
     }
 
     void flag_sums(const BlockGrid& g,
                    float clip,
-                   std::span<SizeType> cnt,
-                   std::span<double> s1,
-                   std::span<double> s2) override {
-        flag_sums_cpu(m_z, m_mask, g, clip, cnt, s1, s2, m_nthreads);
+                   BlocksN& cnt,
+                   BlocksD& s1,
+                   BlocksD& s2) override {
+        flag_sums_cpu(m_z, m_mask, g, clip, host_values(cnt), host_values(s1),
+                      host_values(s2), m_nthreads);
     }
 
-    void mask_blocks(const BlockGrid& g,
-                     std::span<const std::uint8_t> bad) override {
-        mask_blocks_cpu(g, bad, m_mask);
+    SizeType count_valid() override {
+        return static_cast<SizeType>(std::ranges::count(m_mask, 1U));
+    }
+
+    void mask_blocks(const BlockGrid& g, const BlocksU8& bad) override {
+        mask_blocks_cpu(g, host_values(bad), m_mask);
     }
 
     SizeType zap(const BlockGrid& grid,
-                 std::span<const float> mu,
-                 std::span<const float> var,
+                 const BlocksF& mu,
+                 const BlocksF& var,
                  double tsamp,
                  const PreprocessOptions& o) override {
-        return zap_cpu(grid, mu, var, tsamp, o, m_x, m_z, m_mask, m_flagged,
-                       m_nthreads);
+        return zap_cpu(grid, host_values(mu), host_values(var), tsamp, o, m_x,
+                       m_z, m_mask, m_flagged, m_nthreads);
     }
 
     std::vector<PreprocessReport::ZapBand>
@@ -497,22 +563,30 @@ public:
                          m_nthreads);
     }
 
-    void output(const BlockGrid& grid,
-                std::span<const float> mu,
-                std::span<const float> var,
-                float cf,
-                float clip2,
-                bool mult,
-                std::span<SizeType> n_clip,
-                std::span<SizeType> n_mask) override {
-        output_cpu(grid, mu, var, cf, clip2, mult, m_x, m_z, m_mask, n_clip,
-                   n_mask, m_nthreads);
+    std::pair<SizeType, SizeType> output(const BlockGrid& grid,
+                                         const BlocksF& mu,
+                                         const BlocksF& var,
+                                         float cf,
+                                         float clip2,
+                                         bool mult) override {
+        std::vector<SizeType> n_clip(grid.nblocks, 0);
+        std::vector<SizeType> n_mask(grid.nblocks, 0);
+        output_cpu(grid, host_values(mu), host_values(var), cf, clip2, mult,
+                   m_x, m_z, m_mask, n_clip, n_mask, m_nthreads);
+        SizeType c = 0;
+        SizeType m = 0;
+        for (SizeType b = 0; b < grid.nblocks; ++b) {
+            c += n_clip[b];
+            m += n_mask[b];
+        }
+        return {c, m};
     }
 
     void diff_block_medians(const BlockGrid& grid,
-                            std::span<float> med,
-                            std::span<std::uint8_t> usable) override {
-        diff_block_medians_cpu(m_x, m_mask, grid, med, usable, m_nthreads);
+                            BlocksF& med,
+                            BlocksU8& usable) override {
+        diff_block_medians_cpu(m_x, m_mask, grid, host_values(med),
+                               host_values(usable), m_nthreads);
     }
 
     void local_clip(const BlockGrid& g, float clip) override {
@@ -523,11 +597,38 @@ public:
         return octave_variances_cpu(m_z, m_mask, max_scale, m_nthreads);
     }
 
+    void lowpass_input(SizeType block, BlocksD& zb) override {
+        const BlockGrid gb(m_x.size(), block);
+        std::vector<SizeType> cnt(gb.nblocks, 0);
+        std::vector<double> s1(gb.nblocks, 0.0);
+        std::vector<double> s2(gb.nblocks, 0.0);
+        flag_sums_cpu(m_z, m_mask, gb, 0.0F, cnt, s1, s2, m_nthreads);
+        detail::lowpass_input(cnt, s1, block, host_values(zb));
+    }
+
+    void lowpass_remove(const LowpassScan& sc,
+                        const BlocksD& zb,
+                        BlocksD& lb) override {
+        lowpass_remove_cpu(sc, host_values(zb), host_values(lb), m_nthreads);
+    }
+
     void subtract_lowpass(const BlockGrid& grid,
-                          std::span<const float> var,
+                          const BlocksF* var,
                           SizeType block,
-                          std::span<const double> lb) override {
-        subtract_lowpass_cpu(m_x, m_z, grid, var, block, lb, m_nthreads);
+                          const BlocksD* lb) override {
+        static constexpr std::array<double, 1> kZero{0.0};
+        std::vector<float> ones;
+        if (var == nullptr) {
+            ones.assign(grid.nblocks, 1.0F);
+        }
+        subtract_lowpass_cpu(
+            m_x, m_z, grid,
+            var != nullptr ? std::span<const float>(host_values(*var))
+                           : std::span<const float>(ones),
+            block,
+            lb != nullptr ? std::span<const double>(host_values(*lb))
+                          : std::span<const double>(kZero),
+            m_nthreads);
     }
 
     void add_dither(float q, std::uint64_t key, float sign) override {
@@ -571,6 +672,13 @@ PreprocessReport preprocess_robust(std::span<float> x,
 }
 
 } // namespace
+
+std::unique_ptr<RobustStages> make_robust_stages_cpu(std::span<float> x,
+                                                     std::span<float> z,
+                                                     int nthreads,
+                                                     bool exact_whiten) {
+    return std::make_unique<CpuRobustStages>(x, z, nthreads, exact_whiten);
+}
 
 void interpolate_block(const BlockGrid& grid,
                        std::span<const float> values,
