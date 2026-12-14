@@ -167,10 +167,11 @@ TEST_CASE("FFASearchConfig validation throws on invalid arguments",
                       std::runtime_error);
 
     // Invalid nsegments (bseg_brute 32 gives 32 brute segments): zero, not
-    // a power of two, or more than the brute segments.
+    // a power of two, equal to (no FFA merge level), or more than the brute
+    // segments.
     for (const loki::SizeType bad_nsegments :
          {loki::SizeType{0}, loki::SizeType{3}, loki::SizeType{6},
-          loki::SizeType{64}}) {
+          loki::SizeType{32}, loki::SizeType{64}}) {
         REQUIRE_THROWS_AS(loki::search::FFASearchConfig(
                               1024, 0.0001, 64, 1.0, valid_limits, 0.2, 1.5,
                               true, 1, 8.0, 2.0, 1024, 64, loki::SizeType{32},

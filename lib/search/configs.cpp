@@ -1649,10 +1649,11 @@ private:
                                 "bseg_brute must be less than nsamps");
         error_check::check_power_of_2(m_nsegments_brute,
                                       "bit_ceil(ceil(nsamps / bseg_brute))");
-        if (m_nsegments > m_nsegments_brute) {
+        if (m_nsegments >= m_nsegments_brute) {
             throw std::invalid_argument(fmt::format(
-                "nsegments ({}) must be <= the number of brute-fold segments "
-                "({} of {} samples); lower bseg_brute or nsegments",
+                "nsegments ({}) must be < the number of brute-fold segments "
+                "({} of {} samples) so at least one FFA merge level remains; "
+                "lower bseg_brute or nsegments",
                 m_nsegments, m_nsegments_brute, m_bseg_brute));
         }
         error_check::check_greater_equal(m_nparams, 1,
@@ -1699,7 +1700,8 @@ private:
     /**
      * @brief Ascending list of valid brute segment lengths B such that
      * B = ceil(nsamps / 2^m) and bit_ceil(ceil(nsamps / B)) = 2^m, with
-     * 2^m >= max(2, nsegments). These pad the series by fewer than 2^m
+     * 2^m >= max(2, 2 nsegments): at least one FFA merge level above the
+     * brute segments. These pad the series by fewer than 2^m
      * samples. When nsamps is a power of two, these are the exact powers of
      * two 2^1, 2^2, ..., nsamps / 2.
      */
@@ -1709,13 +1711,12 @@ private:
         }
         std::vector<SizeType> cands;
         if (m_bseg_ffa_lock.has_value()) {
-            // Brute lengths lock >> k that tile nsegments segments of the
-            // locked length, ascending.
+            // Brute lengths lock >> k (k >= 1, at least one merge level)
+            // that tile nsegments segments of the locked length, ascending.
             const SizeType lock = *m_bseg_ffa_lock;
             const auto max_shift =
                 static_cast<SizeType>(std::countr_zero(lock));
-            for (SizeType s = max_shift + 1; s > 0; --s) {
-                const SizeType shift  = s - 1;
+            for (SizeType shift = max_shift; shift >= 1; --shift) {
                 const SizeType bseg_k = lock >> shift;
                 if (bseg_k < 2 || bseg_k >= m_nsamps) {
                     continue;
@@ -1735,7 +1736,7 @@ private:
             // Truncating: whole segments of floor(nsamps / 2^m).
             const SizeType bseg_k =
                 truncating() ? m_nsamps / nseg : (m_nsamps + nseg - 1) / nseg;
-            if (nseg < m_nsegments || bseg_k < 2 || bseg_k >= m_nsamps) {
+            if (nseg <= m_nsegments || bseg_k < 2 || bseg_k >= m_nsamps) {
                 continue;
             }
             if (!truncating() && nsegments_init_for(bseg_k) != nseg) {
