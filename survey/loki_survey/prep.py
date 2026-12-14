@@ -92,25 +92,36 @@ def downsample(
     return e.astype(np.float32), v.astype(np.float32)
 
 
+def toml_name(member_name: str) -> str:
+    """Spell a loki enum member as loki's TOML does: PowerLaw is "power_law"."""
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", "_", member_name).lower()
+
+
 def preprocess_options(survey: Survey) -> Any:  # noqa: ANN401
-    """Loki's PreprocessOptions, with the survey's [preprocess] fields set."""
+    """Loki's PreprocessOptions, with the survey's [preprocess] fields set.
+
+    An enum field takes the name loki's own TOML gives its value, such as
+    ``red_noise = "power_law"``.
+    """
     from loki import libloki  # noqa: PLC0415
 
     options = libloki.io.PreprocessOptions()
-    methods = {
-        "robust": libloki.io.PreprocessMethod.Robust,
-        "zscore": libloki.io.PreprocessMethod.ZScore,
-    }
     for key, value in survey.preprocess.items():
         if not hasattr(options, key) or key.startswith("_"):
             msg = f"[preprocess]: loki has no preprocessing option '{key}'"
             raise ValueError(msg)
-        if key == "method":
-            if value not in methods:
-                msg = f"[preprocess].method: expected one of {sorted(methods)}"
+        members = getattr(type(getattr(options, key)), "__members__", None)
+        if members is not None:
+            named = {toml_name(name): member for name, member in members.items()}
+            if value not in named:
+                msg = f"[preprocess].{key}: expected one of {sorted(named)}"
                 raise ValueError(msg)
-            value = methods[value]  # noqa: PLW2901
-        setattr(options, key, value)
+            value = named[value]  # noqa: PLW2901
+        try:
+            setattr(options, key, value)
+        except TypeError as err:
+            msg = f"[preprocess].{key}: loki does not take {value!r}"
+            raise ValueError(msg) from err
     options.validate()
     return options
 

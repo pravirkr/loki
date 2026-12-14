@@ -20,9 +20,11 @@ truncate = "pow2"
 # "obs_DM10.00.dat" = [[120.0, 135.5]]
 
 # loki's robust normalisation (docs/preprocessing.md in loki); any field of
-# libloki.io.PreprocessOptions. Leave the table empty for loki's defaults.
+# libloki.io.PreprocessOptions, with an enum spelled as in loki's own TOML.
+# Leave the table empty for loki's defaults.
 [preprocess]
 # filter_window = 1.0  # baseline window in seconds (loki's default)
+# red_noise = "power_law"  # whiten power-law red noise (loki's default: "off")
 
 [search]
 # Candidates below this folded S/N are not written.

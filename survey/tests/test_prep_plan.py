@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import math
+import tomllib
 from importlib import resources
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 
-from loki_survey.config import Box, Orbit, Region, resolve
+from loki_survey.config import Box, Orbit, Region, parse_survey, resolve
 from loki_survey.plan import (
     Unit,
     band_edges,
@@ -18,12 +19,20 @@ from loki_survey.plan import (
     search_config,
     write_units,
 )
-from loki_survey.prep import downsample, inf_off_ranges, truncated_length
+from loki_survey.prep import (
+    downsample,
+    inf_off_ranges,
+    preprocess_options,
+    truncated_length,
+)
 from loki_survey.rundir import RunDir
 from loki_survey.unit import keeps_raw
 
+from .test_end_to_end import SURVEY
+
 if TYPE_CHECKING:
     from pathlib import Path
+
 
 
 def region(**kw: object) -> Region:
@@ -185,6 +194,47 @@ def test_inf_off_ranges(tmp_path: Path) -> None:
         " On/Off bin pair #  2      =  1500      , 1899\n",
     )
     assert inf_off_ranges(dat, 2000) == [(1000, 1500), (1900, 2000)]
+
+
+def with_preprocess(table: str) -> str:
+    """Return the end-to-end survey with a [preprocess] table."""
+    return f"{SURVEY}\n[preprocess]\n{table}\n"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "member"),
+    [
+        ("method", "zscore", "ZScore"),
+        ("gain_model", "multiplicative", "Multiplicative"),
+        ("red_noise", "power_law", "PowerLaw"),
+        ("zap_mode", "phase_kept", "PhaseKept"),
+        ("quantisation", "off", "Off"),
+    ],
+)
+def test_preprocess_enums_take_loki_toml_names(
+    key: str,
+    value: str,
+    member: str,
+) -> None:
+    survey = parse_survey(tomllib.loads(with_preprocess(f'{key} = "{value}"')))
+    assert getattr(preprocess_options(survey), key).name == member
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        (
+            'red_noise = "PowerLaw"',
+            r"red_noise: expected one of \['off', 'power_law'\]",
+        ),
+        ("red_noise_model = { f_knee = 1.0 }", "red_noise_model: loki does not take"),
+        ("no_such_option = 1", "no preprocessing option 'no_such_option'"),
+    ],
+)
+def test_preprocess_refuses_what_loki_does_not_take(table: str, message: str) -> None:
+    survey = parse_survey(tomllib.loads(with_preprocess(table)))
+    with pytest.raises(ValueError, match=message):
+        preprocess_options(survey)
 
 
 def test_raw_sample_is_fixed_and_near_the_fraction() -> None:
