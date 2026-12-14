@@ -424,8 +424,8 @@ inputs and configs as the table above, interleaved runs:
 |---|---|---|
 | `io.preprocess`, CUDA, off, 2^23 / 2^24 / 2^27 samples (median of 9, upload and result download included) | 43 / 60 / 323 ms | 44 / 59 / 269 ms |
 | same, on | 65 / 102 / 631 ms | 58 / 80 / 451 ms |
-| Device-to-host copies during preprocessing, CLI FFA 2^27, off | 55 copies, 29.4 MB | 80 scalars, 1 KB |
-| same, on | 115 copies, 102.9 MB | 123 scalars, 1 KB |
+| Device-to-host copies during preprocessing passes, CLI FFA 2^27, off | 55 copies, 29.4 MB | 80 scalars, 1 KB (+ ~400 KB final report) |
+| same, on | 115 copies, 102.9 MB | 123 scalars, 1 KB (+ ~400 KB final report) |
 | Peak device memory of `io.preprocess` above the context, 2^27 off / on | 1160 / 1168 MiB | 1186 / 1282 MiB |
 
 CLI wall times (CUDA FFA and EP at 2^24 and 2^27, CPU 8 threads FFA and EP

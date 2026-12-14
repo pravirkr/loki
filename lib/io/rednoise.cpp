@@ -303,6 +303,9 @@ double fit_poles_zeros(
         double rmax = 0.0;
         double rr   = 0.0;
         for (const double v : r) {
+            if (!utils::is_finite(v)) {
+                return std::numeric_limits<double>::max();
+            }
             rmax = std::max(rmax, std::abs(v));
             rr += v * v;
         }
@@ -339,11 +342,16 @@ double fit_poles_zeros(
         z[18] = std::clamp(z[18], -0.85, 1.5);
         z[19] = std::clamp(z[19], -0.85, 1.5);
         fit_eval(z, g, e, nullptr);
-        double ee = 0.0;
+        double ee     = 0.0;
+        bool e_finite = true;
         for (const double v : e) {
+            if (!utils::is_finite(v)) {
+                e_finite = false;
+                break;
+            }
             ee += v * v;
         }
-        if (ee < rr) {
+        if (e_finite && utils::is_finite(ee) && ee < rr) {
             p   = z;
             lam = std::max(lam * 0.4, 1e-10);
         } else {
@@ -354,7 +362,14 @@ double fit_poles_zeros(
     fit_eval(p, fit_grid(fd, k, a, h, D), r, nullptr);
     double err = 0.0;
     for (const double v : r) {
-        err = std::max(err, std::abs(std::expm1(v)));
+        if (!utils::is_finite(v)) {
+            return std::numeric_limits<double>::max();
+        }
+        const double ev = std::expm1(v);
+        if (!utils::is_finite(ev)) {
+            return std::numeric_limits<double>::max();
+        }
+        err = std::max(err, std::abs(ev));
     }
     return err;
 }
@@ -383,7 +398,8 @@ side_roots(const std::array<double, kNp>& p, SizeType i, double scale) {
 }
 
 /// |H(f)|^2 (1 + (h/f)^4) sqrt(S(f)) - 1, largest magnitude over a dense
-/// grid of [h, D/2]; +inf if a pole is not inside the unit circle.
+/// grid of [h, D/2]; numeric_limits<double>::max() if a pole is not inside
+/// the unit circle or evaluation is non-finite.
 double sos_error(
     const std::array<Biquad, 6>& sos, double k, double a, double h, double D) {
     for (const auto& s : sos) {
@@ -393,7 +409,7 @@ double sos_error(
         if (!utils::is_finite(std::abs(p1)) ||
             !utils::is_finite(std::abs(p2)) || std::abs(p1) >= 1.0 ||
             std::abs(p2) >= 1.0) {
-            return std::numeric_limits<double>::infinity();
+            return std::numeric_limits<double>::max();
         }
     }
     double err    = 0.0;
@@ -408,9 +424,10 @@ double sos_error(
         const double v = (std::norm(H) * (1.0 + std::pow(h / f, 4.0)) *
                           std::sqrt(1.0 + std::pow(k / f, a))) -
                          1.0;
-        err = std::max(err, utils::is_finite(v)
-                                ? std::abs(v)
-                                : std::numeric_limits<double>::infinity());
+        if (!utils::is_finite(v)) {
+            return std::numeric_limits<double>::max();
+        }
+        err = std::max(err, std::abs(v));
     }
     return err;
 }
@@ -562,11 +579,13 @@ double gate_statistic(const OctaveStats& o) {
 std::optional<double> gate_table_threshold(SizeType n, SizeType k) noexcept {
     // Version v2-k-varnorm-2026-12-13: 1D asymptotic K-keyed 99th percentiles
     // pooled over N in [2^18, 2^26] with n_last >= 126 (54000..2000 unmasked
-    // white-noise draws per K). Independent closure: pooled 0.989-0.990 (each
+    // white-noise draws per K). Accepted down to n_last >= kOctaveMinLevel
+    // (48) so short W = 100 s series (e.g. N = 2^19 at 1 ms, n_last = 64) stay
+    // covered. Independent white-noise table closure: pooled 0.989-0.990 (each
     // N >= 0.986) over [2^18, 2^26], 0.988-0.991 at 2^27 (6000 draws),
-    // 0.988-0.992 at N = 1e8 (3000 draws), plus masked white noise with
-    // validity-weighted normalisation. K = 11 and below (e.g. W = 10 s at 1 ms)
-    // has no entry.
+    // 0.988-0.992 at N = 1e8 (3000 draws); full gate (with bound guard, shape
+    // and benefit checks) opened 0 / 12672 across all geometries and 0 / 768
+    // at 2^27. K = 11 and below (e.g. W = 10 s at 1 ms) has no entry.
     constexpr SizeType kMinK = 12;
     constexpr SizeType kMaxK = 20;
     constexpr SizeType kMinN = SizeType{1} << 18U;
@@ -759,6 +778,9 @@ std::vector<double> lowpass_remove(std::span<const double> zb,
                                    double f_hp,
                                    const LowpassDesign& d) {
     const SizeType n = zb.size();
+    if (n == 0) {
+        return {};
+    }
     const auto np_ideal =
         static_cast<SizeType>(3 * std::llround(1.0 / (f_hp * dtd)));
     const SizeType npad = std::min(n - 1, np_ideal);
@@ -807,6 +829,9 @@ LowpassScan
 make_lowpass_scan(SizeType n, double dtd, double f_hp, const LowpassDesign& d) {
     LowpassScan sc;
     sc.n = n;
+    if (n == 0) {
+        return sc;
+    }
     const auto np_ideal =
         static_cast<SizeType>(3 * std::llround(1.0 / (f_hp * dtd)));
     sc.npad = std::min(n - 1, np_ideal);
@@ -979,7 +1004,8 @@ void subtract_lowpass_block(std::span<float> x,
             const double u = (t - c_first) / bd;
             const auto k   = static_cast<SizeType>(u);
             const double f = u - static_cast<double>(k);
-            l              = lb[k] + (f * (lb[k + 1] - lb[k]));
+            l = (k + 1 >= nl) ? lb[nl - 1]
+                              : (lb[k] + (f * (lb[k + 1] - lb[k])));
         }
         z[i] -= static_cast<float>(l);
     }

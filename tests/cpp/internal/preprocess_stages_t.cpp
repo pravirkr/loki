@@ -425,8 +425,9 @@ TEST_CASE("preprocess stages: low-pass scan, CPU == GPU, any thread count",
     std::vector<float> x(64, 0.0F);
     std::vector<float> z(64, 0.0F);
     for (const SizeType nbk :
-         {SizeType{1}, SizeType{2}, SizeType{3}, SizeType{7}, SizeType{1023},
-          SizeType{1024}, SizeType{1025}, SizeType{40001}, SizeType{300000}}) {
+         {SizeType{0}, SizeType{1}, SizeType{2}, SizeType{3}, SizeType{7},
+          SizeType{1023}, SizeType{1024}, SizeType{1025}, SizeType{40001},
+          SizeType{300000}}) {
         const auto zb = red_blocks(nbk, rng);
         const auto sc = make_lowpass_scan(nbk, st.dtd, st.f_hp, st.design);
         const auto c1 = scan_lb(*make_robust_stages_cpu(x, z, 1, true), sc, zb);

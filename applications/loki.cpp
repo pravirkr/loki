@@ -2504,20 +2504,29 @@ void check_red_noise_refit(
         return;
     }
     if (!stored) {
-        SPDLOG_WARN("Red-noise whitening is on here but {} records none: the "
-                    "search did not whiten",
-                    result.string());
+        if (now->status == Status::kWhitened) {
+            SPDLOG_WARN("Red-noise whitening is on here but {} records none: "
+                        "the search did not whiten",
+                        result.string());
+        }
         return;
     }
     if (now == nullptr) {
-        SPDLOG_WARN("The search whitened red noise (recorded in {}) but this "
-                    "refold's preprocessing does not",
-                    result.string());
+        if (stored->status == Status::kWhitened) {
+            SPDLOG_WARN("The search whitened red noise (recorded in {}) but "
+                        "this refold's preprocessing does not",
+                        result.string());
+        }
         return;
     }
-    if (stored->status != now->status ||
-        stored->model.f_knee != now->model.f_knee ||
-        stored->model.alpha != now->model.alpha) {
+    const auto close = [](double a, double b) {
+        return std::abs(a - b) <=
+               1e-6 * std::max({1.0, std::abs(a), std::abs(b)});
+    };
+    const bool model_diff = stored->status == Status::kWhitened &&
+                            (!close(stored->model.f_knee, now->model.f_knee) ||
+                             !close(stored->model.alpha, now->model.alpha));
+    if (stored->status != now->status || model_diff) {
         SPDLOG_WARN("Red-noise whitening differs from the search's: f_knee "
                     "{:.6g} Hz, alpha {:.6g} ({}) here against f_knee "
                     "{:.6g} Hz, alpha {:.6g} ({}) in {}",

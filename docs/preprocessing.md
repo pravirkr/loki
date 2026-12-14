@@ -186,7 +186,8 @@ the robust method for series whose noise rises at low frequency, modelled
 as `S(f) = 1 + (f_knee / f)^alpha` in white units. It needs `method =
 "robust"` and `gain_model = "additive"`: the whitening models red noise
 added to the signal, not a gain that scales it. The default is `"off"`,
-which is the robust method above, bit for bit.
+which runs the robust method above (bad-block variance statistics use a
+shared `portable_cbrt` within 3 ULP of `std::cbrt` so CPU and CUDA match).
 
 1. **First pass.** Two rounds of baseline and first-difference sigma, with
    flags that are blind to slow wander. Then the baseline `mu` and the
@@ -213,12 +214,15 @@ which is the robust method above, bit for bit.
    below 2 %, the design error). The filter runs as a scan over chunks of
    1024 blocks: each chunk from rest, then the true start states carried
    chunk to chunk, then each chunk again. The chunks depend on the series
-   length only, so every backend and thread count gives the same bits;
+   length only, so every CPU thread count gives the same bits (and CUDA
+   matches on the reference build);
    against a plain sequential filter the low-pass differs by about 1e-11 of
    its RMS. The result, interpolated linearly between block centres, is
    subtracted from `z`. No transform of the series is used.
-5. The bad-block flags and the clip of steps 3 and 5 above then run on the
-   whitened residual; its sigma is estimated with `mu` frozen.
+5. The bad-block flags of step 3 then run on the whitened residual, its
+   residual variance `var_w` is estimated with `mu` frozen, and step 5 clips
+   and scales the output using the per-block product `var_d * var_w`
+   interpolated between block centres.
 
 Listed birdies and `zap_periodic`, if set, still use their whole-series FFT,
 on the whitened series between steps 4 and 5.
@@ -248,8 +252,8 @@ preprocesses from the result file's `config_effective`, so it fits the
 same model again; it warns when its fit or status differs from the stored
 one, or when only one of the two whitened.
 
-CPU and CUDA give bit-identical output (without a zap; with one, as
-above).
+CPU and CUDA give bit-identical output on the reference build (without a
+zap; with one, as above).
 
 **Validated range and limits** (synthetic red noise, `dt` 1 ms and
 real 64 and 49.152 µs series; numbers in `docs/performance.md`):

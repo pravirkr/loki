@@ -5,7 +5,7 @@
  * @brief The red-noise low-pass as a chunked affine scan, shared by the CPU
  * and the GPU.
  *
- * lowpass_remove() runs twelve biquads one after the other over the padded
+ * lowpass_remove() runs six biquads (forward and back) over the padded
  * block series, each from steady state. Here each biquad is a two-state
  * transposed direct form II recursion s' = A s + B u, run over chunks of
  * kScanChunk blocks in three steps:

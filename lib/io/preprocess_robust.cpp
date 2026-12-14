@@ -180,6 +180,7 @@ struct RedNoiseOutcome {
     ShapeMetrics shape{};
     double pred_std{1.0};
     const char* gate_detail{nullptr};
+    BlockPtr<double> lb; ///< kept when q > 0 so output uses undithered raw
 };
 
 OctaveStats slice_octaves(const OctaveStats& src, SizeType count) {
@@ -201,6 +202,7 @@ RedNoiseOutcome red_noise_whiten(RobustStages& s,
                                  const BlockGrid& grid,
                                  SizeType k_mu,
                                  SizeType w_mu,
+                                 double q,
                                  BlockPtr<float>& mu,
                                  BlockPtr<float>& var_d) {
     const SizeType n      = s.nsamps();
@@ -307,11 +309,20 @@ RedNoiseOutcome red_noise_whiten(RobustStages& s,
         return out;
     }
     // Block means of the valid z on full blocks of B, anchored fill.
+    // On quantised input (q > 0), compute the low-pass on the exact undithered
+    // series so no low-pass filtered dither leaks into the whitened output.
+    if (q > 0.0) {
+        s.restore_raw(false);
+        s.whiten(grid, *mu, *var_d);
+    }
     auto zb = s.blocks_d(nbk);
     s.lowpass_input(B, *zb);
     auto lb = s.blocks_d(nbk);
     s.lowpass_remove(make_lowpass_scan(nbk, dtd, rn.f_hp, design), *zb, *lb);
     s.subtract_lowpass(grid, var_d.get(), B, lb.get());
+    if (q > 0.0) {
+        out.lb = std::move(lb);
+    }
     rn.status = RedNoiseStatus::kWhitened;
     return out;
 }
@@ -319,11 +330,9 @@ RedNoiseOutcome red_noise_whiten(RobustStages& s,
 /// Key of the statistics dither of quantised input.
 constexpr std::uint64_t kDitherKey = 0x5157a7e0d17e5eedULL;
 
-/// Takes the dither back out of `x` before the output pass and removes the
-/// rounding variance q^2 / 12 from the block variances (never below a
-/// quarter of a block's value).
-void undither(RobustStages& s, double q, BlockStats& st) {
-    s.add_dither(static_cast<float>(q), kDitherKey, -1.0F);
+/// Removes the rounding variance q^2 / 12 of the statistics dither from
+/// the block variances (never below a quarter of a block's value).
+void undither_stats(RobustStages& s, double q, BlockStats& st) {
     const double q2 = q * q / 12.0;
     s.undither_variance(*st.var, q2);
     st.median_var = std::max(st.median_var - q2, 0.25 * st.median_var);
@@ -388,10 +397,18 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
     const SizeType n = s.nsamps();
     BlockPtr<float> mu;
     BlockPtr<float> var_d;
-    auto outcome = red_noise_whiten(s, tsamp, o, grid, k_mu, w_mu, mu, var_d);
-    auto zero_mu = s.blocks_f(grid.nblocks);
-    SizeType n_zapped = 0;
-    if (o.zap_periodic || !o.birdies.empty()) {
+    auto outcome =
+        red_noise_whiten(s, tsamp, o, grid, k_mu, w_mu, q, mu, var_d);
+    auto zero_mu        = s.blocks_f(grid.nblocks);
+    const bool want_zap = o.zap_periodic || !o.birdies.empty();
+    SizeType n_zapped   = 0;
+    if (want_zap) {
+        if (q > 0.0 && !outcome.lb) {
+            // Unwhitened quantised series: restore exact raw before zapping so
+            // no (Z - I)d dither component enters the spectrum.
+            s.restore_raw(false);
+            s.whiten(grid, *mu, *var_d);
+        }
         auto ones = s.blocks_f(grid.nblocks);
         s.floor_values(*ones, 1.0F, false);
         // Spectral zap directly on z_w (with the first-pass mask still active
@@ -407,6 +424,19 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
         // residual sigma.
         s.whiten(grid, *zero_mu, *ones);
     }
+    const bool dither_p8_p9 = q > 0.0 && n_zapped == 0;
+    if (dither_p8_p9 && (outcome.lb != nullptr || want_zap)) {
+        // Re-apply dither to raw for unbiased bad-block flags and residual
+        // variance on the quantised series, subtracting the exact undithered
+        // lb.
+        s.restore_raw(false);
+        s.apply_dither(static_cast<float>(q), kDitherKey);
+        s.whiten(grid, *mu, *var_d);
+        if (outcome.lb != nullptr) {
+            s.subtract_lowpass(grid, var_d.get(), outcome.report.dec_block,
+                               outcome.lb.get());
+        }
+    }
     if (scales.empty()) {
         s.reset_mask();
     } else {
@@ -418,10 +448,19 @@ PreprocessReport run_robust_red_noise(RobustStages& s,
     // frozen) on x = sigma_d z_w.
     s.subtract_lowpass(grid, nullptr, 1, nullptr);
     BlockStats st = compute_stats(s, grid, k_mu, k_var, o.min_good_fraction);
-    s.subtract_lowpass(grid, var_d.get(), 1, nullptr);
     s.multiply(*st.var, *var_d);
-    if (q > 0.0) {
-        undither(s, q, st);
+    if (dither_p8_p9) {
+        undither_stats(s, q, st);
+        // Rebuild x from the exact undithered input and exact undithered lb
+        // before output() so zero dither leaks into ts_e.
+        s.restore_raw(true);
+        s.whiten(grid, *mu, *var_d);
+        s.subtract_lowpass(grid, var_d.get(),
+                           outcome.lb != nullptr ? outcome.report.dec_block
+                                                 : SizeType{1},
+                           outcome.lb.get());
+    } else {
+        s.subtract_lowpass(grid, var_d.get(), 1, nullptr);
     }
 
     PreprocessReport rep;
@@ -1096,13 +1135,13 @@ double detect_quantisation(std::span<const float> x) {
     const SizeType stride = (n - 1) / m;
     std::vector<double> d(m);
     std::vector<double> nz;
+    std::vector<double> mags(m);
     nz.reserve(m);
-    double xmax = 0.0;
     for (SizeType j = 0; j < m; ++j) {
         const auto a = static_cast<double>(x[j * stride]);
         const auto b = static_cast<double>(x[(j * stride) + 1]);
         d[j]         = b - a;
-        xmax         = std::max({xmax, std::abs(a), std::abs(b)});
+        mags[j]      = std::max(std::abs(a), std::abs(b));
         if (d[j] != 0.0) {
             nz.push_back(std::abs(d[j]));
         }
@@ -1112,10 +1151,17 @@ double detect_quantisation(std::span<const float> x) {
     }
     const auto rank = static_cast<std::ptrdiff_t>(nz.size() / 100);
     std::ranges::nth_element(nz, nz.begin() + rank);
-    const double q0  = nz[static_cast<SizeType>(rank)];
-    const auto xf    = static_cast<float>(xmax);
+    const double q0 = nz[static_cast<SizeType>(rank)];
+    // Use the 99th-percentile magnitude so a single huge RFI spike does not
+    // inflate the float ULP and disable quantisation detection on 8-bit data.
+    const auto mag_rank = static_cast<std::ptrdiff_t>((99 * m) / 100);
+    std::ranges::nth_element(mags, mags.begin() + mag_rank);
+    const auto xf = static_cast<float>(mags[static_cast<SizeType>(mag_rank)]);
+    if (!utils::is_finite(xf) || xf >= std::numeric_limits<float>::max()) {
+        return 0.0;
+    }
     const double ulp = static_cast<double>(std::nextafter(
-                           xf, std::numeric_limits<float>::infinity())) -
+                           xf, std::numeric_limits<float>::max())) -
                        static_cast<double>(xf);
     double q         = 0.0;
     for (int k = 1; k <= 4 && q == 0.0; ++k) {
@@ -1177,7 +1223,7 @@ run_robust(RobustStages& s, double tsamp, const PreprocessOptions& o) {
         rn_zap_seed = host_data_seed(s.host_input());
     }
     if (q > 0.0) {
-        s.add_dither(static_cast<float>(q), kDitherKey, 1.0F);
+        s.apply_dither(static_cast<float>(q), kDitherKey);
     }
 
     // Geometry. A zero baseline window means one baseline for the series.
@@ -1221,6 +1267,13 @@ run_robust(RobustStages& s, double tsamp, const PreprocessOptions& o) {
         }
     }
 
+    if (q > 0.0) {
+        // Restore the exact undithered input before zapping and output, and
+        // remove the dither variance q^2 / 12 from the block variances.
+        s.restore_raw(true);
+        undither_stats(s, q, st);
+    }
+
     PreprocessReport rep;
     rep.method            = PreprocessMethod::kRobust;
     rep.nsamps            = n;
@@ -1234,9 +1287,6 @@ run_robust(RobustStages& s, double tsamp, const PreprocessOptions& o) {
         if (rep.n_zapped > 0) {
             st = compute_stats(s, grid, k_mu, k_var, o.min_good_fraction);
         }
-    }
-    if (q > 0.0) {
-        undither(s, q, st);
     }
 
     // Normalisation and gain.

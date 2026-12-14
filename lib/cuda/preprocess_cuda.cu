@@ -307,7 +307,7 @@ __global__ void kernel_block_medians(const float* __restrict__ x,
             len, a, scan);
         const auto need =
             static_cast<SizeType>(ceil(min_good * static_cast<double>(len)));
-        const bool ok = cnt >= max(need, floor);
+        const bool ok = cnt >= max(need, floor) || (mask == nullptr && cnt > 0);
         const float m =
             ok ? static_cast<float>(block_median(a, cnt, sel)) : 0.0F;
         if (threadIdx.x == 0) {
@@ -1043,7 +1043,7 @@ __global__ void kernel_subtract_lowpass(float* __restrict__ x,
         }
         const SizeType b = i / g.block;
         const SizeType j = i - (b * g.block);
-        const float vb   = interp(g, var, b, j);
+        const float vb   = var != nullptr ? interp(g, var, b, j) : 1.0F;
         x[i] = __double2float_rn(__dmul_rn(__dsqrt_rn(static_cast<double>(vb)),
                                            static_cast<double>(zw)));
     }
@@ -2042,8 +2042,8 @@ public:
     }
 
     ~GpuRobustStages() override {
-        release_zap();
         (void)cudaStreamSynchronize(m_stream);
+        release_zap();
         cudaStreamDestroy(m_stream);
     }
 
@@ -2196,8 +2196,10 @@ public:
         allocate_zap(n_fft, nf, o.zap_whiten_bins);
         // The noise seed follows the input (x is still the raw series), so
         // a rerun on the same data reproduces the output bit for bit.
-        const std::uint64_t seed = o.zap_seed.value_or(
-            o.zap_mode == ZapMode::kNoise ? data_seed() : std::uint64_t{0});
+        const std::uint64_t seed =
+            o.zap_seed ? *o.zap_seed
+                       : (o.zap_mode == ZapMode::kNoise ? data_seed()
+                                                        : std::uint64_t{0});
         whiten(grid, mu, var);
         const float clip =
             o.clip_sigma > 0.0 ? static_cast<float>(o.clip_sigma) : 0.0F;
@@ -2511,9 +2513,12 @@ public:
                         BlocksD& lb) override {
         const SizeType m  = sc.size();
         const SizeType nc = sc.chunks();
-        auto ab           = blocks_d(2);
-        auto y            = blocks_d(m);
-        auto ends         = blocks_d((2 * nc) + 1);
+        if (m == 0 || sc.n == 0) {
+            return;
+        }
+        auto ab   = blocks_d(2);
+        auto y    = blocks_d(m);
+        auto ends = blocks_d((2 * nc) + 1);
         kernel_scan_pivots<<<1, 32, 0, m_stream>>>(sc, dptr(zb), dptr(*ab));
         cuda_utils::check_last_cuda_error("preprocess: scan pivots");
         kernel_scan_pad<<<grid_for(m), 256, 0, m_stream>>>(sc, dptr(zb),
@@ -2549,12 +2554,9 @@ public:
                 "preprocess: subtract_lowpass copy");
             return;
         }
-        if (var == nullptr) {
-            throw std::logic_error("preprocess: subtract_lowpass needs a "
-                                   "variance with a low-pass");
-        }
         kernel_subtract_lowpass<<<grid_for(m_n), 256, 0, m_stream>>>(
-            ptr(m_x), ptr(m_z), to_dev(grid), dptr(*var), block,
+            ptr(m_x), ptr(m_z), to_dev(grid),
+            var != nullptr ? dptr(*var) : nullptr, block,
             lb != nullptr ? dptr(*lb) : nullptr, lb != nullptr ? lb->size() : 0,
             0, 0, m_n);
         cuda_utils::check_last_cuda_error("preprocess: subtract_lowpass");
@@ -2747,10 +2749,14 @@ public:
         cuda_utils::check_last_cuda_error("preprocess: central final");
     }
 
-    void add_dither(float q, std::uint64_t key, float sign) override {
-        kernel_add_dither<<<grid_for(m_n), 256, 0, m_stream>>>(ptr(m_x), m_n,
-                                                               sign * q, key);
+    void apply_dither(float q, std::uint64_t key) override {
+        kernel_add_dither<<<grid_for(m_n), 256, 0, m_stream>>>(ptr(m_x), m_n, q,
+                                                               key);
         cuda_utils::check_last_cuda_error("preprocess: dither");
+    }
+
+    void restore_raw(bool /*release_backup*/) override {
+        copy_up(m_raw.data(), ptr(m_x), m_n);
     }
 
     std::span<const float> host_input() const override { return m_raw; }
@@ -3101,6 +3107,7 @@ private:
         // Long rows: a few blocks per SM, each with its own scratch rows.
         const SizeType g = std::min<SizeType>(nrows, 4 * m_sms);
         if (m_scratch.size() < g * 2 * len) {
+            sync("preprocess: scratch sync");
             m_scratch.resize(g * 2 * len);
         }
         return {.grid    = static_cast<unsigned int>(g),

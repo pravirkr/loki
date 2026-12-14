@@ -153,9 +153,10 @@ SizeType zap_cpu(const BlockGrid& grid,
     const SizeType n_fft = zap_fft_length(n);
     // The noise seed follows the input, so a rerun on the same data
     // reproduces the output bit for bit.
-    const std::uint64_t seed = o.zap_seed.value_or(o.zap_mode == ZapMode::kNoise
-                                                       ? data_seed(x, nthreads)
-                                                       : std::uint64_t{0});
+    const std::uint64_t seed =
+        o.zap_seed ? *o.zap_seed
+                   : (o.zap_mode == ZapMode::kNoise ? data_seed(x, nthreads)
+                                                    : std::uint64_t{0});
     flagged.assign((n_fft / 2) + 1, 0U);
     const SizeType block = grid.block;
     const double clamp   = o.clip_sigma;
@@ -444,8 +445,11 @@ void lowpass_remove_cpu(const LowpassScan& sc,
     nthreads         = std::max(nthreads, 1);
     const SizeType m = sc.size();
     const SizeType n = sc.n;
-    const double a   = scan_pivot(sc, zb.data(), false);
-    const double b   = scan_pivot(sc, zb.data(), true);
+    if (m == 0 || n == 0) {
+        return;
+    }
+    const double a = scan_pivot(sc, zb.data(), false);
+    const double b = scan_pivot(sc, zb.data(), true);
     std::vector<double> yv(m);
     std::vector<double> ev(2 * sc.chunks(), 0.0);
     const std::span<double> y(yv);
@@ -631,19 +635,34 @@ public:
             m_nthreads);
     }
 
-    void add_dither(float q, std::uint64_t key, float sign) override {
-        const SizeType n = m_x.size();
-        const float sq   = sign * q;
-        auto x           = m_x;
-#pragma omp parallel for num_threads(m_nthreads)                               \
-    schedule(static) default(none)                                             \
-    firstprivate(n, sq, key, x) if (n > kParallelThreshold)
+    void apply_dither(float q, std::uint64_t key) override {
+        if (m_raw_backup.empty()) {
+            m_raw_backup.assign(m_x.begin(), m_x.end());
+        }
+        const SizeType n   = m_x.size();
+        const int nthreads = std::max(m_nthreads, 1);
+        auto x             = m_x;
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    firstprivate(n, q, key, x) if (n > kParallelThreshold)
         for (SizeType i = 0; i < n; ++i) {
-            x[i] = math::fused_add(x[i], sq, math::keyed_dither(key, i));
+            x[i] = math::fused_add(x[i], q, math::keyed_dither(key, i));
         }
     }
 
-    std::span<const float> host_input() const override { return m_x; }
+    void restore_raw(bool release_backup) override {
+        if (!m_raw_backup.empty()) {
+            std::ranges::copy(m_raw_backup, m_x.begin());
+            if (release_backup) {
+                m_raw_backup.clear();
+                m_raw_backup.shrink_to_fit();
+            }
+        }
+    }
+
+    std::span<const float> host_input() const override {
+        return m_raw_backup.empty() ? std::span<const float>(m_x)
+                                    : std::span<const float>(m_raw_backup);
+    }
 
     SizeType nsamps() const override { return m_x.size(); }
 
@@ -654,6 +673,7 @@ public:
 private:
     std::span<float> m_x;
     std::span<float> m_z;
+    std::vector<float> m_raw_backup;
     std::vector<std::uint8_t> m_mask;
     std::vector<std::uint8_t> m_flagged; // zapped Fourier bins
     int m_nthreads;

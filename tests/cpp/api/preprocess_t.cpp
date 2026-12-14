@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numbers>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1076,8 +1077,7 @@ TEST_CASE("preprocess: red_noise agrees on CPU and CUDA",
         REQUIRE(rc.status == rg.status);
         CHECK_THAT(rg.model.alpha, WithinAbs(rc.model.alpha, 1e-5));
         CHECK_THAT(rg.model.f_knee, WithinRel(rc.model.f_knee, 1e-5));
-        // The device standardises to float rounding of the CPU's (as the
-        // default path); the rest is the same host code.
+        // Both backends run the same device/host block stages and chunked scan.
         double d2      = 0.0;
         double n2      = 0.0;
         SizeType flips = 0;
@@ -1188,6 +1188,41 @@ TEST_CASE("preprocess: quantised input agrees on CPU and CUDA",
     const auto gpu  = run_cuda(raw, o);
     REQUIRE(gpu.rep.quantisation_step == cpu.rep.quantisation_step);
     require_same(cpu, gpu);
+}
+
+TEST_CASE("preprocess: quantised output has no dither residual and survives "
+          "large spikes",
+          "[io][preprocess][quantisation]") {
+    auto raw = counts(1U << 16U, 57, 1.4, 100.5);
+    // Single-block baseline/variance: identical integer inputs must map to
+    // identical output bits (zero dither leakage or round-trip roundoff).
+    PreprocessOptions o;
+    o.filter_window = 0.0;
+    o.window_blocks = 1;
+    o.block_scales.clear();
+    const auto out = run(raw, o, 1);
+    REQUIRE(out.rep.quantisation_step == 1.0);
+    std::optional<std::uint32_t> ref_bits;
+    SizeType checked = 0;
+    for (SizeType i = 0; i < raw.size(); ++i) {
+        if (raw[i] == 100.0F && out.v[i] > 0.0F) {
+            const auto bits = std::bit_cast<std::uint32_t>(out.e[i]);
+            if (!ref_bits) {
+                ref_bits = bits;
+            } else {
+                REQUIRE(bits == *ref_bits);
+            }
+            ++checked;
+        }
+    }
+    CHECK(checked > 1000);
+
+    // A single huge RFI spike must not blind 8-bit lattice detection.
+    raw[1024] = 1e6F;
+    PreprocessOptions spk_opt;
+    spk_opt.filter_window = 20.0;
+    const auto spk        = run(raw, spk_opt, 1);
+    CHECK(spk.rep.quantisation_step == 1.0);
 }
 
 TEST_CASE("preprocess: red_noise gate rejects slow wide pulsar on CPU and CUDA",
@@ -1512,7 +1547,11 @@ void require_bit_exact(const Out& cpu, const Out& gpu) {
     CHECK(cpu.rep.block_sigma == gpu.rep.block_sigma);
     SizeType ndiff = 0;
     for (SizeType i = 0; i < cpu.e.size(); ++i) {
-        ndiff += cpu.e[i] == gpu.e[i] && cpu.v[i] == gpu.v[i] ? 0 : 1;
+        const bool same_e = std::bit_cast<std::uint32_t>(cpu.e[i]) ==
+                            std::bit_cast<std::uint32_t>(gpu.e[i]);
+        const bool same_v = std::bit_cast<std::uint32_t>(cpu.v[i]) ==
+                            std::bit_cast<std::uint32_t>(gpu.v[i]);
+        ndiff += same_e && same_v ? 0 : 1;
     }
     CHECK(ndiff == 0);
 }
@@ -1563,8 +1602,8 @@ TEST_CASE("preprocess: red_noise CUDA is bit-identical to CPU at 2^23 through "
         SKIP("no CUDA backend");
     }
     using Status = PreprocessReport::RedNoise::Status;
-    // At 1 ms the low-pass block is 4 samples: 2^21 blocks cross the device
-    // chunk sizes of flag_sums (2^18 blocks) and subtract_lowpass (2^20).
+    // At 1 ms the low-pass block is 4 samples: 2^21 blocks exercise large
+    // device grids across flag_sums, lowpass_remove and subtract_lowpass.
     const SizeType n = SizeType{1} << 23U;
     const auto raw   = red_stress_series(n, 231, 2);
     PreprocessOptions opt;
@@ -1649,4 +1688,26 @@ TEST_CASE("preprocess: red_noise reports each bypass status on CPU and CUDA",
         o.red_noise_model = loki::io::PsdModel{.f_knee = 120.0, .alpha = 3.0};
         expect(o, kTsamp, n, Status::kDesignFailed);
     }
+}
+
+TEST_CASE("preprocess: quantised red_noise matches bit for bit on CPU and CUDA",
+          "[io][preprocess][rednoise][quantisation]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("no CUDA backend");
+    }
+    auto red = red_stress_series(SizeType{1} << 19U, 58, 2);
+    for (auto& v : red) {
+        v = std::nearbyint(v);
+    }
+    PreprocessOptions ro;
+    ro.filter_window = 20.0;
+    ro.red_noise     = loki::io::RedNoiseMode::kPowerLaw;
+    const auto cpu   = run(red, ro, 1);
+    const auto gpu   = run_cuda(red, ro);
+    REQUIRE(cpu.rep.quantisation_step == 1.0);
+    REQUIRE(gpu.rep.quantisation_step == 1.0);
+    REQUIRE(cpu.rep.red_noise.has_value());
+    REQUIRE(cpu.rep.red_noise->status ==
+            PreprocessReport::RedNoise::Status::kWhitened);
+    require_bit_exact(cpu, gpu);
 }

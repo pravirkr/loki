@@ -28,6 +28,7 @@
 #include "loki/common/types.hpp"
 #include "loki/io/preprocess.hpp"
 
+#include "lib/detail/utils.hpp"
 #include "lib/io/lowpass_scan.hpp"
 #include "lib/io/rednoise.hpp"
 
@@ -297,9 +298,15 @@ inline constexpr std::uint64_t kCbrtSeed = 0x2A9F7893782DA1CEULL;
  * the root for normal @p x.
  */
 LOKI_HD inline double portable_cbrt(double x) noexcept {
-    if (!(x > 0.0)) {
+#ifdef __CUDA_ARCH__
+    if (!isfinite(x) || x <= 0.0) {
         return 0.0;
     }
+#else
+    if (!utils::is_finite(x) || x <= 0.0) {
+        return 0.0;
+    }
+#endif
     constexpr double kThird = 1.0 / 3.0;
 #ifdef __CUDA_ARCH__
     const auto bits = static_cast<std::uint64_t>(__double_as_longlong(x));
@@ -522,9 +529,13 @@ public:
                                   SizeType block,
                                   const BlocksD* lb) = 0;
 
-    /// `x += sign * q * keyed_dither(key, i)` for every sample i (one fused
+    /// Saves a copy of the raw input (if not already saved) and adds
+    /// `q * keyed_dither(key, i)` to `x` for every sample i (one fused
     /// rounding, the same bits on every backend).
-    virtual void add_dither(float q, std::uint64_t key, float sign) = 0;
+    virtual void apply_dither(float q, std::uint64_t key) = 0;
+    /// Restores `x` to the exact raw input saved before apply_dither().
+    /// Releases any backend backup when @p release_backup is true.
+    virtual void restore_raw(bool release_backup) = 0;
     /// The input series in host memory, as given (before any pass).
     [[nodiscard]] virtual std::span<const float> host_input() const = 0;
 
