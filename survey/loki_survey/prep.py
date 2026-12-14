@@ -180,8 +180,13 @@ def prep_series(
     resolved: Resolved,
     path: Path,
     nthreads: int,
+    *,
+    loki: str,
 ) -> dict[str, Any]:
-    """Prepare one series and write its manifest last, so a manifest means done."""
+    """Prepare one series and write its manifest last, so a manifest means done.
+
+    ``loki`` names the loki that prepares it, as ``loki.json`` names a loki.
+    """
     from loki import libloki  # noqa: PLC0415
 
     survey = resolved.survey
@@ -232,6 +237,7 @@ def prep_series(
         "path": str(path),
         "inputs_sha256": inputs,
         "science_sha256": resolved.science_sha256,
+        "loki": loki,
         "tsamp": ts.dt,
         "nsamps_read": int(raw.size),
         "nsamps": int(nsamps),
@@ -272,14 +278,18 @@ def is_current(run: RunDir, resolved: Resolved, path: Path) -> bool:
 
 def run_prep(run: RunDir, resolved: Resolved, *, nthreads: int) -> list[dict[str, Any]]:
     """Prepare every series that is missing or stale; return all manifests."""
+    from loki_survey.unit import loki_identity, versions  # noqa: PLC0415
+
     manifests = []
+    loki = None
     for path in discover(run, resolved.survey):
         if is_current(run, resolved, path):
             manifests.append(load_manifest(run, series_id(path)))
             print(f"prep: {path.name} is current")
             continue
         print(f"prep: {path.name}")
-        manifests.append(prep_series(run, resolved, path, nthreads))
+        loki = loki or loki_identity(versions())
+        manifests.append(prep_series(run, resolved, path, nthreads, loki=loki))
     return manifests
 
 

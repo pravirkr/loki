@@ -34,8 +34,9 @@ the science and analysis hashes, the code versions, and `candidate_options`:
 per kind of unit (`ffa`, `ep`), the loki candidate options its units run,
 loki's defaults for that kind with `[candidates]` applied.
 
-Each `prep/<series>/manifest.json` records the preprocessing options loki ran
-with and what its preprocessing did:
+Each `prep/<series>/manifest.json` records the loki that prepared the series
+(`loki`, named as `loki.json` names a loki), the preprocessing options it ran
+with, and what its preprocessing did:
 - the samples masked, clipped and zapped;
 - `quantisation_step`, the step loki found in integer-valued input, whose
   statistics it dithers (0 for a continuous series);

@@ -29,7 +29,7 @@ from loki_survey.prep import (
     truncated_length,
 )
 from loki_survey.rundir import RunDir, read_json
-from loki_survey.unit import keeps_raw
+from loki_survey.unit import keeps_raw, loki_identity, versions
 
 from .conftest import write_site
 from .test_end_to_end import DT, NSAMPS, SURVEY
@@ -266,6 +266,7 @@ def test_prep_records_what_loki_preprocessing_did(
     for step in ("check", "prep"):
         assert main([step, str(run)]) == 0
     manifest = read_json(RunDir.at(run).prep_dir / "int" / MANIFEST)
+    assert manifest["loki"] == loki_identity(versions())
     assert manifest["preprocess"]["red_noise"] == "PowerLaw"
     assert manifest["preprocess"]["quantisation"] == "Auto"
     report = manifest["preprocess_report"]
