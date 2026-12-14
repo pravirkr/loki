@@ -274,11 +274,13 @@ bool solve_dense(std::vector<double> A, std::vector<double>& b, SizeType n) {
 /// returns the largest |expm1(residual)| on a dense grid.
 double fit_poles_zeros(
     double k, double a, double h, double D, std::array<double, kNp>& p) {
-    std::vector<double> f = geomspace(h, D / 2.0, 192);
-    const auto f2         = geomspace(h, 2.0 * h, 16);
-    const auto f3         = linspace(0.35 * D, 0.5 * D, 24);
-    f.insert(f.end(), f2.begin(), f2.end());
-    f.insert(f.end(), f3.begin(), f3.end());
+    const auto f1 = geomspace(h, D / 2.0, 192);
+    const auto f2 = geomspace(h, 2.0 * h, 16);
+    const auto f3 = linspace(0.35 * D, 0.5 * D, 24);
+    std::vector<double> f(f1.size() + f2.size() + f3.size());
+    auto it = std::ranges::copy(f1, f.begin()).out;
+    it      = std::ranges::copy(f2, it).out;
+    std::ranges::copy(f3, it);
     const FitGrid g = fit_grid(f, k, a, h, D);
 
     const double l = std::log((k / h) * (k / h));
