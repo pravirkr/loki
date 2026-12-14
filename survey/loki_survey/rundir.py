@@ -45,6 +45,11 @@ class RunDir:
         return self.root / "resolved.json"
 
     @property
+    def loki_json(self) -> Path:
+        """The loki this run's units search with, written by the first unit."""
+        return self.root / "loki.json"
+
+    @property
     def prep_dir(self) -> Path:
         return self.root / "prep"
 
@@ -194,6 +199,10 @@ class RunDir:
 
     def unit_tmp(self, unit_id: str, attempt: int) -> Path:
         return self.tmp_dir / f"{unit_id}.{attempt}"
+
+
+class LokiChangedError(RuntimeError):
+    """A unit's loki is not the loki the run's other units searched with."""
 
 
 def canonical_json(obj: Any) -> str:  # noqa: ANN401

@@ -21,7 +21,13 @@ from loki_survey.config import (
     resolved_dict,
 )
 from loki_survey.executors.batch import SchedulerError, SubmitError
-from loki_survey.rundir import DriverBusyError, RunDir, atomic_write_json, read_json
+from loki_survey.rundir import (
+    DriverBusyError,
+    LokiChangedError,
+    RunDir,
+    atomic_write_json,
+    read_json,
+)
 
 
 def cmd_new(args: argparse.Namespace) -> int:
@@ -487,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
         IncompleteRunError,
         FileExistsError,
         LokiTooOldError,
+        LokiChangedError,
     ) as exc:
         print(f"loki-survey: {exc}", file=sys.stderr)
         return 2

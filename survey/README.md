@@ -50,6 +50,9 @@ interruption picks up where it stopped.
   records the hash it was made with.
 - `site.toml` holds the machine: memory, threads, and the executor. It can
   change between runs without invalidating results.
+- The units of one run search with one loki, which the first unit records in
+  `loki.json`: a unit with another stops before searching (see
+  [docs/outputs.md](docs/outputs.md)).
 
 ## Units
 

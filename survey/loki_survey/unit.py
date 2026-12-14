@@ -16,6 +16,7 @@ attempt without searching again.
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -42,6 +43,7 @@ from loki_survey.plan import (
 )
 from loki_survey.prep import load_arrays, load_manifest
 from loki_survey.rundir import (
+    LokiChangedError,
     RunDir,
     atomic_write_json,
     canonical_json,
@@ -386,6 +388,83 @@ def peak_rss_gb() -> float:
     return peak * scale / 1e9
 
 
+def loki_identity(code: dict[str, str]) -> str:
+    """Name the loki a unit ran (``versions()``).
+
+    That is its commit, or the built library's hash when the commit is unknown
+    or its checkout was dirty.
+    """
+    commit = code.get("loki_commit", "unknown")
+    if commit == "unknown" or commit.endswith("-dirty"):
+        return f"libloki sha256 {code['libloki_sha256']}"
+    return f"loki {commit}"
+
+
+def finished_loki(run: RunDir, summary: Path) -> str | None:
+    """Name the loki a finished unit ran.
+
+    It is in the unit's summary, or, for a unit that predates that record, in
+    its output's provenance.
+    """
+    recorded = read_json(summary).get("loki")
+    if recorded is not None:
+        return str(recorded)
+    output = run.unit_output(summary.stem)
+    if not output.is_file():
+        return None
+    with h5py.File(output, "r") as handle:
+        code = handle["survey"].attrs.get("versions")
+    return None if code is None else loki_identity(json.loads(code))
+
+
+def pin_loki(run: RunDir, unit_id: str, code: dict[str, str]) -> None:
+    """Refuse to search with a loki other than the run's.
+
+    loki can change what a search does with no change to survey.toml (a new
+    default), so the units of one run must all use one loki. The first unit
+    records it in ``run.loki_json``, after checking the units that finished
+    before the record existed; every unit compares its own with it. Writing
+    another loki into the record, by hand, accepts that loki for the units
+    still to run.
+    """
+    mine = loki_identity(code)
+    pin = run.loki_json
+    if not pin.is_file():
+        for summary in sorted(run.out_dir.glob("*.json")):
+            theirs = finished_loki(run, summary)
+            if theirs is not None and theirs != mine:
+                source = f"finished unit {summary.stem}"
+                raise LokiChangedError(
+                    _loki_changed(unit_id, mine, theirs, source, pin),
+                )
+        record = {"loki": mine, "versions": code, "unit": unit_id, "time": time.time()}
+        staged = pin.with_name(f"{pin.name}.{os.getpid()}.tmp")
+        atomic_write_json(staged, record)
+        try:
+            os.link(staged, pin)  # fails if another unit pinned first
+        except FileExistsError:
+            pass
+        finally:
+            staged.unlink()
+    pinned = read_json(pin)
+    if pinned["loki"] != mine:
+        source = f"recorded in {pin.name}" + (
+            f" by unit {pinned['unit']}" if "unit" in pinned else ""
+        )
+        raise LokiChangedError(
+            _loki_changed(unit_id, mine, pinned["loki"], source, pin),
+        )
+
+
+def _loki_changed(unit_id: str, mine: str, theirs: str, source: str, pin: Path) -> str:
+    return (
+        f"{unit_id}: this unit's {mine} is not the run's {theirs} ({source}). "
+        "The units of one run must search with one loki: run it with that loki, "
+        "or start a new run directory. To finish this run with this loki anyway, "
+        f'write {{"loki": "{mine}"}} to {pin}.'
+    )
+
+
 def run_unit(run: RunDir, unit_id: str, attempt: int) -> dict[str, Any]:
     """Search one unit; a unit already done is left as it is."""
     resolved = load_resolved(run)
@@ -397,6 +476,8 @@ def run_unit(run: RunDir, unit_id: str, attempt: int) -> dict[str, Any]:
     if run.unit_summary(unit_id).is_file():
         print(f"{unit_id} is already done")
         return read_json(run.unit_summary(unit_id))
+    code = versions()
+    pin_loki(run, unit_id, code)
     workdir = run.unit_tmp(unit_id, attempt)
     if workdir.exists():
         # Left by an earlier run of this same job, which the scheduler
@@ -423,7 +504,7 @@ def run_unit(run: RunDir, unit_id: str, attempt: int) -> dict[str, Any]:
         "science_sha256": resolved.science_sha256,
         "inputs_sha256": manifest["inputs_sha256"],
         "arrays_sha256": manifest["arrays"][str(unit.downsample)],
-        "versions": versions(),
+        "versions": code,
         "host": platform.node(),
         "attempt": attempt,
         "backend": resolved.site.backend,
@@ -456,6 +537,7 @@ def run_unit(run: RunDir, unit_id: str, attempt: int) -> dict[str, Any]:
         "resumed_from": str(spool) if spool is not None else None,
         "output_sha256": sha256_file(run.unit_output(unit_id)),
         "science_sha256": resolved.science_sha256,
+        "loki": loki_identity(code),
     }
     atomic_write_json(run.unit_summary(unit_id), summary)
     shutil.rmtree(workdir, ignore_errors=True)

@@ -10,6 +10,7 @@ configuration and the inputs that made it.
 run/
   survey.toml, site.toml   what to search, and where to run it
   resolved.json            check: every value used, the science and analysis hashes
+  loki.json                the loki the units search with, written by the first unit
   prep/<series>/           prep: normalised, masked, downsampled arrays and a manifest
   units.jsonl              plan: one line per unit
   splits.jsonl             units split after hitting their time limit, if any
@@ -81,7 +82,17 @@ common candidate tables, described in loki's `docs/candidates.md`:
 - `search_s`, `total_s` and `peak_rss_gb`;
 - `output_sha256`, the hash of the HDF5 file;
 - `science_sha256`;
-- `candidates_republished` and `resumed_from`.
+- `candidates_republished` and `resumed_from`;
+- `loki`, the loki the unit ran: its commit, or `libloki_sha256` when the commit
+  is unknown or "-dirty", as `loki.json` records it.
+
+A new loki can change what a search does with `survey.toml` unchanged (a new
+default), so the units of one run all search with one loki. The first unit
+writes it to `loki.json`, after comparing it with any unit that finished before
+the file existed, and every later unit compares its own with it. A unit with
+another loki stops before searching and says so; run it with the run's loki or
+start a new run directory. Writing the new loki into `loki.json`, as the
+message shows, accepts it for the units still to run.
 
 ## `collect/`
 
