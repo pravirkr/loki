@@ -1,6 +1,7 @@
 #include "loki/search/provenance.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -378,6 +379,97 @@ void write_run_stats(const std::filesystem::path& results_file,
     }
     write_detections_per_nbins(file, out);
     file.flush();
+}
+
+namespace {
+
+using RedNoiseStatus = io::PreprocessReport::RedNoise::Status;
+
+constexpr std::array<std::pair<RedNoiseStatus, std::string_view>, 6>
+    kRedNoiseStatusNames{{
+        {RedNoiseStatus::kWhitened, "whitened"},
+        {RedNoiseStatus::kGateClosed, "gate closed"},
+        {RedNoiseStatus::kBoundGuard, "bound guard"},
+        {RedNoiseStatus::kGateUnavailable, "gate unavailable"},
+        {RedNoiseStatus::kInsufficientData, "insufficient data"},
+        {RedNoiseStatus::kDesignFailed, "design failed"},
+    }};
+
+} // namespace
+
+void write_red_noise_report(const std::filesystem::path& results_file,
+                            const io::PreprocessReport::RedNoise& report) {
+    if (!std::filesystem::exists(results_file)) {
+        throw std::runtime_error(
+            fmt::format("write_red_noise_report: results file not found: '{}'",
+                        results_file.string()));
+    }
+    HighFive::File file = io::detail::open_result_file(
+        results_file.string(), HighFive::File::ReadWrite);
+    auto processing = file.exist("processing") ? file.getGroup("processing")
+                                               : file.createGroup("processing");
+    if (processing.exist("red_noise")) {
+        processing.unlink("red_noise");
+    }
+    auto out = processing.createGroup("red_noise");
+    const auto name =
+        std::ranges::find_if(kRedNoiseStatusNames, [&](const auto& p) {
+            return p.first == report.status;
+        });
+    out.createAttribute("status", std::string(name->second));
+    out.createAttribute("gate_stat", report.gate_stat);
+    out.createAttribute("gate_threshold", report.gate_threshold);
+    out.createAttribute("gate_table_version", report.gate_table_version);
+    out.createAttribute("f_knee", report.model.f_knee);
+    out.createAttribute("alpha", report.model.alpha);
+    out.createAttribute("dec_block",
+                        static_cast<std::uint64_t>(report.dec_block));
+    out.createAttribute("f_hp", report.f_hp);
+    out.createAttribute("design_error", report.design_error);
+    out.createAttribute("n_first_pass",
+                        static_cast<std::uint64_t>(report.n_first_pass));
+    out.createDataSet("octave_scale", report.octave_scale);
+    out.createDataSet("octave_var", report.octave_var);
+    out.createDataSet("octave_count", report.octave_count);
+    file.flush();
+}
+
+std::optional<io::PreprocessReport::RedNoise>
+read_red_noise_report(const std::filesystem::path& results_file) {
+    const HighFive::File file = io::detail::open_result_file(
+        results_file.string(), HighFive::File::ReadOnly);
+    if (!file.exist("processing") ||
+        !file.getGroup("processing").exist("red_noise")) {
+        return std::nullopt;
+    }
+    const auto in = file.getGroup("processing").getGroup("red_noise");
+    io::PreprocessReport::RedNoise r;
+    const auto status = in.getAttribute("status").read<std::string>();
+    const auto it =
+        std::ranges::find_if(kRedNoiseStatusNames,
+                             [&](const auto& p) { return p.second == status; });
+    if (it == kRedNoiseStatusNames.end()) {
+        throw std::runtime_error(
+            fmt::format("read_red_noise_report: unknown status '{}' in '{}'",
+                        status, results_file.string()));
+    }
+    r.status         = it->first;
+    r.gate_stat      = in.getAttribute("gate_stat").read<double>();
+    r.gate_threshold = in.getAttribute("gate_threshold").read<double>();
+    r.gate_table_version =
+        in.getAttribute("gate_table_version").read<std::string>();
+    r.model.f_knee = in.getAttribute("f_knee").read<double>();
+    r.model.alpha  = in.getAttribute("alpha").read<double>();
+    r.dec_block    = static_cast<SizeType>(
+        in.getAttribute("dec_block").read<std::uint64_t>());
+    r.f_hp         = in.getAttribute("f_hp").read<double>();
+    r.design_error = in.getAttribute("design_error").read<double>();
+    r.n_first_pass = static_cast<SizeType>(
+        in.getAttribute("n_first_pass").read<std::uint64_t>());
+    r.octave_scale = in.getDataSet("octave_scale").read<std::vector<double>>();
+    r.octave_var   = in.getDataSet("octave_var").read<std::vector<double>>();
+    r.octave_count = in.getDataSet("octave_count").read<std::vector<double>>();
+    return r;
 }
 
 } // namespace loki::search

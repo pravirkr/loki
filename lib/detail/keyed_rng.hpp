@@ -73,6 +73,24 @@ private:
     return x ^ (x >> 31U);
 }
 
+/// Uniform dither in [-1/2, 1/2) for sample @p i under @p key: 24 hashed
+/// bits, exact in float, so every backend draws the same value.
+[[nodiscard]] LOKI_HD inline float keyed_dither(uint64_t key,
+                                                uint64_t i) noexcept {
+    const auto r = static_cast<uint32_t>(
+        splitmix64(key ^ (i * 0x9e3779b97f4a7c15ULL)) >> 40U);
+    return (static_cast<float>(r) * 0x1p-24F) - 0.5F;
+}
+
+/// `x + q * u` with one rounding (a fused multiply-add) on every backend.
+[[nodiscard]] LOKI_HD inline float fused_add(float x, float q, float u) {
+#if defined(__CUDA_ARCH__)
+    return __fmaf_rn(q, u, x);
+#else
+    return std::fma(q, u, x);
+#endif
+}
+
 /**
  * @brief Independent PCG32 stream for one keyed work item.
  *

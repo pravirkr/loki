@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "loki/common/backend.hpp"
@@ -51,6 +52,37 @@ struct Birdie {
     double width{0.0};       ///< Base width, Hz
     SizeType harmonics{1};   ///< Harmonic count (0 = all up to Nyquist)
     bool width_grows{false}; ///< Scale width linearly with harmonic k
+};
+
+/// Handling of integer-valued (quantised) input by the robust method.
+enum class QuantisationMode : std::uint8_t {
+    /// Detect a lattice of values (e.g. 8-bit counts) whose step is not
+    /// small against the noise; if found, the statistics see the series with
+    /// a keyed uniform dither of one step (the output does not), and the
+    /// output variance loses the step's q^2 / 12. Continuous data are left
+    /// as they are.
+    kAuto,
+    /// No detection: every series is treated as continuous.
+    kOff,
+};
+
+/// Red-noise whitening of the robust method (experimental, opt-in).
+enum class RedNoiseMode : std::uint8_t {
+    /// The robust method as before, bit for bit.
+    kOff,
+    /// Power-law red noise: a first pass blind to slow wander, a frozen
+    /// baseline, a fitted power law S(f) = 1 + (f_knee / f)^alpha in white
+    /// units (with a white-noise gate) and a zero-phase low-pass on block
+    /// means of the series, subtracted before the bad-block flags. No
+    /// transform of the series. Listed birdies and zap_periodic, if set,
+    /// still use their whole-series FFT on the whitened series.
+    kPowerLaw,
+};
+
+/// Power-law noise model S(f) = 1 + (f_knee / f)^alpha, in white units.
+struct PsdModel {
+    double f_knee{0.0}; ///< Hz
+    double alpha{0.0};
 };
 
 /**
@@ -113,6 +145,16 @@ struct PreprocessOptions {
     /// Seed of the kNoise fill; empty derives it from the input samples, so
     /// different series (e.g. DM trials) get independent fills.
     std::optional<std::uint64_t> zap_seed;
+    /// Red-noise whitening (experimental). Not combined with the
+    /// multiplicative gain model yet.
+    RedNoiseMode red_noise{RedNoiseMode::kOff};
+    /// Use this model instead of the fit, with the gate skipped (diagnostic).
+    std::optional<PsdModel> red_noise_model;
+    /// White-noise gate threshold for a geometry without a calibrated entry;
+    /// empty uses the built-in table, and a missing entry skips whitening.
+    std::optional<double> red_noise_gate_threshold;
+    /// Quantised (integer-valued) input; robust method only.
+    QuantisationMode quantisation{QuantisationMode::kAuto};
 
     // --- kZScore ---
     LocMethod loc{LocMethod::kMean};
@@ -161,6 +203,9 @@ struct PreprocessReport {
     SizeType longest_masked_run{0};
     /// Global robust scale of the raw series.
     double global_scale{0.0};
+    /// Step of the detected value lattice (QuantisationMode::kAuto); 0 when
+    /// the series was treated as continuous.
+    double quantisation_step{0.0};
     /// Output normalisation: `ts_e` and `ts_v` carry `c` and `c^2` so that
     /// the median nonzero `ts_v` is 1. S/N is independent of `c`.
     double norm{1.0};
@@ -168,6 +213,37 @@ struct PreprocessReport {
     std::vector<float> block_sigma;
     /// Fraction of valid samples per block.
     std::vector<float> block_good_fraction;
+
+    /// What red-noise whitening did (PreprocessOptions::red_noise).
+    struct RedNoise {
+        enum class Status : std::uint8_t {
+            kWhitened,         ///< the low-pass was subtracted
+            kGateClosed,       ///< the series reads as white
+            kBoundGuard,       ///< fitted alpha on a bound: not a power law
+            kGateUnavailable,  ///< no gate threshold for this geometry
+            kInsufficientData, ///< too few octaves or valid samples
+            kDesignFailed,     ///< the low-pass failed its accuracy check
+        };
+        Status status{Status::kGateUnavailable};
+        double gate_stat{0.0};
+        double gate_threshold{0.0}; ///< 0 when unavailable
+        /// Built-in gate table version when the table supplied the threshold;
+        /// empty for a manual threshold, explicit model or unavailable
+        /// geometry.
+        std::string gate_table_version;
+        PsdModel model; ///< fitted or given; 0 when not fitted
+        /// Samples per block of the low-pass grid; f_dec = 1 / (B tsamp).
+        SizeType dec_block{0};
+        double f_hp{0.0};         ///< high-pass corner, Hz
+        double design_error{0.0}; ///< largest relative two-way error
+        /// Samples excluded by the first pass (diagnostic only).
+        SizeType n_first_pass{0};
+        /// Octave scales (samples), normalised variances and counts.
+        std::vector<double> octave_scale;
+        std::vector<double> octave_var;
+        std::vector<double> octave_count;
+    };
+    std::optional<RedNoise> red_noise;
 
     /// Fraction of samples with zero weight.
     [[nodiscard]] double zero_weight_fraction() const noexcept {

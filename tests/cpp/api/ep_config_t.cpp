@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -628,5 +629,34 @@ TEST_CASE("ep.p_orb_max limits a circular search and is off by default",
     // Only a circular search has an orbital period to limit.
     CHECK_THROWS_AS(EPTomlConfig::from_string(make_doc("p_orb_max = 3600.0\n"))
                         .to_ep_search_config(),
+                    std::invalid_argument);
+}
+
+TEST_CASE("EP chunk configs keep at least one FFA level at low frequency",
+          "[config][ep]") {
+    // 0.5-5 Hz over 2^24 samples: the slowest chunks want brute segments as
+    // long as the EP segments, which leaves the FFA no merge level.
+    const std::vector<loki::ParamLimit> limits{
+        {.min = -5.0, .max = 5.0},
+        {.min = 0.5, .max = 5.0},
+    };
+    const auto base =
+        loki::search::PulsarSearchConfig(1U << 24U, 4.9152e-5, 64, 1.0, limits)
+            .with_ep_default_nsegments();
+    REQUIRE(base.get_niters_ffa() >= 1);
+    for (const auto& [nbins, eta, f_lo, f_hi] :
+         {std::tuple{324, 5.0625, 0.658436, 0.987654},
+          std::tuple{486, 7.59375, 0.5, 0.658436}}) {
+        const auto chunk = base.get_updated_ep_config(nbins, eta, f_lo, f_hi);
+        CAPTURE(nbins, chunk.get_bseg_brute(), chunk.get_bseg_ffa(),
+                chunk.get_nsegments());
+        CHECK(chunk.get_nsegments() == base.get_nsegments());
+        CHECK(chunk.get_bseg_ffa() == base.get_bseg_ffa());
+        CHECK(chunk.get_niters_ffa() >= 1);
+    }
+    // Explicit configs with nsegments == nsegments_brute are rejected up front.
+    CHECK_THROWS_AS(loki::search::PulsarSearchConfig(
+                        1024, 0.0001, 64, 1.0, limits, 0.2, 1.5, true, 1, 8.0,
+                        2.0, 1024, 64, loki::SizeType{64}, loki::SizeType{16}),
                     std::invalid_argument);
 }

@@ -189,6 +189,25 @@ void PreprocessOptions::validate() const {
     }
     require(o.fast_median_min_points >= 1,
             "fast_median_min_points must be >= 1");
+    if (o.red_noise != RedNoiseMode::kOff) {
+        require(o.method == PreprocessMethod::kRobust,
+                "red_noise needs the robust method");
+        require(o.gain_model == GainModel::kAdditive,
+                "red_noise needs gain_model \"additive\": the whitening "
+                "models red noise added to the signal, not a gain that "
+                "scales it");
+    }
+    if (o.red_noise_model) {
+        const auto& m = *o.red_noise_model;
+        require(utils::is_finite(m.f_knee) && m.f_knee > 0.0 &&
+                    utils::is_finite(m.alpha) && m.alpha > 0.0,
+                "red_noise_model needs f_knee > 0 and alpha > 0");
+    }
+    if (o.red_noise_gate_threshold) {
+        require(utils::is_finite(*o.red_noise_gate_threshold) &&
+                    *o.red_noise_gate_threshold > 0.0,
+                "red_noise_gate_threshold must be > 0");
+    }
 }
 
 PreprocessReport preprocess(std::span<const float> raw,

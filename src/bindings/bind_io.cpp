@@ -56,6 +56,19 @@ void bind_io(py::module_& m) {
         .value("Noise", io::ZapMode::kNoise)
         .value("PhaseKept", io::ZapMode::kPhaseKept)
         .value("Zero", io::ZapMode::kZero);
+    py::enum_<io::QuantisationMode>(m_io, "QuantisationMode")
+        .value("Auto", io::QuantisationMode::kAuto)
+        .value("Off", io::QuantisationMode::kOff);
+    py::enum_<io::RedNoiseMode>(m_io, "RedNoiseMode")
+        .value("Off", io::RedNoiseMode::kOff)
+        .value("PowerLaw", io::RedNoiseMode::kPowerLaw);
+    py::class_<io::PsdModel>(m_io, "PsdModel")
+        .def(py::init([](double f_knee, double alpha) {
+                 return io::PsdModel{.f_knee = f_knee, .alpha = alpha};
+             }),
+             py::arg("f_knee") = 0.0, py::arg("alpha") = 0.0)
+        .def_readwrite("f_knee", &io::PsdModel::f_knee)
+        .def_readwrite("alpha", &io::PsdModel::alpha);
     py::class_<io::Birdie>(m_io, "Birdie")
         .def(py::init([](double freq, double width, SizeType harmonics,
                          bool width_grows) {
@@ -93,6 +106,11 @@ void bind_io(py::module_& m) {
         .def_readwrite("zap_mode", &PO::zap_mode)
         .def_readwrite("zap_seed", &PO::zap_seed)
         .def_readwrite("birdies", &PO::birdies)
+        .def_readwrite("red_noise", &PO::red_noise)
+        .def_readwrite("red_noise_model", &PO::red_noise_model)
+        .def_readwrite("red_noise_gate_threshold",
+                       &PO::red_noise_gate_threshold)
+        .def_readwrite("quantisation", &PO::quantisation)
         .def_readwrite("loc", &PO::loc)
         .def_readwrite("scale", &PO::scale)
         .def_readwrite("fast_median", &PO::fast_median)
@@ -104,7 +122,29 @@ void bind_io(py::module_& m) {
         .def_readonly("f_hi", &PR::ZapBand::f_hi)
         .def_readonly("n_zapped", &PR::ZapBand::n_zapped)
         .def_readonly("power_ratio", &PR::ZapBand::power_ratio);
+    using RN = PR::RedNoise;
+    py::enum_<RN::Status>(m_io, "RedNoiseStatus")
+        .value("Whitened", RN::Status::kWhitened)
+        .value("GateClosed", RN::Status::kGateClosed)
+        .value("BoundGuard", RN::Status::kBoundGuard)
+        .value("GateUnavailable", RN::Status::kGateUnavailable)
+        .value("InsufficientData", RN::Status::kInsufficientData)
+        .value("DesignFailed", RN::Status::kDesignFailed);
+    py::class_<RN>(m_io, "RedNoiseReport")
+        .def_readonly("status", &RN::status)
+        .def_readonly("gate_stat", &RN::gate_stat)
+        .def_readonly("gate_threshold", &RN::gate_threshold)
+        .def_readonly("gate_table_version", &RN::gate_table_version)
+        .def_readonly("model", &RN::model)
+        .def_readonly("dec_block", &RN::dec_block)
+        .def_readonly("f_hp", &RN::f_hp)
+        .def_readonly("design_error", &RN::design_error)
+        .def_readonly("n_first_pass", &RN::n_first_pass)
+        .def_readonly("octave_scale", &RN::octave_scale)
+        .def_readonly("octave_var", &RN::octave_var)
+        .def_readonly("octave_count", &RN::octave_count);
     py::class_<PR>(m_io, "PreprocessReport")
+        .def_readonly("red_noise", &PR::red_noise)
         .def_readonly("method", &PR::method)
         .def_readonly("nsamps", &PR::nsamps)
         .def_readonly("baseline_window", &PR::baseline_window)
@@ -116,6 +156,7 @@ void bind_io(py::module_& m) {
         .def_readonly("zap_bands", &PR::zap_bands)
         .def_readonly("longest_masked_run", &PR::longest_masked_run)
         .def_readonly("global_scale", &PR::global_scale)
+        .def_readonly("quantisation_step", &PR::quantisation_step)
         .def_readonly("norm", &PR::norm)
         .def_property_readonly(
             "block_mu", [](const PR& r) { return as_pyarray_ref(r.block_mu); })

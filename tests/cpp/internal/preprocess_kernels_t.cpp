@@ -501,3 +501,35 @@ TEST_CASE("preprocess kernels: zap_fft_length returns 7-smooth lengths",
     REQUIRE(big == 239'148'450);
     REQUIRE(big % 2 == 0);
 }
+
+TEST_CASE("octave_variances_cpu equals the serial octave statistics on any "
+          "thread count",
+          "[io][rednoise]") {
+    // Odd and even lengths, unmasked and with gaps and scattered masked
+    // samples: both median parities and fractional validity weights.
+    for (const SizeType n : {SizeType{300'001}, SizeType{1} << 18U}) {
+        const auto z = normal(n, 17);
+        std::vector<std::uint8_t> full(n, 1U);
+        std::vector<std::uint8_t> gaps(n, 1U);
+        std::mt19937_64 rng(5);
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        for (SizeType i = 0; i < n; ++i) {
+            const bool in_gap = (i % 4096) < 37;
+            gaps[i]           = in_gap || u(rng) < 0.03 ? 0U : 1U;
+        }
+        const double max_scale = static_cast<double>(n) / 8.0;
+        for (const auto* mask : {&full, &gaps}) {
+            const auto ref = pd::octave_variances(z, *mask, max_scale);
+            REQUIRE(ref.scale.size() > 10);
+            for (const int nt : {1, 3, 8}) {
+                UNSCOPED_INFO("n=" << n << " nthreads=" << nt
+                                   << " masked=" << (mask == &gaps));
+                const auto o =
+                    pd::octave_variances_cpu(z, *mask, max_scale, nt);
+                REQUIRE(o.scale == ref.scale);
+                REQUIRE(o.count == ref.count);
+                REQUIRE(o.var == ref.var);
+            }
+        }
+    }
+}

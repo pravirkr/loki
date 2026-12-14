@@ -46,20 +46,25 @@ not depend on the thread count.
 so a CUDA search does not spend its single host core on it.
 
 - **CPU** (`lib/cpu/preprocess_cpu.cpp`): OpenMP over blocks.
-- **CUDA** (`lib/cuda/preprocess_cuda.cu`): the per-sample passes run on the
-  device:
+- **CUDA** (`lib/cuda/preprocess_cuda.cu`): the series is uploaded once and
+  every pass runs on the device:
   - block medians and variances (radix selection);
-  - the running median over block values;
+  - the block-level steps: running medians and means, hole filling, the
+    bad-block decisions, the normalisation, and the red-noise octave
+    variances, block means and low-pass;
   - whitening, the bad-block sums and the output pass;
   - the spectral zap and its self-check: the whole-series transforms on
     cuFFT (`docs/fft.md`), the local mean power with the same block
     medians and running median, the flags, the gap passes and the fill.
 
-  The block-level steps (running means, flag decisions, normalisation, the
-  gap retention of the zap) run on the host for both backends
-  (`lib/io/preprocess_robust.cpp`). Selections are exact, and the
-  interpolation uses the same IEEE double operations, so without a zap the
-  output is bit-identical to the CPU's on the reference build. With a zap
+  The sequence of steps is the same code for both backends
+  (`lib/io/preprocess_robust.cpp`); only scalars (medians, counts, the
+  fitted model) and the final report reach the host, plus, with a zap, the
+  gap counts of its retention estimate. Each block step uses the same
+  operations in the same order on both backends: selections are exact,
+  running sums are sequential, and the low-pass is a fixed chunked scan
+  (below). So without a zap the output is bit-identical to the CPU's on the
+  reference build, at any CPU thread count. With a zap
   it is not: cuFFT and pocketfft round differently, so the spectra, the
   local mean power and the output differ at float level, and a bin within
   about 1e-6 of the threshold can flip. The noise fill draws the same
@@ -153,6 +158,138 @@ so a CUDA search does not spend its single host core on it.
    - Masked samples are zeroed.
    - All other samples get the formulas above.
 
+### Quantised input
+
+Integer-valued series (for example 8-bit filterbank sums) sit on a lattice
+of values. When the step is not small against the noise, medians and MADs
+of such a series are biased. With `QuantisationMode::kAuto` (the default;
+`PreprocessOptions::quantisation`, Python `io.QuantisationMode`; the CLI
+always uses it) the robust method looks for a lattice in the first
+differences of the input:
+
+- if found, the statistics (baseline, variance, flags) see the series plus a
+  keyed uniform dither of one step; the output is built from the undithered
+  series;
+- the block variances lose the rounding variance `q^2 / 12` (never below a
+  quarter of their value);
+- `PreprocessReport::quantisation_step` gives the step (0 for continuous
+  data).
+
+Continuous series are unchanged. On quantised series the output differs
+from loki versions before this handling; `QuantisationMode::kOff` restores
+it bit for bit.
+
+### Red-noise whitening
+
+`red_noise = "power_law"` (Python `io.RedNoiseMode.PowerLaw`) adds stages to
+the robust method for series whose noise rises at low frequency, modelled
+as `S(f) = 1 + (f_knee / f)^alpha` in white units. It needs `method =
+"robust"` and `gain_model = "additive"`: the whitening models red noise
+added to the signal, not a gain that scales it. The default is `"off"`,
+which runs the robust method above (bad-block variance statistics use a
+shared `portable_cbrt` within 3 ULP of `std::cbrt` so CPU and CUDA match).
+
+1. **First pass.** Two rounds of baseline and first-difference sigma, with
+   flags that are blind to slow wander. Then the baseline `mu` and the
+   first-difference sigma are frozen, and `z = (T - mu) / sigma_d`.
+2. **Octave statistics.** Second differences `[1, -2, 1]` of the valid `z`
+   at dyadic scales up to `W / 8` (plus one check scale at `W / 4`), on
+   validity-weighted pair means, normalised by their median variance.
+3. **Gate.** Whitening runs only when all of these hold:
+   - the white-noise statistic of the octaves exceeds the built-in
+     threshold for the number of octaves `K` (12 to 20) and the length `N`
+     (`max(2^18, 48 * 2^(K - 1))` to `2^27` samples). The thresholds are
+     99th percentiles of white noise; on independent white draws they
+     pass 0.8-1.2 % of series at `2^27` and at `N = 1e8` samples;
+   - a profiled power-law fit gives `alpha` inside (0.52, 4.58);
+   - the coarsest octaves rise without a collapse after a peak, and their
+     slope is significant (this rejects a slow bright pulsar and a shallow
+     spectral tilt);
+   - the predicted null standard deviation of a folded boxcar at
+     `f_hp = 3 / W` exceeds 1.45 (whitening must be worth it).
+4. **Low-pass.** Block means of `z` on blocks of `B` samples (the largest
+   power of two with a block rate of at least 244 Hz) are filtered forward
+   and back with six biquads fitted at run time to the power-law model
+   between `f_hp` and the block Nyquist frequency (largest response error
+   below 2 %, the design error). The filter runs as a scan over chunks of
+   1024 blocks: each chunk from rest, then the true start states carried
+   chunk to chunk, then each chunk again. The chunks depend on the series
+   length only, so every CPU thread count gives the same bits (and CUDA
+   matches on the reference build);
+   against a plain sequential filter the low-pass differs by about 1e-11 of
+   its RMS. The result, interpolated linearly between block centres, is
+   subtracted from `z`. No transform of the series is used.
+5. The bad-block flags of step 3 then run on the whitened residual, its
+   residual variance `var_w` is estimated with `mu` frozen, and step 5 clips
+   and scales the output using the per-block product `var_d * var_w`
+   interpolated between block centres.
+
+Listed birdies and `zap_periodic`, if set, still use their whole-series FFT,
+on the whitened series between steps 4 and 5.
+
+The report (`PreprocessReport::red_noise`, logged by the CLI) gives the
+status, the gate statistic and threshold, the table version, the fitted
+`f_knee` and `alpha`, `B`, `f_hp`, the design error, the samples the first
+pass excluded, and the octave variances. Statuses other than `whitened`
+leave the series unwhitened:
+
+| Status | Meaning |
+| --- | --- |
+| `whitened` | the low-pass was subtracted |
+| `gate closed` | the series reads as white, or fails the shape or benefit check |
+| `bound guard` | the fitted `alpha` is on a bound: not a power law |
+| `gate unavailable` | no threshold for this geometry (`K` outside 12-20, or `N` outside the table) |
+| `insufficient data` | a sample rate below 244 Hz, fewer than 3 blocks of `B`, or fewer than 4 octaves |
+| `design failed` | the low-pass missed its accuracy bound |
+
+With the mode on and the series unwhitened, the flags still run on the
+first-pass residual, so the mask can differ from `"off"`.
+
+A search that whitens stores the report in its results file as the group
+`/processing/red_noise` (attributes and octave datasets;
+`search::read_red_noise_report`); `loki publish` copies it. `loki refold`
+preprocesses from the result file's `config_effective`, so it fits the
+same model again; it warns when its fit or status differs from the stored
+one, or when only one of the two whitened.
+
+CPU and CUDA give bit-identical output on the reference build (without a
+zap; with one, as above).
+
+**Validated range and limits** (synthetic red noise, `dt` 1 ms and
+real 64 and 49.152 µs series; numbers in `docs/performance.md`):
+
+- Validated: power-law red noise with `alpha` 3 at `W` = 20 and 100 s,
+  and `alpha` 4 at `W = 20 s` or with `f_knee` near 1 Hz at `W = 100 s`:
+  folded noise keeps the standard deviation of white noise (mean within
+  0.95-1.02 over 48-96 realisations) at every tested width. `alpha` 2
+  passed the same test in smaller runs (24 realisations at `W = 100 s`).
+  Series of up to `2^27` samples; white noise at that length is whitened
+  in none of 768 draws.
+- `alpha >= 4` with `W >= 100 s` is outside the validated range: folded
+  noise in 0.1-0.4 Hz keeps a standard deviation of 1.03-1.05 (1.00 for
+  white noise).
+- Below `10 / W` (for example `0.1-0.4 Hz` at `W = 20 s`, where
+  `f_hp = 0.15 Hz` sits inside the band), folded noise can be slightly
+  compressed: at `alpha = 2`, `f_knee = 1 Hz`, `W = 20 s` (64 seeds) the
+  `0.1-0.4 Hz` standard deviation is `0.950 +- 0.006` against `0.968` for
+  an ideal FFT whitener, with zero trials above 7 sigma and sensitivity
+  within 1 % of that ceiling.
+- Spectra with a hump (a narrow excess on top of the power law) are not
+  modelled: the power-law filter leaves the hump (an EP search then ends
+  with 53-65 times the final candidates of white noise).
+- A very bright slow pulsar (input S/N about 300, at or below 1 Hz)
+  biases the fit: it keeps 0.59-0.71 of its ideal S/N, against 0.87-0.89
+  when the true model is used (still detected).
+- Near `alpha = 1` the gate stays closed on noise whose null standard
+  deviation is 1.02-1.07; there are no trials above 7 sigma there.
+- Correlated adjacent samples (lag-1 correlation 0.3-0.5, for example
+  from smoothing upstream) are outside the model. Whitening leaves folded
+  noise at 1.03-1.07 in the lowest band and up to 1.39 above it, with
+  trials above 7 sigma; the same correlation in white noise gives
+  1.25-1.42, so the excess is the correlation itself.
+- `K = 11` octaves or fewer (for example `W = 10 s` at 1 ms) have no gate
+  threshold, so the series is not whitened.
+
 ## Configuration (`[preprocessing]`)
 
 | Key | Default | Meaning |
@@ -171,6 +308,7 @@ so a CUDA search does not spend its single host core on it.
 | `block_sigma` | `6.0` | robust: robust z-score threshold for flagging a block |
 | `min_good_fraction` | `0.3` | robust: blocks with fewer valid samples than this fraction are masked |
 | `clip_sigma` | `6.0` | robust: per-sample clip, in local sigmas. `0` disables it. |
+| `red_noise` | `"off"` | robust, additive gain: `"off"` or `"power_law"` (see "Red-noise whitening") |
 | `zap_periodic` | `false` | robust: threshold zap of the whitened spectrum |
 | `zap_sigma` | `8.0` | robust: zap threshold, as a Gaussian-equivalent significance |
 | `zap_whiten_bins` | `1001` | robust: running-median width of the spectrum, in bins |
@@ -209,6 +347,8 @@ robust|zscore`, `--filter-window`, `--fast-median/--no-fast-median` and
   - Scales shorter than 8 samples, or with fewer than 8 blocks in the
     series, are skipped.
 - **Red noise.**
+  - `red_noise = "power_law"` whitens power-law red noise (see "Red-noise
+    whitening"); without it:
   - Wander slower than the variance window is absorbed by the baseline.
   - Wander faster than it shows up as sub-window offsets. Very strong
     red noise can therefore get masked; lengthen `filter_window` or raise

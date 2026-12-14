@@ -1,6 +1,7 @@
 #include "loki/io/preprocess.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <complex>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numbers>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -527,10 +529,12 @@ TEST_CASE("preprocess: edge cases", "[io][preprocess]") {
 
 namespace {
 
-Out run_cuda(const std::vector<float>& raw, const PreprocessOptions& o = {}) {
+Out run_cuda(const std::vector<float>& raw,
+             const PreprocessOptions& o = {},
+             double tsamp               = kTsamp) {
     Out out{std::vector<float>(raw.size()), std::vector<float>(raw.size()), {}};
     out.rep =
-        loki::io::preprocess(raw, kTsamp, out.e, out.v, o, loki::Exec::cuda(0));
+        loki::io::preprocess(raw, tsamp, out.e, out.v, o, loki::Exec::cuda(0));
     return out;
 }
 
@@ -932,4 +936,778 @@ TEST_CASE("preprocess: harmonic birdies zap all requested harmonics on CPU and "
             CHECK(tone_amplitude(gpu.e, k * f0) < 0.02);
         }
     }
+}
+
+namespace {
+
+/// White noise plus a random walk (red noise with alpha = 2) of step @p step.
+std::vector<float> walk(SizeType n, unsigned seed, double step) {
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    std::vector<float> x(n);
+    double w = 0.0;
+    for (auto& v : x) {
+        w += step * nd(rng);
+        v = static_cast<float>(nd(rng) + w);
+    }
+    return x;
+}
+
+PreprocessOptions red_noise_options() {
+    PreprocessOptions o;
+    o.filter_window = 100.0;
+    o.red_noise     = loki::io::RedNoiseMode::kPowerLaw;
+    return o;
+}
+
+} // namespace
+
+TEST_CASE("preprocess: red_noise is off by default", "[io][preprocess]") {
+    const auto raw = walk(1U << 16U, 3, 0.05);
+    PreprocessOptions o;
+    o.filter_window = 100.0;
+    const auto a    = run(raw, o, 1);
+    REQUIRE_FALSE(a.rep.red_noise.has_value());
+    o.red_noise_gate_threshold = 3.0; // inert while red_noise is off
+    const auto b               = run(raw, o, 1);
+    REQUIRE(a.e == b.e);
+    REQUIRE(a.v == b.v);
+}
+
+TEST_CASE("preprocess: red_noise leaves white noise alone",
+          "[io][preprocess][rednoise]") {
+    using Status   = PreprocessReport::RedNoise::Status;
+    const auto raw = white(1U << 18U, 41);
+    const auto out = run(raw, red_noise_options(), 1);
+    require_contract(out);
+    REQUIRE(out.rep.red_noise.has_value());
+    const auto& rn = *out.rep.red_noise;
+    CHECK(rn.status == Status::kGateClosed);
+    CHECK(rn.gate_threshold > 0.0);
+    CHECK(rn.gate_stat < rn.gate_threshold);
+    CHECK(rn.dec_block == 4);
+    // Unit weights and few samples lost on clean white noise.
+    CHECK_THAT(median(out.v), WithinRel(1.0, 1e-2));
+    CHECK(out.rep.zero_weight_fraction() < 0.01);
+}
+
+TEST_CASE("preprocess: red_noise whitens power-law red noise",
+          "[io][preprocess][rednoise]") {
+    using Status     = PreprocessReport::RedNoise::Status;
+    const SizeType n = 1U << 18U;
+    const auto raw   = walk(n, 42, 0.05);
+    const auto off   = run(
+        raw,
+        [] {
+            PreprocessOptions o;
+            o.filter_window = 100.0;
+            return o;
+        }(),
+        1);
+    const auto on = run(raw, red_noise_options(), 1);
+    require_contract(on);
+    const auto& rn = *on.rep.red_noise;
+    REQUIRE(rn.status == Status::kWhitened);
+    CHECK_THAT(rn.model.alpha, WithinAbs(2.0, 0.3));
+    CHECK(rn.design_error < 0.02);
+    // The red wander no longer trips the bad-block flags.
+    CHECK(on.rep.zero_weight_fraction() < 0.02);
+    CHECK(on.rep.zero_weight_fraction() <= off.rep.zero_weight_fraction());
+    // A fold at a slow trial period is back to unit noise.
+    double s2             = 0.0;
+    constexpr int kTrials = 32;
+    for (int j = 0; j < kTrials; ++j) {
+        const double s = pulse_snr(on, 3000.0 * (1.0 + (0.011 * j)), 64, 8);
+        s2 += s * s;
+    }
+    CHECK(std::sqrt(s2 / kTrials) < 1.5);
+}
+
+TEST_CASE("preprocess: red_noise options are validated", "[io][preprocess]") {
+    const auto raw = white(4096, 5);
+    auto o         = red_noise_options();
+    o.zap_periodic = true;
+    o.birdies      = {{.freq = 50.0, .width = 0.2, .harmonics = 0}};
+    REQUIRE_NOTHROW(o.validate());
+    o            = red_noise_options();
+    o.gain_model = GainModel::kMultiplicative;
+    REQUIRE_THROWS_AS(run(raw, o, 1), std::invalid_argument);
+    o                 = red_noise_options();
+    o.red_noise_model = loki::io::PsdModel{.f_knee = -1.0, .alpha = 2.0};
+    REQUIRE_THROWS_AS(run(raw, o, 1), std::invalid_argument);
+    o                          = red_noise_options();
+    o.red_noise_gate_threshold = 0.0;
+    REQUIRE_THROWS_AS(run(raw, o, 1), std::invalid_argument);
+}
+
+TEST_CASE("preprocess: red_noise geometry without a gate entry is reported",
+          "[io][preprocess][rednoise]") {
+    using Status   = PreprocessReport::RedNoise::Status;
+    const auto raw = walk(100000, 7, 0.05);
+    const auto out = run(raw, red_noise_options(), 1);
+    require_contract(out);
+    CHECK(out.rep.red_noise->status == Status::kGateUnavailable);
+    // With an explicit threshold the same series is whitened.
+    auto o                     = red_noise_options();
+    o.red_noise_gate_threshold = 20.0;
+    CHECK(run(raw, o, 1).rep.red_noise->status == Status::kWhitened);
+}
+
+TEST_CASE("preprocess: red_noise agrees on CPU and CUDA",
+          "[io][preprocess][rednoise]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("no CUDA backend");
+    }
+    auto raw = walk(1U << 18U, 12, 0.05);
+    // An RFI burst and spikes for the first pass and the flags.
+    for (SizeType i = 100000; i < 100300; ++i) {
+        raw[i] += 20.0F * static_cast<float>((i % 7) - 3);
+    }
+    for (SizeType i = 5000; i < raw.size(); i += 9973) {
+        raw[i] += 15.0F;
+    }
+    for (const bool red : {true, false}) {
+        using Status   = PreprocessReport::RedNoise::Status;
+        const auto x   = red ? raw : white(1U << 18U, 13);
+        const auto cpu = run(x, red_noise_options(), 1);
+        const auto gpu = run_cuda(x, red_noise_options());
+        const auto& rc = *cpu.rep.red_noise;
+        const auto& rg = *gpu.rep.red_noise;
+        REQUIRE(rc.status == (red ? Status::kWhitened : Status::kGateClosed));
+        REQUIRE(rc.status == rg.status);
+        CHECK_THAT(rg.model.alpha, WithinAbs(rc.model.alpha, 1e-5));
+        CHECK_THAT(rg.model.f_knee, WithinRel(rc.model.f_knee, 1e-5));
+        // Both backends run the same device/host block stages and chunked scan.
+        double d2      = 0.0;
+        double n2      = 0.0;
+        SizeType flips = 0;
+        for (SizeType i = 0; i < x.size(); ++i) {
+            flips += (cpu.v[i] == 0.0F) != (gpu.v[i] == 0.0F) ? 1 : 0;
+            const double d = static_cast<double>(gpu.e[i]) - cpu.e[i];
+            d2 += d * d;
+            n2 += static_cast<double>(cpu.e[i]) * cpu.e[i];
+        }
+        UNSCOPED_INFO("red " << red << " rel rms " << std::sqrt(d2 / n2)
+                             << " mask flips " << flips);
+        CHECK(flips == 0);
+        CHECK(std::sqrt(d2 / n2) < 1e-6);
+    }
+}
+
+namespace {
+
+/// White noise of @p sigma counts about @p mean, rounded to whole counts.
+std::vector<float>
+counts(SizeType n, unsigned seed, double sigma, double mean) {
+    auto x = white(n, seed, sigma);
+    for (auto& v : x) {
+        v = std::nearbyint(v + static_cast<float>(mean));
+    }
+    return x;
+}
+
+double std_u(const Out& o) {
+    double s2  = 0.0;
+    SizeType c = 0;
+    for (SizeType i = 0; i < o.e.size(); ++i) {
+        if (o.v[i] > 0.0F) {
+            const double u = o.e[i] / std::sqrt(static_cast<double>(o.v[i]));
+            s2 += u * u;
+            ++c;
+        }
+    }
+    return std::sqrt(s2 / static_cast<double>(c));
+}
+
+} // namespace
+
+TEST_CASE("preprocess: quantised input is detected and calibrated",
+          "[io][preprocess][quantisation]") {
+    const auto raw = counts(1U << 18U, 51, 1.8, 100.5);
+    PreprocessOptions o;
+    o.filter_window = 20.0;
+    const auto aut  = run(raw, o, 1);
+    CHECK(aut.rep.quantisation_step == 1.0);
+    CHECK_THAT(std_u(aut), WithinAbs(1.0, 0.03));
+    CHECK(aut.rep.zero_weight_fraction() < 0.01);
+    CHECK_THAT(aut.rep.global_scale, WithinRel(1.8, 0.03));
+    // Without it the whole-count medians mis-scale the series.
+    o.quantisation = loki::io::QuantisationMode::kOff;
+    const auto off = run(raw, o, 1);
+    CHECK(off.rep.quantisation_step == 0.0);
+    CHECK(std::abs(std_u(off) - 1.0) > 0.1);
+}
+
+TEST_CASE("preprocess: quantised white noise keeps the red-noise gate closed",
+          "[io][preprocess][quantisation][rednoise]") {
+    using Status               = PreprocessReport::RedNoise::Status;
+    const auto raw             = counts(1U << 18U, 52, 1.8, 40.0);
+    auto o                     = red_noise_options();
+    o.red_noise_gate_threshold = 18.0;
+    const auto out             = run(raw, o, 1);
+    CHECK(out.rep.quantisation_step == 1.0);
+    CHECK(out.rep.red_noise->status == Status::kGateClosed);
+    CHECK_THAT(std_u(out), WithinAbs(1.0, 0.03));
+}
+
+TEST_CASE("preprocess: continuous input ignores quantisation handling",
+          "[io][preprocess][quantisation]") {
+    PreprocessOptions o;
+    o.filter_window  = 20.0;
+    auto off         = o;
+    off.quantisation = loki::io::QuantisationMode::kOff;
+    // Continuous noise, and a fine lattice (1/64 against sigma 836).
+    auto fine = white(1U << 17U, 54, 836.0);
+    for (auto& v : fine) {
+        v = std::nearbyint(v * 64.0F) / 64.0F;
+    }
+    for (const auto& raw : {white(1U << 17U, 53, 1.8), fine}) {
+        const auto a = run(raw, o, 1);
+        const auto b = run(raw, off, 1);
+        CHECK(a.rep.quantisation_step == 0.0);
+        REQUIRE(a.e == b.e);
+        REQUIRE(a.v == b.v);
+    }
+    // A half-count lattice is found with its step.
+    auto half = white(1U << 17U, 55, 0.9);
+    for (auto& v : half) {
+        v = std::nearbyint(2.0F * (v + 10.1F)) / 2.0F;
+    }
+    CHECK(run(half, o, 1).rep.quantisation_step == 0.5);
+}
+
+TEST_CASE("preprocess: quantised input agrees on CPU and CUDA",
+          "[io][preprocess][quantisation]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("no CUDA backend");
+    }
+    const auto raw = counts(1U << 18U, 56, 1.4, 100.5);
+    PreprocessOptions o;
+    o.filter_window = 20.0;
+    const auto cpu  = run(raw, o, 1);
+    const auto gpu  = run_cuda(raw, o);
+    REQUIRE(gpu.rep.quantisation_step == cpu.rep.quantisation_step);
+    require_same(cpu, gpu);
+}
+
+TEST_CASE("preprocess: quantised output has no dither residual and survives "
+          "large spikes",
+          "[io][preprocess][quantisation]") {
+    auto raw = counts(1U << 16U, 57, 1.4, 100.5);
+    // Single-block baseline/variance: identical integer inputs must map to
+    // identical output bits (zero dither leakage or round-trip roundoff).
+    PreprocessOptions o;
+    o.filter_window = 0.0;
+    o.window_blocks = 1;
+    o.block_scales.clear();
+    const auto out = run(raw, o, 1);
+    REQUIRE(out.rep.quantisation_step == 1.0);
+    std::optional<std::uint32_t> ref_bits;
+    SizeType checked = 0;
+    for (SizeType i = 0; i < raw.size(); ++i) {
+        if (raw[i] == 100.0F && out.v[i] > 0.0F) {
+            const auto bits = std::bit_cast<std::uint32_t>(out.e[i]);
+            if (!ref_bits) {
+                ref_bits = bits;
+            } else {
+                REQUIRE(bits == *ref_bits);
+            }
+            ++checked;
+        }
+    }
+    CHECK(checked > 1000);
+
+    // A single huge RFI spike must not blind 8-bit lattice detection.
+    raw[1024] = 1e6F;
+    PreprocessOptions spk_opt;
+    spk_opt.filter_window = 20.0;
+    const auto spk        = run(raw, spk_opt, 1);
+    CHECK(spk.rep.quantisation_step == 1.0);
+}
+
+TEST_CASE("preprocess: red_noise gate rejects slow wide pulsar on CPU and CUDA",
+          "[io][preprocess][rednoise]") {
+    using Status     = PreprocessReport::RedNoise::Status;
+    const SizeType n = 1U << 19U;
+    auto raw         = white(n, 71);
+    const double f0  = 0.2;
+    const double d   = 0.15;
+    const double sig = d / 4.29193;
+    std::vector<double> pulse(n);
+    double p2 = 0.0;
+    for (SizeType i = 0; i < n; ++i) {
+        const double ph =
+            std::fmod((static_cast<double>(i) * kTsamp * f0) + 0.3, 1.0);
+        const double dp = std::fmod(ph, 1.0) - 0.5;
+        pulse[i]        = std::exp(-0.5 * (dp / sig) * (dp / sig));
+        p2 += pulse[i] * pulse[i];
+    }
+    const double scale = 40.0 / std::sqrt(p2);
+    for (SizeType i = 0; i < n; ++i) {
+        raw[i] += static_cast<float>(scale * pulse[i]);
+    }
+    const auto opt = red_noise_options();
+    const auto cpu = run(raw, opt, 1);
+    require_contract(cpu);
+    REQUIRE(cpu.rep.red_noise.has_value());
+    CHECK(cpu.rep.red_noise->gate_stat > cpu.rep.red_noise->gate_threshold);
+    CHECK(cpu.rep.red_noise->status == Status::kGateClosed);
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        const auto gpu = run_cuda(raw, opt);
+        REQUIRE(gpu.rep.red_noise.has_value());
+        CHECK(gpu.rep.red_noise->gate_stat > gpu.rep.red_noise->gate_threshold);
+        CHECK(gpu.rep.red_noise->status == Status::kGateClosed);
+        double d2      = 0.0;
+        double n2      = 0.0;
+        SizeType flips = 0;
+        for (SizeType i = 0; i < n; ++i) {
+            flips += (cpu.v[i] == 0.0F) != (gpu.v[i] == 0.0F) ? 1 : 0;
+            const double diff = static_cast<double>(gpu.e[i]) - cpu.e[i];
+            d2 += diff * diff;
+            n2 += static_cast<double>(cpu.e[i]) * cpu.e[i];
+        }
+        CHECK(flips == 0);
+        CHECK(std::sqrt(d2 / n2) < 1e-6);
+    }
+}
+
+TEST_CASE("preprocess: red_noise gate rejects shallow spectral tilt",
+          "[io][preprocess][rednoise]") {
+    using Status     = PreprocessReport::RedNoise::Status;
+    const SizeType n = 1U << 19U;
+    const auto w     = white(n + 1, 81);
+    std::vector<float> raw(n);
+    // Shallow low-to-high spectral tilt that exceeds G0 but has no red slope.
+    for (SizeType i = 0; i < n; ++i) {
+        raw[i] = w[i + 1] + (0.025F * w[i]);
+    }
+    const auto out = run(raw, red_noise_options(), 1);
+    require_contract(out);
+    REQUIRE(out.rep.red_noise.has_value());
+    CHECK(out.rep.red_noise->gate_stat > out.rep.red_noise->gate_threshold);
+    CHECK(out.rep.red_noise->status != Status::kWhitened);
+}
+
+TEST_CASE("preprocess: red_noise gate_table_version reflects threshold source",
+          "[io][preprocess][rednoise]") {
+    using Status = PreprocessReport::RedNoise::Status;
+    const auto w = white(1U << 18U, 91);
+    const auto r = walk(1U << 18U, 92, 0.05);
+
+    const auto out_w = run(w, red_noise_options(), 1);
+    REQUIRE(out_w.rep.red_noise.has_value());
+    CHECK(out_w.rep.red_noise->status == Status::kGateClosed);
+    CHECK_FALSE(out_w.rep.red_noise->gate_table_version.empty());
+
+    const auto out_r = run(r, red_noise_options(), 1);
+    REQUIRE(out_r.rep.red_noise.has_value());
+    CHECK(out_r.rep.red_noise->status == Status::kWhitened);
+    CHECK(out_r.rep.red_noise->gate_table_version ==
+          out_w.rep.red_noise->gate_table_version);
+
+    auto o_manual                     = red_noise_options();
+    o_manual.red_noise_gate_threshold = 20.0;
+    const auto out_m                  = run(w, o_manual, 1);
+    REQUIRE(out_m.rep.red_noise.has_value());
+    CHECK(out_m.rep.red_noise->gate_table_version.empty());
+
+    auto o_model            = red_noise_options();
+    o_model.red_noise_model = loki::io::PsdModel{.f_knee = 1.0, .alpha = 2.0};
+    const auto out_mod      = run(w, o_model, 1);
+    REQUIRE(out_mod.rep.red_noise.has_value());
+    CHECK(out_mod.rep.red_noise->gate_table_version.empty());
+
+    const auto out_unavail =
+        run(walk(100000, 93, 0.05), red_noise_options(), 1);
+    REQUIRE(out_unavail.rep.red_noise.has_value());
+    CHECK(out_unavail.rep.red_noise->status == Status::kGateUnavailable);
+    CHECK(out_unavail.rep.red_noise->gate_table_version.empty());
+}
+
+TEST_CASE("preprocess: red_noise stays closed on white noise with scattered "
+          "clips on CPU and CUDA",
+          "[io][preprocess][rednoise]") {
+    using Status     = PreprocessReport::RedNoise::Status;
+    const SizeType n = 1U << 19U;
+    auto raw         = white(n, 97);
+    std::mt19937_64 rng(98);
+    std::uniform_real_distribution<double> ud(0.0, 1.0);
+    for (SizeType i = 0; i < n; ++i) {
+        if (ud(rng) < 0.03) {
+            raw[i] += (ud(rng) < 0.5 ? 12.0F : -12.0F);
+        }
+    }
+    const auto opt = red_noise_options();
+    const auto cpu = run(raw, opt, 1);
+    require_contract(cpu);
+    REQUIRE(cpu.rep.red_noise.has_value());
+    CHECK(cpu.rep.red_noise->n_first_pass > 10000);
+    CHECK_FALSE(cpu.rep.red_noise->gate_table_version.empty());
+    CHECK(cpu.rep.red_noise->status == Status::kGateClosed);
+    CHECK(cpu.rep.red_noise->gate_stat < cpu.rep.red_noise->gate_threshold);
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        const auto gpu = run_cuda(raw, opt);
+        REQUIRE(gpu.rep.red_noise.has_value());
+        CHECK(gpu.rep.red_noise->status == Status::kGateClosed);
+        CHECK(gpu.rep.red_noise->gate_table_version ==
+              cpu.rep.red_noise->gate_table_version);
+        CHECK_THAT(gpu.rep.red_noise->gate_stat,
+                   WithinAbs(cpu.rep.red_noise->gate_stat, 1e-2));
+    }
+}
+
+TEST_CASE("preprocess: red_noise combines with birdies on CPU and CUDA",
+          "[io][preprocess][rednoise][zap]") {
+    using Status     = PreprocessReport::RedNoise::Status;
+    const SizeType n = 1U << 18U;
+    auto raw         = walk(n, 101, 0.05);
+    for (SizeType i = 0; i < n; ++i) {
+        const double t = static_cast<double>(i) * kTsamp;
+        raw[i] += static_cast<float>(
+            0.8 * std::sin(2.0 * std::numbers::pi * 50.0 * t));
+    }
+    // Include a short RFI burst so gap-aware zapping on the first-pass mask
+    // runs.
+    for (SizeType i = 90000; i < 90400; ++i) {
+        raw[i] += 20.0F * static_cast<float>((i % 7) - 3);
+    }
+    auto opt    = red_noise_options();
+    opt.birdies = {{.freq = 50.0, .width = 0.2, .harmonics = 0}};
+
+    const auto cpu = run(raw, opt, 1);
+    require_contract(cpu);
+    REQUIRE(cpu.rep.red_noise.has_value());
+    REQUIRE(cpu.rep.red_noise->status == Status::kWhitened);
+    REQUIRE(cpu.rep.n_zapped > 0);
+    REQUIRE_FALSE(cpu.rep.zap_bands.empty());
+    CHECK(tone_amplitude(cpu.e, 50.0) < 0.02);
+
+    // Baseline stays frozen: slow-band fold null std stays near 1 (no 5-9x
+    // blowup).
+    double s2             = 0.0;
+    constexpr int kTrials = 24;
+    for (int j = 0; j < kTrials; ++j) {
+        const double s = pulse_snr(cpu, 3000.0 * (1.0 + (0.011 * j)), 64, 8);
+        s2 += s * s;
+    }
+    const double rms_fold = std::sqrt(s2 / kTrials);
+    CHECK(rms_fold > 0.5);
+    CHECK(rms_fold < 1.5);
+
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        const auto gpu = run_cuda(raw, opt);
+        REQUIRE(gpu.rep.red_noise.has_value());
+        REQUIRE(gpu.rep.red_noise->status == Status::kWhitened);
+        CHECK(tone_amplitude(gpu.e, 50.0) < 0.02);
+        require_close_zap(cpu, gpu);
+    }
+}
+
+TEST_CASE("preprocess: red_noise combines with zap_periodic on CPU and CUDA",
+          "[io][preprocess][rednoise][zap]") {
+    using Status     = PreprocessReport::RedNoise::Status;
+    const SizeType n = 1U << 18U;
+    auto raw         = walk(n, 102, 0.05);
+    for (SizeType i = 0; i < n; ++i) {
+        const double t = static_cast<double>(i) * kTsamp;
+        raw[i] += static_cast<float>(
+            0.5 * std::sin(2.0 * std::numbers::pi * 123.4 * t));
+    }
+    auto opt         = red_noise_options();
+    opt.zap_periodic = true;
+    opt.zap_sigma    = 7.0;
+
+    const auto cpu = run(raw, opt, 1);
+    require_contract(cpu);
+    REQUIRE(cpu.rep.red_noise.has_value());
+    REQUIRE(cpu.rep.red_noise->status == Status::kWhitened);
+    REQUIRE(cpu.rep.n_zapped > 0);
+    REQUIRE_FALSE(cpu.rep.zap_bands.empty());
+    CHECK(tone_amplitude(cpu.e, 123.4) < 0.02);
+
+    double s2             = 0.0;
+    constexpr int kTrials = 24;
+    for (int j = 0; j < kTrials; ++j) {
+        const double s = pulse_snr(cpu, 3000.0 * (1.0 + (0.011 * j)), 64, 8);
+        s2 += s * s;
+    }
+    const double rms_fold = std::sqrt(s2 / kTrials);
+    CHECK(rms_fold > 0.5);
+    CHECK(rms_fold < 1.5);
+
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        const auto gpu = run_cuda(raw, opt);
+        REQUIRE(gpu.rep.red_noise.has_value());
+        REQUIRE(gpu.rep.red_noise->status == Status::kWhitened);
+        CHECK(tone_amplitude(gpu.e, 123.4) < 0.02);
+        require_close_zap(cpu, gpu);
+    }
+
+    // No bins above threshold: z_w (including burst samples) is restored
+    // intact.
+    auto clean = walk(n, 103, 0.05);
+    for (SizeType i = 60000; i < 60300; ++i) {
+        clean[i] += 20.0F * static_cast<float>((i % 7) - 3);
+    }
+    auto opt_nozap          = red_noise_options();
+    auto opt_per_hi         = red_noise_options();
+    opt_per_hi.zap_periodic = true;
+    opt_per_hi.zap_sigma    = 12.0;
+    const auto a            = run(clean, opt_nozap, 1);
+    const auto b            = run(clean, opt_per_hi, 1);
+    REQUIRE(b.rep.n_zapped == 0);
+    REQUIRE(a.e == b.e);
+    REQUIRE(a.v == b.v);
+}
+
+namespace {
+
+/// Synthetic white + power-law red noise (alpha = 2, 3, or 4; f_knee = 2 Hz at
+/// dt = 1 ms) with an RFI burst, isolated spikes, and a gap.
+std::vector<float>
+red_stress_series(SizeType n, unsigned seed, int alpha_kind) {
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const double rho = std::exp(-2.0 * std::numbers::pi * 0.01 * kTsamp);
+    const double w_k = 2.0 * std::numbers::pi * 2.0 * kTsamp; // f_knee = 2 Hz
+    std::vector<float> x(n);
+    double y1 = 0.0;
+    double y2 = 0.0;
+    // 6-pole pink filter approximation (1/f^0.5 amplitude) for alpha = 3.
+    constexpr int kPoles = 6;
+    std::array<double, kPoles> poles{};
+    std::array<double, kPoles> state{};
+    for (int p = 0; p < kPoles; ++p) {
+        const double fp = 0.01 * std::pow(4.0, static_cast<double>(p));
+        poles[p]        = std::exp(-2.0 * std::numbers::pi * fp * kTsamp);
+    }
+    for (SizeType i = 0; i < n; ++i) {
+        const double w = nd(rng);
+        const double g = nd(rng);
+        y1             = (rho * y1) + g;
+        y2             = (rho * y2) + y1;
+        double red     = 0.0;
+        if (alpha_kind == 2) {
+            red = w_k * y1;
+        } else if (alpha_kind == 4) {
+            red = w_k * w_k * y2;
+        } else {
+            double pink = 0.0;
+            for (int p = 0; p < kPoles; ++p) {
+                state[p] = (poles[p] * state[p]) + y1;
+                pink += state[p] * std::pow(2.0, static_cast<double>(p));
+            }
+            red = 2e-5 * pink;
+        }
+        x[i] = static_cast<float>(w + red);
+    }
+    // RFI burst, isolated spikes, and a constant gap for validity-weighted
+    // octaves and local_clip / diff_block_medians parity.
+    for (SizeType i = n / 4; i < (n / 4) + 400 && i < n; ++i) {
+        x[i] += 25.0F * static_cast<float>((i % 7) - 3);
+    }
+    for (SizeType i = 4096; i < n; i += 8191) {
+        x[i] += 18.0F;
+    }
+    for (SizeType i = n / 2; i < (n / 2) + 350 && i < n; ++i) {
+        x[i] = 0.0F;
+    }
+    return x;
+}
+
+/// The red-noise reports of two runs, field by field, bit for bit.
+void require_same_red_noise(const PreprocessReport& a,
+                            const PreprocessReport& b) {
+    REQUIRE(a.red_noise.has_value());
+    REQUIRE(b.red_noise.has_value());
+    const auto& ra = *a.red_noise;
+    const auto& rb = *b.red_noise;
+    REQUIRE(ra.status == rb.status);
+    CHECK(ra.gate_stat == rb.gate_stat);
+    CHECK(ra.gate_threshold == rb.gate_threshold);
+    CHECK(ra.gate_table_version == rb.gate_table_version);
+    CHECK(ra.model.f_knee == rb.model.f_knee);
+    CHECK(ra.model.alpha == rb.model.alpha);
+    CHECK(ra.dec_block == rb.dec_block);
+    CHECK(ra.f_hp == rb.f_hp);
+    CHECK(ra.design_error == rb.design_error);
+    CHECK(ra.n_first_pass == rb.n_first_pass);
+    CHECK(ra.octave_scale == rb.octave_scale);
+    CHECK(ra.octave_var == rb.octave_var);
+    CHECK(ra.octave_count == rb.octave_count);
+}
+
+/// Red-noise output of the CPU and CUDA engines: identical bits (no zap).
+void require_bit_exact(const Out& cpu, const Out& gpu) {
+    require_same_red_noise(cpu.rep, gpu.rep);
+    REQUIRE(cpu.rep.n_masked == gpu.rep.n_masked);
+    REQUIRE(cpu.rep.n_clipped == gpu.rep.n_clipped);
+    CHECK(cpu.rep.norm == gpu.rep.norm);
+    CHECK(cpu.rep.block_mu == gpu.rep.block_mu);
+    CHECK(cpu.rep.block_sigma == gpu.rep.block_sigma);
+    SizeType ndiff = 0;
+    for (SizeType i = 0; i < cpu.e.size(); ++i) {
+        const bool same_e = std::bit_cast<std::uint32_t>(cpu.e[i]) ==
+                            std::bit_cast<std::uint32_t>(gpu.e[i]);
+        const bool same_v = std::bit_cast<std::uint32_t>(cpu.v[i]) ==
+                            std::bit_cast<std::uint32_t>(gpu.v[i]);
+        ndiff += same_e && same_v ? 0 : 1;
+    }
+    CHECK(ndiff == 0);
+}
+
+} // namespace
+
+TEST_CASE("preprocess: red_noise CUDA is bit-identical to CPU across alpha "
+          "2..4 and "
+          "non-power-of-two lengths",
+          "[io][preprocess][rednoise]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("no CUDA backend");
+    }
+    using Status = PreprocessReport::RedNoise::Status;
+    struct Case {
+        SizeType n;
+        double window;
+        int alpha;
+        unsigned seed;
+    };
+    const std::array<Case, 5> cases{{
+        {.n = 1U << 19U, .window = 20.0, .alpha = 2, .seed = 201},
+        {.n = 1U << 19U, .window = 100.0, .alpha = 2, .seed = 202},
+        {.n = 1U << 19U, .window = 100.0, .alpha = 3, .seed = 203},
+        {.n = 1U << 19U, .window = 100.0, .alpha = 4, .seed = 204},
+        {.n = 300003, .window = 20.0, .alpha = 2, .seed = 205},
+    }};
+    for (const auto& c : cases) {
+        const auto raw = red_stress_series(c.n, c.seed, c.alpha);
+        PreprocessOptions opt;
+        opt.filter_window = c.window;
+        opt.red_noise     = loki::io::RedNoiseMode::kPowerLaw;
+        const auto cpu    = run(raw, opt, 1);
+        const auto gpu    = run_cuda(raw, opt);
+        REQUIRE(cpu.rep.red_noise.has_value());
+        REQUIRE(gpu.rep.red_noise.has_value());
+        const auto& rc = *cpu.rep.red_noise;
+        REQUIRE(rc.status == Status::kWhitened);
+        UNSCOPED_INFO("n=" << c.n << " W=" << c.window << " alpha=" << c.alpha);
+        require_bit_exact(cpu, gpu);
+    }
+}
+
+TEST_CASE("preprocess: red_noise CUDA is bit-identical to CPU at 2^23 through "
+          "the chunked device paths",
+          "[io][preprocess][rednoise]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("no CUDA backend");
+    }
+    using Status = PreprocessReport::RedNoise::Status;
+    // At 1 ms the low-pass block is 4 samples: 2^21 blocks exercise large
+    // device grids across flag_sums, lowpass_remove and subtract_lowpass.
+    const SizeType n = SizeType{1} << 23U;
+    const auto raw   = red_stress_series(n, 231, 2);
+    PreprocessOptions opt;
+    opt.filter_window = 100.0;
+    opt.red_noise     = loki::io::RedNoiseMode::kPowerLaw;
+    SECTION("red noise only: identical bits") {
+        const auto cpu = run(raw, opt, 1);
+        const auto gpu = run_cuda(raw, opt);
+        REQUIRE(cpu.rep.red_noise.has_value());
+        REQUIRE(cpu.rep.red_noise->status == Status::kWhitened);
+        REQUIRE(cpu.rep.red_noise->dec_block == 4);
+        require_bit_exact(cpu, gpu);
+    }
+    SECTION("with zap_periodic: identical fit, float-level output (cuFFT)") {
+        opt.zap_periodic = true;
+        const auto cpu   = run(raw, opt, 1);
+        const auto gpu   = run_cuda(raw, opt);
+        require_same_red_noise(cpu.rep, gpu.rep);
+        require_same(cpu, gpu);
+    }
+}
+
+TEST_CASE("preprocess: red_noise results do not depend on the thread count",
+          "[io][preprocess][rednoise]") {
+    using Status = PreprocessReport::RedNoise::Status;
+    // An even and an odd length (both median parities) with the burst,
+    // spikes and gap of red_stress_series(): every threaded whitening step.
+    for (const SizeType n :
+         {SizeType{1} << 19U, (SizeType{1} << 19U) + 12'345}) {
+        const auto raw = red_stress_series(n, 241, 3);
+        PreprocessOptions opt;
+        opt.filter_window = 100.0;
+        opt.red_noise     = loki::io::RedNoiseMode::kPowerLaw;
+        const auto a      = run(raw, opt, 1);
+        const auto b      = run(raw, opt, 8);
+        REQUIRE(a.rep.red_noise.has_value());
+        REQUIRE(a.rep.red_noise->status == Status::kWhitened);
+        UNSCOPED_INFO("n=" << n);
+        require_bit_exact(a, b);
+    }
+}
+
+TEST_CASE("preprocess: red_noise reports each bypass status on CPU and CUDA",
+          "[io][preprocess][rednoise]") {
+    using Status      = PreprocessReport::RedNoise::Status;
+    const auto raw    = white(SizeType{1} << 18U, 77);
+    const bool cuda   = loki::is_available(loki::Backend::kCUDA);
+    const auto expect = [&](const PreprocessOptions& o, double tsamp,
+                            SizeType n, Status want) {
+        const std::vector<float> x(
+            raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(n));
+        const auto cpu = run(x, o, 1, tsamp);
+        REQUIRE(cpu.rep.red_noise.has_value());
+        CHECK(cpu.rep.red_noise->status == want);
+        if (cuda) {
+            const auto gpu = run_cuda(x, o, tsamp);
+            require_same_red_noise(cpu.rep, gpu.rep);
+        }
+    };
+    PreprocessOptions opt;
+    opt.filter_window = 20.0;
+    opt.red_noise     = loki::io::RedNoiseMode::kPowerLaw;
+    const SizeType n  = raw.size();
+    SECTION("sample rate below the low-pass grid: insufficient data") {
+        expect(opt, 0.01, n, Status::kInsufficientData);
+    }
+    SECTION("11 octaves (W = 10 s at 1 ms): no gate threshold") {
+        auto o          = opt;
+        o.filter_window = 10.0;
+        expect(o, kTsamp, n, Status::kGateUnavailable);
+    }
+    SECTION("series shorter than the gate table: no gate threshold") {
+        expect(opt, kTsamp, 5000, Status::kGateUnavailable);
+    }
+    SECTION("model slope outside the guard: bound guard") {
+        auto o            = opt;
+        o.red_noise_model = loki::io::PsdModel{.f_knee = 2.0, .alpha = 0.4};
+        expect(o, kTsamp, n, Status::kBoundGuard);
+    }
+    SECTION("knee next to the block Nyquist: low-pass design fails") {
+        auto o            = opt;
+        o.red_noise_model = loki::io::PsdModel{.f_knee = 120.0, .alpha = 3.0};
+        expect(o, kTsamp, n, Status::kDesignFailed);
+    }
+}
+
+TEST_CASE("preprocess: quantised red_noise matches bit for bit on CPU and CUDA",
+          "[io][preprocess][rednoise][quantisation]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("no CUDA backend");
+    }
+    auto red = red_stress_series(SizeType{1} << 19U, 58, 2);
+    for (auto& v : red) {
+        v = std::nearbyint(v);
+    }
+    PreprocessOptions ro;
+    ro.filter_window = 20.0;
+    ro.red_noise     = loki::io::RedNoiseMode::kPowerLaw;
+    const auto cpu   = run(red, ro, 1);
+    const auto gpu   = run_cuda(red, ro);
+    REQUIRE(cpu.rep.quantisation_step == 1.0);
+    REQUIRE(gpu.rep.quantisation_step == 1.0);
+    REQUIRE(cpu.rep.red_noise.has_value());
+    REQUIRE(cpu.rep.red_noise->status ==
+            PreprocessReport::RedNoise::Status::kWhitened);
+    require_bit_exact(cpu, gpu);
 }

@@ -98,6 +98,24 @@ the FFA and EP workloads and the comparison tools).
 |---|---|
 | pocketfft → ducc0 | Port worked (427/427 tests with `ducc0_0_42_0`) but measured 0.6× on 16384 × 16–64 rows and about 0.5× on repeated prime lengths on ARM. Reverted. Only an x86 benchmark (Zen 4 AVX-512 and AVX2) can reopen it, and only if a profile shows pocketfft as a measurable share of CPU time. If retried: never define `DUCC0_NO_LOWLEVEL_THREADING`; call `ducc0::resize_thread_pool(1)` once, outside OpenMP. |
 
+### Red-noise whitening (`[preprocessing] red_noise`)
+
+| Idea | Why not |
+|---|---|
+| Whole-series FFT PSD whitening as the primary path | Rejected by design: a transform of the whole series and about 2 GB of device memory at 2^27 samples. The time-domain power-law filter has no transform. |
+| Small-FFT fallback (PSD of the block series, IIR times a 1023-tap FIR for the residual), climbed when the power-law fit misfits | Removed. Correlated adjacent samples (lag-1 0.3-0.5 in red noise) tripped its misfit trigger every time and it then left a lowest-band null of 1.6-2.7 and 406-888 FFA trials above 7 sigma, against 1.04-1.07 for the power-law filter on the same fit. A short-lag contrast to guard it alerts on 8 of 19 real 64 µs survey series and on all four 49 µs series tested, so the guard would block most real data. What it gave, and the power-law filter does not: narrow spectral humps and very bright slow pulsars (see `docs/preprocessing.md`). |
+| Segmented power-law fit (100-300 s segments, blended IIR) | Fixed a synthetic drifting knee, but failed a 49 µs series with a 50-1000 Hz plateau and series with spectral humps. |
+| Autoregressive (Burg) or rational fit of the spectrum | Its poles land on a bright pulsar's harmonics: it fits lines. |
+| Block-rate conjugate-gradient gap inpainting | Condition number 4.5e2 / 4.6e3 / 3.7e4 for a 5 s gap at alpha 2 / 3 / 4, 41-51 iterations per gap; Jacobi preconditioning does nothing. Anchored linear fill of block means is enough. |
+| Standardising with the block MAD sigma before whitening | At alpha 4 the null standard deviation is 1.40 against 1.02 with the first-difference sigma; a 2x sigma step loses 5-10 % of clean samples against under 0.5 %. |
+| Re-estimating the baseline after whitening (as the zap path does) | Null standard deviation in 0.1-0.4 Hz of 1.20 at alpha 2 and 5.3 at alpha 3: a second baseline puts back up to a quarter of the raw red noise near `f ~ 1 / W`. The baseline stays frozen after the first pass; only sigma is re-estimated. |
+| IIR cascade forced to unit gain at Nyquist | At least 18.5 % response error at `f_knee = 20 Hz`, `alpha = 0.5`, 244 Hz block rate. Free-gain six-biquad fit: 0.6 % worst case. |
+| Three FP32 prefix sums for difference-of-boxcar scoring | Cancellation: up to 8.2 (serial) and 16.4 (warp) S/N error at 1024 bins. |
+| Difference of quadratic B-splines as a second scorer | Dominated by a shifted single B-spline at half the passes. That scorer itself gains about 4 percentage points of detections at 1 % false-alarm rate only for steep red noise (alpha about 3) and nothing on real series (alpha 1.0-1.3); parked. |
+| Parallel (tree) prefix sums for the block running means on the GPU | Rejected by design (not tried): it changes the default path's bits, since the CPU sums in order. The one-thread kernels cost about 16 ms at 2^27. |
+| Chunked IIR with a warm-up overlap instead of the exact scan | Approximate, and the poles sit near 1: about 30k blocks of warm-up at `W = 100 s`. The exact chunked scan costs twice the IIR arithmetic and no approximation. |
+| Per-region empirical calibration of the folded-score variance for EP | Not needed: whitened EP keeps survivors per level within 2 % of white noise at the peak levels, with no ring overloads. |
+
 ## Kept after measurement
 
 - `BranchOffsetOutIter` (CUDA): an end-to-end A/B is below noise (2^25 jerk
@@ -355,6 +373,98 @@ finer lower levels, 40 GB, RTX 6000 Ada, 24 injected pulsars at S/N 25,
 duty 0.03): mean S/N 22.17 / 22.50 / 22.44 and GPU wall 97 / 86 / 49 s
 at factor 1.25 / 1.5 / 2.0. The factor sets the time resolution across a
 region, not the duty-cycle resolution, and stays a user setting.
+
+### Red-noise whitening runtime (`[preprocessing] red_noise = "power_law"`)
+
+Measured 2026-12-13 on an RTX 6000 Ada node (driver 550.54, AMD EPYC 9654),
+synthetic red noise (`f_knee = 2 Hz`, `alpha = 2`) at 49.152 µs, `W = 20 s`,
+CLI wall time, median of 5 (CUDA, 1 host thread) or 3 (CPU, 8 threads)
+runs. FFA: 0.5-500 Hz, `nbins = 32` (a cheap sweep, so the largest share).
+EP: 10-100 Hz, acceleration ±5 m/s², 8 runs, `min_pd = 0.7`.
+
+| Backend | Series | Search | Off | On | Added |
+|---|---|---|---|---|---|
+| CUDA | 2^27 | FFA | 4.11 s | 4.36 s | +6.2 % |
+| CUDA | 2^27 | EP | 15.20 s | 15.29 s | +0.6 % |
+| CUDA | 2^24 | FFA / EP | 1.58 / 3.87 s | 1.58 / 3.91 s | +0.1 / +0.8 % |
+| CPU | 2^27 | FFA | 21.13 s | 23.03 s | +9.0 % |
+| CPU | 2^24 | FFA | 3.37 s | 3.57 s | +5.8 % |
+| CPU | 2^24 | EP | 6.80 s | 7.02 s | +3.3 % |
+
+The default path (`"off"`) runs in the same time as at the commit before
+these two fixes (within the run-to-run spread). Preprocessing alone at 2^27 on CUDA: 312 ms off, 644-650 ms on; on
+the CPU (8 threads) at 2^24: 159 ms off, 406 ms on, and 873 / 2274 ms on
+one thread. Two fixes, both bit-identical:
+
+- The CUDA octave kernel skips the three weight divisions and the square
+  root when all three samples of a second difference are valid (the
+  weights are then exactly 1, so the denominator is `sqrt(6)`). FP64
+  division is slow on this GPU class: the kernel had taken 234 ms of the
+  756 ms preprocessing at 2^27, which is now 644-650 ms.
+- The CPU whitening steps (first-pass medians and clip, octave statistics,
+  low-pass subtraction) ran on one thread whatever `nthreads` was: +12 s
+  at 2^27 on 8 threads. They now run over the blocks in parallel, and the
+  octave median is an exact parallel selection (a 16-bit key histogram,
+  then `nth_element` on the one bucket that holds the middle rank). The
+  results are the same for every thread count.
+
+The 12-section IIR on the block means, then on the host, has since moved
+to the device as a chunked scan (next section).
+
+### Device-resident robust preprocessing (CUDA)
+
+The CUDA backend uploads the series once and keeps every block array on the
+device; the block steps run as kernels with the host's operation order, and
+the low-pass IIR runs as a chunked scan (`docs/preprocessing.md`). Measured
+2026-12-14 on an RTX 6000 Ada node (driver 550.54, AMD EPYC 9654), against
+the commit before (both CLIs built with the release preset), the same
+inputs and configs as the table above, interleaved runs:
+
+| Measure | Before | After |
+|---|---|---|
+| `io.preprocess`, CUDA, off, 2^23 / 2^24 / 2^27 samples (median of 9, upload and result download included) | 43 / 60 / 323 ms | 44 / 59 / 269 ms |
+| same, on | 65 / 102 / 631 ms | 58 / 80 / 451 ms |
+| Device-to-host copies during preprocessing passes, CLI FFA 2^27, off | 55 copies, 29.4 MB | 80 scalars, 1 KB (+ ~400 KB final report) |
+| same, on | 115 copies, 102.9 MB | 123 scalars, 1 KB (+ ~400 KB final report) |
+| Peak device memory of `io.preprocess` above the context, 2^27 off / on | 1160 / 1168 MiB | 1186 / 1282 MiB |
+
+CLI wall times (CUDA FFA and EP at 2^24 and 2^27, CPU 8 threads FFA and EP
+at 2^24, CPU 1 thread FFA at 2^24 on) are unchanged within the run-to-run
+spread (9 repeats on CUDA; FFA at 2^27 on 4.24 to 4.05 s); search
+outputs are identical with `"off"`, and identical with
+`"on"` apart from float-level per-level pruning statistics of EP. On the
+CPU the scan does twice the IIR arithmetic but runs over the chunks in
+parallel; one thread is unchanged (2.3 s preprocessing at 2^24).
+
+Thrust's sorts, selections and scans take their scratch from the
+stream's memory pool (`cudaMallocAsync`): with plain `cudaMalloc` /
+`cudaFree` every call synchronised the device, about 26 ms per call of
+`io.preprocess` at 2^23, which made short series slower than before.
+
+Two running means of the default path (sequential double prefix sums, so
+the bits match the CPU's) run as one-thread kernels: about 16 ms of the
+106 ms of kernel time at 2^27 off.
+
+### Red-noise whitening: validation
+
+Measured 2026-12-13 on the same node, CPU and CUDA (bit-identical
+red-noise output). "Null" is the standard deviation of folded noise
+relative to white noise (pass: mean 0.95-1.02 with its 2-sigma interval
+inside 0.94-1.03).
+
+| Test | Result |
+|---|---|
+| Gate table closure, white noise | 98.6-99.2 % kept closed at its 99 % point, up to `N = 2^27` and `N = 1e8` |
+| White noise whitened (all geometries, 300-384 draws each) | 0 of 768 at 2^27; 0 in every cell elsewhere |
+| White, 8-bit and 3 %-masked white input | 0 of 288 whitened |
+| `alpha` near 1 (gate dead zone) | gate stays closed; folded noise 1.02-1.07 left unwhitened (whitening with the true model: 0.98-1.00); no trials above 7 sigma |
+| Null, `alpha` 3-4, `W` 20 and 100 s, 48-96 draws | pass in every cell except `alpha = 4`, `f_knee = 2 Hz`, `W = 100 s` (1.02-1.05) |
+| Ceiling comparison, 64 draws (`W` 20 and 100 s) | pass on white, `W = 20 s` `alpha = 3`, and `W = 100 s` `alpha = 4` (1.015 vs 1.037 for the FFT ceiling); `W = 20 s`, `alpha = 2`, `f_knee = 1 Hz` compresses `0.1-0.4 Hz` (below `10 / W`) to `0.950 +- 0.006` (FFT ceiling 0.968), 0 trials above 7 sigma |
+| 19 real 8-bit 64 µs survey series | all whitened; pulsar S/N over the local 99.9th noise percentile: median gain 1.09 (`W = 20 s`) and 1.26 (`W = 100 s`); same on the half not used for tuning (1.07, 1.28) |
+| 11 real series without red noise | none whitened |
+| Millisecond pulsars (180 Hz real, 200 Hz injected) | 180 Hz gains 7-18 %; injected: mean change -0.8 % to +0.1 % per case (worst single phase -2.8 %) |
+| EP, whitened red noise, 16 seeds | survivors per level 0.7-0.9 of white noise, no ring overloads; 336 of 336 injected accelerated pulsars at rank 1 |
+| Lag-1 correlated samples (0.3-0.5) | not modelled: see `docs/preprocessing.md` |
 
 ### Spectral zap modes
 
