@@ -108,13 +108,13 @@ start tutorial_DM00.00__mid__b0__ffa_accel (attempt 1, 4.0 GB)
 start tutorial_DM00.00__mid__b0__ep_accel (attempt 1, 4.0 GB)
 ...
 done 8  running 0  queued 0  pending 0  failed 0  of 8
-collect: 19 unit candidates from 8 of 8 units in 3 groups; 3 selected, 0 removed (ledger demo/collect/ledger.jsonl)
+collect: 17 unit candidates from 8 of 8 units in 3 groups; 3 selected, 0 removed (ledger demo/collect/ledger.jsonl)
 evaluate: 1 of 1 catalogued pulsars in band found
 evaluate: 1 lines in tutorial_DM00.00
 evaluate: 1 groups lie on a line
-fold: group 0 at 142.298466 Hz: S/N 16.90 (search 17.02, control 2.69, halves 11.61/13.35; taylor)
-fold: group 1 at 150.005448 Hz: S/N 15.34 (search 16.24, control 2.74, halves 11.14/10.86; taylor)
-fold: group 2 at 117.100310 Hz: S/N 14.03 (search 15.41, control 2.77, halves 10.54/10.94; taylor)
+fold: group 0 at 142.301570 Hz: S/N 16.36 (search 17.22, control 2.72, halves 11.64/11.94; taylor)
+fold: group 1 at 150.005448 Hz: S/N 15.34 (search 15.88, control 2.74, halves 11.14/10.86; taylor)
+fold: group 2 at 117.098800 Hz: S/N 14.26 (search 15.30, control 2.59, halves 10.30/11.01; taylor)
 report: demo/report/index.html
 ```
 
@@ -129,7 +129,7 @@ On another machine the last digits may differ. What each line means:
   its four units.
 - **submit** runs each unit in its own process. A unit writes `out/<unit>.h5`
   (loki's candidates with the run's provenance) and `out/<unit>.json`.
-- **collect** groups the 19 unit candidates across units: candidates from any
+- **collect** groups the 17 unit candidates across units: candidates from any
   box or DM within two frequency resolutions 1/T are one source. Three groups
   remain, one per source. Each group is labelled by where it is strongest:
   PSR_A and PSR_B are `dispersed` (strongest at DM 40 and 20), and the
@@ -140,7 +140,7 @@ On another machine the last digits may differ. What each line means:
 - **fold** folds each group's strongest candidate with loki's own model of
   its leaf, and checks it three ways:
   - a control fold at 1.002 times the frequency, where a real signal smears
-    (S/N 2.7 to 2.8 here);
+    (S/N 2.6 to 2.7 here);
   - the two halves of the observation, which a steady signal fills about
     equally;
   - its S/N at every DM.
