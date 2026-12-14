@@ -66,6 +66,9 @@ common candidate tables, described in loki's `docs/candidates.md`:
     report, else the git checkout loki was imported from (an editable install;
     "-dirty" with uncommitted changes), else "unknown". Its library is named by
     `libloki_sha256`;
+  - `eta_schedule`, loki's FFA tolerance ratio for each level below the top
+    (empty: one `eta` for all), which loki sets by default and `survey.toml`
+    does not name;
   - `candidates_republished` and `resumed_from`, which say whether the
     candidate step ran again from loki's spool;
   - `/survey/leaves` (EP only), each candidate's final leaf, which `fold`
@@ -84,7 +87,7 @@ common candidate tables, described in loki's `docs/candidates.md`:
 - `science_sha256`;
 - `candidates_republished` and `resumed_from`;
 - `loki`, the loki the unit ran: its commit, or `libloki_sha256` when the commit
-  is unknown or "-dirty", as `loki.json` records it.
+  is unknown or "-dirty", as `loki.json` records it, and `eta_schedule`.
 
 A new loki can change what a search does with `survey.toml` unchanged (a new
 default), so the units of one run all search with one loki. The first unit

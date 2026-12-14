@@ -10,7 +10,14 @@ import numpy as np
 
 from loki import libloki
 from loki_survey.cli import main
-from loki_survey.plan import loki_candidate_defaults, options_record
+from loki_survey.config import load_resolved
+from loki_survey.plan import (
+    load_units,
+    loki_candidate_defaults,
+    options_record,
+    search_config,
+)
+from loki_survey.rundir import RunDir
 
 from .conftest import write_site
 
@@ -109,7 +116,16 @@ def test_simulated_pulsar_is_found(tmp_path: Path, unit_python: str) -> None:
         assert best >= RECOVER_SNR_MIN, f"{box}: best S/N {best:.2f}"
         with h5py.File(run / "out" / f"{uid}.h5", "r") as handle:
             assert "science_sha256" in handle["survey"].attrs
+            ran_schedule = json.loads(handle["survey"].attrs["eta_schedule"])
         assert (run / "out" / "raw").is_dir()
+        # Each unit records the FFA tolerance schedule loki gave its search, which
+        # survey.toml does not name, and the loki it ran, which is the run's.
+        unit = {u.id: u for u in load_units(RunDir.at(run))}[uid]
+        expected = list(search_config(load_resolved(RunDir.at(run)), unit).eta_schedule)
+        assert ran_schedule == expected
+        done = json.loads((run / "out" / f"{uid}.json").read_text())
+        assert done["eta_schedule"] == expected
+        assert done["loki"] == json.loads((run / "loki.json").read_text())["loki"]
 
     # Each unit ran loki's candidate options for its kind, as resolved.json
     # records them: the EP unit reduces its leaves per run, the FFA unit keeps

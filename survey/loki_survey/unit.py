@@ -505,6 +505,9 @@ def run_unit(run: RunDir, unit_id: str, attempt: int) -> dict[str, Any]:
         "inputs_sha256": manifest["inputs_sha256"],
         "arrays_sha256": manifest["arrays"][str(unit.downsample)],
         "versions": code,
+        # loki's FFA tolerance ratio per level below the top (empty: uniform
+        # eta), which loki sets by default and survey.toml does not name.
+        "eta_schedule": list(search_config(resolved, unit).eta_schedule),
         "host": platform.node(),
         "attempt": attempt,
         "backend": resolved.site.backend,
@@ -538,6 +541,7 @@ def run_unit(run: RunDir, unit_id: str, attempt: int) -> dict[str, Any]:
         "output_sha256": sha256_file(run.unit_output(unit_id)),
         "science_sha256": resolved.science_sha256,
         "loki": loki_identity(code),
+        "eta_schedule": provenance["eta_schedule"],
     }
     atomic_write_json(run.unit_summary(unit_id), summary)
     shutil.rmtree(workdir, ignore_errors=True)

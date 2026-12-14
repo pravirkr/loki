@@ -52,7 +52,8 @@ interruption picks up where it stopped.
   change between runs without invalidating results.
 - The units of one run search with one loki, which the first unit records in
   `loki.json`: a unit with another stops before searching (see
-  [docs/outputs.md](docs/outputs.md)).
+  [docs/outputs.md](docs/outputs.md)). `[search] eta` goes to loki as it is,
+  so it means what that loki's `eta` means.
 
 ## Units
 
