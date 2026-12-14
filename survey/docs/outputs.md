@@ -34,6 +34,15 @@ the science and analysis hashes, the code versions, and `candidate_options`:
 per kind of unit (`ffa`, `ep`), the loki candidate options its units run,
 loki's defaults for that kind with `[candidates]` applied.
 
+Each `prep/<series>/manifest.json` records the preprocessing options loki ran
+with and what its preprocessing did:
+- the samples masked, clipped and zapped;
+- `quantisation_step`, the step loki found in integer-valued input, whose
+  statistics it dithers (0 for a continuous series);
+- with `red_noise` on, loki's red-noise report, as loki's own searches write
+  it in `/processing/red_noise`: `status` is "whitened", or says why the
+  series was left unwhitened.
+
 ## Unit outputs: `out/<unit>.h5` and `out/<unit>.json`
 
 A unit is one series × frequency band × search box. Its id says which, for

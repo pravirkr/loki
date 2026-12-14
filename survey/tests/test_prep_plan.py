@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
+from loki import libloki
+from loki_survey.cli import main
 from loki_survey.config import Box, Orbit, Region, parse_survey, resolve
 from loki_survey.plan import (
     Unit,
@@ -20,19 +22,30 @@ from loki_survey.plan import (
     write_units,
 )
 from loki_survey.prep import (
+    MANIFEST,
     downsample,
     inf_off_ranges,
     preprocess_options,
     truncated_length,
 )
-from loki_survey.rundir import RunDir
+from loki_survey.rundir import RunDir, read_json
 from loki_survey.unit import keeps_raw
 
-from .test_end_to_end import SURVEY
+from .conftest import write_site
+from .test_end_to_end import DT, NSAMPS, SURVEY
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+# loki's red-noise statuses as it writes them in /processing/red_noise.
+RED_NOISE_STATUSES = {
+    "whitened",
+    "gate closed",
+    "bound guard",
+    "gate unavailable",
+    "insufficient data",
+    "design failed",
+}
 
 
 def region(**kw: object) -> Region:
@@ -235,6 +248,29 @@ def test_preprocess_refuses_what_loki_does_not_take(table: str, message: str) ->
     survey = parse_survey(tomllib.loads(with_preprocess(table)))
     with pytest.raises(ValueError, match=message):
         preprocess_options(survey)
+
+
+def test_prep_records_what_loki_preprocessing_did(
+    tmp_path: Path,
+    unit_python: str,
+) -> None:
+    run = tmp_path / "run"
+    (run / "data").mkdir(parents=True)
+    rng = np.random.default_rng(1)
+    # Integer-valued, as summed 8-bit samples are, with the noise only a few
+    # steps wide: loki finds the lattice and reports its step.
+    ts = np.round(2.0 * rng.standard_normal(NSAMPS) + 20.0).astype(np.float32)
+    libloki.io.TimeSeries(ts, np.ones_like(ts), DT).write(str(run / "data" / "int.dat"))
+    (run / "survey.toml").write_text(with_preprocess('red_noise = "power_law"'))
+    write_site(run, unit_python)
+    for step in ("check", "prep"):
+        assert main([step, str(run)]) == 0
+    manifest = read_json(RunDir.at(run).prep_dir / "int" / MANIFEST)
+    assert manifest["preprocess"]["red_noise"] == "PowerLaw"
+    assert manifest["preprocess"]["quantisation"] == "Auto"
+    report = manifest["preprocess_report"]
+    assert report["quantisation_step"] == 1.0
+    assert report["red_noise"]["status"] in RED_NOISE_STATUSES
 
 
 def test_raw_sample_is_fixed_and_near_the_fraction() -> None:

@@ -140,6 +140,31 @@ def preprocess_record(options: Any) -> dict[str, Any]:  # noqa: ANN401
     return record
 
 
+def red_noise_record(report: Any) -> dict[str, Any] | None:  # noqa: ANN401
+    """Loki's red-noise report as loki writes it in /processing/red_noise.
+
+    None when ``red_noise`` is off. Any status but "whitened" left the series
+    unwhitened.
+    """
+    if report is None:
+        return None
+    return {
+        "status": toml_name(report.status.name).replace("_", " "),
+        "gate_stat": float(report.gate_stat),
+        "gate_threshold": float(report.gate_threshold),
+        "gate_table_version": str(report.gate_table_version),
+        "f_knee": float(report.model.f_knee),
+        "alpha": float(report.model.alpha),
+        "dec_block": int(report.dec_block),
+        "f_hp": float(report.f_hp),
+        "design_error": float(report.design_error),
+        "n_first_pass": int(report.n_first_pass),
+        "octave_scale": [float(x) for x in report.octave_scale],
+        "octave_var": [float(x) for x in report.octave_var],
+        "octave_count": [float(x) for x in report.octave_count],
+    }
+
+
 def _observation(ts: Any) -> dict[str, Any]:  # noqa: ANN401
     obs = ts.observation
     return {
@@ -221,6 +246,8 @@ def prep_series(
             "longest_masked_run": int(report.longest_masked_run),
             "zero_weight_fraction": float(report.zero_weight_fraction),
             "baseline_window": float(report.baseline_window),
+            "quantisation_step": float(report.quantisation_step),
+            "red_noise": red_noise_record(report.red_noise),
         },
         "arrays": arrays,
     }
