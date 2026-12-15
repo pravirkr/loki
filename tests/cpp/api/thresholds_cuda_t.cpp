@@ -235,8 +235,11 @@ TEST_CASE("CUDA DynamicThresholdScheme rejects invalid input",
                       std::invalid_argument);
     REQUIRE_THROWS_AS(make(ok, 64, 0.0F, 0.3F, 1.5F, 256),
                       std::invalid_argument);
-    REQUIRE_THROWS_AS(make(ok, 64, 0.05F, 1.0F, 1.5F, 256),
+    REQUIRE_THROWS_AS(make(ok, 64, 0.05F, 0.0F, 1.5F, 256),
                       std::invalid_argument);
+    REQUIRE_THROWS_AS(make(ok, 64, 0.05F, 1.1F, 1.5F, 256),
+                      std::invalid_argument);
+    REQUIRE_NOTHROW(make(ok, 64, 0.05F, 1.0F, 1.5F, 256));
     REQUIRE_THROWS_AS(make(ok, 64, 0.05F, 0.3F, 0.0F, 256),
                       std::invalid_argument);
     REQUIRE_THROWS_AS(make(ok, 64, 0.05F, 0.3F, 1.5F, 0),

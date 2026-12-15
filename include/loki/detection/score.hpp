@@ -11,6 +11,15 @@
 
 namespace loki::detection {
 
+/// Scoring statistic used by FFA, EP, DTS, and refold.
+enum class ScoreMode : std::uint8_t {
+    kBoxcarGlrt       = 0,
+    kDoubleBoxcarGlrt = 1,
+};
+
+[[nodiscard]] std::string_view to_string(ScoreMode mode) noexcept;
+[[nodiscard]] ScoreMode parse_score_mode(std::string_view name);
+
 class MatchedFilter {
 public:
     MatchedFilter(std::span<const SizeType> widths_arr,
@@ -42,12 +51,18 @@ struct BoxcarWidthsCache {
     std::vector<float> b_vals;
     std::vector<float> fold_norm_buffer;
     std::vector<float> psum_buffer;
+    std::vector<SizeType> canon_widths;
+    SizeType canon_wmax{1};
+    std::vector<float> canon_h_vals;
+    std::vector<float> canon_b_vals;
+    std::vector<uint8_t> canon_flags;
+    bool has_wide{false};
 
     BoxcarWidthsCache(std::span<const SizeType> widths, SizeType nbins);
 };
 
-// Generate boxcar width trials for matched filtering: steps of wtsp from 1,
-// ending at min(floor(ducy_max * fold_bins), fold_bins - 1)
+// Generate mirrored log-odds boxcar width trials in
+// [1, min(floor(ducy_max * fold_bins), fold_bins - 1)]
 std::vector<SizeType> generate_box_width_trials(SizeType fold_bins,
                                                 double ducy_max = 0.2,
                                                 double wtsp     = 1.5);

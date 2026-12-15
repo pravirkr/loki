@@ -1,6 +1,8 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <variant>
 #include <vector>
 
 #include <pybind11/functional.h>
@@ -21,6 +23,19 @@ using search::FFASearchConfig;
 using search::PulsarSearchConfig;
 
 namespace py = pybind11;
+
+namespace {
+
+using ScoreModeArg = std::variant<detection::ScoreMode, std::string>;
+
+detection::ScoreMode resolve_score_mode(const ScoreModeArg& arg) {
+    if (const auto* mode = std::get_if<detection::ScoreMode>(&arg)) {
+        return *mode;
+    }
+    return detection::parse_score_mode(std::get<std::string>(arg));
+}
+
+} // namespace
 
 void bind_configs(py::module_& m) {
     auto m_configs = m.def_submodule("configs", "Configs submodule");
@@ -72,7 +87,8 @@ void bind_configs(py::module_& m) {
                     SizeType nbins_max, SizeType nbins_min_lossy_bf,
                     std::optional<SizeType> bseg_brute,
                     std::optional<SizeType> nsegments, double snr_min,
-                    SizeType max_passing_candidates, bool use_boxcar_kadane) {
+                    SizeType max_passing_candidates, bool use_boxcar_kadane,
+                    const ScoreModeArg& score_mode) {
                      if (param_limits.ndim() != 2 ||
                          param_limits.shape(1) != 2) {
                          throw std::invalid_argument(
@@ -95,7 +111,7 @@ void bind_configs(py::module_& m) {
                          use_fourier, nthreads, max_process_memory_gb,
                          region_growth_factor, nbins_max, nbins_min_lossy_bf,
                          bseg_brute, nsegments, snr_min, max_passing_candidates,
-                         use_boxcar_kadane);
+                         use_boxcar_kadane, resolve_score_mode(score_mode));
                  }),
              py::arg("nsamps"), py::arg("tsamp"), py::arg("nbins"),
              py::arg("eta"), py::arg("param_limits"), py::arg("ducy_max") = 0.2,
@@ -106,7 +122,9 @@ void bind_configs(py::module_& m) {
              py::arg("bseg_brute")         = std::nullopt,
              py::arg("nsegments") = std::nullopt, py::arg("snr_min") = 7.0,
              py::arg("max_passing_candidates") = 1U << 22U, // 4M
-             py::arg("use_boxcar_kadane")      = false)
+             py::arg("use_boxcar_kadane")      = false, py::kw_only(),
+             py::arg("score_mode") =
+                 ScoreModeArg{detection::ScoreMode::kBoxcarGlrt})
         .def_property_readonly("nsamps", &FFASearchConfig::get_nsamps)
         .def_property_readonly("nsamps_input",
                                &FFASearchConfig::get_nsamps_input)
@@ -132,6 +150,8 @@ void bind_configs(py::module_& m) {
         .def_property_readonly("nsegments", &FFASearchConfig::get_nsegments)
         .def_property_readonly("bseg_ffa", &FFASearchConfig::get_bseg_ffa)
         .def_property_readonly("use_fourier", &FFASearchConfig::get_use_fourier)
+        .def_property_readonly("score_mode", &FFASearchConfig::get_score_mode,
+                               "Scoring statistic (ScoreMode).")
         .def_property_readonly("use_conservative_tile",
                                &FFASearchConfig::get_use_conservative_tile)
         .def_property_readonly("nthreads", &FFASearchConfig::get_nthreads)
@@ -166,6 +186,14 @@ void bind_configs(py::module_& m) {
              py::arg("target_n_segs") = 128)
         .def("with_nsegments", &FFASearchConfig::with_nsegments,
              py::arg("nsegments"))
+        .def(
+            "with_score_mode",
+            [](const FFASearchConfig& self, const ScoreModeArg& mode) {
+                return self.with_score_mode(resolve_score_mode(mode));
+            },
+            py::arg("score_mode"),
+            "Return a copy with the given scoring statistic (ScoreMode or "
+            "string).")
         .def("with_eta_schedule", &FFASearchConfig::with_eta_schedule,
              py::arg("ratios"),
              "FFA searches only: tolerance ratio per level below the top "
@@ -202,7 +230,8 @@ void bind_configs(py::module_& m) {
                     bool use_boxcar_kadane, std::optional<double> target_snr,
                     double overflow_keep_fraction,
                     std::optional<double> p_orb_max,
-                    double tree_capacity_factor, SizeType late_archive_top_k) {
+                    double tree_capacity_factor, SizeType late_archive_top_k,
+                    const ScoreModeArg& score_mode) {
                      if (param_limits.ndim() != 2 ||
                          param_limits.shape(1) != 2) {
                          throw std::invalid_argument(
@@ -230,7 +259,8 @@ void bind_configs(py::module_& m) {
                              p_orb_min, m_c_max, m_p_min,
                              propagator_significance, validation_significance,
                              use_conservative_tile, use_boxcar_kadane,
-                             target_snr, overflow_keep_fraction)
+                             target_snr, overflow_keep_fraction,
+                             resolve_score_mode(score_mode))
                              .with_p_orb_max(p_orb_max)
                              .with_tree_capacity_factor(tree_capacity_factor)
                              .with_late_archive_top_k(late_archive_top_k));
@@ -254,7 +284,9 @@ void bind_configs(py::module_& m) {
              py::arg("overflow_keep_fraction")  = 0.5,
              py::arg("p_orb_max")               = std::nullopt,
              py::arg("tree_capacity_factor")    = 1.0,
-             py::arg("late_archive_top_k")      = 64)
+             py::arg("late_archive_top_k")      = 64,
+             py::arg("score_mode") =
+                 ScoreModeArg{detection::ScoreMode::kBoxcarGlrt})
         .def_property_readonly(
             "target_snr", &PulsarSearchConfig::get_target_snr,
             "EP entropic information limit; None selects the parameter-count "
@@ -292,6 +324,14 @@ void bind_configs(py::module_& m) {
             "greedy end-of-run extension (0 disables).")
         .def("with_late_archive_top_k",
              &PulsarSearchConfig::with_late_archive_top_k, py::arg("top_k"))
+        .def(
+            "with_score_mode",
+            [](const PulsarSearchConfig& self, const ScoreModeArg& mode) {
+                return self.with_score_mode(resolve_score_mode(mode));
+            },
+            py::arg("score_mode"),
+            "Return a copy with the given scoring statistic (ScoreMode or "
+            "string), keeping EP fields.")
         .def("with_ep_default_nsegments",
              &PulsarSearchConfig::with_ep_default_nsegments,
              py::arg("target_n_segs") = PulsarSearchConfig::kDefaultEPSegments)
@@ -348,6 +388,11 @@ void bind_configs(py::module_& m) {
         .def_readwrite("snr_min", &FTC::snr_min)
         .def_readwrite("use_fourier", &FTC::use_fourier)
         .def_readwrite("use_boxcar_kadane", &FTC::use_boxcar_kadane)
+        .def_property(
+            "score_mode", [](const FTC& self) { return self.score_mode; },
+            [](FTC& self, const ScoreModeArg& mode) {
+                self.score_mode = resolve_score_mode(mode);
+            })
         .def_readwrite("nsamps", &FTC::nsamps)
         .def_readwrite("tsamp", &FTC::tsamp)
         .def_readwrite("nthreads", &FTC::nthreads)

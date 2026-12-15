@@ -44,6 +44,7 @@
 #include "loki/common/plans.hpp"
 #include "loki/common/progress.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/io/candidate_file.hpp"
 #include "loki/io/preprocess.hpp"
 #include "loki/io/search_series.hpp"
@@ -3886,6 +3887,7 @@ int main(int argc, char** argv) {
     grp_range->add_option("--jerk-max", ffa_cfg.jerk_max,
                           "Maximum jerk in m/s^3");
 
+    std::string score_mode_name;
     auto* grp_search = ffa->add_option_group("Detection & Folding Parameters");
     grp_search->add_option("--nbins", ffa_cfg.nbins,
                            "Phase bin count (default: 64)");
@@ -3898,6 +3900,12 @@ int main(int argc, char** argv) {
                            "Maximum duty cycle to evaluate (default: 0.2)");
     grp_search->add_option("--wtsp", ffa_cfg.wtsp,
                            "Width stepping factor (default: 1.5)");
+    grp_search
+        ->add_option("--score-mode", score_mode_name,
+                     "Scoring statistic: boxcar_glrt (default) or "
+                     "double_boxcar_glrt")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                                  CLI::ignore_case));
     grp_search->add_flag(
         "--fourier,!--time", ffa_cfg.use_fourier,
         "Use Fourier-domain FFA folding (default) or Time-domain folding");
@@ -4093,6 +4101,7 @@ int main(int argc, char** argv) {
                                   ep_cfg.candidates.temporary_directory,
                                   "Directory for bounded external sorting");
 
+    std::string ep_score_mode_name;
     auto* ep_grp_search =
         ep->add_option_group("Detection & Folding Parameters");
     ep_grp_search->add_option("--nbins", ep_cfg.nbins,
@@ -4106,6 +4115,12 @@ int main(int argc, char** argv) {
                               "Maximum duty cycle to evaluate (default: 0.2)");
     ep_grp_search->add_option("--wtsp", ep_cfg.wtsp,
                               "Width stepping factor (default: 1.5)");
+    ep_grp_search
+        ->add_option("--score-mode", ep_score_mode_name,
+                     "Scoring statistic: boxcar_glrt (default) or "
+                     "double_boxcar_glrt")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                                  CLI::ignore_case));
     ep_grp_search->add_flag(
         "--fourier,!--time", ep_cfg.use_fourier,
         "Use Fourier-domain folding (default) or time-domain folding");
@@ -4619,6 +4634,13 @@ int main(int argc, char** argv) {
     }
     if (!ep_backend_name.empty()) {
         ep_cfg.backend = loki::parse_backend(ep_backend_name);
+    }
+    if (!score_mode_name.empty()) {
+        ffa_cfg.score_mode = loki::detection::parse_score_mode(score_mode_name);
+    }
+    if (!ep_score_mode_name.empty()) {
+        ep_cfg.score_mode =
+            loki::detection::parse_score_mode(ep_score_mode_name);
     }
     if (ep_no_plan_cache) {
         ep_cfg.use_plan_cache = false;

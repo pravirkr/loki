@@ -25,6 +25,20 @@ namespace py = pybind11;
 
 void bind_scores(py::module_& m) {
     auto m_scores = m.def_submodule("scores", "Scores submodule");
+    py::enum_<detection::ScoreMode>(
+        m_scores, "ScoreMode",
+        "Scoring statistic used by FFA, EP, DTS, and refold.")
+        .value("BoxcarGlrt", detection::ScoreMode::kBoxcarGlrt)
+        .value("DoubleBoxcarGlrt", detection::ScoreMode::kDoubleBoxcarGlrt);
+    m_scores.def(
+        "parse_score_mode", &detection::parse_score_mode, py::arg("name"),
+        "Parse a score mode name: 'boxcar_glrt' or 'double_boxcar_glrt'.");
+    m_scores.def(
+        "score_mode_to_string",
+        [](detection::ScoreMode mode) {
+            return std::string(detection::to_string(mode));
+        },
+        py::arg("mode"), "Canonical string name of a ScoreMode.");
     py::class_<MatchedFilter>(m_scores, "MatchedFilter")
         .def(py::init(
                  [](const py::array_t<size_t, py::array::c_style>& widths_arr,

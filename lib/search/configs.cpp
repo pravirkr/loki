@@ -197,6 +197,12 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
         std::pair{std::string_view{"phase_kept"}, io::ZapMode::kPhaseKept},
         std::pair{std::string_view{"zero"}, io::ZapMode::kZero},
     };
+    constexpr std::array kScoreModes{
+        std::pair{std::string_view{"boxcar_glrt"},
+                  detection::ScoreMode::kBoxcarGlrt},
+        std::pair{std::string_view{"double_boxcar_glrt"},
+                  detection::ScoreMode::kDoubleBoxcarGlrt},
+    };
     return {
         // [input]
         field<Cfg>("input", "timeseries",
@@ -379,6 +385,9 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
                    [](auto& c) -> auto& { return c.use_fourier; }),
         field<Cfg>("search", "use_boxcar_kadane",
                    [](auto& c) -> auto& { return c.use_boxcar_kadane; }),
+        choice<Cfg>(
+            "search", "score_mode",
+            [](auto& c) -> auto& { return c.score_mode; }, kScoreModes),
         // [performance]
         field<Cfg>("performance", "nthreads",
                    [](auto& c) -> auto& { return c.nthreads; }),
@@ -731,6 +740,9 @@ use_fourier = true
 
 # Peak detection must be the multi-width boxcar; Kadane is not supported
 use_boxcar_kadane = false
+
+# Scoring statistic: "boxcar_glrt" (default) or "double_boxcar_glrt"
+score_mode = "boxcar_glrt"
 
 # Alternative to acc_* and jerk_*: limits of physical circular orbits. The
 # acceleration, jerk (snap, crackle) limits and a Doppler-widened frequency
@@ -1151,7 +1163,8 @@ FFATomlConfig::to_search_config(std::optional<SizeType> override_nsamps,
                         std::nullopt, // one segment: the whole series
                         snr_min,
                         max_passing_candidates,
-                        use_boxcar_kadane};
+                        use_boxcar_kadane,
+                        score_mode};
     // eta_ladder = false: a uniform eta on every FFA level.
     return eta_ladder ? cfg : cfg.with_eta_schedule({});
 }
@@ -1219,6 +1232,7 @@ public:
          double snr_min,
          SizeType max_passing_candidates,
          bool use_boxcar_kadane,
+         detection::ScoreMode score_mode = detection::ScoreMode::kBoxcarGlrt,
          std::optional<SizeType> bseg_ffa_lock = std::nullopt,
          EtaScheduleOrigin eta_schedule_origin = EtaScheduleOrigin::kDefaultFFA,
          std::vector<double> eta_schedule_explicit = {})
@@ -1238,6 +1252,7 @@ public:
           m_snr_min(snr_min),
           m_max_passing_candidates(max_passing_candidates),
           m_use_boxcar_kadane(use_boxcar_kadane),
+          m_score_mode(score_mode),
           m_bseg_brute_explicit(bseg_brute),
           m_nsegments_explicit(nsegments),
           m_bseg_ffa_lock(bseg_brute.has_value() ? std::nullopt
@@ -1329,6 +1344,9 @@ public:
         return m_max_passing_candidates;
     }
     bool get_use_boxcar_kadane() const { return m_use_boxcar_kadane; }
+    detection::ScoreMode get_score_mode() const noexcept {
+        return m_score_mode;
+    }
     double get_tseg_brute() const { return m_tseg_brute; }
     double get_tseg_ffa() const { return m_tseg_ffa; }
     SizeType get_niters_ffa() const { return m_niters_ffa; }
@@ -1455,6 +1473,12 @@ public:
         return make_config(m_nbins, m_eta, m_param_limits, nsegments);
     }
 
+    FFASearchConfig with_score_mode(detection::ScoreMode mode) const {
+        auto copy          = std::make_unique<Impl>(*this);
+        copy->m_score_mode = mode;
+        return FFASearchConfig(std::move(copy));
+    }
+
     FFASearchConfig with_ep_default_nsegments(SizeType target_n_segs) const {
         if (m_nsegments_explicit.has_value()) {
             return make_config(m_nbins, m_eta, m_param_limits,
@@ -1494,8 +1518,9 @@ private:
             m_wtsp, m_use_fourier, m_nthreads, m_max_process_memory_gb,
             m_region_growth_factor, m_nbins_max, m_nbins_min_lossy_bf,
             m_bseg_brute_explicit, nsegments, m_snr_min,
-            m_max_passing_candidates, m_use_boxcar_kadane, bseg_ffa_lock,
-            eta_schedule_origin, std::move(eta_schedule_explicit)));
+            m_max_passing_candidates, m_use_boxcar_kadane, m_score_mode,
+            bseg_ffa_lock, eta_schedule_origin,
+            std::move(eta_schedule_explicit)));
     }
 
     [[nodiscard]] std::vector<double>
@@ -1599,6 +1624,7 @@ private:
     double m_snr_min;
     SizeType m_max_passing_candidates;
     bool m_use_boxcar_kadane;
+    detection::ScoreMode m_score_mode{detection::ScoreMode::kBoxcarGlrt};
     std::optional<SizeType> m_bseg_brute_explicit;
     std::optional<SizeType> m_nsegments_explicit;
     /// Segment length a chunk config must keep (default bseg_brute only).
@@ -2070,7 +2096,8 @@ FFASearchConfig::FFASearchConfig(SizeType nsamps,
                                  std::optional<SizeType> nsegments,
                                  double snr_min,
                                  SizeType max_passing_candidates,
-                                 bool use_boxcar_kadane)
+                                 bool use_boxcar_kadane,
+                                 detection::ScoreMode score_mode)
     : m_impl(std::make_unique<Impl>(nsamps,
                                     tsamp,
                                     nbins,
@@ -2088,7 +2115,8 @@ FFASearchConfig::FFASearchConfig(SizeType nsamps,
                                     nsegments,
                                     snr_min,
                                     max_passing_candidates,
-                                    use_boxcar_kadane)) {}
+                                    use_boxcar_kadane,
+                                    score_mode)) {}
 
 FFASearchConfig::FFASearchConfig(std::unique_ptr<Impl> impl)
     : m_impl(std::move(impl)) {}
@@ -2170,6 +2198,9 @@ SizeType FFASearchConfig::get_max_passing_candidates() const noexcept {
 bool FFASearchConfig::get_use_boxcar_kadane() const noexcept {
     return m_impl->get_use_boxcar_kadane();
 }
+detection::ScoreMode FFASearchConfig::get_score_mode() const noexcept {
+    return m_impl->get_score_mode();
+}
 double FFASearchConfig::get_tseg_brute() const noexcept {
     return m_impl->get_tseg_brute();
 }
@@ -2248,6 +2279,10 @@ FFASearchConfig::with_eta_schedule(std::vector<double> ratios) const {
 }
 FFASearchConfig FFASearchConfig::with_nsegments(SizeType nsegments) const {
     return m_impl->with_nsegments(nsegments);
+}
+FFASearchConfig
+FFASearchConfig::with_score_mode(detection::ScoreMode mode) const {
+    return m_impl->with_score_mode(mode);
 }
 
 FFASearchConfig FFASearchConfig::from_toml(const std::filesystem::path& path,
@@ -2365,7 +2400,8 @@ EPSearchConfig::EPSearchConfig(SizeType nsamps,
                                bool use_conservative_tile,
                                bool use_boxcar_kadane,
                                std::optional<double> target_snr,
-                               double overflow_keep_fraction)
+                               double overflow_keep_fraction,
+                               detection::ScoreMode score_mode)
     : FFASearchConfig(
           std::make_unique<Impl>(nsamps,
                                  tsamp,
@@ -2385,6 +2421,7 @@ EPSearchConfig::EPSearchConfig(SizeType nsamps,
                                  snr_min,
                                  max_passing_candidates,
                                  use_boxcar_kadane,
+                                 score_mode,
                                  std::nullopt,
                                  Impl::EtaScheduleOrigin::kDefaultAuto)),
       m_ep_impl(std::make_unique<EPImpl>(prune_poly_order,
@@ -2578,6 +2615,11 @@ EPSearchConfig EPSearchConfig::with_late_archive_top_k(SizeType top_k) const {
     auto out                            = *this;
     out.m_ep_impl->m_late_archive_top_k = top_k;
     return out;
+}
+
+EPSearchConfig
+EPSearchConfig::with_score_mode(detection::ScoreMode mode) const {
+    return {FFASearchConfig::with_score_mode(mode), *m_ep_impl};
 }
 
 EPSearchConfig EPSearchConfig::from_toml(const std::filesystem::path& path,
@@ -2816,6 +2858,9 @@ use_fourier = true
 
 # Peak detection must be the multi-width boxcar; Kadane is not supported
 use_boxcar_kadane = false
+
+# Scoring statistic: "boxcar_glrt" (default) or "double_boxcar_glrt"
+score_mode = "boxcar_glrt"
 
 [ep]
 # Entropic information limit for EP multipass/pipeline threshold design only.

@@ -284,8 +284,8 @@ void validate_signal_inputs(const SchemeInputs& in,
         fail("need a finite snr_final > 0.1");
     }
     if (!(in.ref_ducy > 0.0F && in.ref_ducy < 1.0F) ||
-        !(in.ducy_max > 0.0F && in.ducy_max < 1.0F)) {
-        fail("ref_ducy and ducy_max must be in (0, 1)");
+        !(in.ducy_max > 0.0F && in.ducy_max <= 1.0F)) {
+        fail("ref_ducy must be in (0, 1) and ducy_max in (0, 1]");
     }
     if (!(in.wtsp > 0.0F)) {
         fail("wtsp must be positive");

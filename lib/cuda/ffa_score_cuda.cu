@@ -11,6 +11,7 @@
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/cuda/kernel_utils.cuh"
 #include "lib/detail/error_check.hpp"
+#include "lib/detection/score_variant.hpp"
 
 namespace loki::core {
 
@@ -222,21 +223,31 @@ merge_final_to_smem_warp(const float* __restrict__ fold,
 // the normalized bins serially per profile; the normalization compiles to a
 // separate multiply (no FMA into the sum), so computing the bins in parallel
 // first and then summing them serially gives the same bits. One thread then
-// scores its own profile from a shared-memory row; the odd row pitch keeps
+// scores its own profile from shared-memory row(s); an odd row pitch keeps
 // the lanes of a warp on distinct banks.
-constexpr uint32_t kSerialProfiles = 128;
-constexpr uint32_t kSerialThreads  = kSerialProfiles;
+constexpr uint32_t kSerialProfilesAlpha = 128;
+constexpr uint32_t kSerialProfilesEv    = 64;
 
-template <class Src, uint32_t NW>
-__global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
-    const float* __restrict__ fold_in,
-    Src src,
-    uint32_t ncoords_cur,
-    uint32_t nbins,
-    FFAFinalScoreArgs args) {
+template <class Src, uint32_t NW, loki::detection::detail::SingleBoxcarArm Arm>
+__global__ __launch_bounds__(
+    Arm == loki::detection::detail::SingleBoxcarArm::kAlpha
+        ? kSerialProfilesAlpha
+        : kSerialProfilesEv) void kernel_final_score_serial(const float* __restrict__ fold_in,
+                                                            Src src,
+                                                            uint32_t
+                                                                ncoords_cur,
+                                                            uint32_t nbins,
+                                                            FFAFinalScoreArgs
+                                                                args,
+                                                            float eta_floor) {
+    using loki::detection::detail::SingleBoxcarArm;
+    constexpr bool kAlpha = Arm == SingleBoxcarArm::kAlpha;
+    constexpr uint32_t kSerialProfiles =
+        kAlpha ? kSerialProfilesAlpha : kSerialProfilesEv;
+
     extern __shared__ float smem[]; // NOLINT
     __shared__ WidthConsts s_wc;
-    const uint32_t pitch = nbins + 1;
+    const uint32_t pitch = kAlpha ? (nbins + 1) : (nbins | 1U);
     float* s_x           = smem;
 
     load_width_consts(args, static_cast<int>(nbins), s_wc);
@@ -250,8 +261,10 @@ __global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
     if (base >= nprof) {
         return;
     }
-    const uint32_t n        = min(kWarpSize, nprof - base);
-    float* s_warp           = s_x + (base * pitch);
+    const uint32_t n = min(kWarpSize, nprof - base);
+    float* s_warp =
+        kAlpha ? (s_x + (base * pitch)) : (s_x + (base * 2 * pitch));
+    [[maybe_unused]] float* s_v_warp = s_warp + (kWarpSize * pitch);
     const uint32_t my_coord = (lane_id < n)
                                   ? tile_order(p0 + base + lane_id, args)
                                   : tile_order(p0 + base, args);
@@ -259,134 +272,145 @@ __global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
     if (lane_id < n) {
         th = src.final_parents.get(my_coord, nbins);
     }
-    const uint32_t t0 = __shfl_sync(0xFFFFFFFFU, th.i_tail, 0);
-    const uint32_t h0 = __shfl_sync(0xFFFFFFFFU, th.i_head, 0);
-    if (lane_id >= n) {
-        th.i_tail = t0;
-        th.i_head = h0;
-    }
 
     uint32_t keep_mask = (n == kWarpSize) ? 0xFFFFFFFFU : ((1U << n) - 1U);
-    if (args.threshold >= 4.0F) {
-        const uint32_t match_t   = loki::utils::warp_match_any(th.i_tail);
-        const uint32_t match_h   = loki::utils::warp_match_any(th.i_head);
-        const uint32_t rep_t     = static_cast<uint32_t>(__ffs(match_t) - 1);
-        const uint32_t rep_h     = static_cast<uint32_t>(__ffs(match_h) - 1);
-        const uint32_t leaders_t = __ballot_sync(0xFFFFFFFFU, lane_id == rep_t);
-        const uint32_t leaders_h = __ballot_sync(0xFFFFFFFFU, lane_id == rep_h);
-        const auto nt            = static_cast<uint32_t>(__popc(leaders_t));
-        const auto nh            = static_cast<uint32_t>(__popc(leaders_h));
-        const uint32_t np        = nt + nh;
-        if (np <= 16U && (np * 2U) <= n) {
-            const auto my_tp =
-                static_cast<uint32_t>(__popc(leaders_t & ((1U << rep_t) - 1U)));
-            const auto my_hp =
-                nt +
-                static_cast<uint32_t>(__popc(leaders_h & ((1U << rep_h) - 1U)));
-            auto* s_prows = reinterpret_cast<typename Src::ParentRows*>(s_warp);
-            if (lane_id == rep_t) {
-                s_prows[my_tp] = src.get_parent(0U, th.i_tail, nbins);
-            }
-            if (lane_id == rep_h) {
-                s_prows[my_hp] = src.get_parent(1U, th.i_head, nbins);
-            }
-            __syncwarp();
-            typename Src::ParentRows my_pr{};
-            if (lane_id < np) {
-                my_pr = s_prows[lane_id];
-            }
-            __syncwarp();
+    if constexpr (kAlpha) {
+        const uint32_t t0 = __shfl_sync(0xFFFFFFFFU, th.i_tail, 0);
+        const uint32_t h0 = __shfl_sync(0xFFFFFFFFU, th.i_head, 0);
+        if (lane_id >= n) {
+            th.i_tail = t0;
+            th.i_head = h0;
+        }
 
-            typename Src::ParentRows prows[16];
-#pragma unroll
-            for (uint32_t u = 0; u < 16; ++u) {
-                prows[u] =
-                    Src::bcast_parent(my_pr, static_cast<int>(min(u, np - 1U)));
-            }
-            for (uint32_t ibin = lane_id; ibin < nbins; ibin += kWarpSize) {
-                float ep[16];
-                float vp[16];
+        if (args.threshold >= 4.0F) {
+            const uint32_t match_t = loki::utils::warp_match_any(th.i_tail);
+            const uint32_t match_h = loki::utils::warp_match_any(th.i_head);
+            const uint32_t rep_t   = static_cast<uint32_t>(__ffs(match_t) - 1);
+            const uint32_t rep_h   = static_cast<uint32_t>(__ffs(match_h) - 1);
+            const uint32_t leaders_t =
+                __ballot_sync(0xFFFFFFFFU, lane_id == rep_t);
+            const uint32_t leaders_h =
+                __ballot_sync(0xFFFFFFFFU, lane_id == rep_h);
+            const auto nt     = static_cast<uint32_t>(__popc(leaders_t));
+            const auto nh     = static_cast<uint32_t>(__popc(leaders_h));
+            const uint32_t np = nt + nh;
+            if (np <= 16U && (np * 2U) <= n) {
+                const auto my_tp = static_cast<uint32_t>(
+                    __popc(leaders_t & ((1U << rep_t) - 1U)));
+                const auto my_hp = nt + static_cast<uint32_t>(__popc(
+                                            leaders_h & ((1U << rep_h) - 1U)));
+                auto* s_prows =
+                    reinterpret_cast<typename Src::ParentRows*>(s_warp);
+                if (lane_id == rep_t) {
+                    s_prows[my_tp] = src.get_parent(0U, th.i_tail, nbins);
+                }
+                if (lane_id == rep_h) {
+                    s_prows[my_hp] = src.get_parent(1U, th.i_head, nbins);
+                }
+                __syncwarp();
+                typename Src::ParentRows my_pr{};
+                if (lane_id < np) {
+                    my_pr = s_prows[lane_id];
+                }
+                __syncwarp();
+
+                typename Src::ParentRows prows[16];
 #pragma unroll
                 for (uint32_t u = 0; u < 16; ++u) {
-                    if (u < np) {
-                        src.eval_parent(fold_in, prows[u], ibin, nbins, ep[u],
-                                        vp[u]);
-                    }
+                    prows[u] = Src::bcast_parent(
+                        my_pr, static_cast<int>(min(u, np - 1U)));
                 }
+                for (uint32_t ibin = lane_id; ibin < nbins; ibin += kWarpSize) {
+                    float ep[16];
+                    float vp[16];
 #pragma unroll
-                for (uint32_t u = 0; u < 16; ++u) {
-                    if (u < np) {
-                        s_warp[(u * pitch) + ibin] = ep[u] * args.fold_scale;
-                        s_warp[((u + 16) * pitch) + ibin] =
-                            vp[u] * args.fold_scale;
+                    for (uint32_t u = 0; u < 16; ++u) {
+                        if (u < np) {
+                            src.eval_parent(fold_in, prows[u], ibin, nbins,
+                                            ep[u], vp[u]);
+                        }
+                    }
+#pragma unroll
+                    for (uint32_t u = 0; u < 16; ++u) {
+                        if (u < np) {
+                            s_warp[(u * pitch) + ibin] =
+                                ep[u] * args.fold_scale;
+                            s_warp[((u + 16) * pitch) + ibin] =
+                                vp[u] * args.fold_scale;
+                        }
                     }
                 }
-            }
-            __syncwarp();
+                __syncwarp();
 
-            float u_p    = 0.0F;
-            float n_p    = 0.0F;
-            float vmin_p = 0.0F;
-            float vmax_p = 0.0F;
-            if (lane_id < np) {
-                float* ep       = s_warp + (lane_id * pitch);
-                const float* vp = s_warp + ((lane_id + 16) * pitch);
-                float running   = 0.0F;
-                float abs_e     = 0.0F;
-                vmin_p          = cuda::std::numeric_limits<float>::max();
-                vmax_p          = 0.0F;
+                float u_p    = 0.0F;
+                float n_p    = 0.0F;
+                float vmin_p = 0.0F;
+                float vmax_p = 0.0F;
+                if (lane_id < np) {
+                    float* ep       = s_warp + (lane_id * pitch);
+                    const float* vp = s_warp + ((lane_id + 16) * pitch);
+                    float running   = 0.0F;
+                    float abs_e     = 0.0F;
+                    vmin_p          = cuda::std::numeric_limits<float>::max();
+                    vmax_p          = 0.0F;
 #pragma unroll 8
-                for (int i = 0; i < static_cast<int>(nbins); ++i) {
-                    const float e_val = ep[i];
-                    const float v_val = vp[i];
-                    running += e_val;
-                    ep[i] = running;
-                    abs_e += fabsf(e_val);
-                    vmin_p = fminf(vmin_p, v_val);
-                    vmax_p = fmaxf(vmax_p, v_val);
+                    for (int i = 0; i < static_cast<int>(nbins); ++i) {
+                        const float e_val = ep[i];
+                        const float v_val = vp[i];
+                        running += e_val;
+                        ep[i] = running;
+                        abs_e += fabsf(e_val);
+                        vmin_p = fminf(vmin_p, v_val);
+                        vmax_p = fmaxf(vmax_p, v_val);
+                    }
+                    u_p = cuda::std::numeric_limits<float>::lowest();
+                    score_prefixed_row_serial_all<NW>(
+                        ep, running, static_cast<int>(nbins), s_wc,
+                        args.nwidths, [&](uint32_t /*iw*/, float snr) {
+                            u_p = fmaxf(u_p, snr);
+                        });
+                    const uint32_t n_entries = s_wc.get_has_wide() != 0U
+                                                   ? s_wc.get_ncanon()
+                                                   : args.nwidths;
+                    float hbm                = 0.0F;
+                    for (uint32_t ic = 0; ic < n_entries; ++ic) {
+                        hbm = fmaxf(hbm, fmaxf(s_wc.h[ic], s_wc.b[ic]));
+                    }
+                    n_p = hbm * abs_e;
                 }
-                u_p       = cuda::std::numeric_limits<float>::lowest();
-                float hbm = 0.0F;
-                score_prefixed_row_serial<NW>(
-                    ep, running, static_cast<int>(nbins), s_wc, args.nwidths,
-                    [&](uint32_t iw, float snr) {
-                        u_p = fmaxf(u_p, snr);
-                        hbm = fmaxf(hbm, fmaxf(s_wc.h[iw], s_wc.b[iw]));
-                    });
-                n_p = hbm * abs_e;
+                const float u_t =
+                    __shfl_sync(0xFFFFFFFFU, u_p, static_cast<int>(my_tp));
+                const float n_t =
+                    __shfl_sync(0xFFFFFFFFU, n_p, static_cast<int>(my_tp));
+                const float vmin_t =
+                    __shfl_sync(0xFFFFFFFFU, vmin_p, static_cast<int>(my_tp));
+                const float vmax_t =
+                    __shfl_sync(0xFFFFFFFFU, vmax_p, static_cast<int>(my_tp));
+                const float u_h =
+                    __shfl_sync(0xFFFFFFFFU, u_p, static_cast<int>(my_hp));
+                const float n_h =
+                    __shfl_sync(0xFFFFFFFFU, n_p, static_cast<int>(my_hp));
+                const float vmin_h =
+                    __shfl_sync(0xFFFFFFFFU, vmin_p, static_cast<int>(my_hp));
+                const float vmax_h =
+                    __shfl_sync(0xFFFFFFFFU, vmax_p, static_cast<int>(my_hp));
+                const float tot_vmin = vmin_t + vmin_h;
+                const float tot_vmax = vmax_t + vmax_h;
+                bool keep            = (lane_id < n);
+                if (tot_vmin > 0.0F && tot_vmax >= tot_vmin) {
+                    const float inv_vmin = rsqrtf(tot_vmin);
+                    const float inv_vmax = rsqrtf(tot_vmax);
+                    const float mu       = 0.5F * (inv_vmin + inv_vmax);
+                    const float eps      = 0.5F * (inv_vmin - inv_vmax);
+                    const float ub = (mu * (u_t + u_h)) + (eps * (n_t + n_h));
+                    keep           = keep && (ub >= (args.threshold - 1.0e-3F));
+                }
+                keep_mask = __ballot_sync(0xFFFFFFFFU, keep);
+                if (keep_mask == 0U) {
+                    return;
+                }
+                __syncwarp();
             }
-            const float u_t =
-                __shfl_sync(0xFFFFFFFFU, u_p, static_cast<int>(my_tp));
-            const float n_t =
-                __shfl_sync(0xFFFFFFFFU, n_p, static_cast<int>(my_tp));
-            const float vmin_t =
-                __shfl_sync(0xFFFFFFFFU, vmin_p, static_cast<int>(my_tp));
-            const float vmax_t =
-                __shfl_sync(0xFFFFFFFFU, vmax_p, static_cast<int>(my_tp));
-            const float u_h =
-                __shfl_sync(0xFFFFFFFFU, u_p, static_cast<int>(my_hp));
-            const float n_h =
-                __shfl_sync(0xFFFFFFFFU, n_p, static_cast<int>(my_hp));
-            const float vmin_h =
-                __shfl_sync(0xFFFFFFFFU, vmin_p, static_cast<int>(my_hp));
-            const float vmax_h =
-                __shfl_sync(0xFFFFFFFFU, vmax_p, static_cast<int>(my_hp));
-            const float tot_vmin = vmin_t + vmin_h;
-            const float tot_vmax = vmax_t + vmax_h;
-            bool keep            = (lane_id < n);
-            if (tot_vmin > 0.0F && tot_vmax >= tot_vmin) {
-                const float inv_vmin = rsqrtf(tot_vmin);
-                const float inv_vmax = rsqrtf(tot_vmax);
-                const float mu       = 0.5F * (inv_vmin + inv_vmax);
-                const float eps      = 0.5F * (inv_vmin - inv_vmax);
-                const float ub       = (mu * (u_t + u_h)) + (eps * (n_t + n_h));
-                keep = keep && (ub >= (args.threshold - 1.0e-3F));
-            }
-            keep_mask = __ballot_sync(0xFFFFFFFFU, keep);
-            if (keep_mask == 0U) {
-                return;
-            }
-            __syncwarp();
         }
     }
 
@@ -414,8 +438,15 @@ __global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
 #pragma unroll
             for (uint32_t u = 0; u < kUnroll; ++u) {
                 if (q + u < n) {
-                    s_warp[((q + u) * pitch) + ibin] = fold_norm_bin(
-                        e[u] * args.fold_scale, v[u] * args.fold_scale);
+                    if constexpr (kAlpha) {
+                        s_warp[((q + u) * pitch) + ibin] = fold_norm_bin(
+                            e[u] * args.fold_scale, v[u] * args.fold_scale);
+                    } else {
+                        s_warp[((q + u) * pitch) + ibin] =
+                            e[u] * args.fold_scale;
+                        s_v_warp[((q + u) * pitch) + ibin] =
+                            v[u] * args.fold_scale;
+                    }
                 }
             }
         }
@@ -425,18 +456,28 @@ __global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
         return;
     }
 
-    score_row_serial<NW>(s_warp + (lane_id * pitch), static_cast<int>(nbins),
-                         s_wc, my_coord * args.nwidths, args);
+    if constexpr (kAlpha) {
+        (void)eta_floor;
+        score_row_serial<NW>(s_warp + (lane_id * pitch),
+                             static_cast<int>(nbins), s_wc,
+                             my_coord * args.nwidths, args);
+    } else {
+        score_ev_serial<Arm, NW>(s_warp + (lane_id * pitch),
+                                 s_v_warp + (lane_id * pitch), 1.0F,
+                                 static_cast<int>(nbins), s_wc,
+                                 my_coord * args.nwidths, args, eta_floor);
+    }
 }
 
 // Warp-per-profile scoring (kernel_snr_boxcar_warp): a warp scan in chunks of
-// 32 bins, the prefix sums written over the e row.
-template <class Src, uint32_t NW>
+// 32 bins, prefix sums written in place over s_e (and s_v for GLRT).
+template <class Src, uint32_t NW, loki::detection::detail::SingleBoxcarArm Arm>
 __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
                                         Src src,
                                         uint32_t ncoords_cur,
                                         uint32_t nbins,
-                                        FFAFinalScoreArgs args) {
+                                        FFAFinalScoreArgs args,
+                                        float eta_floor) {
     extern __shared__ float smem[]; // NOLINT
     __shared__ WidthConsts s_wc;
     const uint32_t nwarps = blockDim.x / kWarpSize;
@@ -455,19 +496,21 @@ __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
     if (warp_id >= nprof) {
         return;
     }
-    score_ev_warp<NW>(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
-                      args.fold_scale, static_cast<int>(nbins), s_wc,
-                      tile_order(p0 + warp_id, args) * args.nwidths, args,
-                      lane_id);
+    score_ev_warp<Arm, NW>(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
+                           args.fold_scale, static_cast<int>(nbins), s_wc,
+                           tile_order(p0 + warp_id, args) * args.nwidths, args,
+                           lane_id, eta_floor);
 }
 
-template <class Src, uint32_t NW>
+template <class Src, uint32_t NW, loki::detection::detail::SingleBoxcarArm Arm>
 void launch_final_score_nw(const float* fold_in,
                            const Src& src,
                            SizeType ncoords_cur,
                            SizeType nbins,
                            const FFAFinalScoreArgs& args,
+                           float eta_floor,
                            cudaStream_t stream) {
+    using loki::detection::detail::SingleBoxcarArm;
     // Kernels see the end of the profile range as their level size.
     const SizeType end    = std::min<SizeType>(ncoords_cur, args.profile_end);
     const SizeType nrange = end - args.profile_begin;
@@ -478,15 +521,20 @@ void launch_final_score_nw(const float* fold_in,
     constexpr SizeType kThreadRegimeMinProfiles = 1U << 16U;
     if (nbins <= kThreadRegimeMaxBins &&
         ncoords_cur >= kThreadRegimeMinProfiles) {
-        const SizeType smem = kSerialProfiles * (nbins + 1) * sizeof(float);
+        constexpr bool kAlpha = Arm == SingleBoxcarArm::kAlpha;
+        constexpr SizeType kSerialProfiles =
+            kAlpha ? kSerialProfilesAlpha : kSerialProfilesEv;
+        const SizeType smem =
+            kAlpha ? (kSerialProfiles * (nbins + 1) * sizeof(float))
+                   : (kSerialProfiles * 2 * (nbins | 1U) * sizeof(float));
         const dim3 grid((nrange + kSerialProfiles - 1) / kSerialProfiles);
-        const dim3 block(kSerialThreads);
+        const dim3 block(static_cast<uint32_t>(kSerialProfiles));
         cuda_utils::check_kernel_launch_params(grid, block, smem);
         // Occupancy is bound by shared memory: prefer the largest carveout.
         cuda_utils::prefer_max_shared_carveout(
-            kernel_final_score_serial<Src, NW>);
-        kernel_final_score_serial<Src, NW>
-            <<<grid, block, smem, stream>>>(fold_in, src, ncur, nb, args);
+            kernel_final_score_serial<Src, NW, Arm>);
+        kernel_final_score_serial<Src, NW, Arm><<<grid, block, smem, stream>>>(
+            fold_in, src, ncur, nb, args, eta_floor);
         cuda_utils::check_last_cuda_error(
             "kernel_final_score_serial launch failed");
         return;
@@ -500,10 +548,39 @@ void launch_final_score_nw(const float* fold_in,
     const dim3 grid((nrange + nwarps - 1) / nwarps);
     const dim3 block(static_cast<uint32_t>(nwarps * kWarpSize));
     cuda_utils::check_kernel_launch_params(grid, block, smem);
-    cuda_utils::prefer_max_shared_carveout(kernel_final_score_warp<Src, NW>);
-    kernel_final_score_warp<Src, NW>
-        <<<grid, block, smem, stream>>>(fold_in, src, ncur, nb, args);
+    cuda_utils::prefer_max_shared_carveout(
+        kernel_final_score_warp<Src, NW, Arm>);
+    kernel_final_score_warp<Src, NW, Arm><<<grid, block, smem, stream>>>(
+        fold_in, src, ncur, nb, args, eta_floor);
     cuda_utils::check_last_cuda_error("kernel_final_score_warp launch failed");
+}
+
+template <class Src, loki::detection::detail::SingleBoxcarArm Arm>
+void launch_final_score_arm(const float* fold_in,
+                            const Src& src,
+                            SizeType ncoords_cur,
+                            SizeType nbins,
+                            const FFAFinalScoreArgs& args,
+                            float eta_floor,
+                            cudaStream_t stream) {
+    // Width buckets: the per-width maxima live in registers, and slots past
+    // nwidths are predicated off.
+    if (args.nwidths <= 8) {
+        launch_final_score_nw<Src, 8, Arm>(fold_in, src, ncoords_cur, nbins,
+                                           args, eta_floor, stream);
+    } else if (args.nwidths <= 12) {
+        launch_final_score_nw<Src, 12, Arm>(fold_in, src, ncoords_cur, nbins,
+                                            args, eta_floor, stream);
+    } else if (args.nwidths <= 16) {
+        launch_final_score_nw<Src, 16, Arm>(fold_in, src, ncoords_cur, nbins,
+                                            args, eta_floor, stream);
+    } else if (args.nwidths <= 24) {
+        launch_final_score_nw<Src, 24, Arm>(fold_in, src, ncoords_cur, nbins,
+                                            args, eta_floor, stream);
+    } else {
+        launch_final_score_nw<Src, kMaxWidthGroup, Arm>(
+            fold_in, src, ncoords_cur, nbins, args, eta_floor, stream);
+    }
 }
 
 template <class Src>
@@ -513,6 +590,7 @@ void launch_final_score(const float* fold_in,
                         SizeType nbins,
                         const FFAFinalScoreArgs& args,
                         cudaStream_t stream) {
+    using loki::detection::detail::SingleBoxcarArm;
     if (std::min<SizeType>(ncoords_cur, args.profile_end) <=
         args.profile_begin) {
         return;
@@ -523,23 +601,22 @@ void launch_final_score(const float* fold_in,
     error_check::check_less_equal(
         ncoords_cur * args.nwidths, SizeType{UINT32_MAX},
         "ffa_final_score_cuda: score index exceeds 32 bits");
-    // Width buckets: the per-width maxima live in registers, and slots past
-    // nwidths are predicated off.
-    if (args.nwidths <= 8) {
-        launch_final_score_nw<Src, 8>(fold_in, src, ncoords_cur, nbins, args,
-                                      stream);
-    } else if (args.nwidths <= 12) {
-        launch_final_score_nw<Src, 12>(fold_in, src, ncoords_cur, nbins, args,
-                                       stream);
-    } else if (args.nwidths <= 16) {
-        launch_final_score_nw<Src, 16>(fold_in, src, ncoords_cur, nbins, args,
-                                       stream);
-    } else if (args.nwidths <= 24) {
-        launch_final_score_nw<Src, 24>(fold_in, src, ncoords_cur, nbins, args,
-                                       stream);
-    } else {
-        launch_final_score_nw<Src, kMaxWidths>(fold_in, src, ncoords_cur, nbins,
-                                               args, stream);
+    const auto arm        = loki::detection::detail::active_single_boxcar_arm();
+    const float eta_floor = loki::detection::detail::active_glrt_eta_floor();
+    switch (arm) {
+    case SingleBoxcarArm::kAlpha:
+        launch_final_score_arm<Src, SingleBoxcarArm::kAlpha>(
+            fold_in, src, ncoords_cur, nbins, args, eta_floor, stream);
+        break;
+    case SingleBoxcarArm::kCentredAlpha:
+        launch_final_score_arm<Src, SingleBoxcarArm::kCentredAlpha>(
+            fold_in, src, ncoords_cur, nbins, args, eta_floor, stream);
+        break;
+    case SingleBoxcarArm::kGlrt:
+    default:
+        launch_final_score_arm<Src, SingleBoxcarArm::kGlrt>(
+            fold_in, src, ncoords_cur, nbins, args, eta_floor, stream);
+        break;
     }
 }
 

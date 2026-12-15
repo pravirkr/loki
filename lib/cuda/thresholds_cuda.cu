@@ -40,6 +40,7 @@
 #include "lib/cuda/thresholds_kernels_cuda.cuh"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/thresholds_engine.hpp"
 
@@ -113,16 +114,22 @@ __global__ void simulate_folds_init_kernel(float* __restrict__ folds_sim,
     }
 }
 
+static_assert(kBoxNeedPos == kCanonNeedPos && kBoxNeedNeg == kCanonNeedNeg);
+
 std::vector<BoxWidth> make_box_widths(std::span<const SizeType> widths,
-                                      SizeType nbins) {
+                                      SizeType nbins,
+                                      SizeType& max_k) {
+    const auto plan = detail::build_canonical_widths(widths, nbins);
+    max_k           = plan.max_k;
     std::vector<BoxWidth> out;
-    out.reserve(widths.size());
+    out.reserve(plan.entries.size());
     const auto n = static_cast<float>(nbins);
-    for (const auto width : widths) {
-        const auto w  = static_cast<float>(width);
-        const float h = std::sqrt((n - w) / (n * w));
-        const float b = w * h / (n - w);
-        out.push_back(BoxWidth{static_cast<uint32_t>(width), h + b, b});
+    for (const auto& entry : plan.entries) {
+        const auto k  = static_cast<float>(entry.k);
+        const float h = std::sqrt((n - k) / (n * k));
+        const float b = k * h / (n - k);
+        out.push_back(
+            BoxWidth{entry.k, h + b, b, static_cast<uint32_t>(entry.flags)});
     }
     return out;
 }
@@ -873,12 +880,13 @@ public:
         m_h1_words = (m_nh1 + 31) / 32;
 
         // Device constants
-        m_thresholds_d       = m_thresholds;
-        m_profile_d          = m_profile;
-        m_probs_d            = m_probs;
-        const auto boxes     = make_box_widths(m_box_score_widths, m_nbins);
+        m_thresholds_d = m_thresholds;
+        m_profile_d    = m_profile;
+        m_probs_d      = m_probs;
+        const auto boxes =
+            make_box_widths(m_box_score_widths, m_nbins, m_max_canon_width);
         m_box_score_widths_d = boxes;
-        std::vector<BoxWidth> by_len(m_nbins + 1, BoxWidth{0, 0.0F, 0.0F});
+        std::vector<BoxWidth> by_len(m_nbins + 1, BoxWidth{0, 0.0F, 0.0F, 0U});
         for (const auto& box : boxes) {
             by_len[box.w] = box;
         }
@@ -1187,7 +1195,7 @@ public:
             .profile    = thrust::raw_pointer_cast(m_profile_d.data()),
             .widths     = thrust::raw_pointer_cast(m_box_score_widths_d.data()),
             .box_by_len = thrust::raw_pointer_cast(m_box_by_len_d.data()),
-            .nwidths    = static_cast<uint32_t>(m_box_score_widths.size()),
+            .nwidths    = static_cast<uint32_t>(m_box_score_widths_d.size()),
             .nbins      = static_cast<uint32_t>(m_nbins),
             .nbins_padded = static_cast<uint32_t>(m_nbins_padded),
             .bias_snr     = m_bias_snr,
@@ -1197,8 +1205,7 @@ public:
     }
 
     template <typename F> void with_scorer(F&& f) const {
-        dispatch_scorer(m_nbins, m_nbins_padded,
-                        *std::ranges::max_element(m_box_score_widths),
+        dispatch_scorer(m_nbins, m_nbins_padded, m_max_canon_width,
                         /*allow_reg=*/true, std::forward<F>(f));
     }
 
@@ -2201,6 +2208,7 @@ private:
     std::vector<float> m_thresholds;
     std::vector<float> m_probs;
     std::vector<SizeType> m_box_score_widths;
+    SizeType m_max_canon_width{1};
     std::vector<float> m_guess_path;
     detail::BeamBounds m_beam;
     // "window" and guided beams: run() ignores thres_neigh (the guided beam

@@ -71,13 +71,21 @@ __device__ __forceinline__ uint64_t eval_subseq(uint32_t purpose,
            static_cast<uint64_t>(trial & 0xFFFFFU);
 }
 
-// Boxcar template with its normalisation precomputed on the host:
-// S/N = ((h + b) * window_sum - b * total_sum) / sigma.
+// Bitmask flags for canonical BoxWidth entries (w = k <= nbins / 2).
+inline constexpr uint32_t kBoxNeedPos = 1U;
+inline constexpr uint32_t kBoxNeedNeg = 2U;
+
+// Canonical boxcar template (w = k <= nbins / 2) with its normalisation
+// precomputed on the host:
+//   pos (width k):      ((h + b) * max_diff - b * total_sum) / sigma
+//   neg (width nb - k): (b * total_sum - (h + b) * min_diff) / sigma
 struct BoxWidth {
-    uint32_t w;
-    float hb; // h + b
-    float b;
+    uint32_t w{0};
+    float hb{0.0F}; // h + b
+    float b{0.0F};
+    uint32_t flags{kBoxNeedPos}; // bitmask of kBoxNeedPos | kBoxNeedNeg
 };
+static_assert(sizeof(BoxWidth) == 16);
 
 // 1 / sqrt(variance), correctly rounded (same bits in every kernel).
 __device__ __forceinline__ float inv_stdnoise_of(float var_in, float var_add) {
@@ -100,23 +108,54 @@ max_boxcar_snr_from_prefix(const float* __restrict__ prefix,
     for (uint32_t iw = 0; iw < nwidths; ++iw) {
         const BoxWidth box = widths[iw];
         const uint32_t w   = box.w;
-        float max_diff     = cuda::std::numeric_limits<float>::lowest();
-        max_diff           = fmaxf(max_diff, prefix[w - 1]);
+        if ((box.flags & kBoxNeedNeg) == 0U) {
+            float max_diff = cuda::std::numeric_limits<float>::lowest();
+            max_diff       = fmaxf(max_diff, prefix[w - 1]);
 
-        const uint32_t loop_limit = nbins - w;
-        for (uint32_t j = 1; j <= loop_limit; ++j) {
-            const float diff = prefix[j + w - 1] - prefix[j - 1];
-            max_diff         = fmaxf(max_diff, diff);
+            const uint32_t loop_limit = nbins - w;
+            for (uint32_t j = 1; j <= loop_limit; ++j) {
+                const float diff = prefix[j + w - 1] - prefix[j - 1];
+                max_diff         = fmaxf(max_diff, diff);
+            }
+            for (uint32_t j = loop_limit + 1; j < nbins; ++j) {
+                const float diff =
+                    (total_sum - prefix[j - 1]) + prefix[j + w - 1 - nbins];
+                max_diff = fmaxf(max_diff, diff);
+            }
+            const float snr = __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                                  __fmul_rn(box.b, total_sum)),
+                                        inv_stdnoise);
+            max_snr         = fmaxf(max_snr, snr);
+        } else {
+            const float w0 = prefix[w - 1];
+            float max_diff = w0;
+            float min_diff = w0;
+
+            const uint32_t loop_limit = nbins - w;
+            for (uint32_t j = 1; j <= loop_limit; ++j) {
+                const float diff = prefix[j + w - 1] - prefix[j - 1];
+                max_diff         = fmaxf(max_diff, diff);
+                min_diff         = fminf(min_diff, diff);
+            }
+            for (uint32_t j = loop_limit + 1; j < nbins; ++j) {
+                const float diff =
+                    (total_sum - prefix[j - 1]) + prefix[j + w - 1 - nbins];
+                max_diff = fmaxf(max_diff, diff);
+                min_diff = fminf(min_diff, diff);
+            }
+            if ((box.flags & kBoxNeedPos) != 0U) {
+                const float snr_pos =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                        __fmul_rn(box.b, total_sum)),
+                              inv_stdnoise);
+                max_snr = fmaxf(max_snr, snr_pos);
+            }
+            const float snr_neg =
+                __fmul_rn(__fsub_rn(__fmul_rn(box.b, total_sum),
+                                    __fmul_rn(box.hb, min_diff)),
+                          inv_stdnoise);
+            max_snr = fmaxf(max_snr, snr_neg);
         }
-        for (uint32_t j = loop_limit + 1; j < nbins; ++j) {
-            const float diff =
-                (total_sum - prefix[j - 1]) + prefix[j + w - 1 - nbins];
-            max_diff = fmaxf(max_diff, diff);
-        }
-        const float snr = __fmul_rn(
-            __fsub_rn(__fmul_rn(box.hb, max_diff), __fmul_rn(box.b, total_sum)),
-            inv_stdnoise);
-        max_snr = fmaxf(max_snr, snr);
     }
     return max_snr;
 }
@@ -299,21 +338,54 @@ template <uint32_t NB, uint32_t WMAX> struct RegScorer {
             if (box.w == 0) {
                 continue; // not a box width (uniform across the grid)
             }
-            float max_diff = cuda::std::numeric_limits<float>::lowest();
-            max_diff       = fmaxf(max_diff, prefix[w - 1]);
+            if ((box.flags & kBoxNeedNeg) == 0U) {
+                float max_diff = cuda::std::numeric_limits<float>::lowest();
+                max_diff       = fmaxf(max_diff, prefix[w - 1]);
 #pragma unroll
-            for (uint32_t j = 1; j <= NB - w; ++j) {
-                max_diff = fmaxf(max_diff, prefix[j + w - 1] - prefix[j - 1]);
-            }
+                for (uint32_t j = 1; j <= NB - w; ++j) {
+                    max_diff =
+                        fmaxf(max_diff, prefix[j + w - 1] - prefix[j - 1]);
+                }
 #pragma unroll
-            for (uint32_t j = NB - w + 1; j < NB; ++j) {
-                max_diff = fmaxf(max_diff, (total_sum - prefix[j - 1]) +
-                                               prefix[j + w - 1 - NB]);
+                for (uint32_t j = NB - w + 1; j < NB; ++j) {
+                    max_diff = fmaxf(max_diff, (total_sum - prefix[j - 1]) +
+                                                   prefix[j + w - 1 - NB]);
+                }
+                const float snr =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                        __fmul_rn(box.b, total_sum)),
+                              inv_stdnoise);
+                max_snr = fmaxf(max_snr, snr);
+            } else {
+                const float w0 = prefix[w - 1];
+                float max_diff = w0;
+                float min_diff = w0;
+#pragma unroll
+                for (uint32_t j = 1; j <= NB - w; ++j) {
+                    const float diff = prefix[j + w - 1] - prefix[j - 1];
+                    max_diff         = fmaxf(max_diff, diff);
+                    min_diff         = fminf(min_diff, diff);
+                }
+#pragma unroll
+                for (uint32_t j = NB - w + 1; j < NB; ++j) {
+                    const float diff =
+                        (total_sum - prefix[j - 1]) + prefix[j + w - 1 - NB];
+                    max_diff = fmaxf(max_diff, diff);
+                    min_diff = fminf(min_diff, diff);
+                }
+                if ((box.flags & kBoxNeedPos) != 0U) {
+                    const float snr_pos =
+                        __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                            __fmul_rn(box.b, total_sum)),
+                                  inv_stdnoise);
+                    max_snr = fmaxf(max_snr, snr_pos);
+                }
+                const float snr_neg =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.b, total_sum),
+                                        __fmul_rn(box.hb, min_diff)),
+                              inv_stdnoise);
+                max_snr = fmaxf(max_snr, snr_neg);
             }
-            const float snr = __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
-                                                  __fmul_rn(box.b, total_sum)),
-                                        inv_stdnoise);
-            max_snr         = fmaxf(max_snr, snr);
         }
         return max_snr;
     }
@@ -432,31 +504,80 @@ template <uint32_t MAX_BINS> struct GenericScorer {
         for (uint32_t iw = 0; iw < p.nwidths; ++iw) {
             const BoxWidth box = p.widths[iw];
             const uint32_t w   = box.w;
-            float max_diff     = cuda::std::numeric_limits<float>::lowest();
-            if (lane == 0U) {
-                max_diff = s_prefix[w - 1];
-            }
-            const uint32_t loop_limit = p.nbins - w;
-            for (uint32_t j = 1U + lane; j <= loop_limit; j += 32U) {
-                const float diff =
-                    __fsub_rn(s_prefix[j + w - 1], s_prefix[j - 1]);
-                max_diff = fmaxf(max_diff, diff);
-            }
-            for (uint32_t j = loop_limit + 1U + lane; j < p.nbins; j += 32U) {
-                const float diff =
-                    __fadd_rn(__fsub_rn(total_sum, s_prefix[j - 1]),
-                              s_prefix[j + w - 1 - p.nbins]);
-                max_diff = fmaxf(max_diff, diff);
-            }
+            if ((box.flags & kBoxNeedNeg) == 0U) {
+                float max_diff = cuda::std::numeric_limits<float>::lowest();
+                if (lane == 0U) {
+                    max_diff = s_prefix[w - 1];
+                }
+                const uint32_t loop_limit = p.nbins - w;
+                for (uint32_t j = 1U + lane; j <= loop_limit; j += 32U) {
+                    const float diff =
+                        __fsub_rn(s_prefix[j + w - 1], s_prefix[j - 1]);
+                    max_diff = fmaxf(max_diff, diff);
+                }
+                for (uint32_t j = loop_limit + 1U + lane; j < p.nbins;
+                     j += 32U) {
+                    const float diff =
+                        __fadd_rn(__fsub_rn(total_sum, s_prefix[j - 1]),
+                                  s_prefix[j + w - 1 - p.nbins]);
+                    max_diff = fmaxf(max_diff, diff);
+                }
 #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                max_diff = fmaxf(
-                    max_diff, __shfl_xor_sync(0xFFFFFFFFU, max_diff, offset));
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    max_diff =
+                        fmaxf(max_diff,
+                              __shfl_xor_sync(0xFFFFFFFFU, max_diff, offset));
+                }
+                const float snr =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                        __fmul_rn(box.b, total_sum)),
+                              inv_stdnoise);
+                max_snr = fmaxf(max_snr, snr);
+            } else {
+                float max_diff = cuda::std::numeric_limits<float>::lowest();
+                float min_diff = cuda::std::numeric_limits<float>::max();
+                if (lane == 0U) {
+                    const float w0 = s_prefix[w - 1];
+                    max_diff       = w0;
+                    min_diff       = w0;
+                }
+                const uint32_t loop_limit = p.nbins - w;
+                for (uint32_t j = 1U + lane; j <= loop_limit; j += 32U) {
+                    const float diff =
+                        __fsub_rn(s_prefix[j + w - 1], s_prefix[j - 1]);
+                    max_diff = fmaxf(max_diff, diff);
+                    min_diff = fminf(min_diff, diff);
+                }
+                for (uint32_t j = loop_limit + 1U + lane; j < p.nbins;
+                     j += 32U) {
+                    const float diff =
+                        __fadd_rn(__fsub_rn(total_sum, s_prefix[j - 1]),
+                                  s_prefix[j + w - 1 - p.nbins]);
+                    max_diff = fmaxf(max_diff, diff);
+                    min_diff = fminf(min_diff, diff);
+                }
+#pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    max_diff =
+                        fmaxf(max_diff,
+                              __shfl_xor_sync(0xFFFFFFFFU, max_diff, offset));
+                    min_diff =
+                        fminf(min_diff,
+                              __shfl_xor_sync(0xFFFFFFFFU, min_diff, offset));
+                }
+                if ((box.flags & kBoxNeedPos) != 0U) {
+                    const float snr_pos =
+                        __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                            __fmul_rn(box.b, total_sum)),
+                                  inv_stdnoise);
+                    max_snr = fmaxf(max_snr, snr_pos);
+                }
+                const float snr_neg =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.b, total_sum),
+                                        __fmul_rn(box.hb, min_diff)),
+                              inv_stdnoise);
+                max_snr = fmaxf(max_snr, snr_neg);
             }
-            const float snr = __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
-                                                  __fmul_rn(box.b, total_sum)),
-                                        inv_stdnoise);
-            max_snr         = fmaxf(max_snr, snr);
         }
         return max_snr;
     }
