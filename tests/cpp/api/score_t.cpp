@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -186,13 +187,13 @@ TEST_CASE("Complement dual-extrema scan matches direct boxcar on wide ducy_max",
         std::vector<float> s3d_cpu(np * nw);
         std::vector<float> s3d_max_cpu(np);
         loki::detection::snr_boxcar_2d(prof2d, widths, s2d_cpu, np, nbins, 1.0F,
-                                       loki::Exec::cpu(2));
+                                       loki::Exec::cpu(1));
         loki::detection::snr_boxcar_2d_max(prof2d, widths, s2d_max_cpu, np,
-                                           nbins, 1.0F, loki::Exec::cpu(2));
+                                           nbins, 1.0F, loki::Exec::cpu(1));
         loki::detection::snr_boxcar_3d(prof3d, widths, s3d_cpu, np, nbins,
-                                       loki::Exec::cpu(2));
+                                       loki::Exec::cpu(1));
         loki::detection::snr_boxcar_3d_max(prof3d, widths, s3d_max_cpu, np,
-                                           nbins, loki::Exec::cpu(2));
+                                           nbins, loki::Exec::cpu(1));
         double ref3d_max = -1e30;
         for (SizeType iw = 0; iw < nw; ++iw) {
             REQUIRE_THAT(s2d_cpu[iw], WithinAbs(s1d[iw], 1e-4));
@@ -262,9 +263,9 @@ TEST_CASE("GLRT FP64 parity, edge cases, and skewed-DC H0 invariance",
         std::vector<float> cpu_out(np * nw);
         std::vector<float> cpu_max(np);
         loki::detection::snr_boxcar_3d(folds, widths, cpu_out, np, nb,
-                                       loki::Exec::cpu(2));
+                                       loki::Exec::cpu(1));
         loki::detection::snr_boxcar_3d_max(folds, widths, cpu_max, np, nb,
-                                           loki::Exec::cpu(2));
+                                           loki::Exec::cpu(1));
         for (SizeType p = 0; p < np; ++p) {
             double ref_max = 0.0;
             for (SizeType iw = 0; iw < nw; ++iw) {
@@ -311,7 +312,7 @@ TEST_CASE("GLRT FP64 parity, edge cases, and skewed-DC H0 invariance",
         }
         std::vector<float> scores(np);
         loki::detection::snr_boxcar_3d_max(folds, widths, scores, np, nb,
-                                           loki::Exec::cpu(2));
+                                           loki::Exec::cpu(1));
         std::ranges::sort(scores);
         const float p99 = scores[static_cast<SizeType>(0.99 * np)];
         REQUIRE(p99 > 3.2F);
@@ -341,6 +342,114 @@ TEST_CASE("GLRT FP64 parity, edge cases, and skewed-DC H0 invariance",
             loki::detection::snr_boxcar_3d(fold, w1, gpu_score, 1, nb,
                                            loki::Exec::cuda());
             REQUIRE_THAT(gpu_score[0], WithinAbs(cpu_score[0], 1e-4));
+        }
+    }
+}
+
+TEST_CASE("GLRT width with no valid window scores zero in the max", "[score]") {
+    // Width 1 has valid windows, all with negative Z (min -0.143); width 2
+    // has none (every two-bin window fails a variance floor). The empty
+    // width scores 0, so the max over widths is 0 on every backend.
+    constexpr SizeType nb = 8;
+    const std::vector<SizeType> widths{1, 2};
+    std::vector<float> fold(2 * nb, 0.0F);
+    fold[0]      = 1.0F;
+    fold[nb]     = 0.98F;
+    fold[nb + 1] = 0.02F;
+    std::vector<float> per_width(widths.size(), -1.0F);
+    loki::detection::snr_boxcar_3d(fold, widths, per_width, 1, nb,
+                                   loki::Exec::cpu(1));
+    REQUIRE(per_width[0] < 0.0F);
+    REQUIRE(per_width[1] == 0.0F);
+    std::vector<float> cpu_max(1, -1.0F);
+    loki::detection::snr_boxcar_3d_max(fold, widths, cpu_max, 1, nb,
+                                       loki::Exec::cpu(1));
+    REQUIRE(cpu_max[0] == 0.0F);
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        std::vector<float> gpu_per_width(widths.size(), -1.0F);
+        loki::detection::snr_boxcar_3d(fold, widths, gpu_per_width, 1, nb,
+                                       loki::Exec::cuda());
+        REQUIRE_THAT(gpu_per_width[0], WithinAbs(per_width[0], 1e-5));
+        REQUIRE(gpu_per_width[1] == 0.0F);
+        std::vector<float> gpu_max(1, -1.0F);
+        loki::detection::snr_boxcar_3d_max(fold, widths, gpu_max, 1, nb,
+                                           loki::Exec::cuda());
+        REQUIRE(gpu_max[0] == 0.0F);
+    }
+}
+
+TEST_CASE("Boxcar scorers reject out-of-range and empty width lists",
+          "[score]") {
+    constexpr SizeType nb = 16;
+    const std::vector<float> fold(2 * nb, 1.0F);
+    std::vector<float> score(1, 0.0F);
+    for (const SizeType bad : {SizeType{0}, nb}) {
+        const std::vector<SizeType> widths{bad};
+        REQUIRE_THROWS_AS(loki::detection::snr_boxcar_3d(
+                              fold, widths, score, 1, nb, loki::Exec::cpu(1)),
+                          std::invalid_argument);
+        REQUIRE_THROWS_AS(loki::detection::snr_boxcar_3d_max(
+                              fold, widths, score, 1, nb, loki::Exec::cpu(1)),
+                          std::invalid_argument);
+    }
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        const std::vector<SizeType> none;
+        std::vector<float> empty_scores;
+        REQUIRE_THROWS(loki::detection::snr_boxcar_3d(
+            fold, none, empty_scores, 1, nb, loki::Exec::cuda()));
+    }
+}
+
+TEST_CASE("snr_boxcar_3d_max with a score mode matches across backends",
+          "[score][double_boxcar]") {
+    using loki::detection::ScoreMode;
+    constexpr SizeType nb        = 64;
+    constexpr SizeType nprofiles = 8;
+    const std::vector<SizeType> widths{1, 2, 4, 8, 12};
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> folds(nprofiles * 2 * nb);
+    for (SizeType p = 0; p < nprofiles; ++p) {
+        for (SizeType b = 0; b < nb; ++b) {
+            folds[(p * 2 * nb) + b]      = normal(rng);
+            folds[(p * 2 * nb) + nb + b] = 1.0F;
+        }
+    }
+    std::vector<float> single(nprofiles);
+    loki::detection::snr_boxcar_3d_max(folds, widths, single, nprofiles, nb,
+                                       loki::Exec::cpu(1));
+    // Mode overload with the single statistic: the same as the plain call.
+    std::vector<float> via_mode(nprofiles);
+    loki::detection::snr_boxcar_3d_max(folds, widths, via_mode, nprofiles, nb,
+                                       ScoreMode::kBoxcarGlrt, 0.0F,
+                                       loki::Exec::cpu(1));
+    REQUIRE(via_mode == single);
+    // Double mode: never below the single max; a huge penalty leaves it.
+    std::vector<float> dbl(nprofiles);
+    loki::detection::snr_boxcar_3d_max(folds, widths, dbl, nprofiles, nb,
+                                       ScoreMode::kDoubleBoxcarGlrt, 0.0F,
+                                       loki::Exec::cpu(1));
+    std::vector<float> dbl_big(nprofiles);
+    loki::detection::snr_boxcar_3d_max(folds, widths, dbl_big, nprofiles, nb,
+                                       ScoreMode::kDoubleBoxcarGlrt, 1.0e6F,
+                                       loki::Exec::cpu(1));
+    for (SizeType p = 0; p < nprofiles; ++p) {
+        CHECK(dbl[p] >= single[p] - 1e-5F);
+        CHECK_THAT(dbl_big[p], WithinAbs(single[p], 1e-5));
+    }
+    REQUIRE_THROWS(loki::detection::snr_boxcar_3d_max(
+        folds, widths, dbl, nprofiles, nb, ScoreMode::kDoubleBoxcarGlrt, -1.0F,
+        loki::Exec::cpu(1)));
+    REQUIRE_THROWS(loki::detection::snr_boxcar_3d_max(
+        folds, widths, dbl, nprofiles, nb, ScoreMode::kDoubleBoxcarGlrt,
+        std::nanf(""), loki::Exec::cpu(1)));
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        std::vector<float> gpu(nprofiles);
+        loki::detection::snr_boxcar_3d_max(folds, widths, gpu, nprofiles, nb,
+                                           ScoreMode::kDoubleBoxcarGlrt, 0.0F,
+                                           loki::Exec::cuda());
+        for (SizeType p = 0; p < nprofiles; ++p) {
+            CHECK_THAT(gpu[p], WithinAbs(dbl[p], 1e-5));
         }
     }
 }

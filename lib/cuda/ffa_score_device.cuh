@@ -20,7 +20,7 @@
 #include "lib/cuda/ffa_resolve_device.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/types_cuda.cuh"
-#include "lib/detection/score_variant.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core::detail {
 
@@ -426,16 +426,14 @@ __device__ __forceinline__ void score_profile_glrt_warp(const float* pc,
         for (int base = 0; base < nb; base += static_cast<int>(kWarpSize)) {
             const int j = base + lane_id;
             if (base + static_cast<int>(kWarpSize) + wmax - 2 < nb) {
-                const float lo_c    = (j > 0) ? pc[j - 1] : 0.0F;
-                const float lo_d    = (j > 0) ? pd[j - 1] : 0.0F;
-                const float* hi_c_p = pc + (j - 1);
-                const float* hi_d_p = pd + (j - 1);
+                const float lo_c = (j > 0) ? pc[j - 1] : 0.0F;
+                const float lo_d = (j > 0) ? pd[j - 1] : 0.0F;
 #pragma unroll
                 for (uint32_t iw = 0; iw < NW; ++iw) {
                     if (iw < nwidths) {
                         const int k       = wv[iw];
-                        const float c_w   = hi_c_p[k] - lo_c;
-                        const float d_w   = hi_d_p[k] - lo_d;
+                        const float c_w   = pc[j + k - 1] - lo_c;
+                        const float d_w   = pd[j + k - 1] - lo_d;
                         const float fk    = static_cast<float>(k);
                         const float fnk   = nb_f - fk;
                         const float v_w   = fmaf(fk, v_bar, d_w);
@@ -532,16 +530,14 @@ __device__ __forceinline__ void score_profile_glrt_warp(const float* pc,
     for (int base = 0; base < nb; base += static_cast<int>(kWarpSize)) {
         const int j = base + lane_id;
         if (base + static_cast<int>(kWarpSize) + wmax - 2 < nb) {
-            const float lo_c    = (j > 0) ? pc[j - 1] : 0.0F;
-            const float lo_d    = (j > 0) ? pd[j - 1] : 0.0F;
-            const float* hi_c_p = pc + (j - 1);
-            const float* hi_d_p = pd + (j - 1);
+            const float lo_c = (j > 0) ? pc[j - 1] : 0.0F;
+            const float lo_d = (j > 0) ? pd[j - 1] : 0.0F;
 #pragma unroll
             for (uint32_t ic = 0; ic < NW; ++ic) {
                 if (ic < rem) {
                     const int k       = wv[ic];
-                    const float c_w   = hi_c_p[k] - lo_c;
-                    const float d_w   = hi_d_p[k] - lo_d;
+                    const float c_w   = pc[j + k - 1] - lo_c;
+                    const float d_w   = pd[j + k - 1] - lo_d;
                     const float fk    = static_cast<float>(k);
                     const float fnk   = nb_f - fk;
                     const float v_w   = fmaf(fk, v_bar, d_w);
@@ -1036,6 +1032,18 @@ __device__ __forceinline__ uint32_t double_partner_stride_device(uint32_t nbins,
     return (m > 1U) ? m : 1U;
 }
 
+__device__ __forceinline__ uint32_t double_partner_count_device(uint32_t arc,
+                                                                uint32_t sp) {
+    return ((arc - 1U + sp - 1U) / sp) + 1U;
+}
+
+__device__ __forceinline__ uint32_t double_partner_offset_device(uint32_t t,
+                                                                 uint32_t sp,
+                                                                 uint32_t arc) {
+    const uint32_t o = t * sp;
+    return (o < arc - 1U) ? o : (arc - 1U);
+}
+
 __device__ __forceinline__ bool
 double_argmax_better(float z_a, int i_a, float z_b, int i_b) {
     if (i_a < 0) {
@@ -1155,6 +1163,7 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_serial(
 
     float best_z1          = kInvalidLo;
     uint32_t w_best1       = default_w;
+    int best_iw            = 0; // exact ties: first configured width
     bool has_z1            = false;
     float best_s2          = 0.0F;
     uint32_t best_double_w = default_w;
@@ -1221,9 +1230,11 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_serial(
                     single_snr[pos_iw] = max_z;
                 }
             }
-            if (!has_z1 || max_z > best_z1) {
+            if (!has_z1 || max_z > best_z1 ||
+                (max_z == best_z1 && pos_iw < best_iw)) {
                 best_z1 = max_z;
                 w_best1 = static_cast<uint32_t>(k);
+                best_iw = pos_iw;
                 has_z1  = true;
             }
             if ((2 * k) <= half && v1 > fl_w) {
@@ -1233,8 +1244,12 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_serial(
                 const float fl_0 =
                     fmaxf(floor_base, (nb_f - (2.0F * fk)) * eta_vbar);
                 const float c1_term = (c1 * c1) / v1;
-                const int sp_i      = static_cast<int>(sp);
-                for (int offs = 0; offs < arc; offs += sp_i) {
+                const uint32_t npart =
+                    double_partner_count_device(static_cast<uint32_t>(arc), sp);
+                for (uint32_t t = 0; t < npart; ++t) {
+                    const int offs =
+                        static_cast<int>(double_partner_offset_device(
+                            t, sp, static_cast<uint32_t>(arc)));
                     int j = best_i + k + offs;
                     if (j >= nb) {
                         j -= nb;
@@ -1272,9 +1287,11 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_serial(
                     single_snr[neg_iw] = z_neg;
                 }
             }
-            if (!has_z1 || z_neg > best_z1) {
+            if (!has_z1 || z_neg > best_z1 ||
+                (z_neg == best_z1 && neg_iw < best_iw)) {
                 best_z1 = z_neg;
                 w_best1 = static_cast<uint32_t>(nb - k);
+                best_iw = neg_iw;
                 has_z1  = true;
             }
         }
@@ -1402,6 +1419,7 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_warp(
 
     float best_z1          = kInvalidLo;
     uint32_t w_best1       = default_w;
+    int best_iw            = 0; // exact ties: first configured width
     bool has_z1            = false;
     float best_s2          = 0.0F;
     uint32_t best_double_w = default_w;
@@ -1481,9 +1499,11 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_warp(
                         single_snr[pos_iw] = max_z;
                     }
                 }
-                if (!has_z1 || max_z > best_z1) {
+                if (!has_z1 || max_z > best_z1 ||
+                    (max_z == best_z1 && pos_iw < best_iw)) {
                     best_z1 = max_z;
                     w_best1 = static_cast<uint32_t>(k);
+                    best_iw = pos_iw;
                     has_z1  = true;
                 }
             }
@@ -1494,10 +1514,14 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_warp(
                 const float fl_0 =
                     fmaxf(floor_base, (nb_f - (2.0F * fk)) * eta_vbar);
                 const float c1_term = (c1 * c1) / v1;
-                const int sp_i      = static_cast<int>(sp);
-                const int step      = static_cast<int>(kWarpSize) * sp_i;
-                float lane_best_s2  = 0.0F;
-                for (int offs = lane_id * sp_i; offs < arc; offs += step) {
+                const uint32_t npart =
+                    double_partner_count_device(static_cast<uint32_t>(arc), sp);
+                float lane_best_s2 = 0.0F;
+                for (uint32_t t = static_cast<uint32_t>(lane_id); t < npart;
+                     t += kWarpSize) {
+                    const int offs =
+                        static_cast<int>(double_partner_offset_device(
+                            t, sp, static_cast<uint32_t>(arc)));
                     int j = best_i + k + offs;
                     if (j >= nb) {
                         j -= nb;
@@ -1539,9 +1563,11 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_warp(
                             single_snr[neg_iw] = z_neg;
                         }
                     }
-                    if (!has_z1 || z_neg > best_z1) {
+                    if (!has_z1 || z_neg > best_z1 ||
+                        (z_neg == best_z1 && neg_iw < best_iw)) {
                         best_z1 = z_neg;
                         w_best1 = static_cast<uint32_t>(nb - k);
+                        best_iw = neg_iw;
                         has_z1  = true;
                     }
                 }
@@ -1567,9 +1593,11 @@ __device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_warp(
                         single_snr[neg_iw] = z_neg;
                     }
                 }
-                if (!has_z1 || z_neg > best_z1) {
+                if (!has_z1 || z_neg > best_z1 ||
+                    (z_neg == best_z1 && neg_iw < best_iw)) {
                     best_z1 = z_neg;
                     w_best1 = static_cast<uint32_t>(nb - k);
+                    best_iw = neg_iw;
                     has_z1  = true;
                 }
             }

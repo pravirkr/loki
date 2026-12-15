@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -237,7 +238,7 @@ TEST_CASE("Double-boxcar DTS #38 penalized inversion and CPU/CUDA execution",
     CHECK(res.cost > 0.0);
 }
 
-TEST_CASE("Refold double_diag reports exhaustive double-boxcar S/N",
+TEST_CASE("Refold double_diag reports the anchored double-boxcar S/N",
           "[refold][double_boxcar]") {
     constexpr SizeType kNsamps = 16384;
     constexpr double kTsamp    = 1e-3;
@@ -272,6 +273,102 @@ TEST_CASE("Refold double_diag reports exhaustive double-boxcar S/N",
     CHECK(res.double_w1 >= 1);
     CHECK(res.double_w2 >= 1);
     CHECK(res.double_w1 + res.double_w2 <= kBins / 2);
+    // Same-width pair, as the search's anchored scorer.
+    CHECK(res.double_w1 == res.double_w2);
+}
+
+TEST_CASE("Decimated partner scan always includes the last partner start",
+          "[score][double_boxcar]") {
+    using detection::detail::double_partner_count;
+    using detection::detail::double_partner_offset;
+    using detection::detail::double_partner_stride;
+    // Undecimated: every offset 0..arc-1.
+    CHECK(double_partner_count(57U, 1U) == 57U);
+    CHECK(double_partner_offset(56U, 1U, 57U) == 56U);
+    // arc - 1 = 227 is not a multiple of sp = 4: 0, 4, ..., 224, then 227.
+    CHECK(double_partner_count(228U, 4U) == 58U);
+    CHECK(double_partner_offset(56U, 4U, 228U) == 224U);
+    CHECK(double_partner_offset(57U, 4U, 228U) == 227U);
+    // arc - 1 = 228 is a multiple of sp = 4: no repeated offset.
+    CHECK(double_partner_count(229U, 4U) == 58U);
+    CHECK(double_partner_offset(57U, 4U, 229U) == 228U);
+    CHECK(double_partner_count(1U, 4U) == 1U);
+
+    // nbins = 259, w = 16: stride 4, arc 228. Anchor pulse on bins
+    // [0, 16) and partner on [243, 259), the start reached only by the
+    // terminal offset (16 + 227).
+    constexpr SizeType kBins = 259;
+    constexpr SizeType kW    = 16;
+    REQUIRE(double_partner_stride(kBins, kW) == 4U);
+    const std::vector<SizeType> widths{kW};
+    std::vector<float> fold(2 * kBins, 0.0F);
+    std::vector<double> ed(kBins, 0.0);
+    std::vector<double> vd(kBins, 1.0);
+    for (SizeType i = 0; i < kBins; ++i) {
+        float e_i = 0.0F;
+        if (i < kW) {
+            e_i = 6.0F;
+        } else if (i >= kBins - kW) {
+            e_i = 4.0F;
+        }
+        fold[i]         = e_i;
+        fold[kBins + i] = 1.0F;
+        ed[i]           = e_i;
+    }
+    const float c2 = lookup_double_c2(kBins, widths, /*multi_stage=*/false);
+    const auto ref = double_boxcar_glrt_anchored_f64(ed, vd, widths, c2);
+    REQUIRE(ref.double_won);
+    CHECK(ref.s1 == 0);
+    CHECK(ref.s2 == kBins - kW);
+    // The oracle scans every partner start: the anchored scan now finds the
+    // same pair.
+    const auto oracle = double_boxcar_glrt_oracle_f64(ed, vd, widths, c2);
+    CHECK_THAT(ref.combined_snr,
+               WithinAbs(oracle.combined_snr, 1e-9 * oracle.combined_snr));
+
+    BoxcarScorer3D scorer(kBins, widths.data(), widths.size(),
+                          ScoreMode::kDoubleBoxcarGlrt, /*multi_stage=*/false);
+    float score    = 0.0F;
+    uint32_t win_w = 0U;
+    scorer.score_max_with_widths(fold.data(), 1, &score, &win_w);
+    CHECK_THAT(score, WithinAbs(ref.combined_snr, 1e-4 * ref.combined_snr));
+    CHECK(win_w == 2 * kW);
+}
+
+TEST_CASE("Double-boxcar single-width ties go to the first configured width",
+          "[score][double_boxcar]") {
+    // Widths 2 and 7 = 8 - 1 tie exactly; canonical traversal visits 7 (the
+    // complement of 1) before 2.
+    constexpr SizeType kBins = 8;
+    const std::vector<SizeType> widths{1, 2, 7};
+    const std::vector<double> ed{-2.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> vd{2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    const float c2 = lookup_double_c2(kBins, widths, /*multi_stage=*/false);
+    const auto ref = double_boxcar_glrt_anchored_f64(ed, vd, widths, c2);
+    CHECK(ref.single_width == 2);
+
+    std::vector<float> fold(2 * kBins);
+    for (SizeType i = 0; i < kBins; ++i) {
+        fold[i]         = static_cast<float>(ed[i]);
+        fold[kBins + i] = static_cast<float>(vd[i]);
+    }
+    BoxcarScorer3D scorer(kBins, widths.data(), widths.size(),
+                          ScoreMode::kDoubleBoxcarGlrt, /*multi_stage=*/false);
+    float score    = 0.0F;
+    uint32_t win_w = 0U;
+    scorer.score_max_with_widths(fold.data(), 1, &score, &win_w);
+    CHECK_THAT(score, WithinAbs(ref.combined_snr, 1e-5));
+    CHECK(win_w == ref.winning_width);
+}
+
+TEST_CASE("DTS double-boxcar amplitude rejects a constant reference profile",
+          "[double_boxcar]") {
+    constexpr SizeType kBins = 64;
+    const auto widths = detection::generate_box_width_trials(kBins, 0.2, 1.5);
+    const float c2    = lookup_double_c2(kBins, widths, /*multi_stage=*/true);
+    const std::vector<float> flat(kBins, 1.0F);
+    REQUIRE_THROWS_AS(compute_dts_double_amplitude(flat, widths, 10.0F, c2),
+                      std::invalid_argument);
 }
 
 } // namespace

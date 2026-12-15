@@ -160,6 +160,23 @@ uint64_t derive_seed(uint64_t seed, uint64_t salt) noexcept {
     return x ^ (x >> 31U);
 }
 
+float last_stage_h1_p99(std::span<const float> h1_scores,
+                        SizeType ntrials,
+                        SizeType nstages) {
+    if (ntrials == 0 || nstages == 0 || h1_scores.size() != nstages * ntrials) {
+        throw std::invalid_argument(
+            "last_stage_h1_p99: h1_scores must hold nstages x ntrials");
+    }
+    const auto last = h1_scores.subspan((nstages - 1) * ntrials, ntrials);
+    std::vector<float> sorted(last.begin(), last.end());
+    const SizeType p99_idx = std::min(
+        static_cast<SizeType>(std::floor(0.99 * static_cast<double>(ntrials))),
+        ntrials - 1);
+    std::ranges::nth_element(sorted, sorted.begin() +
+                                         static_cast<std::ptrdiff_t>(p99_idx));
+    return sorted[p99_idx];
+}
+
 std::vector<float> pilot_guess_scheme(std::span<const float> h1_scores,
                                       SizeType ntrials,
                                       std::span<const float> branching_pattern,
@@ -291,8 +308,8 @@ void validate_signal_inputs(const SchemeInputs& in,
         !(in.ducy_max > 0.0F && in.ducy_max <= 1.0F)) {
         fail("ref_ducy must be in (0, 1) and ducy_max in (0, 1]");
     }
-    if (!(in.wtsp > 0.0F)) {
-        fail("wtsp must be positive");
+    if (!(in.wtsp >= 1.0F)) {
+        fail("wtsp must be >= 1.0");
     }
 }
 
@@ -1096,8 +1113,13 @@ float DtsDoubleScorer::score_one(std::span<const float> x,
                 const SizeType sp  = entry.sp;
                 const SizeType arc = nb - (2 * k) + 1;
                 float c2_max       = std::numeric_limits<float>::lowest();
-                for (SizeType offs = 0; offs < arc; offs += sp) {
-                    SizeType j = i_max + k + offs;
+                const auto npart   = double_partner_count(
+                    static_cast<uint32_t>(arc), static_cast<uint32_t>(sp));
+                for (uint32_t t = 0; t < npart; ++t) {
+                    SizeType j =
+                        i_max + k +
+                        double_partner_offset(t, static_cast<uint32_t>(sp),
+                                              static_cast<uint32_t>(arc));
                     if (j >= nb) {
                         j -= nb;
                     }

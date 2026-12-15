@@ -27,8 +27,8 @@
 #include "lib/cuda/workspace_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/index_limits.hpp"
+#include "lib/detection/glrt_constants.hpp"
 #include "lib/detection/score_engine.hpp"
-#include "lib/detection/score_variant.hpp"
 
 namespace loki::detection {
 
@@ -51,6 +51,15 @@ __device__ __forceinline__ const float*
 fold_profile(const float* folds, int profile_idx, int fold_stride) {
     return folds + (static_cast<size_t>(profile_idx) *
                     static_cast<size_t>(fold_stride));
+}
+
+// Flat (profile, width) index of a per-width score, formed in 64 bits:
+// profile_idx * nwidths can exceed INT_MAX below the uint32 score limit.
+__device__ __forceinline__ size_t width_score_index(int profile_idx,
+                                                    int nwidths,
+                                                    int iw) {
+    return (static_cast<size_t>(profile_idx) * static_cast<size_t>(nwidths)) +
+           static_cast<size_t>(iw);
 }
 
 enum class OutputMode : uint8_t {
@@ -126,14 +135,14 @@ emit_zero_scores(int profile_idx,
         }
     } else if constexpr (Mode == OutputMode::kPerWidth) {
         for (int iw = 0; iw < nwidths; ++iw) {
-            scores[(profile_idx * nwidths) + iw] = 0.0F;
+            scores[width_score_index(profile_idx, nwidths, iw)] = 0.0F;
         }
     } else {
         if (0.0F >= threshold) {
             for (int iw = 0; iw < nwidths; ++iw) {
-                const uint32_t idx = atomicAdd(nprofiles_passing, 1U);
-                indices_filtered[idx] =
-                    static_cast<uint32_t>((profile_idx * nwidths) + iw);
+                const uint32_t idx    = atomicAdd(nprofiles_passing, 1U);
+                indices_filtered[idx] = static_cast<uint32_t>(
+                    width_score_index(profile_idx, nwidths, iw));
                 scores[idx] = 0.0F;
             }
         }
@@ -316,11 +325,12 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
                             const uint32_t idx =
                                 atomicAdd(nprofiles_passing, 1U);
                             indices_filtered[idx] = static_cast<uint32_t>(
-                                (profile_idx * nwidths) + iw);
+                                width_score_index(profile_idx, nwidths, iw));
                             scores[idx] = snr;
                         }
                     } else {
-                        scores[(profile_idx * nwidths) + iw] = snr;
+                        scores[width_score_index(profile_idx, nwidths, iw)] =
+                            snr;
                     }
                 }
             }
@@ -437,12 +447,13 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
                         if (snr >= threshold) {
                             const uint32_t idx =
                                 atomicAdd(nprofiles_passing, 1U);
-                            indices_filtered[idx] =
-                                (profile_idx * nwidths) + iw;
+                            indices_filtered[idx] = static_cast<uint32_t>(
+                                width_score_index(profile_idx, nwidths, iw));
                             scores[idx] = snr;
                         }
                     } else {
-                        scores[(profile_idx * nwidths) + iw] = snr;
+                        scores[width_score_index(profile_idx, nwidths, iw)] =
+                            snr;
                     }
                 }
             }
@@ -614,12 +625,12 @@ __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
                 if constexpr (Mode == OutputMode::kPerWidthAndFilter) {
                     if (snr >= threshold) {
                         const uint32_t idx = atomicAdd(nprofiles_passing, 1U);
-                        indices_filtered[idx] =
-                            static_cast<uint32_t>((profile_idx * nwidths) + iw);
+                        indices_filtered[idx] = static_cast<uint32_t>(
+                            width_score_index(profile_idx, nwidths, iw));
                         scores[idx] = snr;
                     }
                 } else {
-                    scores[(profile_idx * nwidths) + iw] = snr;
+                    scores[width_score_index(profile_idx, nwidths, iw)] = snr;
                 }
             }
         }
@@ -721,12 +732,12 @@ __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
                 if constexpr (Mode == OutputMode::kPerWidthAndFilter) {
                     if (snr >= threshold) {
                         const uint32_t idx = atomicAdd(nprofiles_passing, 1U);
-                        indices_filtered[idx] =
-                            static_cast<uint32_t>((profile_idx * nwidths) + iw);
+                        indices_filtered[idx] = static_cast<uint32_t>(
+                            width_score_index(profile_idx, nwidths, iw));
                         scores[idx] = snr;
                     }
                 } else {
-                    scores[(profile_idx * nwidths) + iw] = snr;
+                    scores[width_score_index(profile_idx, nwidths, iw)] = snr;
                 }
             }
         }
@@ -1068,6 +1079,8 @@ void launch_snr_boxcar(const float* folds,
                        uint32_t* winning_widths,
                        float eta_floor,
                        cudaStream_t stream) {
+    error_check::check(nwidths > 0,
+                       "launch_snr_boxcar: widths must not be empty");
     constexpr SizeType kWarpSize                = 32;
     constexpr SizeType kThreadsPerBlock         = 256;
     constexpr SizeType kThreadRegimeMaxBins     = 64;
@@ -1139,6 +1152,8 @@ void launch_snr_boxcar_filter(const float* folds,
                               float fold_scale,
                               float eta_floor,
                               cudaStream_t stream) {
+    error_check::check(nwidths > 0,
+                       "launch_snr_boxcar_filter: widths must not be empty");
     constexpr SizeType kWarpSize                = 32;
     constexpr SizeType kThreadsPerBlock         = 256;
     constexpr SizeType kThreadRegimeMaxBins     = 64;
@@ -1205,6 +1220,18 @@ __device__ __forceinline__ uint32_t double_partner_stride_device(uint32_t nbins,
     const uint32_t b = nbins / 64U;
     const uint32_t m = (a < b) ? a : b;
     return (m > 1U) ? m : 1U;
+}
+
+__device__ __forceinline__ uint32_t double_partner_count_device(uint32_t arc,
+                                                                uint32_t sp) {
+    return ((arc - 1U + sp - 1U) / sp) + 1U;
+}
+
+__device__ __forceinline__ uint32_t double_partner_offset_device(uint32_t t,
+                                                                 uint32_t sp,
+                                                                 uint32_t arc) {
+    const uint32_t o = t * sp;
+    return (o < arc - 1U) ? o : (arc - 1U);
 }
 
 __device__ __forceinline__ bool
@@ -1450,10 +1477,14 @@ kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
                 const float fl_0 =
                     fmaxf(floor_base, (nb_f - (2.0F * fk)) * eta_vbar);
                 const float c1_term = (c1 * c1) / v1;
-                const int sp_i      = static_cast<int>(sp);
-                const int step      = kWarpSize * sp_i;
-                float lane_best_s2  = 0.0F;
-                for (int offs = lane_id * sp_i; offs < arc; offs += step) {
+                const uint32_t npart =
+                    double_partner_count_device(static_cast<uint32_t>(arc), sp);
+                float lane_best_s2 = 0.0F;
+                for (uint32_t t = static_cast<uint32_t>(lane_id); t < npart;
+                     t += static_cast<uint32_t>(kWarpSize)) {
+                    const int offs =
+                        static_cast<int>(double_partner_offset_device(
+                            t, sp, static_cast<uint32_t>(arc)));
                     int j = best_i + k + offs;
                     if (j >= nbins) {
                         j -= nbins;
@@ -1588,18 +1619,18 @@ kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
                     pass_mask &= ~(1ULL << iw_map);
                 }
                 const uint32_t idx    = atomicAdd(nprofiles_passing, 1U);
-                indices_filtered[idx] = static_cast<uint32_t>(
-                    (profile_idx * nwidths) + static_cast<int>(iw_map));
-                scores[idx] = combined;
+                indices_filtered[idx] = static_cast<uint32_t>(width_score_index(
+                    profile_idx, nwidths, static_cast<int>(iw_map)));
+                scores[idx]           = combined;
             }
             while (pass_mask != 0ULL) {
                 const uint32_t iw = static_cast<uint32_t>(
                     __ffsll(static_cast<long long>(pass_mask)) - 1);
                 pass_mask &= (pass_mask - 1ULL);
                 const uint32_t idx    = atomicAdd(nprofiles_passing, 1U);
-                indices_filtered[idx] = static_cast<uint32_t>(
-                    (profile_idx * nwidths) + static_cast<int>(iw));
-                scores[idx] = single_snr[iw];
+                indices_filtered[idx] = static_cast<uint32_t>(width_score_index(
+                    profile_idx, nwidths, static_cast<int>(iw)));
+                scores[idx]           = single_snr[iw];
             }
         }
     }
@@ -1643,8 +1674,8 @@ kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
                         valid_any ? (is_wide ? (-ext) : ext) : 0.0F;
                     if (snr >= threshold) {
                         const uint32_t idx = atomicAdd(nprofiles_passing, 1U);
-                        indices_filtered[idx] =
-                            static_cast<uint32_t>((profile_idx * nwidths) + iw);
+                        indices_filtered[idx] = static_cast<uint32_t>(
+                            width_score_index(profile_idx, nwidths, iw));
                         scores[idx] = snr;
                     }
                 }
@@ -1804,10 +1835,14 @@ __global__ void kernel_snr_boxcar_double_filter_warp(
                 const float fl_0 =
                     fmaxf(floor_base, (nb_f - (2.0F * fk)) * eta_vbar);
                 const float c1_term = (c1 * c1) / v1;
-                const int sp_i      = static_cast<int>(sp);
-                const int step      = kWarpSize * sp_i;
-                float lane_best_s2  = 0.0F;
-                for (int offs = lane_id * sp_i; offs < arc; offs += step) {
+                const uint32_t npart =
+                    double_partner_count_device(static_cast<uint32_t>(arc), sp);
+                float lane_best_s2 = 0.0F;
+                for (uint32_t t = static_cast<uint32_t>(lane_id); t < npart;
+                     t += static_cast<uint32_t>(kWarpSize)) {
+                    const int offs =
+                        static_cast<int>(double_partner_offset_device(
+                            t, sp, static_cast<uint32_t>(arc)));
                     int j = best_i + k + offs;
                     if (j >= nbins) {
                         j -= nbins;
@@ -1892,6 +1927,8 @@ void launch_snr_boxcar_double(const float* folds,
                               float double_c2,
                               float eta_floor,
                               cudaStream_t stream) {
+    error_check::check(nwidths > 0,
+                       "launch_snr_boxcar_double: widths must not be empty");
     constexpr SizeType kWarpSize = 32;
     const SizeType per_warp      = 2U * nbins * sizeof(float);
     const SizeType nwarps =
@@ -1927,6 +1964,9 @@ void launch_snr_boxcar_double_filter(const float* folds,
                                      float double_c2,
                                      float eta_floor,
                                      cudaStream_t stream) {
+    error_check::check(
+        nwidths > 0,
+        "launch_snr_boxcar_double_filter: widths must not be empty");
     constexpr SizeType kWarpSize = 32;
     const SizeType per_warp      = 2U * nbins * sizeof(float);
     const SizeType nwarps =
@@ -2004,7 +2044,9 @@ void snr_boxcar_cuda_impl(std::span<const float> folds,
                           SizeType nprofiles,
                           SizeType nbins,
                           float stdnoise,
-                          int device_id) {
+                          int device_id,
+                          ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
+                          float double_c2      = 0.0F) {
     static_assert(Mode == OutputMode::kMax || Mode == OutputMode::kPerWidth,
                   "Filter Mode not allowed");
     cuda_utils::CudaSetDeviceGuard device_guard(device_id);
@@ -2015,7 +2057,8 @@ void snr_boxcar_cuda_impl(std::span<const float> folds,
     cudaStream_t stream = nullptr;
     snr_boxcar_cuda_impl_device<Is3D, Mode>(
         cuda_utils::as_span(folds_d), cuda_utils::as_span(widths_d),
-        cuda_utils::as_span(scores_d), nprofiles, nbins, stdnoise, stream);
+        cuda_utils::as_span(scores_d), nprofiles, nbins, stdnoise, stream,
+        nullptr, score_mode, double_c2);
 
     thrust::copy(scores_d.begin(), scores_d.end(), scores.begin());
 }
@@ -2110,9 +2153,12 @@ void snr_boxcar_3d_max_gpu(std::span<const float> folds,
                            std::span<float> scores,
                            SizeType nprofiles,
                            SizeType nbins,
-                           int device_id) {
+                           int device_id,
+                           ScoreMode score_mode,
+                           float double_c2) {
     snr_boxcar_cuda_impl<true, OutputMode::kMax>(
-        folds, widths, scores, nprofiles, nbins, 1.0F, device_id);
+        folds, widths, scores, nprofiles, nbins, 1.0F, device_id, score_mode,
+        double_c2);
 }
 
 void snr_boxcar_2d_gpu(DeviceSpan<const float> folds,

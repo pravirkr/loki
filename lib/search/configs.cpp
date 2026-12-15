@@ -1092,12 +1092,6 @@ FFATomlConfig::to_search_config(std::optional<SizeType> override_nsamps,
         limits.push_back({.min = f_min, .max = f_max});
     }
 
-    if (use_boxcar_kadane) {
-        throw std::invalid_argument(
-            "use_boxcar_kadane is not supported for FFA frequency sweep "
-            "(multi-width boxcar decoding is required)");
-    }
-
     const double eff_f_max = limits.back().max;
     const double p_min     = 1.0 / eff_f_max;
     const double nyquist   = 0.5 / final_tsamp;
@@ -1661,7 +1655,7 @@ private:
                                    "ducy_max must be positive");
         error_check::check_less_equal(m_ducy_max, 1.0,
                                       "ducy_max must be <= 1.0");
-        error_check::check_greater(m_wtsp, 1.0, "wtsp must be > 1.0");
+        error_check::check_greater_equal(m_wtsp, 1.0, "wtsp must be >= 1.0");
         error_check::check_greater(m_max_process_memory_gb, 0,
                                    "max_process_memory_gb must be positive");
         error_check::check(utils::is_finite(m_region_growth_factor) &&

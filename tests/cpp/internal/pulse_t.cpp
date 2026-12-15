@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
 #include "loki/io/timeseries.hpp"
@@ -289,9 +290,55 @@ TEST_CASE("generate and inject match GLRT boxcar S/N on narrow and wide "
         const std::vector<float> ts_v(kSamps, 1.0F);
         REQUIRE_THROWS(cfg.generate("gaussian", 0.5, 5, 1e-2, 1.2, 1.5));
         REQUIRE_THROWS(cfg.generate("gaussian", 0.5, 5, 1e-2, 0.5, 0.0));
+        REQUIRE_THROWS(cfg.generate("gaussian", 0.5, 5, 1e-2, 0.5, 0.5));
         REQUIRE_THROWS(
             cfg.inject(ts_e, ts_v, kBins, "gaussian", 0.5, 1.2, 1.5));
         REQUIRE_THROWS(
             cfg.inject(ts_e, ts_v, kBins, "gaussian", 0.5, 0.5, 0.0));
+    }
+}
+
+TEST_CASE("FP64 GLRT reference scores a width with no valid window as zero",
+          "[simulation][score]") {
+    // Matches the CPU and CUDA scorers (score_t.cpp): width 1 has only
+    // negative valid windows, width 2 has none, so the max is 0 at width 2.
+    const std::vector<double> e{1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> v{0.98, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<loki::SizeType> widths{1, 2};
+    const auto only_w1 = loki::detection::detail::glrt_boxcar_profile_f64(
+        e, v, {widths.data(), 1});
+    REQUIRE(only_w1.snr < 0.0);
+    const auto res =
+        loki::detection::detail::glrt_boxcar_profile_f64(e, v, widths);
+    REQUIRE(res.snr == 0.0);
+    REQUIRE(res.width == 2);
+}
+
+TEST_CASE("Bins with negative Fourier variance are scored, not dropped",
+          "[simulation][score]") {
+    // A Fourier fold can carry V_b < 0 from round-off. Search and refold
+    // pass E and V unchanged; the GLRT floors decide. CPU, CUDA and the
+    // FP64 reference agree and the window [0, 2) still scores.
+    constexpr loki::SizeType nb = 4;
+    const std::vector<double> e{1.0, 0.0, 1.0, 1.0};
+    const std::vector<double> v{1.0, -0.5, 1.0, 1.0};
+    const std::vector<loki::SizeType> widths{1, 2};
+    const auto ref =
+        loki::detection::detail::glrt_boxcar_profile_f64(e, v, widths);
+    REQUIRE(ref.snr > 0.0);
+    std::vector<float> fold(2 * nb);
+    for (loki::SizeType b = 0; b < nb; ++b) {
+        fold[b]      = static_cast<float>(e[b]);
+        fold[nb + b] = static_cast<float>(v[b]);
+    }
+    std::vector<float> cpu(1);
+    loki::detection::snr_boxcar_3d_max(fold, widths, cpu, 1, nb,
+                                       loki::Exec::cpu(1));
+    REQUIRE_THAT(cpu[0], Catch::Matchers::WithinAbs(ref.snr, 1e-5));
+    if (loki::is_available(loki::Backend::kCUDA)) {
+        std::vector<float> gpu(1);
+        loki::detection::snr_boxcar_3d_max(fold, widths, gpu, 1, nb,
+                                           loki::Exec::cuda());
+        REQUIRE_THAT(gpu[0], Catch::Matchers::WithinAbs(ref.snr, 1e-5));
     }
 }

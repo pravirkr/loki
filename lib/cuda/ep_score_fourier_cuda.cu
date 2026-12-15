@@ -15,7 +15,7 @@
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/cuda/ffa_score_fourier_impl.cuh"
 #include "lib/detail/error_check.hpp"
-#include "lib/detection/score_variant.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
 
@@ -391,8 +391,10 @@ void launch_cfg(const EPFourierScoreArgs& args,
                           Layout::kRowBytes +
                           (kKadane ? 0U : width_consts_bytes(args.nwidths));
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
-    const dim3 grid((args.n_leaves + Layout::kProfiles - 1) /
-                    Layout::kProfiles);
+    const SizeType nblocks =
+        (static_cast<SizeType>(args.n_leaves) + Layout::kProfiles - 1) /
+        Layout::kProfiles;
+    const dim3 grid(static_cast<uint32_t>(nblocks));
     kernel<<<grid, FFT::block_dim, smem, stream>>>(args, eta_floor);
     cuda_utils::check_last_cuda_error(
         "kernel_ep_shift_add_score_c2c launch failed");

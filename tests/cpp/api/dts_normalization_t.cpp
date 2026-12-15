@@ -167,7 +167,10 @@ TEST_CASE("DTS noise-free injection achieves exact target boxcar S/N across "
         detection::snr_boxcar_1d(fold, widths, snrs,
                                  static_cast<float>(std::sqrt(nstages + 1)));
         const float measured = *std::ranges::max_element(snrs);
-        REQUIRE_THAT(measured, WithinAbs(kTarget, 1e-5));
+        // FP32 floor: the boxcar sums of nbins terms carry a few ULPs of T
+        // (1 ULP at 10 is 9.5e-7); the largest error is ~4 ULPs at 1024.
+        const double tol = (nbins <= 256) ? 2.5e-6 : 6e-6;
+        REQUIRE_THAT(measured, WithinAbs(kTarget, tol));
 
         // High-S/N end-to-end check on the engine: median final-stage H1 score
         // is centred on T (not s0 * T).
@@ -306,6 +309,18 @@ TEST_CASE("EPRegionPlanner plan cache validates score_mode and records "
         cfg_single.with_score_mode(detection::ScoreMode::kDoubleBoxcarGlrt);
     REQUIRE_THROWS_AS(algorithms::EPRegionPlanner<float>(
                           cfg_double, /*min_pd=*/0.1F, "taylor",
+                          /*ref_ducy=*/0.1F, cache_file),
+                      std::invalid_argument);
+
+    // A cache from before the boxcar S/N normalization (version 1.24.0) is
+    // rejected: its thresholds use the old target_snr unit.
+    {
+        HighFive::File file(cache_file.string(), HighFive::File::ReadWrite);
+        file.deleteAttribute("ep_plan_cache_version");
+        file.createAttribute("ep_plan_cache_version", std::string("1.24.0"));
+    }
+    REQUIRE_THROWS_AS(algorithms::EPRegionPlanner<float>(
+                          cfg_single, /*min_pd=*/0.1F, "taylor",
                           /*ref_ducy=*/0.1F, cache_file),
                       std::invalid_argument);
 }

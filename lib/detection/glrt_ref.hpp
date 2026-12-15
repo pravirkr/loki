@@ -19,7 +19,7 @@
 #include "loki/detection/score.hpp"
 
 #include "lib/detection/canonical_widths.hpp"
-#include "lib/detection/score_variant.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::detection::detail {
 
@@ -36,7 +36,10 @@ struct Z2mResult {
 
 /// Exact double-precision centered-E + centered-V heteroscedastic GLRT over
 /// @p widths in [1, n - 1] (supports arbitrary widths up to n - 1).
-/// Tie-break: first width in @p widths, then lowest start bin.
+/// Tie-break: first width in @p widths, then lowest start bin. A width with
+/// no window passing the variance floors scores 0.0 (start 0), as in the
+/// CPU and CUDA scorers; with no valid window at any width the result is
+/// empty.
 inline GlrtBoxcarResult
 glrt_boxcar_profile_f64(std::span<const double> e,
                         std::span<const double> v,
@@ -52,13 +55,13 @@ glrt_boxcar_profile_f64(std::span<const double> e,
         e_tot += e[i];
         v_tot += v[i];
     }
-    if (!(v_tot > kGlrtEpsAbs64) || !(v_tot > 1e-12)) {
+    if (!(v_tot > kGlrtFloorAbs64)) {
         return {};
     }
     const double mu_hat    = e_tot / v_tot;
     const double v_bar     = v_tot / static_cast<double>(n);
     const double sqrt_vtot = std::sqrt(v_tot);
-    const double fl_base   = std::max(1e-12, kGlrtEpsRel64 * v_tot);
+    const double fl_base   = std::max(kGlrtFloorAbs64, kGlrtEpsRel64 * v_tot);
 
     const auto plan   = build_canonical_widths(widths, n);
     const SizeType nw = widths.size();
@@ -130,6 +133,15 @@ glrt_boxcar_profile_f64(std::span<const double> e,
         }
     }
 
+    if (std::ranges::find(has_row, uint8_t{1}) == has_row.end()) {
+        return {};
+    }
+    for (SizeType iw = 0; iw < nw; ++iw) {
+        if (has_row[iw] == 0) {
+            per_width[iw] = {.snr = 0.0, .width = widths[iw], .start = 0};
+            has_row[iw]   = 1;
+        }
+    }
     GlrtBoxcarResult best;
     bool any_valid = false;
     for (SizeType iw = 0; iw < nw; ++iw) {
@@ -177,7 +189,7 @@ inline Z2mResult z2m_harmonic_diagnostic_f64(std::span<const double> e,
         e_tot += e[i];
         v_tot += v[i];
     }
-    if (!(v_tot > 1e-12)) {
+    if (!(v_tot > kGlrtFloorAbs64)) {
         return {};
     }
     const double mu_hat = e_tot / v_tot;

@@ -131,8 +131,8 @@ struct Folded {
     }
     error_check::check(ducy_max <= 1.0,
                        "ducy_max must be in (0, 1] when specified");
-    error_check::check(utils::is_finite(wtsp) && wtsp > 0.0,
-                       "wtsp must be finite and positive");
+    error_check::check(utils::is_finite(wtsp) && wtsp >= 1.0,
+                       "wtsp must be finite and >= 1.0");
     return detection::generate_box_width_trials(nbins, ducy_max, wtsp);
 }
 

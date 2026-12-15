@@ -24,19 +24,6 @@ using search::PulsarSearchConfig;
 
 namespace py = pybind11;
 
-namespace {
-
-using ScoreModeArg = std::variant<detection::ScoreMode, std::string>;
-
-detection::ScoreMode resolve_score_mode(const ScoreModeArg& arg) {
-    if (const auto* mode = std::get_if<detection::ScoreMode>(&arg)) {
-        return *mode;
-    }
-    return detection::parse_score_mode(std::get<std::string>(arg));
-}
-
-} // namespace
-
 void bind_configs(py::module_& m) {
     auto m_configs = m.def_submodule("configs", "Configs submodule");
     PYBIND11_NUMPY_DTYPE(ParamLimit, min, max);

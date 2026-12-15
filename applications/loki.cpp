@@ -4424,8 +4424,8 @@ int main(int argc, char** argv) {
         "Also report Fourier Z^2_m harmonic diagnostic on the best fold");
     grp_refold_grid->add_flag(
         "--double-diag", refold_cli.options.double_diag,
-        "Also report exhaustive double-boxcar GLRT diagnostic on the best "
-        "fold");
+        "Also report the double-boxcar GLRT diagnostic (anchored same-width, "
+        "as in the search) on the best fold");
     auto* grp_refold_io = refold->add_option_group("Input and output");
     grp_refold_io
         ->add_option("-c,--config", refold_cli.config,
@@ -4554,6 +4554,7 @@ int main(int argc, char** argv) {
     bool inject_no_plan_cache = false;
     std::string inject_plan_cache_path;
     std::string inject_backend_name;
+    std::string inject_score_mode_name;
     std::string inject_preproc_method;
     std::vector<SizeType> inject_ref_segs;
 
@@ -4662,6 +4663,12 @@ int main(int argc, char** argv) {
                            "Width stepping factor");
     inj_grp_ep->add_flag("--fourier,!--time", inject_ep_cfg.use_fourier,
                          "Use Fourier-domain (default) or time-domain folding");
+    inj_grp_ep
+        ->add_option("--score-mode", inject_score_mode_name,
+                     "Scoring statistic: boxcar_glrt (default) or "
+                     "double_boxcar_glrt")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                                  CLI::ignore_case));
     inj_grp_ep->add_option("--target-snr", inject_ep_cfg.target_snr,
                            "EP target S/N");
     inj_grp_ep->add_option("--min-pd", inject_ep_cfg.min_pd,
@@ -4755,6 +4762,10 @@ int main(int argc, char** argv) {
     }
     if (!inject_backend_name.empty()) {
         inject_ep_cfg.backend = loki::parse_backend(inject_backend_name);
+    }
+    if (!inject_score_mode_name.empty()) {
+        inject_ep_cfg.score_mode =
+            loki::detection::parse_score_mode(inject_score_mode_name);
     }
     if (inject_no_plan_cache) {
         inject_ep_cfg.use_plan_cache = false;

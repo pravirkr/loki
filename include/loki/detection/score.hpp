@@ -170,6 +170,18 @@ void snr_boxcar_3d_max(DeviceSpan<const float> folds,
                        SizeType nbins,
                        Stream stream = {});
 
+// As above, scored in @p score_mode. In double_boxcar_glrt, @p double_c2 is
+// the penalty c_2 (>= 0) subtracted from the two-window statistic before it
+// competes with the single boxcar; ignored in boxcar_glrt.
+void snr_boxcar_3d_max(std::span<const float> folds,
+                       std::span<const SizeType> widths,
+                       std::span<float> scores,
+                       SizeType nprofiles,
+                       SizeType nbins,
+                       ScoreMode score_mode,
+                       float double_c2,
+                       Exec exec = {});
+
 // Compute the S/N of a batch of folded profiles
 void snr_boxcar_3d_max_with_cache(std::span<const float> folds,
                                   std::span<float> scores,

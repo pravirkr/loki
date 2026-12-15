@@ -67,6 +67,13 @@ std::vector<float> pilot_guess_scheme(std::span<const float> h1_scores,
                                       SizeType trials_start = 1,
                                       float min_trials      = 1E10F);
 
+/// 99th percentile of the last stage of unpruned signal scores (h1_scores,
+/// stage-major nstages x ntrials): the threshold grid's upper bound is at
+/// least this, so the grid covers the signal at every stage.
+float last_stage_h1_p99(std::span<const float> h1_scores,
+                        SizeType ntrials,
+                        SizeType nstages);
+
 /// Trials of the signal simulation that sets the "window" beam.
 inline constexpr SizeType kWindowTrials = SizeType{1} << 15U;
 /// Largest relative Pd the "window" beam's lower edges may cost a path at

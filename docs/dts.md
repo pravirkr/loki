@@ -54,7 +54,9 @@ not match the calibrated GLRT null distribution or wide-pulse coverage.
   `SharedOptions::score_mode = ScoreMode::kDoubleBoxcarGlrt` scores both H0 and
   H1 profiles with the anchored same-width double-boxcar GLRT using the
   multi-stage EP penalty `c2(nbins)` (`FAP = 1e-1`, decimated partner stride at
-  `nbins >= 256`). An optional `SharedOptions::double_profile`
+  `nbins >= 256`; table calibrated at `ducy_max = 0.2`, `wtsp = 1.5` and used
+  unchanged at other width grids). A reference profile with no positive
+  single or double score (a constant profile) is rejected. An optional `SharedOptions::double_profile`
   (`DoubleProfileSpec`: `sep`, `amp_ratio`, `ducy1`, `ducy2`) supplies a
   double-Gaussian H1 reference profile and solves the exact penalized amplitude
   inversion `a = min(T / Z1, sqrt((T^2 + c2) / S2))` so the noise-free combined

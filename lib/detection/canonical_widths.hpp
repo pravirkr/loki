@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "loki/common/types.hpp"
@@ -77,8 +78,21 @@ inline std::vector<SizeType> generate_box_width_trials_impl(SizeType fold_bins,
     return widths;
 }
 
+/// Throws unless every width is in [1, nbins - 1]. Call it before an OpenMP
+/// region that builds scorers: an exception must not leave the region.
+inline void validate_box_widths(std::span<const SizeType> widths,
+                                SizeType nbins) {
+    for (const SizeType w : widths) {
+        if (w < 1 || w >= nbins) {
+            throw std::invalid_argument(
+                "boxcar widths must be in [1, nbins - 1]");
+        }
+    }
+}
+
 inline CanonicalWidthPlan
 build_canonical_widths(std::span<const SizeType> widths, SizeType nbins) {
+    validate_box_widths(widths, nbins);
     CanonicalWidthPlan plan;
     const SizeType half = nbins / 2;
     plan.entries.reserve(widths.size());

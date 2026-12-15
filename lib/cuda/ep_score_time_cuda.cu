@@ -10,7 +10,7 @@
 #include "lib/cuda/ep_score_device.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/detail/error_check.hpp"
-#include "lib/detection/score_variant.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
 
@@ -253,7 +253,9 @@ void launch_cfg(const EPTimeScoreArgs& args,
     const auto kernel =
         kernel_ep_shift_add_score_time<kSerial, kKadane, NW, kDouble>;
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
-    const dim3 grid((args.n_leaves + kpb - 1) / kpb);
+    const SizeType nblocks =
+        (static_cast<SizeType>(args.n_leaves) + kpb - 1) / kpb;
+    const dim3 grid(static_cast<uint32_t>(nblocks));
     kernel<<<grid, kThreads, smem, stream>>>(args, kpb, eta_floor);
     cuda_utils::check_last_cuda_error(
         "kernel_ep_shift_add_score_time launch failed");

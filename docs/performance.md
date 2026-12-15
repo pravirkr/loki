@@ -1752,6 +1752,29 @@ CPU) against `main` (`9b41b25`):
     and 12 real-survey sweeps (`1.04–1.21x` wall) and DTS `Pd` calibration error
     `+0.11–0.44 pp`.
 
+- **Double-boxcar `c2` table calibration** (`bench/scripts/score/calibrate_double_c2.py`,
+  CUDA, `N_H0 = 10^6` per `nbins`, `ducy_max = 0.2`, `wtsp = 1.5`, seed
+  `20261215`, after the decimated partner scan was made to include the last
+  partner start): `c2(1e-1)` = `3.44, 4.56, 5.66, 6.80, 7.92, 9.14, 10.42` at
+  `nbins = 16..1024` (within `0.02` of the earlier table, seed-to-seed
+  standard deviation `0.003–0.005`); `c2(1e-4)` = `5.11, 6.31, 7.28, 8.41, 9.23,
+  11.04, 12.17`, against the earlier `5.26, 6.10, 7.60, 8.60, 9.52, 10.79,
+  12.37` (deltas `-0.15, +0.21, -0.32, -0.19, -0.29, +0.25, -0.20`; seed-to-seed
+  standard deviation over 5 seeds `0.29, 0.14, 0.21, 0.18, 0.27, 0.10, 0.21`).
+  Each earlier value lies within `1.2` standard deviations of the 5-seed mean
+  except at `nbins = 512` (`2.4`; `10.79` is below the 5-seed range
+  `10.93–11.19`). The
+  earlier table used a different generator and seed, so the effect of the
+  terminal partner offset alone is not isolated.
+  Width-grid dependence (same seed; `c2(1e-4)` / `c2(1e-1)`): `ducy_max = 0.05`
+  moves `c2(1e-4)` by `+0.22, -0.02, +0.05, +0.56, +0.62, +0.21, 0.00` and
+  `c2(1e-1)` by `-0.10, -0.19, +0.02, +0.13, +0.15, +0.11, +0.07`
+  (`nbins = 16..1024`); `0.5` lowers it by up to `-1.22` / `-0.57`
+  (`nbins = 16`) and `0.8` by up to `-1.90` / `-0.97` (`nbins = 16`; `-0.20` /
+  `-0.09` at `nbins = 1024`). The table, calibrated at `0.2`, is conservative
+  for wider grids; for `ducy_max = 0.05` the FFA column is up to `0.62` too low
+  (more double-branch false alarms) and the EP column moves both ways.
+
 Do not retry:
 
 | Idea | Why not |

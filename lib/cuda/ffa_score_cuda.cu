@@ -9,7 +9,7 @@
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/detail/error_check.hpp"
-#include "lib/detection/score_variant.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
 

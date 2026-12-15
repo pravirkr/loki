@@ -173,7 +173,8 @@ void bind_scores(py::module_& m) {
     m_scores.def(
         "snr_boxcar_3d_max",
         [](const PyArrayT<float>& arr, const PyArrayT<SizeType>& widths,
-           int nthreads, std::string_view backend, int device) {
+           int nthreads, std::string_view backend, int device,
+           const ScoreModeArg& score_mode, float double_c2) {
             if (arr.ndim() != 3 || widths.ndim() != 1) {
                 throw std::runtime_error("Input array must be 3-dimensional, "
                                          "widths must be 1-dimensional");
@@ -184,15 +185,28 @@ void bind_scores(py::module_& m) {
             const auto nprofiles = arr.shape(0);
             const auto nbins     = arr.shape(2);
 
-            auto out = PyArrayT<float>(nprofiles);
-            detection::snr_boxcar_3d_max(to_span<const float>(arr),
-                                         to_span<const SizeType>(widths),
-                                         to_span<float>(out), nprofiles, nbins,
-                                         make_exec(backend, device, nthreads));
+            auto out        = PyArrayT<float>(nprofiles);
+            const auto mode = resolve_score_mode(score_mode);
+            const auto exec = make_exec(backend, device, nthreads);
+            if (mode == detection::ScoreMode::kBoxcarGlrt) {
+                detection::snr_boxcar_3d_max(
+                    to_span<const float>(arr), to_span<const SizeType>(widths),
+                    to_span<float>(out), nprofiles, nbins, exec);
+            } else {
+                detection::snr_boxcar_3d_max(to_span<const float>(arr),
+                                             to_span<const SizeType>(widths),
+                                             to_span<float>(out), nprofiles,
+                                             nbins, mode, double_c2, exec);
+            }
             return out;
         },
         py::arg("arr"), py::arg("widths"), py::arg("nthreads") = 1,
-        py::kw_only(), py::arg("backend") = "cpu", py::arg("device") = 0);
+        py::kw_only(), py::arg("backend") = "cpu", py::arg("device") = 0,
+        py::arg("score_mode") = ScoreModeArg{detection::ScoreMode::kBoxcarGlrt},
+        py::arg("double_c2")  = 0.0F,
+        "Max-over-widths GLRT S/N of (n, 2, nbins) folds. score_mode = "
+        "\"double_boxcar_glrt\" adds the double-boxcar branch with penalty "
+        "double_c2 (0: none).");
 }
 
 } // namespace loki

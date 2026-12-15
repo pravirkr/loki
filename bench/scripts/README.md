@@ -74,6 +74,16 @@ expected bit-identical between builds that keep the arithmetic.
 | `bias_study.py` | In-run against re-scored cost and Pd of the selected path, over seeds and search trial counts. |
 | `pd_calibration_study.py` | Why the selected path delivers less than `min_pd` (`cells`, `ntrials`, `modes`) and what `calibrate()` delivers (`calib`, with `--guess analytic|pilot`). Results go to `bench/scripts/results/pd_calibration/`. |
 
+## Scoring (`score/`)
+
+| Script | Purpose |
+|---|---|
+| `calibrate_double_c2.py` | Regenerates `kDoubleC2Table` (`lib/detection/double_boxcar.hpp`), the `double_boxcar_glrt` penalty `c2(nbins)` at `FAP = 1e-4` and `1e-1`, from `N_H0` seeded noise profiles scored on a backend (default CUDA). `--seed` repeats measure the sampling scatter, `--ducy-max` the drift at other width grids. |
+
+```bash
+PYTHONPATH=src python bench/scripts/score/calibrate_double_c2.py
+```
+
 ## Profiling (`common/`)
 
 `analyze_nsys.py REPORT.sqlite [--cpu]`: GPU busy fraction over the EP prune

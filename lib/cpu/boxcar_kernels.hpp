@@ -36,7 +36,7 @@
 #include "lib/detail/utils.hpp"
 #include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/double_boxcar.hpp"
-#include "lib/detection/score_variant.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::detection::detail {
 
@@ -599,6 +599,10 @@ public:
 
     [[nodiscard]] SizeType nwidths() const noexcept { return m_widths.size(); }
 
+    /// Replace the double-boxcar penalty c2 (double_boxcar_glrt only; the
+    /// constructor sets lookup_double_c2).
+    void set_double_c2(float c2) noexcept { m_c2 = c2; }
+
     /// Calls emit(profile, iw, snr) for every profile in [0, nprofiles) and
     /// width, in (profile, width) order. Profiles are [n][e, v][nbins].
     template <typename Emit>
@@ -1028,6 +1032,8 @@ private:
         std::array<bool, kGroup> has_z1{};
         std::array<std::uint32_t, kGroup> w_best1{};
         w_best1.fill(default_w);
+        // Exact ties go to the first configured width.
+        std::array<int32_t, kGroup> iw_best1{};
 
         std::array<float, kGroup> best_s2{};
         std::array<std::uint32_t, kGroup> double_w_tot{};
@@ -1169,10 +1175,13 @@ private:
                         continue;
                     }
                     const float zp = dst[lane];
-                    if (!has_z1[lane] || zp > best_z1[lane]) {
-                        best_z1[lane] = zp;
-                        w_best1[lane] = static_cast<std::uint32_t>(k);
-                        has_z1[lane]  = true;
+                    if (!has_z1[lane] || zp > best_z1[lane] ||
+                        (zp == best_z1[lane] &&
+                         entry.pos_iw < iw_best1[lane])) {
+                        best_z1[lane]  = zp;
+                        w_best1[lane]  = static_cast<std::uint32_t>(k);
+                        iw_best1[lane] = entry.pos_iw;
+                        has_z1[lane]   = true;
                     }
                 }
 
@@ -1217,10 +1226,13 @@ private:
                         continue;
                     }
                     const float zn = dst_neg[lane];
-                    if (!has_z1[lane] || zn > best_z1[lane]) {
-                        best_z1[lane] = zn;
-                        w_best1[lane] = w_comp;
-                        has_z1[lane]  = true;
+                    if (!has_z1[lane] || zn > best_z1[lane] ||
+                        (zn == best_z1[lane] &&
+                         entry.neg_iw < iw_best1[lane])) {
+                        best_z1[lane]  = zn;
+                        w_best1[lane]  = w_comp;
+                        iw_best1[lane] = entry.neg_iw;
+                        has_z1[lane]   = true;
                     }
                 }
             }
@@ -1346,9 +1358,17 @@ private:
                         }
                     }
 
-                    for (; offs < arc; offs += sp) {
-                        const float c2 = c_hi[offs] - c_lo[offs];
-                        const float d2 = d_hi[offs] - d_lo[offs];
+                    // Stride sp and the terminal offset arc - 1. With
+                    // sp == 1 the t-th offset is t, so the vector loop above
+                    // covered t < offs.
+                    const auto npart = double_partner_count(
+                        static_cast<uint32_t>(arc), static_cast<uint32_t>(sp));
+                    for (auto t = static_cast<uint32_t>(offs); t < npart; ++t) {
+                        const SizeType o =
+                            double_partner_offset(t, static_cast<uint32_t>(sp),
+                                                  static_cast<uint32_t>(arc));
+                        const float c2 = c_hi[o] - c_lo[o];
+                        const float d2 = d_hi[o] - d_lo[o];
                         const float v2 = k_vbar + d2;
                         const float v0 = v_rem - v2;
                         if (v2 > fl_w && v0 > fl_0) {
@@ -1623,6 +1643,7 @@ private:
         float best_z1              = std::numeric_limits<float>::lowest();
         bool has_z1                = false;
         std::uint32_t w_best1      = default_w;
+        int32_t iw_best1           = 0; // exact ties: first configured width
         float best_s2              = 0.0F;
         std::uint32_t double_w_tot = 0;
 
@@ -1675,10 +1696,12 @@ private:
                     has_valid ? (max_q * params.sqrt_vtot) : 0.0F;
                 m_snr[static_cast<SizeType>(entry.pos_iw)] = snr_pos;
                 if (has_valid) {
-                    if (!has_z1 || snr_pos > best_z1) {
-                        best_z1 = snr_pos;
-                        w_best1 = static_cast<std::uint32_t>(k);
-                        has_z1  = true;
+                    if (!has_z1 || snr_pos > best_z1 ||
+                        (snr_pos == best_z1 && entry.pos_iw < iw_best1)) {
+                        best_z1  = snr_pos;
+                        w_best1  = static_cast<std::uint32_t>(k);
+                        iw_best1 = entry.pos_iw;
+                        has_z1   = true;
                     }
                     if ((2 * k) <= half && v_max > fl_w) {
                         const float fl_0 =
@@ -1690,8 +1713,13 @@ private:
                                                   static_cast<uint32_t>(k));
                         const SizeType arc = nbins - (2 * k) + 1;
                         const SizeType j0  = j_max + k;
-                        for (SizeType offs = 0; offs < arc; offs += sp) {
-                            SizeType jp = j0 + offs;
+                        const auto npart =
+                            double_partner_count(static_cast<uint32_t>(arc),
+                                                 static_cast<uint32_t>(sp));
+                        for (uint32_t t = 0; t < npart; ++t) {
+                            SizeType jp = j0 + double_partner_offset(
+                                                   t, static_cast<uint32_t>(sp),
+                                                   static_cast<uint32_t>(arc));
                             if (jp >= nbins) {
                                 jp -= nbins;
                             }
@@ -1721,10 +1749,13 @@ private:
                 const float snr_neg =
                     has_valid ? ((-min_q) * params.sqrt_vtot) : 0.0F;
                 m_snr[static_cast<SizeType>(entry.neg_iw)] = snr_neg;
-                if (has_valid && (!has_z1 || snr_neg > best_z1)) {
-                    best_z1 = snr_neg;
-                    w_best1 = static_cast<std::uint32_t>(nbins - k);
-                    has_z1  = true;
+                if (has_valid &&
+                    (!has_z1 || snr_neg > best_z1 ||
+                     (snr_neg == best_z1 && entry.neg_iw < iw_best1))) {
+                    best_z1  = snr_neg;
+                    w_best1  = static_cast<std::uint32_t>(nbins - k);
+                    iw_best1 = entry.neg_iw;
+                    has_z1   = true;
                 }
             }
         }
@@ -1795,7 +1826,8 @@ inline void snr_boxcar_3d_cpu_with_mode(std::span<const float> folds,
                                         int nthreads,
                                         ScoreMode score_mode,
                                         bool multi_stage = false) {
-    const auto nwidths        = widths.size();
+    const auto nwidths = widths.size();
+    validate_box_widths(widths, nbins);
     nthreads                  = std::max(nthreads, 1);
     const float* folds_ptr    = folds.data();
     float* scores_ptr         = scores.data();
@@ -1837,7 +1869,8 @@ inline void snr_boxcar_3d_max_cpu_with_mode(std::span<const float> folds,
                                             int nthreads,
                                             ScoreMode score_mode,
                                             bool multi_stage = false) {
-    const auto nwidths        = widths.size();
+    const auto nwidths = widths.size();
+    validate_box_widths(widths, nbins);
     nthreads                  = std::max(nthreads, 1);
     const float* folds_ptr    = folds.data();
     float* scores_ptr         = scores.data();

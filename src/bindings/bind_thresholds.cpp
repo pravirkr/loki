@@ -124,7 +124,7 @@ void bind_thresholds(py::module_& m) {
                         descent_passes,
                     SizeType descent_nsignal, std::vector<float> descent_start,
                     bool descent_start_zscores, std::string_view pd_policy,
-                    std::string_view score_mode,
+                    const ScoreModeArg& score_mode,
                     const py::object& double_profile) {
                      std::vector<detection::DescentPass> passes;
                      passes.reserve(descent_passes.size());
@@ -145,8 +145,7 @@ void bind_thresholds(py::module_& m) {
                          .descent_start_zscores = descent_start_zscores,
                          .pd_policy =
                              detection::pd_policy_from_string(pd_policy),
-                         .score_mode =
-                             detection::parse_score_mode(score_mode),
+                         .score_mode = resolve_score_mode(score_mode),
                          .double_profile =
                              parse_double_profile(double_profile)};
                      const std::span<const float> pattern(
@@ -180,7 +179,7 @@ void bind_thresholds(py::module_& m) {
              py::arg("descent_start")         = std::vector<float>{},
              py::arg("descent_start_zscores") = false,
              py::arg("pd_policy")             = "pin",
-             py::arg("score_mode")            = "boxcar_glrt",
+             py::arg("score_mode") = ScoreModeArg{"boxcar_glrt"},
              py::arg("double_profile")        = py::none(),
              "ref_ducy is the reference pulse's full width at a tenth of "
              "maximum (FWTM), in turns: a Gaussian of rms width ref_ducy / "
@@ -326,10 +325,10 @@ void bind_thresholds(py::module_& m) {
            const PyArrayT<float>& branching_pattern, float ref_ducy,
            SizeType nbins, SizeType ntrials, float snr_final, float ducy_max,
            float wtsp, std::optional<uint64_t> seed,
-           std::string_view score_mode, const py::object& double_profile) {
+           const ScoreModeArg& score_mode, const py::object& double_profile) {
             const auto thresholds_span = to_span<const float>(thresholds);
             const auto pattern_span = to_span<const float>(branching_pattern);
-            const auto parsed_mode  = detection::parse_score_mode(score_mode);
+            const auto parsed_mode  = resolve_score_mode(score_mode);
             const auto parsed_prof  = parse_double_profile(double_profile);
             return as_pyarray(long_call([&] {
                 return detection::evaluate_scheme(
@@ -341,7 +340,7 @@ void bind_thresholds(py::module_& m) {
         py::arg("ref_ducy"), py::arg("nbins") = 64, py::arg("ntrials") = 1024,
         py::arg("snr_final") = 8.0F, py::arg("ducy_max") = 0.3F,
         py::arg("wtsp") = 1.0F, py::arg("seed") = py::none(),
-        py::arg("score_mode")     = "boxcar_glrt",
+        py::arg("score_mode")     = ScoreModeArg{"boxcar_glrt"},
         py::arg("double_profile") = py::none());
     m_thresholds.def(
         "determine_scheme",

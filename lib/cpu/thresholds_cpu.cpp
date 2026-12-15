@@ -1182,14 +1182,24 @@ public:
                 [](float lo, float hi) { return 0.5F * (lo + hi); });
             m_all_transitions = true;
         } else {
+            // The pilot's signal scores do not depend on the threshold grid,
+            // so they come first and lift its ceiling as in the window beam.
+            std::vector<float> pilot;
+            float grid_max = snr_final + 5.0F;
+            if (beam_guess == detail::BeamGuess::kPilot) {
+                pilot =
+                    simulate_h1_scores(detail::kPilotGuessTrials,
+                                       detail::derive_seed(m_seed, kPilotSalt));
+                grid_max = std::max(
+                    grid_max, detail::last_stage_h1_p99(
+                                  pilot, detail::kPilotGuessTrials, m_nstages));
+            }
             m_thresholds =
-                detail::compute_thresholds(0.1F, snr_final + 5.0F, nthresholds);
+                detail::compute_thresholds(0.1F, grid_max, nthresholds);
             m_nthresholds = m_thresholds.size();
             if (beam_guess == detail::BeamGuess::kPilot) {
                 m_guess_path = detail::pilot_guess_scheme(
-                    simulate_h1_scores(detail::kPilotGuessTrials,
-                                       detail::derive_seed(m_seed, kPilotSalt)),
-                    detail::kPilotGuessTrials, m_branching_pattern,
+                    pilot, detail::kPilotGuessTrials, m_branching_pattern,
                     m_trials_start);
             } else {
                 m_guess_path = detail::guess_scheme(

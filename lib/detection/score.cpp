@@ -23,8 +23,8 @@
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/canonical_widths.hpp"
+#include "lib/detection/glrt_constants.hpp"
 #include "lib/detection/score_engine.hpp"
-#include "lib/detection/score_variant.hpp"
 #include "lib/utils/fft_impl.hpp"
 
 namespace loki::detection {
@@ -667,6 +667,31 @@ void snr_boxcar_3d_max(std::span<const float> folds,
     if (exec.backend == loki::detail::kGPUBackend) {
         detail::snr_boxcar_3d_max_gpu(folds, widths, scores, nprofiles, nbins,
                                       exec.device);
+        return;
+    }
+#endif
+    loki::detail::throw_unavailable("snr_boxcar_3d_max", exec.backend);
+}
+
+void snr_boxcar_3d_max(std::span<const float> folds,
+                       std::span<const SizeType> widths,
+                       std::span<float> scores,
+                       SizeType nprofiles,
+                       SizeType nbins,
+                       ScoreMode score_mode,
+                       float double_c2,
+                       Exec exec) {
+    error_check::check(utils::is_finite(double_c2) && double_c2 >= 0.0F,
+                       "snr_boxcar_3d_max: double_c2 must be finite and >= 0");
+    if (exec.backend == Backend::kCPU) {
+        detail::snr_boxcar_3d_max_cpu(folds, widths, scores, nprofiles, nbins,
+                                      exec.nthreads, score_mode, double_c2);
+        return;
+    }
+#ifdef LOKI_ENABLE_GPU
+    if (exec.backend == loki::detail::kGPUBackend) {
+        detail::snr_boxcar_3d_max_gpu(folds, widths, scores, nprofiles, nbins,
+                                      exec.device, score_mode, double_c2);
         return;
     }
 #endif

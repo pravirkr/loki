@@ -171,6 +171,18 @@ __device__ __forceinline__ uint32_t double_partner_stride_dev(uint32_t nbins,
     return (m > 1U) ? m : 1U;
 }
 
+__device__ __forceinline__ uint32_t double_partner_count_dev(uint32_t arc,
+                                                             uint32_t sp) {
+    return ((arc - 1U + sp - 1U) / sp) + 1U;
+}
+
+__device__ __forceinline__ uint32_t double_partner_offset_dev(uint32_t t,
+                                                              uint32_t sp,
+                                                              uint32_t arc) {
+    const uint32_t o = t * sp;
+    return (o < arc - 1U) ? o : (arc - 1U);
+}
+
 __device__ __forceinline__ float
 box_diff_from_prefix(const float* __restrict__ prefix,
                      float total_sum,
@@ -265,8 +277,10 @@ double_boxcar_snr_from_prefix(const float* __restrict__ prefix,
                 const uint32_t sp  = double_partner_stride_dev(nbins, w);
                 const uint32_t arc = nbins - (2U * w) + 1U;
                 float c2_raw_max   = cuda::std::numeric_limits<float>::lowest();
-                for (uint32_t offs = 0U; offs < arc; offs += sp) {
-                    uint32_t j = i_max + w + offs;
+                const uint32_t npart = double_partner_count_dev(arc, sp);
+                for (uint32_t t = 0U; t < npart; ++t) {
+                    uint32_t j =
+                        i_max + w + double_partner_offset_dev(t, sp, arc);
                     if (j >= nbins) {
                         j -= nbins;
                     }
@@ -408,8 +422,10 @@ double_boxcar_snr_from_prefix_warp(const float* __restrict__ s_prefix,
                 const uint32_t sp  = double_partner_stride_dev(nbins, w);
                 const uint32_t arc = nbins - (2U * w) + 1U;
                 float c2_raw_max   = cuda::std::numeric_limits<float>::lowest();
-                for (uint32_t offs = lane * sp; offs < arc; offs += 32U * sp) {
-                    uint32_t j = i_max + w + offs;
+                const uint32_t npart = double_partner_count_dev(arc, sp);
+                for (uint32_t t = lane; t < npart; t += 32U) {
+                    uint32_t j =
+                        i_max + w + double_partner_offset_dev(t, sp, arc);
                     if (j >= nbins) {
                         j -= nbins;
                     }

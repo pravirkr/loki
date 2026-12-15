@@ -47,7 +47,7 @@ public:
      * @param tol Stop when the folded SNR is within this of the target.
      * @param ducy_max Maximum boxcar duty cycle in (0, 1] for calibration
      * (<= 0 uses all integer widths up to max(0.5, ducy)).
-     * @param wtsp Boxcar width spacing factor (> 0, used when ducy_max > 0).
+     * @param wtsp Boxcar width spacing factor (>= 1, used when ducy_max > 0).
      */
     [[nodiscard]] io::TimeSeries generate(std::string_view shape = "gaussian",
                                           double phi0            = 0.5,

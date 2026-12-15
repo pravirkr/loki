@@ -218,6 +218,9 @@ TEST_CASE("refold checks its inputs", "[refold]") {
     bad_wtsp.wtsp = 0.0;
     CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_wtsp),
                     std::runtime_error);
+    bad_wtsp.wtsp = 0.5;
+    CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_wtsp),
+                    std::runtime_error);
     bad_wtsp.wtsp = -1.0;
     CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_wtsp),
                     std::runtime_error);

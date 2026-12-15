@@ -14,12 +14,13 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "loki/common/types.hpp"
 
 #include "lib/detection/canonical_widths.hpp"
-#include "lib/detection/score_variant.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::detection::detail {
 
@@ -35,12 +36,30 @@ constexpr uint32_t double_partner_stride(uint32_t nbins, uint32_t w) noexcept {
     return (m > 1U) ? m : 1U;
 }
 
+/// Partner offsets of one width: 0, sp, 2 sp, ... and always the terminal
+/// offset arc - 1 (arc = nbins - 2 w + 1 partner starts), so a decimated scan
+/// never skips the last partner start. Number of offsets (arc >= 1).
+constexpr uint32_t double_partner_count(uint32_t arc, uint32_t sp) noexcept {
+    return ((arc - 1U + sp - 1U) / sp) + 1U;
+}
+
+/// The t-th partner offset, t < double_partner_count(arc, sp).
+constexpr uint32_t
+double_partner_offset(uint32_t t, uint32_t sp, uint32_t arc) noexcept {
+    const uint32_t o = t * sp;
+    return (o < arc - 1U) ? o : (arc - 1U);
+}
+
 /// Offline-calibrated static c2(nbins) lookup table for anchored same-width
 /// double-boxcar GLRT (decimated partner stride at nbins >= 256).
-/// Calibrated on GPU over N_H0 = 10^6 independent standard Gaussian profiles
-/// per nbins (ducy_max = 0.2, wtsp = 1.5) via
-///   c2(p) = Q_{1-p}(S_2) - Q_{1-p}(Z_{1,+}^2)
-/// at p = 1e-4 (single-stage FFA / refold) and p = 1e-1 (multi-stage EP / DTS).
+/// Calibrated over N_H0 = 10^6 independent noise profiles (e ~ N(0, 1),
+/// v = 1) per nbins with the CUDA scorer at ducy_max = 0.2, wtsp = 1.5:
+///   c2(p) = max(0, Q_{1-p}(max(Z_{1,+}^2, S_2)) - Q_{1-p}(Z_{1,+}^2))
+/// at p = 1e-4 (single-stage FFA / refold) and p = 1e-1 (multi-stage EP /
+/// DTS). Reproduced by bench/scripts/score/calibrate_double_c2.py (default
+/// seed). Seed-to-seed scatter is ~0.1-0.3 at p = 1e-4 and ~0.005 at
+/// p = 1e-1. The same table serves every width grid: at p = 1e-4, ducy_max
+/// in [0.05, 0.8] moves c2 by -1.9..+0.6 (docs/performance.md).
 struct DoubleC2Node {
     double log2_nb;
     float ffa;
@@ -48,13 +67,13 @@ struct DoubleC2Node {
 };
 
 inline constexpr std::array<DoubleC2Node, 7> kDoubleC2Table = {{
-    {.log2_nb = 4.0, .ffa = 5.26F, .ep = 3.42F},
-    {.log2_nb = 5.0, .ffa = 6.10F, .ep = 4.56F},
-    {.log2_nb = 6.0, .ffa = 7.60F, .ep = 5.66F},
-    {.log2_nb = 7.0, .ffa = 8.60F, .ep = 6.81F},
-    {.log2_nb = 8.0, .ffa = 9.52F, .ep = 7.91F},
-    {.log2_nb = 9.0, .ffa = 10.79F, .ep = 9.14F},
-    {.log2_nb = 10.0, .ffa = 12.37F, .ep = 10.42F},
+    {.log2_nb = 4.0, .ffa = 5.11F, .ep = 3.44F},
+    {.log2_nb = 5.0, .ffa = 6.31F, .ep = 4.56F},
+    {.log2_nb = 6.0, .ffa = 7.28F, .ep = 5.66F},
+    {.log2_nb = 7.0, .ffa = 8.41F, .ep = 6.80F},
+    {.log2_nb = 8.0, .ffa = 9.23F, .ep = 7.92F},
+    {.log2_nb = 9.0, .ffa = 11.04F, .ep = 9.14F},
+    {.log2_nb = 10.0, .ffa = 12.17F, .ep = 10.42F},
 }};
 
 /// Look up static double-boxcar penalty c2(nbins) interpolated in log2(nbins).
@@ -162,13 +181,13 @@ double_boxcar_glrt_oracle_f64(std::span<const double> e,
         e_tot += e[i];
         v_tot += v[i];
     }
-    if (!(v_tot > 1e-12)) {
+    if (!(v_tot > kGlrtFloorAbs64)) {
         return {};
     }
     const double mu_hat    = e_tot / v_tot;
     const double v_bar     = v_tot / static_cast<double>(n);
     const double sqrt_vtot = std::sqrt(v_tot);
-    const double fl_base   = std::max(1e-12, kGlrtEpsRel64 * v_tot);
+    const double fl_base   = std::max(kGlrtFloorAbs64, kGlrtEpsRel64 * v_tot);
     const double inv_n     = 1.0 / static_cast<double>(n);
 
     std::vector<double> pc((2 * n) + 1, 0.0);
@@ -282,13 +301,13 @@ double_boxcar_glrt_anchored_f64(std::span<const double> e,
         e_tot += e[i];
         v_tot += v[i];
     }
-    if (!(v_tot > 1e-12)) {
+    if (!(v_tot > kGlrtFloorAbs64)) {
         return {};
     }
     const double mu_hat    = e_tot / v_tot;
     const double v_bar     = v_tot / static_cast<double>(n);
     const double sqrt_vtot = std::sqrt(v_tot);
-    const double fl_base   = std::max(1e-12, kGlrtEpsRel64 * v_tot);
+    const double fl_base   = std::max(kGlrtFloorAbs64, kGlrtEpsRel64 * v_tot);
     const double inv_n     = 1.0 / static_cast<double>(n);
     const SizeType half    = n / 2;
 
@@ -306,6 +325,12 @@ double_boxcar_glrt_anchored_f64(std::span<const double> e,
     res.single_width = widths.front();
     double best_z1   = std::numeric_limits<double>::lowest();
     bool has_z1      = false;
+    // Exact ties go to the first configured width, as in the CPU and CUDA
+    // scorers, whatever the canonical traversal order.
+    int32_t best_iw      = 0;
+    const auto better_z1 = [&](double z, int32_t iw) {
+        return !has_z1 || z > best_z1 || (z == best_z1 && iw < best_iw);
+    };
 
     for (const auto& entry : plan.entries) {
         const SizeType k  = entry.k;
@@ -348,8 +373,9 @@ double_boxcar_glrt_anchored_f64(std::span<const double> e,
             continue;
         }
         if (entry.pos_iw >= 0) {
-            if (!has_z1 || max_z > best_z1) {
+            if (better_z1(max_z, entry.pos_iw)) {
                 best_z1          = max_z;
+                best_iw          = entry.pos_iw;
                 res.single_width = k;
                 res.single_start = i_max;
                 has_z1           = true;
@@ -359,7 +385,12 @@ double_boxcar_glrt_anchored_f64(std::span<const double> e,
                 const SizeType sp = double_partner_stride(
                     static_cast<uint32_t>(n), static_cast<uint32_t>(k));
                 const SizeType arc = n - (2 * k) + 1;
-                for (SizeType offs = 0; offs < arc; offs += sp) {
+                const auto npart   = double_partner_count(
+                    static_cast<uint32_t>(arc), static_cast<uint32_t>(sp));
+                for (uint32_t t = 0; t < npart; ++t) {
+                    const SizeType offs =
+                        double_partner_offset(t, static_cast<uint32_t>(sp),
+                                              static_cast<uint32_t>(arc));
                     const SizeType j  = (i_max + k + offs) % n;
                     const double c2_s = pc[j + k] - pc[j];
                     const double v2   = (fk * v_bar) + (pd[j + k] - pd[j]);
@@ -378,8 +409,9 @@ double_boxcar_glrt_anchored_f64(std::span<const double> e,
         }
         if (entry.neg_iw >= 0) {
             const double z_neg = -min_z;
-            if (!has_z1 || z_neg > best_z1) {
+            if (better_z1(z_neg, entry.neg_iw)) {
                 best_z1          = z_neg;
+                best_iw          = entry.neg_iw;
                 res.single_width = n - k;
                 res.single_start = i_min;
                 has_z1           = true;
@@ -427,6 +459,11 @@ inline float compute_dts_double_amplitude(std::span<const float> profile,
     }
     const auto res =
         double_boxcar_glrt_anchored_f64(e, v, widths, static_cast<double>(c2));
+    if (res.single_snr <= 0.0 && res.double_s2 <= 0.0) {
+        throw std::invalid_argument(
+            "compute_dts_double_amplitude: reference profile has no positive "
+            "single or double boxcar score (constant profile?)");
+    }
     const double t  = static_cast<double>(target_snr);
     const double a1 = (res.single_snr > 0.0) ? (t / res.single_snr) : t;
     if (res.double_s2 > 0.0) {
