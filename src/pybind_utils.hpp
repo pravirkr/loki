@@ -3,8 +3,10 @@
 #include <exception>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 #include <pybind11/iostream.h>
 #include <pybind11/numpy.h>
@@ -13,6 +15,7 @@
 
 #include "loki/common/backend.hpp"
 #include "loki/common/interrupt.hpp"
+#include "loki/detection/score.hpp"
 
 namespace py = pybind11;
 
@@ -22,6 +25,17 @@ inline loki::Exec
 make_exec(std::string_view backend, int device = 0, int nthreads = 1) {
     const auto b = loki::parse_backend(backend);
     return {.backend = b, .nthreads = nthreads, .device = device};
+}
+
+/// Python-facing score mode: a `ScoreMode` value or its name
+/// ("boxcar_glrt", "double_boxcar_glrt"). Unknown names raise ValueError.
+using ScoreModeArg = std::variant<loki::detection::ScoreMode, std::string>;
+
+inline loki::detection::ScoreMode resolve_score_mode(const ScoreModeArg& arg) {
+    if (const auto* mode = std::get_if<loki::detection::ScoreMode>(&arg)) {
+        return *mode;
+    }
+    return loki::detection::parse_score_mode(std::get<std::string>(arg));
 }
 
 /// Whether the caller runs on Python's main thread, the one that receives

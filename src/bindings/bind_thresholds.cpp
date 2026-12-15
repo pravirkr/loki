@@ -2,6 +2,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -50,6 +51,53 @@ py::dict solution_to_dict(detection::SchemeSolution sol) {
     return out;
 }
 
+std::optional<detection::DoubleProfileSpec>
+parse_double_profile(const py::object& obj) {
+    if (obj.is_none()) {
+        return std::nullopt;
+    }
+    if (py::isinstance<py::dict>(obj)) {
+        const auto d = obj.cast<py::dict>();
+        detection::DoubleProfileSpec spec{};
+        for (const auto& item : d) {
+            const auto key = item.first.cast<std::string>();
+            const auto val = item.second.cast<float>();
+            if (key == "sep") {
+                spec.sep = val;
+            } else if (key == "amp_ratio") {
+                spec.amp_ratio = val;
+            } else if (key == "ducy1") {
+                spec.ducy1 = val;
+            } else if (key == "ducy2") {
+                spec.ducy2 = val;
+            } else {
+                throw py::value_error(
+                    "double_profile: unknown key '" + key +
+                    "' (expected sep, amp_ratio, ducy1, ducy2)");
+            }
+        }
+        return spec;
+    }
+    if (py::isinstance<py::sequence>(obj) && !py::isinstance<py::str>(obj) &&
+        !py::isinstance<py::bytes>(obj)) {
+        const auto seq = obj.cast<py::sequence>();
+        if (py::len(seq) != 4) {
+            throw py::value_error(
+                "double_profile sequence must have 4 elements "
+                "(sep, amp_ratio, ducy1, ducy2)");
+        }
+        return detection::DoubleProfileSpec{
+            .sep       = seq[0].cast<float>(),
+            .amp_ratio = seq[1].cast<float>(),
+            .ducy1     = seq[2].cast<float>(),
+            .ducy2     = seq[3].cast<float>(),
+        };
+    }
+    throw py::type_error(
+        "double_profile must be None, a 4-tuple (sep, amp_ratio, ducy1, "
+        "ducy2), or a dict");
+}
+
 } // namespace
 
 void bind_thresholds(py::module_& m) {
@@ -75,7 +123,9 @@ void bind_thresholds(py::module_& m) {
                         std::tuple<SizeType, float, float, SizeType, SizeType>>&
                         descent_passes,
                     SizeType descent_nsignal, std::vector<float> descent_start,
-                    bool descent_start_zscores, std::string_view pd_policy) {
+                    bool descent_start_zscores, std::string_view pd_policy,
+                    const ScoreModeArg& score_mode,
+                    const py::object& double_profile) {
                      std::vector<detection::DescentPass> passes;
                      passes.reserve(descent_passes.size());
                      for (const auto& [n, margin, step, hi, lo] :
@@ -94,7 +144,10 @@ void bind_thresholds(py::module_& m) {
                          .descent_start         = std::move(descent_start),
                          .descent_start_zscores = descent_start_zscores,
                          .pd_policy =
-                             detection::pd_policy_from_string(pd_policy)};
+                             detection::pd_policy_from_string(pd_policy),
+                         .score_mode = resolve_score_mode(score_mode),
+                         .double_profile =
+                             parse_double_profile(double_profile)};
                      const std::span<const float> pattern(
                          branching_pattern.data(), branching_pattern.size());
                      const auto exec = make_exec(backend, device, nthreads);
@@ -126,6 +179,8 @@ void bind_thresholds(py::module_& m) {
              py::arg("descent_start")         = std::vector<float>{},
              py::arg("descent_start_zscores") = false,
              py::arg("pd_policy")             = "pin",
+             py::arg("score_mode") = ScoreModeArg{"boxcar_glrt"},
+             py::arg("double_profile")        = py::none(),
              "ref_ducy is the reference pulse's full width at a tenth of "
              "maximum (FWTM), in turns: a Gaussian of rms width ref_ducy / "
              "(2 sqrt(2 ln 10)). A pulse of FWHM duty d needs ref_ducy = "
@@ -269,19 +324,24 @@ void bind_thresholds(py::module_& m) {
         [](const PyArrayT<float>& thresholds,
            const PyArrayT<float>& branching_pattern, float ref_ducy,
            SizeType nbins, SizeType ntrials, float snr_final, float ducy_max,
-           float wtsp, std::optional<uint64_t> seed) {
+           float wtsp, std::optional<uint64_t> seed,
+           const ScoreModeArg& score_mode, const py::object& double_profile) {
             const auto thresholds_span = to_span<const float>(thresholds);
             const auto pattern_span = to_span<const float>(branching_pattern);
+            const auto parsed_mode  = resolve_score_mode(score_mode);
+            const auto parsed_prof  = parse_double_profile(double_profile);
             return as_pyarray(long_call([&] {
                 return detection::evaluate_scheme(
                     thresholds_span, pattern_span, ref_ducy, nbins, ntrials,
-                    snr_final, ducy_max, wtsp, seed);
+                    snr_final, ducy_max, wtsp, seed, parsed_mode, parsed_prof);
             }));
         },
         py::arg("thresholds"), py::arg("branching_pattern"),
         py::arg("ref_ducy"), py::arg("nbins") = 64, py::arg("ntrials") = 1024,
         py::arg("snr_final") = 8.0F, py::arg("ducy_max") = 0.3F,
-        py::arg("wtsp") = 1.0F, py::arg("seed") = py::none());
+        py::arg("wtsp") = 1.0F, py::arg("seed") = py::none(),
+        py::arg("score_mode")     = ScoreModeArg{"boxcar_glrt"},
+        py::arg("double_profile") = py::none());
     m_thresholds.def(
         "determine_scheme",
         [](const PyArrayT<float>& survive_probs,

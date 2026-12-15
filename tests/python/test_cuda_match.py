@@ -356,3 +356,34 @@ def test_snr_boxcar_3d_cuda_vs_cpu() -> None:
     max_cpu = libloki.scores.snr_boxcar_3d_max(folds, widths, backend="cpu")
     max_cuda = libloki.scores.snr_boxcar_3d_max(folds, widths, backend="cuda", device=0)
     np.testing.assert_allclose(max_cuda, max_cpu, rtol=1e-4, atol=1e-4)
+
+
+def test_snr_boxcar_3d_max_score_mode_cuda_vs_cpu() -> None:
+    """The double-boxcar score_mode of snr_boxcar_3d_max matches across backends."""
+    rng = np.random.default_rng(7)
+    signal = rng.standard_normal((16, 64)).astype(np.float32)
+    variance = np.ones((16, 64), dtype=np.float32)
+    folds = np.stack([signal, variance], axis=1)
+    widths = np.array([1, 2, 4, 8, 12], dtype=np.uint64)
+    single = libloki.scores.snr_boxcar_3d_max(folds, widths, backend="cpu")
+    same = libloki.scores.snr_boxcar_3d_max(
+        folds, widths, score_mode="boxcar_glrt", backend="cpu"
+    )
+    np.testing.assert_array_equal(same, single)
+    dbl_cpu = libloki.scores.snr_boxcar_3d_max(
+        folds, widths, score_mode="double_boxcar_glrt", double_c2=0.0, backend="cpu"
+    )
+    dbl_cuda = libloki.scores.snr_boxcar_3d_max(
+        folds,
+        widths,
+        score_mode="double_boxcar_glrt",
+        double_c2=0.0,
+        backend="cuda",
+        device=0,
+    )
+    np.testing.assert_allclose(dbl_cuda, dbl_cpu, rtol=1e-5, atol=1e-5)
+    assert np.all(dbl_cpu >= single - 1e-5)
+    big = libloki.scores.snr_boxcar_3d_max(
+        folds, widths, score_mode="double_boxcar_glrt", double_c2=1e6, backend="cpu"
+    )
+    np.testing.assert_allclose(big, single, atol=1e-5)

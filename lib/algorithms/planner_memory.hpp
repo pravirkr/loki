@@ -51,7 +51,7 @@ effective_memory_limit_gb(double max_process_memory_gb) noexcept {
 }
 
 /// Boxcar widths the fused GPU final-level scorers handle per launch.
-inline constexpr SizeType kGpuFusedMaxWidths = 32;
+inline constexpr SizeType kGpuFusedMaxWidths = 64;
 
 /**
  * @brief Candidate slots of the GPU sweep's per-chunk score scratch.

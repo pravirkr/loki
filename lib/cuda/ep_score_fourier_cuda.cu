@@ -15,6 +15,7 @@
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/cuda/ffa_score_fourier_impl.cuh"
 #include "lib/detail/error_check.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
 
@@ -23,23 +24,12 @@ namespace {
 using detail::align_up;
 using detail::cmul;
 using detail::EPBlock;
-using detail::fold_norm_bin;
 using detail::hermitian_at;
 using detail::kWarpSize;
 using detail::RowLayout;
+using detail::width_consts_at;
+using detail::width_consts_bytes;
 using detail::WidthConstsView;
-
-// Width constants (any count) after the kernel's other shared memory.
-__host__ __device__ constexpr uint32_t width_consts_bytes(uint32_t nwidths) {
-    return nwidths * 3U * 4U;
-}
-
-__device__ __forceinline__ WidthConstsView width_consts_at(unsigned char* p,
-                                                           uint32_t nwidths) {
-    auto* w = reinterpret_cast<int*>(p);
-    auto* h = reinterpret_cast<float*>(w + nwidths);
-    return {w, h, h + nwidths};
-}
 
 // Parent and FFA harmonics of one leaf held by a thread, loaded a round
 // ahead so that their latency overlaps the previous round's transform.
@@ -84,17 +74,19 @@ template <class FFT,
           bool kChirp,
           bool kSerial,
           bool kKadane,
-          uint32_t NW>
+          uint32_t NW,
+          bool kDouble = false>
 __global__
 __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c(
-    EPFourierScoreArgs a) {
-    constexpr uint32_t kNMax    = kChirp ? M / 2 : M;
-    constexpr uint32_t kNFMax   = (kNMax / 2) + 1;
-    constexpr uint32_t F        = FFT::ffts_per_block;
-    constexpr uint32_t kEpt     = FFT::elements_per_thread;
-    using Layout                = RowLayout<kNMax, kSerial, F, kKadane>;
-    using complex_type          = typename FFT::value_type;
-    constexpr uint32_t kPB      = Layout::kProfiles;
+    EPFourierScoreArgs a, float eta_floor) {
+    constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
+    constexpr uint32_t kNFMax = (kNMax / 2) + 1;
+    constexpr uint32_t F      = FFT::ffts_per_block;
+    constexpr uint32_t kEpt   = FFT::elements_per_thread;
+    constexpr bool kTwoRows   = !kKadane;
+    using Layout              = RowLayout<kNMax, kSerial, F, kKadane, kTwoRows>;
+    using complex_type        = typename FFT::value_type;
+    constexpr uint32_t kPB    = Layout::kProfiles;
     constexpr uint32_t kMaxIter = (kNFMax + FFT::stride - 1) / FFT::stride;
     static_assert(kPB % F == 0, "rounds must tile the profiles");
     static_assert(FFT::max_threads_per_block % kWarpSize == 0,
@@ -215,7 +207,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
             FFT().execute(x, fft_smem);
         }
         if (active) {
-            const float s = 1.0F / static_cast<float>(n);
+            [[maybe_unused]] const float s = 1.0F / static_cast<float>(n);
 #pragma unroll
             for (uint32_t i = 0; i < kEpt; ++i) {
                 const uint32_t j = (i * FFT::stride) + threadIdx.x;
@@ -224,10 +216,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
                     if constexpr (kChirp) {
                         z = cmul(z, chirp[j]);
                     }
-                    if constexpr (kSerial) {
-                        rows[(q * pitch) + j] =
-                            fold_norm_bin(z.real() * s, z.imag() * s);
-                    } else if constexpr (kKadane) {
+                    if constexpr (kKadane) {
                         // As kernel_kadane_*: e * rsqrt(v) of the normalized
                         // profile, with no guard.
                         rows[(q * pitch) + j] =
@@ -247,21 +236,66 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
 
     uint32_t npass = 0;
     if constexpr (kKadane) {
+        (void)eta_floor;
         detail::ep_score_kadane_rows(b, a, rows, pitch, n, p0, nprof, tid,
                                      nthreads, npass);
+    } else if constexpr (kDouble) {
+        const float s = 1.0F / static_cast<float>(n);
+        if constexpr (kSerial) {
+            if (tid < nprof) {
+                if (b.valid[tid] != 0) {
+                    float* e_row   = rows + ((tid * 2) * pitch);
+                    const auto res = detail::score_ev_double_glrt_serial(
+                        e_row, e_row + pitch, s, static_cast<int>(n), s_wc,
+                        a.widths, a.nwidths, a.double_c2, eta_floor);
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + tid] = res.winning_width;
+                    }
+                    detail::ep_block_record(b, a, tid, p0, res.combined, npass);
+                } else {
+                    a.filtered_mask[p0 + tid] = 0;
+                }
+            }
+        } else {
+            const uint32_t warp_id = tid / kWarpSize;
+            const auto lane_id     = static_cast<int>(tid % kWarpSize);
+            const uint32_t nwarps  = nthreads / kWarpSize;
+            for (uint32_t p = warp_id; p < nprof; p += nwarps) {
+                if (b.valid[p] == 0) {
+                    if (lane_id == 0) {
+                        a.filtered_mask[p0 + p] = 0; // not in rows mode
+                    }
+                    continue;
+                }
+                float* e_row   = rows + ((p * 2) * pitch);
+                const auto res = detail::score_ev_double_glrt_warp(
+                    e_row, e_row + pitch, s, static_cast<int>(n), s_wc,
+                    a.widths, a.nwidths, a.double_c2, lane_id, eta_floor);
+                if (lane_id == 0) {
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + p] = res.winning_width;
+                    }
+                    detail::ep_block_record(b, a, p, p0, res.combined, npass);
+                }
+            }
+        }
     } else if constexpr (kSerial) {
         if (tid < nprof) {
             if (b.valid[tid] != 0) {
                 float best       = cuda::std::numeric_limits<float>::lowest();
-                uint32_t best_iw = 0;
-                detail::score_row_serial_sink<NW>(
-                    rows + (tid * pitch), static_cast<int>(n), s_wc, a.nwidths,
+                uint32_t best_iw = a.nwidths;
+                const float s    = 1.0F / static_cast<float>(n);
+                float* e_row     = rows + ((tid * 2) * pitch);
+                detail::score_ev_serial_sink<NW>(
+                    e_row, e_row + pitch, s, static_cast<int>(n), s_wc,
+                    a.nwidths,
                     [&best, &best_iw](uint32_t iw, float snr) {
-                        if (snr > best) {
+                        if (snr > best || (snr == best && iw < best_iw)) {
                             best_iw = iw;
                         }
                         best = fmaxf(best, snr);
-                    });
+                    },
+                    eta_floor);
                 if (a.winning_widths != nullptr) {
                     a.winning_widths[p0 + tid] = a.widths[best_iw];
                 }
@@ -283,17 +317,17 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
                 continue;
             }
             float best       = cuda::std::numeric_limits<float>::lowest();
-            uint32_t best_iw = 0;
+            uint32_t best_iw = a.nwidths;
             float* e_row     = rows + ((p * 2) * pitch);
             detail::score_ev_warp_sink<NW>(
                 e_row, e_row + pitch, s, static_cast<int>(n), s_wc, a.nwidths,
                 [&best, &best_iw](uint32_t iw, float snr) {
-                    if (snr > best) {
+                    if (snr > best || (snr == best && iw < best_iw)) {
                         best_iw = iw;
                     }
                     best = fmaxf(best, snr);
                 },
-                lane_id);
+                lane_id, eta_floor);
             if (lane_id == 0) {
                 if (a.winning_widths != nullptr) {
                     a.winning_widths[p0 + p] = a.widths[best_iw];
@@ -340,22 +374,28 @@ template <class FFT,
           bool kChirp,
           bool kSerial,
           bool kKadane,
-          uint32_t NW>
-void launch_cfg(const EPFourierScoreArgs& args, cudaStream_t stream) {
+          uint32_t NW,
+          bool kDouble = false>
+void launch_cfg(const EPFourierScoreArgs& args,
+                float eta_floor,
+                cudaStream_t stream) {
     constexpr uint32_t F      = FFT::ffts_per_block;
     constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
     constexpr uint32_t kNFMax = (kNMax / 2) + 1;
-    using Layout              = RowLayout<kNMax, kSerial, F, kKadane>;
-    const auto kernel =
-        kernel_ep_shift_add_score_c2c<FFT, M, kChirp, kSerial, kKadane, NW>;
+    constexpr bool kTwoRows   = !kKadane;
+    using Layout              = RowLayout<kNMax, kSerial, F, kKadane, kTwoRows>;
+    const auto kernel   = kernel_ep_shift_add_score_c2c<FFT, M, kChirp, kSerial,
+                                                        kKadane, NW, kDouble>;
     const SizeType smem = align_up(FFT::shared_memory_size, 16U) +
                           (F * 2 * kNFMax * sizeof(ComplexTypeCUDA)) +
                           Layout::kRowBytes +
                           (kKadane ? 0U : width_consts_bytes(args.nwidths));
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
-    const dim3 grid((args.n_leaves + Layout::kProfiles - 1) /
-                    Layout::kProfiles);
-    kernel<<<grid, FFT::block_dim, smem, stream>>>(args);
+    const SizeType nblocks =
+        (static_cast<SizeType>(args.n_leaves) + Layout::kProfiles - 1) /
+        Layout::kProfiles;
+    const dim3 grid(static_cast<uint32_t>(nblocks));
+    kernel<<<grid, FFT::block_dim, smem, stream>>>(args, eta_floor);
     cuda_utils::check_last_cuda_error(
         "kernel_ep_shift_add_score_c2c launch failed");
 }
@@ -367,23 +407,31 @@ void launch_m(const EPFourierScoreArgs& args,
     constexpr uint32_t kNMax = kChirp ? M / 2 : M;
     if (args.kadane_biases != nullptr) {
         if (profiles_per_block != nullptr) {
-            *profiles_per_block =
-                RowLayout<kNMax, false, FFT::ffts_per_block, true>::kProfiles;
+            *profiles_per_block = RowLayout<kNMax, false, FFT::ffts_per_block,
+                                            true, false>::kProfiles;
             return;
         }
         // The widths are not used: one instantiation.
-        launch_cfg<FFT, M, kChirp, false, true, detail::kEPWidthGroup>(args,
-                                                                       stream);
+        launch_cfg<FFT, M, kChirp, false, true, detail::kEPWidthGroup>(
+            args, 0.0F, stream);
         return;
     }
-    const auto launch = [&]<bool kSerial>() {
+    const bool is_double =
+        args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
+    const auto launch         = [&]<bool kSerial>() {
         if (profiles_per_block != nullptr) {
-            *profiles_per_block =
-                RowLayout<kNMax, kSerial, FFT::ffts_per_block>::kProfiles;
+            *profiles_per_block = RowLayout<kNMax, kSerial, FFT::ffts_per_block,
+                                            false, true>::kProfiles;
             return;
         }
-        launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup>(
-            args, stream);
+        if (is_double) {
+            launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup,
+                       true>(args, kEtaFloor, stream);
+            return;
+        }
+        launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup,
+                   false>(args, kEtaFloor, stream);
     };
     // Same regime choice as score_and_filter_max_cuda_d.
     constexpr SizeType kThreadRegimeMinProfiles = 1U << 16U;
@@ -481,7 +529,9 @@ void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
                                 float* scores,
                                 const ComplexTypeCUDA* bluestein,
                                 cudaStream_t stream,
-                                uint32_t* winning_widths) {
+                                uint32_t* winning_widths,
+                                detection::ScoreMode score_mode,
+                                float double_c2) {
     if (n_rows == 0) {
         return;
     }
@@ -497,6 +547,8 @@ void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
     args.n_leaves       = static_cast<uint32_t>(n_rows);
     args.nbins          = static_cast<uint32_t>(nbins);
     args.bluestein      = bluestein;
+    args.score_mode     = score_mode;
+    args.double_c2      = double_c2;
     dispatch(args, stream, nullptr);
 }
 

@@ -21,6 +21,8 @@
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/math.hpp"
 #include "lib/detail/psr_utils.hpp"
+#include "lib/detail/utils.hpp"
+#include "lib/detection/glrt_ref.hpp"
 #include "lib/simulation/pulse_detail.hpp"
 
 namespace loki::simulation {
@@ -117,57 +119,21 @@ struct Folded {
     return std::sqrt(accum / static_cast<double>(count));
 }
 
-[[nodiscard]] float max_boxcar_snr(std::span<const float> profile) {
-    error_check::check(profile.size() >= kMinBins,
-                       "folded profile needs at least 4 phase bins");
-    std::vector<SizeType> widths;
-    widths.reserve(profile.size() / 2);
-    for (SizeType width = 1; width < profile.size() / 2; ++width) {
-        widths.push_back(width);
+[[nodiscard]] std::vector<SizeType> resolve_boxcar_widths(SizeType nbins,
+                                                          double pulse_ducy,
+                                                          double ducy_max,
+                                                          double wtsp) {
+    error_check::check(utils::is_finite(ducy_max), "ducy_max must be finite");
+    if (ducy_max <= 0.0) {
+        const double auto_ducy =
+            std::clamp(std::max(0.5, pulse_ducy), 0.2, 1.0);
+        return detection::generate_box_width_trials(nbins, auto_ducy, 1.0);
     }
-    std::vector<float> snr(widths.size());
-    detection::snr_boxcar_1d(profile, widths, snr, 1.0F);
-    return std::ranges::max(snr);
-}
-
-/// Heteroscedastic GLRT boxcar S/N over widths 1..n/2 for a folded profile.
-[[nodiscard]] double glrt_boxcar_snr(std::span<const double> e,
-                                     std::span<const double> v) {
-    constexpr double kVarianceFloor = 1e-12;
-    const SizeType n                = e.size();
-    const SizeType wmax             = n / 2;
-    double e_tot                    = 0.0;
-    double v_tot                    = 0.0;
-    for (SizeType i = 0; i < n; ++i) {
-        e_tot += e[i];
-        v_tot += v[i];
-    }
-    if (!(v_tot > kVarianceFloor)) {
-        return 0.0;
-    }
-    const double mean  = e_tot / v_tot;
-    const double v_min = std::max(kVarianceFloor, 1e-12 * v_tot);
-    std::vector<double> ce((2 * n) + 1, 0.0);
-    std::vector<double> cv((2 * n) + 1, 0.0);
-    for (SizeType i = 0; i < 2 * n; ++i) {
-        const SizeType b = i % n;
-        ce[i + 1]        = ce[i] + (e[b] - (mean * v[b]));
-        cv[i + 1]        = cv[i] + v[b];
-    }
-    double best = 0.0;
-    for (SizeType w = 1; w <= wmax; ++w) {
-        for (SizeType k = 0; k < n; ++k) {
-            const double vw    = cv[w + k] - cv[k];
-            const double v_off = v_tot - vw;
-            if (!(vw > v_min && v_off > v_min)) {
-                continue;
-            }
-            const double s =
-                (ce[w + k] - ce[k]) / std::sqrt(vw * (v_off / v_tot));
-            best = std::max(best, s);
-        }
-    }
-    return best;
+    error_check::check(ducy_max <= 1.0,
+                       "ducy_max must be in (0, 1] when specified");
+    error_check::check(utils::is_finite(wtsp) && wtsp >= 1.0,
+                       "wtsp must be finite and >= 1.0");
+    return detection::generate_box_width_trials(nbins, ducy_max, wtsp);
 }
 
 [[nodiscard]] double calibrate_scale(const Folded& noise,
@@ -175,31 +141,34 @@ struct Folded {
                                      double snr_target,
                                      double noise_scale,
                                      int max_iter,
-                                     double tol) {
+                                     double tol,
+                                     std::span<const SizeType> widths) {
     const SizeType nbins = noise.vals.size();
-    std::vector<float> tmpl_norm(nbins);
-    std::vector<float> noise_norm(nbins);
+    std::vector<double> noise_vars(nbins);
+    std::vector<double> scaled_noise(nbins);
+    const double var_scale = noise_scale * noise_scale;
     for (SizeType i = 0; i < nbins; ++i) {
-        const double variance = noise.vars[i] * noise_scale * noise_scale;
+        const double variance = noise.vars[i] * var_scale;
         error_check::check(variance > 0.0,
                            "folded profile has an empty phase bin");
-        const double denom = std::sqrt(variance);
-        tmpl_norm[i]       = static_cast<float>(tmpl.vals[i] / denom);
-        noise_norm[i] =
-            static_cast<float>((noise.vals[i] * noise_scale) / denom);
+        noise_vars[i]   = variance;
+        scaled_noise[i] = noise.vals[i] * noise_scale;
     }
-    const auto snr_template = static_cast<double>(max_boxcar_snr(tmpl_norm));
-    error_check::check(std::abs(snr_template) > 0.0,
+    const double snr_template = detection::detail::glrt_boxcar_profile_f64(
+                                    tmpl.vals, noise_vars, widths)
+                                    .snr;
+    error_check::check(snr_template > 0.0,
                        "pulse template has zero folded SNR");
-    double current = (snr_target / snr_template) * noise_scale;
-    std::vector<float> combined(nbins);
+    double current = snr_target / snr_template;
+    std::vector<double> combined(nbins);
     for (int iter = 0; iter < max_iter; ++iter) {
         for (SizeType i = 0; i < nbins; ++i) {
-            combined[i] =
-                noise_norm[i] + (static_cast<float>(current) * tmpl_norm[i]);
+            combined[i] = scaled_noise[i] + (current * tmpl.vals[i]);
         }
-        const auto measured = static_cast<double>(max_boxcar_snr(combined));
-        const double diff   = measured - snr_target;
+        const double measured = detection::detail::glrt_boxcar_profile_f64(
+                                    combined, noise_vars, widths)
+                                    .snr;
+        const double diff     = measured - snr_target;
         if ((diff * diff) < (tol * tol)) {
             break;
         }
@@ -433,13 +402,17 @@ PulseSignalConfig::operator=(PulseSignalConfig&&) noexcept = default;
 io::TimeSeries PulseSignalConfig::generate(std::string_view shape,
                                            double phi0,
                                            int max_iter,
-                                           double tol) {
+                                           double tol,
+                                           double ducy_max,
+                                           double wtsp) {
     error_check::check(max_iter >= 0, "max_iter must be non-negative");
     error_check::check(tol >= 0.0, "tol must be non-negative");
     const double phase = positive_mod(phi0, 1.0);
     const auto nbins   = static_cast<SizeType>(m_impl->period / m_impl->dt);
     error_check::check(nbins >= kMinBins,
                        "period/dt must be at least 4 phase bins");
+    const auto widths =
+        resolve_boxcar_widths(nbins, m_impl->ducy, ducy_max, wtsp);
     const SizeType ngrid =
         std::max<SizeType>(4096, static_cast<SizeType>(100.0 / m_impl->ducy));
     const auto kind = detail::parse_pulse_shape(shape);
@@ -464,9 +437,10 @@ io::TimeSeries PulseSignalConfig::generate(std::string_view shape,
     const auto center = static_cast<IndexType>(
                             std::llround(phase * static_cast<double>(nbins))) %
                         static_cast<IndexType>(nbins);
-    const auto width_bins =
+    const auto width_bins = std::min<SizeType>(
+        nbins - 2,
         std::max<SizeType>(1, static_cast<SizeType>(std::llround(
-                                  m_impl->ducy * static_cast<double>(nbins))));
+                                  m_impl->ducy * static_cast<double>(nbins)))));
     const auto half = static_cast<IndexType>(width_bins / 2);
     for (SizeType k = 0; k < width_bins; ++k) {
         IndexType idx = center - half + static_cast<IndexType>(k);
@@ -478,8 +452,9 @@ io::TimeSeries PulseSignalConfig::generate(std::string_view shape,
     }
     const double noise_scale =
         1.0 / population_std(folded_noise.vals, off_pulse);
-    const double signal_scale = calibrate_scale(
-        folded_noise, folded_tmpl, m_impl->snr, noise_scale, max_iter, tol);
+    const double signal_scale =
+        calibrate_scale(folded_noise, folded_tmpl, m_impl->snr, noise_scale,
+                        max_iter, tol, widths);
 
     std::vector<float> ts_e(m_impl->nsamps);
     std::vector<float> ts_v(m_impl->nsamps);
@@ -511,7 +486,9 @@ double PulseSignalConfig::inject(std::span<float> ts_e,
                                  std::span<const float> ts_v,
                                  SizeType nbins,
                                  std::string_view shape,
-                                 double phi0) const {
+                                 double phi0,
+                                 double ducy_max,
+                                 double wtsp) const {
     error_check::check_equal(ts_e.size(), m_impl->nsamps,
                              "inject: ts_e size must match nsamps");
     error_check::check_equal(ts_v.size(), m_impl->nsamps,
@@ -523,6 +500,8 @@ double PulseSignalConfig::inject(std::span<float> ts_e,
                          kMinBins, SizeType{64});
     error_check::check(bins >= kMinBins,
                        "inject: nbins must be at least 4 phase bins");
+    const auto widths =
+        resolve_boxcar_widths(bins, m_impl->ducy, ducy_max, wtsp);
     const double phase = positive_mod(phi0, 1.0);
     const SizeType ngrid =
         std::max<SizeType>(4096, static_cast<SizeType>(100.0 / m_impl->ducy));
@@ -546,7 +525,8 @@ double PulseSignalConfig::inject(std::span<float> ts_e,
         e_sig[bin] += static_cast<double>(tmpl[i]) * w;
         v_bin[bin] += w;
     }
-    const double snr_unit = glrt_boxcar_snr(e_sig, v_bin);
+    const double snr_unit =
+        detection::detail::glrt_boxcar_profile_f64(e_sig, v_bin, widths).snr;
     error_check::check(snr_unit > 0.0,
                        "inject: pulse template has zero folded SNR");
     const double scale = m_impl->snr / snr_unit;

@@ -29,6 +29,7 @@
 #include "loki/common/coord.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/detection/thresholds.hpp"
 #include "loki/search/configs.hpp"
 
@@ -39,6 +40,8 @@
 #include "lib/algorithms/prune_engine.hpp"
 #include "lib/common/dispatch.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
+#include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/thresholds_engine.hpp"
 #include "lib/search/ep_support.hpp"
@@ -59,7 +62,7 @@ namespace {
     return f;
 }
 
-constexpr std::string_view kCacheVersion = "1.24.0";
+constexpr std::string_view kCacheVersion = "1.25.0";
 
 /// Threshold design of the planner: mode "descent" of DynamicThresholdScheme
 /// (docs/dts.md) at the true nbins of every region. The seed is fixed: the
@@ -359,6 +362,17 @@ public:
                              detection::pd_policy_to_string(kDtsPdPolicy));
         file.createAttribute("dts_w_terminal", kDtsWTerminal);
         file.createAttribute("dts_mode", std::string(kDtsMode));
+        file.createAttribute("score_mode", std::string(detection::to_string(
+                                               m_base_cfg.get_score_mode())));
+        if (m_base_cfg.get_score_mode() ==
+            detection::ScoreMode::kDoubleBoxcarGlrt) {
+            const auto base_widths = detection::generate_box_width_trials(
+                m_base_cfg.get_nbins(), m_base_cfg.get_ducy_max(),
+                m_base_cfg.get_wtsp());
+            const float base_c2 = detection::detail::lookup_double_c2(
+                m_base_cfg.get_nbins(), base_widths, /*multi_stage=*/true);
+            file.createAttribute("double_c2", base_c2);
+        }
         file.createAttribute("ring_margin_z", detail::kEPRingMarginZ);
         const plans::FFAPlan<FoldType> run_plan(m_base_cfg);
         file.createDataSet(
@@ -448,6 +462,25 @@ public:
             chunk_grp.createAttribute("actual_f_end", chunk.actual_f_end);
             chunk_grp.createAttribute("nbins", chunk.cfg.get_nbins());
             chunk_grp.createAttribute("eta", chunk.cfg.get_eta());
+            {
+                const SizeType chunk_nbins = chunk.cfg.get_nbins();
+                std::vector<float> chunk_profile(chunk_nbins, 0.0F);
+                detection::detail::fill_erf_dts_profile(
+                    chunk_profile, chunk_nbins, m_ref_ducy);
+                const auto chunk_widths = detection::generate_box_width_trials(
+                    chunk_nbins, static_cast<float>(m_base_cfg.get_ducy_max()),
+                    static_cast<float>(m_base_cfg.get_wtsp()));
+                const float chunk_s0 =
+                    detection::detail::compute_dts_profile_s0(chunk_profile,
+                                                              chunk_widths);
+                chunk_grp.createAttribute("profile_boxcar_s0", chunk_s0);
+                if (m_base_cfg.get_score_mode() ==
+                    detection::ScoreMode::kDoubleBoxcarGlrt) {
+                    const float chunk_c2 = detection::detail::lookup_double_c2(
+                        chunk_nbins, chunk_widths, /*multi_stage=*/true);
+                    chunk_grp.createAttribute("double_c2", chunk_c2);
+                }
+            }
             chunk_grp.createAttribute("max_sugg", chunk.max_sugg);
             chunk_grp.createAttribute("branch_max", chunk.branch_max);
             chunk_grp.createAttribute("batch_size", chunk.batch_size);
@@ -689,6 +722,33 @@ public:
                     "EPRegionPlanner: cache mismatch for 'dts_mode': "
                     "expected '{}', found '{}'",
                     kDtsMode, file_mode));
+            }
+            const auto expected_score_mode =
+                detection::to_string(m_base_cfg.get_score_mode());
+            if (!file.hasAttribute("score_mode")) {
+                throw std::invalid_argument(fmt::format(
+                    "EPRegionPlanner: cache file '{}' is missing attribute "
+                    "'score_mode'",
+                    filepath.string()));
+            }
+            std::string file_score_mode;
+            file.getAttribute("score_mode").read(file_score_mode);
+            if (file_score_mode != expected_score_mode) {
+                throw std::invalid_argument(fmt::format(
+                    "EPRegionPlanner: cache mismatch for 'score_mode': "
+                    "expected '{}', found '{}'",
+                    expected_score_mode, file_score_mode));
+            }
+            if (m_base_cfg.get_score_mode() ==
+                    detection::ScoreMode::kDoubleBoxcarGlrt &&
+                file.hasAttribute("double_c2")) {
+                const auto base_widths = detection::generate_box_width_trials(
+                    m_base_cfg.get_nbins(), m_base_cfg.get_ducy_max(),
+                    m_base_cfg.get_wtsp());
+                const float expected_c2 = detection::detail::lookup_double_c2(
+                    m_base_cfg.get_nbins(), base_widths, /*multi_stage=*/true);
+                check_attr_double("double_c2",
+                                  static_cast<double>(expected_c2));
             }
         }
         std::vector<SizeType> cached_runs;
@@ -1109,19 +1169,22 @@ private:
         const auto snr      = static_cast<float>(m_base_cfg.get_target_snr());
         const auto ducy_max = static_cast<float>(m_base_cfg.get_ducy_max());
         const auto wtsp     = static_cast<float>(m_base_cfg.get_wtsp());
+        detection::SharedOptions shared;
+        shared.score_mode = m_base_cfg.get_score_mode();
         if (m_exec.backend == Backend::kCPU) {
-            return detection::detail::make_thresholds_cpu(
+            Exec cpu_exec     = m_exec;
+            cpu_exec.nthreads = m_base_cfg.get_nthreads();
+            return detection::detail::make_thresholds_engine(
                 branching_pattern, m_ref_ducy, nbins, kDtsNTrials, kDtsNProbs,
                 kDtsProbMin, snr, kDtsNThresholds, ducy_max, wtsp,
-                kDtsBeamWidth, kDtsTrialsStart, "improved",
-                m_base_cfg.get_nthreads(), seed, /*simulate=*/false);
+                kDtsBeamWidth, kDtsTrialsStart, "improved", seed, kDtsBatchSize,
+                kDtsGuess, /*simulate=*/false, shared, cpu_exec);
         }
-        // Mode improved reads none of the SharedOptions.
         return detection::detail::make_thresholds_engine(
             branching_pattern, m_ref_ducy, nbins, kDtsNTrials, kDtsNProbs,
             kDtsProbMin, snr, kDtsNThresholds, ducy_max, wtsp, kDtsBeamWidth,
             kDtsTrialsStart, "improved", seed, kDtsBatchSize, kDtsGuess,
-            /*simulate=*/false, detection::SharedOptions{}, m_exec);
+            /*simulate=*/false, shared, m_exec);
     }
 
     /// Samples of a design, sized to the memory budget: the host or device

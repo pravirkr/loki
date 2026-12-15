@@ -25,11 +25,45 @@ S/N of its fold) and keeps the children above the threshold γ_s. A schedule
 - the detection probability Pd: the probability that a signal of the design
   S/N (`snr_final`) survives every stage.
 
-The scheme always simulates the boxcar score over the configured widths
-(`ducy_max`, `wtsp`). With `use_boxcar_kadane` the search prunes on the Kadane
-score instead, a faster approximation of it; the thresholds are still designed
-for the boxcar, and the scores the search reports are the boxcar's (see
-[candidates](candidates.md)).
+The scheme simulates the configured scoring statistic (`ScoreMode`:
+`boxcar_glrt` by default, or opt-in `double_boxcar_glrt`) over the mirrored
+log-odds boxcar widths (`ducy_max` in `(0, 1]`, `wtsp`). `use_boxcar_kadane` is
+rejected by `FFASearchConfig` and `EPSearchConfig` because Kadane scoring does
+not match the calibrated GLRT null distribution or wide-pulse coverage.
+
+### Boxcar S/N calibration (`snr_final`), `erf` reference profile, and `double_boxcar_glrt`
+
+- **Boxcar S/N normalization (`snr_final` / `target_snr`):** `snr_final` is
+  expressed in calibrated boxcar S/N units rather than raw L2 profile norm. At
+  construction, DTS computes the deterministic noise-free peak boxcar S/N `s0`
+  of the zero-mean reference profile over the search width set and scales the
+  per-segment injection amplitude by `1 / s0`
+  (`bias_snr = snr_final / (s0 * sqrt(nstages + 1))`), so a noise-free
+  injection at `snr_final = T` scores `T` across all `nbins = 16..1024`.
+- **Bin-integrated `erf` reference profile:** Internally, DTS builds its
+  single-Gaussian H1 reference profile by integrating the continuous wrapped
+  Gaussian over each phase bin `[i / nbins, (i + 1) / nbins]` via `erf` and
+  L2-normalizing it. This preserves pulse flux for narrow sub-bin pulses and
+  eliminates the `nbins = 32` point-sampling `s0` aliasing dip (`simulation::generate_folded_profile`
+  remains unchanged).
+- **Threshold grid headroom:** In `shared` and `improved`, the threshold grid
+  extends to at least `snr_final + 5.0` so neither mode saturates at
+  `snr_final = 10.0`. `save()` records both `snr_final` and
+  `profile_boxcar_s0`.
+- **Opt-in `double_boxcar_glrt` mode:** Setting
+  `SharedOptions::score_mode = ScoreMode::kDoubleBoxcarGlrt` scores both H0 and
+  H1 profiles with the anchored same-width double-boxcar GLRT using the
+  multi-stage EP penalty `c2(nbins)` (`FAP = 1e-1`, decimated partner stride at
+  `nbins >= 256`; table calibrated at `ducy_max = 0.2`, `wtsp = 1.5` and used
+  unchanged at other width grids). A reference profile with no positive
+  single or double score (a constant profile) is rejected. An optional `SharedOptions::double_profile`
+  (`DoubleProfileSpec`: `sep`, `amp_ratio`, `ducy1`, `ducy2`) supplies a
+  double-Gaussian H1 reference profile and solves the exact penalized amplitude
+  inversion `a = min(T / Z1, sqrt((T^2 + c2) / S2))` so the noise-free combined
+  score equals `snr_final`.
+- **Plan cache version `1.25.0`:** `EPRegionPlanner` writes
+  `ep_plan_cache_version = "1.25.0"`, records and validates `score_mode` on
+  cache load, and stores `profile_boxcar_s0` on each chunk group.
 
 The objective is to minimise the cost per detection L = C / Pd subject to
 Pd ≥ `min_pd`. A Pd above `min_pd` is allowed when it lowers L (short patterns
@@ -342,9 +376,11 @@ deviations below the mean signal score, made no move and cost 32 times the
 default solve, reported `met`).
 
 `ref_ducy` is the reference pulse's full width at a tenth of maximum (FWTM),
-in turns: the simulated pulse is a Gaussian of rms width
+in turns: the simulated pulse is a bin-integrated wrapped Gaussian of rms width
 σ = `ref_ducy` / (2 sqrt(2 ln 10)). For a pulse of measured FWHM duty d, set
-`ref_ducy` = sqrt(ln 10 / ln 2) d ≈ 1.82 d.
+`ref_ducy` = sqrt(ln 10 / ln 2) d ≈ 1.82 d. `SharedOptions::score_mode`
+(`kBoxcarGlrt` or `kDoubleBoxcarGlrt`) and optional `SharedOptions::double_profile`
+(`DoubleProfileSpec`) apply to all three modes (`improved`, `shared`, `descent`).
 
 The bin width is the resolution at which the search trades Pd against cost,
 and it matters most for L. Run time and run() memory grow linearly with
@@ -384,9 +420,9 @@ with an independently judged Pd in the normal range): it is sampling error,
 not a failure.
 
 `save()` writes the search states (stage × threshold × Pd bin), the grids,
-`beam_lo`/`beam_hi`, `guess_path` (the guess searched around) and, in mode
-`shared`, `guess_path_pilot`; after `solve()` also a group `solution`. In
-mode `shared` the `cost` of the last stage's
+`snr_final`, `profile_boxcar_s0`, `beam_lo`/`beam_hi`, `guess_path` (the guess
+searched around) and, in mode `shared`, `guess_path_pilot`; after `solve()` also
+a group `solution`. In mode `shared` the `cost` of the last stage's
 cells is the terminal rank (C + w n_{M-1}) / Pd, so ranking the saved terminal
 cells by `cost` selects the same path as the solver; in the other modes and
 stages it is `complexity_cumul / success_h1_cumul`.

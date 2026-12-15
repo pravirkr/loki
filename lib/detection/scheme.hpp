@@ -67,6 +67,13 @@ std::vector<float> pilot_guess_scheme(std::span<const float> h1_scores,
                                       SizeType trials_start = 1,
                                       float min_trials      = 1E10F);
 
+/// 99th percentile of the last stage of unpruned signal scores (h1_scores,
+/// stage-major nstages x ntrials): the threshold grid's upper bound is at
+/// least this, so the grid covers the signal at every stage.
+float last_stage_h1_p99(std::span<const float> h1_scores,
+                        SizeType ntrials,
+                        SizeType nstages);
+
 /// Trials of the signal simulation that sets the "window" beam.
 inline constexpr SizeType kWindowTrials = SizeType{1} << 15U;
 /// Largest relative Pd the "window" beam's lower edges may cost a path at
@@ -388,5 +395,46 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
 CalibratedPath calibrate_path(const ThresholdsEngine& engine,
                               float min_pd,
                               const CalibrationOptions& opts);
+
+/// Builds an L2-normalized sum of two bin-integrated wrapped Gaussians (erf)
+/// at center1 = 0.25 and center2 = fmod(0.25 + spec.sep, 1.0) with peak
+/// heights 1.0 and spec.amp_ratio and widths
+/// sigma_k = ducy_k / (2 * sqrt(2 * ln(10))).
+void generate_double_folded_profile(std::span<float> out,
+                                    SizeType nbins,
+                                    const DoubleProfileSpec& spec);
+
+/// Homoscedastic CPU double-boxcar GLRT scorer for DTS (H0 and H1).
+struct DtsDoubleScorer {
+    struct Entry {
+        uint32_t k{1};
+        float hb{0.0F};
+        uint32_t sp{1};
+        uint8_t flags{0};
+    };
+
+    SizeType nbins{0};
+    SizeType max_k{1};
+    float c2{0.0F};
+    std::vector<Entry> entries;
+
+    DtsDoubleScorer() = default;
+    DtsDoubleScorer(SizeType nbins_in,
+                    std::span<const SizeType> widths,
+                    float double_c2);
+
+    /// Score one homoscedastic profile `x[0..nbins-1]` with noise std
+    /// `stdnoise`, using caller scratch `pc` of length >= nbins + max_k + 1.
+    [[nodiscard]] float score_one(std::span<const float> x,
+                                  float stdnoise,
+                                  std::span<float> pc) const noexcept;
+
+    /// Score `nprofiles` contiguous profiles of length `nbins`.
+    void score_batch(std::span<const float> folds,
+                     std::span<float> scores,
+                     SizeType nprofiles,
+                     float stdnoise,
+                     int nthreads) const;
+};
 
 } // namespace loki::detection::detail

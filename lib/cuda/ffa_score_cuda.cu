@@ -4,13 +4,12 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include <cuda/std/limits>
 #include <cuda_runtime.h>
 
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
-#include "lib/cuda/kernel_utils.cuh"
 #include "lib/detail/error_check.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
 
@@ -39,12 +38,6 @@ struct FinalSource {
     struct Rows {
         uint32_t off[kRows];
         uint32_t shift[kRows];
-    };
-
-    static constexpr int kParentRows = (kDepth == 2) ? 2 : 1;
-    struct ParentRows {
-        uint32_t off[kParentRows];
-        uint32_t shift[kParentRows];
     };
 
     __device__ __forceinline__ static uint32_t
@@ -79,35 +72,6 @@ struct FinalSource {
 
     __device__ __forceinline__ Rows get(uint32_t icoord, uint32_t nbins) const {
         return get_from_th(final_parents.get(icoord, nbins), nbins);
-    }
-
-    __device__ __forceinline__ ParentRows get_parent(uint32_t seg,
-                                                     uint32_t parent_icoord,
-                                                     uint32_t nbins) const {
-        ParentRows r{};
-        const uint32_t stride = 2 * nbins;
-        if constexpr (kDepth == 1) {
-            r.off[0]   = ((seg * ncoords_src) + parent_icoord) * stride;
-            r.shift[0] = 0U;
-        } else {
-            const TailHead p = prev_parents.get(parent_icoord, nbins);
-            r.off[0]         = (((2 * seg) * ncoords_src) + p.i_tail) * stride;
-            r.off[1]   = ((((2 * seg) + 1) * ncoords_src) + p.i_head) * stride;
-            r.shift[0] = p.shift_tail;
-            r.shift[1] = p.shift_head;
-        }
-        return r;
-    }
-
-    __device__ __forceinline__ static ParentRows
-    bcast_parent(const ParentRows& mine, int src) {
-        ParentRows r;
-#pragma unroll
-        for (int i = 0; i < kParentRows; ++i) {
-            r.off[i]   = __shfl_sync(0xFFFFFFFF, mine.off[i], src);
-            r.shift[i] = __shfl_sync(0xFFFFFFFF, mine.shift[i], src);
-        }
-        return r;
     }
 
     __device__ __forceinline__ static Rows bcast(const Rows& mine, int src) {
@@ -148,24 +112,6 @@ struct FinalSource {
                 fold + r.off[3] + rot(n, r.shift[3], nbins, bin_mask);
             e = (a[0] + b[0]) + (c[0] + d[0]);
             v = (a[nbins] + b[nbins]) + (c[nbins] + d[nbins]);
-        }
-    }
-
-    __device__ __forceinline__ void eval_parent(const float* __restrict__ fold,
-                                                const ParentRows& r,
-                                                uint32_t n,
-                                                uint32_t nbins,
-                                                float& e,
-                                                float& v) const {
-        const float* a = fold + r.off[0] + rot(n, r.shift[0], nbins, bin_mask);
-        if constexpr (kDepth == 1) {
-            e = a[0];
-            v = a[nbins];
-        } else {
-            const float* b =
-                fold + r.off[1] + rot(n, r.shift[1], nbins, bin_mask);
-            e = a[0] + b[0];
-            v = a[nbins] + b[nbins];
         }
     }
 };
@@ -218,25 +164,22 @@ merge_final_to_smem_warp(const float* __restrict__ fold,
     }
 }
 
-// Thread-per-profile scoring (kernel_snr_boxcar_thread). That kernel sums
-// the normalized bins serially per profile; the normalization compiles to a
-// separate multiply (no FMA into the sum), so computing the bins in parallel
-// first and then summing them serially gives the same bits. One thread then
-// scores its own profile from a shared-memory row; the odd row pitch keeps
-// the lanes of a warp on distinct banks.
-constexpr uint32_t kSerialProfiles = 128;
-constexpr uint32_t kSerialThreads  = kSerialProfiles;
+// Thread-per-profile scoring (kernel_snr_boxcar_thread). Each thread scores
+// its own profile from shared-memory (e, v) rows; an odd row pitch keeps the
+// lanes of a warp on distinct banks.
+constexpr uint32_t kSerialProfiles = 64;
 
-template <class Src, uint32_t NW>
-__global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
+template <class Src, uint32_t NW, bool kDouble = false>
+__global__ __launch_bounds__(kSerialProfiles) void kernel_final_score_serial(
     const float* __restrict__ fold_in,
     Src src,
     uint32_t ncoords_cur,
     uint32_t nbins,
-    FFAFinalScoreArgs args) {
+    FFAFinalScoreArgs args,
+    float eta_floor) {
     extern __shared__ float smem[]; // NOLINT
     __shared__ WidthConsts s_wc;
-    const uint32_t pitch = nbins + 1;
+    const uint32_t pitch = nbins | 1U;
     float* s_x           = smem;
 
     load_width_consts(args, static_cast<int>(nbins), s_wc);
@@ -251,154 +194,18 @@ __global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
         return;
     }
     const uint32_t n        = min(kWarpSize, nprof - base);
-    float* s_warp           = s_x + (base * pitch);
+    float* s_warp           = s_x + (base * 2 * pitch);
+    float* s_v_warp         = s_warp + (kWarpSize * pitch);
     const uint32_t my_coord = (lane_id < n)
                                   ? tile_order(p0 + base + lane_id, args)
                                   : tile_order(p0 + base, args);
-    TailHead th{};
-    if (lane_id < n) {
-        th = src.final_parents.get(my_coord, nbins);
-    }
-    const uint32_t t0 = __shfl_sync(0xFFFFFFFFU, th.i_tail, 0);
-    const uint32_t h0 = __shfl_sync(0xFFFFFFFFU, th.i_head, 0);
-    if (lane_id >= n) {
-        th.i_tail = t0;
-        th.i_head = h0;
-    }
-
-    uint32_t keep_mask = (n == kWarpSize) ? 0xFFFFFFFFU : ((1U << n) - 1U);
-    if (args.threshold >= 4.0F) {
-        const uint32_t match_t   = loki::utils::warp_match_any(th.i_tail);
-        const uint32_t match_h   = loki::utils::warp_match_any(th.i_head);
-        const uint32_t rep_t     = static_cast<uint32_t>(__ffs(match_t) - 1);
-        const uint32_t rep_h     = static_cast<uint32_t>(__ffs(match_h) - 1);
-        const uint32_t leaders_t = __ballot_sync(0xFFFFFFFFU, lane_id == rep_t);
-        const uint32_t leaders_h = __ballot_sync(0xFFFFFFFFU, lane_id == rep_h);
-        const auto nt            = static_cast<uint32_t>(__popc(leaders_t));
-        const auto nh            = static_cast<uint32_t>(__popc(leaders_h));
-        const uint32_t np        = nt + nh;
-        if (np <= 16U && (np * 2U) <= n) {
-            const auto my_tp =
-                static_cast<uint32_t>(__popc(leaders_t & ((1U << rep_t) - 1U)));
-            const auto my_hp =
-                nt +
-                static_cast<uint32_t>(__popc(leaders_h & ((1U << rep_h) - 1U)));
-            auto* s_prows = reinterpret_cast<typename Src::ParentRows*>(s_warp);
-            if (lane_id == rep_t) {
-                s_prows[my_tp] = src.get_parent(0U, th.i_tail, nbins);
-            }
-            if (lane_id == rep_h) {
-                s_prows[my_hp] = src.get_parent(1U, th.i_head, nbins);
-            }
-            __syncwarp();
-            typename Src::ParentRows my_pr{};
-            if (lane_id < np) {
-                my_pr = s_prows[lane_id];
-            }
-            __syncwarp();
-
-            typename Src::ParentRows prows[16];
-#pragma unroll
-            for (uint32_t u = 0; u < 16; ++u) {
-                prows[u] =
-                    Src::bcast_parent(my_pr, static_cast<int>(min(u, np - 1U)));
-            }
-            for (uint32_t ibin = lane_id; ibin < nbins; ibin += kWarpSize) {
-                float ep[16];
-                float vp[16];
-#pragma unroll
-                for (uint32_t u = 0; u < 16; ++u) {
-                    if (u < np) {
-                        src.eval_parent(fold_in, prows[u], ibin, nbins, ep[u],
-                                        vp[u]);
-                    }
-                }
-#pragma unroll
-                for (uint32_t u = 0; u < 16; ++u) {
-                    if (u < np) {
-                        s_warp[(u * pitch) + ibin] = ep[u] * args.fold_scale;
-                        s_warp[((u + 16) * pitch) + ibin] =
-                            vp[u] * args.fold_scale;
-                    }
-                }
-            }
-            __syncwarp();
-
-            float u_p    = 0.0F;
-            float n_p    = 0.0F;
-            float vmin_p = 0.0F;
-            float vmax_p = 0.0F;
-            if (lane_id < np) {
-                float* ep       = s_warp + (lane_id * pitch);
-                const float* vp = s_warp + ((lane_id + 16) * pitch);
-                float running   = 0.0F;
-                float abs_e     = 0.0F;
-                vmin_p          = cuda::std::numeric_limits<float>::max();
-                vmax_p          = 0.0F;
-#pragma unroll 8
-                for (int i = 0; i < static_cast<int>(nbins); ++i) {
-                    const float e_val = ep[i];
-                    const float v_val = vp[i];
-                    running += e_val;
-                    ep[i] = running;
-                    abs_e += fabsf(e_val);
-                    vmin_p = fminf(vmin_p, v_val);
-                    vmax_p = fmaxf(vmax_p, v_val);
-                }
-                u_p       = cuda::std::numeric_limits<float>::lowest();
-                float hbm = 0.0F;
-                score_prefixed_row_serial<NW>(
-                    ep, running, static_cast<int>(nbins), s_wc, args.nwidths,
-                    [&](uint32_t iw, float snr) {
-                        u_p = fmaxf(u_p, snr);
-                        hbm = fmaxf(hbm, fmaxf(s_wc.h[iw], s_wc.b[iw]));
-                    });
-                n_p = hbm * abs_e;
-            }
-            const float u_t =
-                __shfl_sync(0xFFFFFFFFU, u_p, static_cast<int>(my_tp));
-            const float n_t =
-                __shfl_sync(0xFFFFFFFFU, n_p, static_cast<int>(my_tp));
-            const float vmin_t =
-                __shfl_sync(0xFFFFFFFFU, vmin_p, static_cast<int>(my_tp));
-            const float vmax_t =
-                __shfl_sync(0xFFFFFFFFU, vmax_p, static_cast<int>(my_tp));
-            const float u_h =
-                __shfl_sync(0xFFFFFFFFU, u_p, static_cast<int>(my_hp));
-            const float n_h =
-                __shfl_sync(0xFFFFFFFFU, n_p, static_cast<int>(my_hp));
-            const float vmin_h =
-                __shfl_sync(0xFFFFFFFFU, vmin_p, static_cast<int>(my_hp));
-            const float vmax_h =
-                __shfl_sync(0xFFFFFFFFU, vmax_p, static_cast<int>(my_hp));
-            const float tot_vmin = vmin_t + vmin_h;
-            const float tot_vmax = vmax_t + vmax_h;
-            bool keep            = (lane_id < n);
-            if (tot_vmin > 0.0F && tot_vmax >= tot_vmin) {
-                const float inv_vmin = rsqrtf(tot_vmin);
-                const float inv_vmax = rsqrtf(tot_vmax);
-                const float mu       = 0.5F * (inv_vmin + inv_vmax);
-                const float eps      = 0.5F * (inv_vmin - inv_vmax);
-                const float ub       = (mu * (u_t + u_h)) + (eps * (n_t + n_h));
-                keep = keep && (ub >= (args.threshold - 1.0e-3F));
-            }
-            keep_mask = __ballot_sync(0xFFFFFFFFU, keep);
-            if (keep_mask == 0U) {
-                return;
-            }
-            __syncwarp();
-        }
-    }
 
     constexpr uint32_t kUnroll = 16;
     typename Src::Rows mine{};
     if (lane_id < n) {
-        mine = src.get_from_th(th, nbins);
+        mine = src.get(my_coord, nbins);
     }
     for (uint32_t q = 0; q < n; q += kUnroll) {
-        if (((keep_mask >> q) & 0xFFFFU) == 0U) {
-            continue;
-        }
         typename Src::Rows rows[kUnroll];
 #pragma unroll
         for (uint32_t u = 0; u < kUnroll; ++u) {
@@ -414,29 +221,39 @@ __global__ __launch_bounds__(kSerialThreads) void kernel_final_score_serial(
 #pragma unroll
             for (uint32_t u = 0; u < kUnroll; ++u) {
                 if (q + u < n) {
-                    s_warp[((q + u) * pitch) + ibin] = fold_norm_bin(
-                        e[u] * args.fold_scale, v[u] * args.fold_scale);
+                    s_warp[((q + u) * pitch) + ibin]   = e[u] * args.fold_scale;
+                    s_v_warp[((q + u) * pitch) + ibin] = v[u] * args.fold_scale;
                 }
             }
         }
     }
     __syncwarp();
-    if (((keep_mask >> lane_id) & 1U) == 0U) {
+    if (lane_id >= n) {
         return;
     }
 
-    score_row_serial<NW>(s_warp + (lane_id * pitch), static_cast<int>(nbins),
-                         s_wc, my_coord * args.nwidths, args);
+    if constexpr (kDouble) {
+        score_ev_double_glrt_serial_ffa(
+            s_warp + (lane_id * pitch), s_v_warp + (lane_id * pitch), 1.0F,
+            static_cast<int>(nbins), s_wc, my_coord * args.nwidths, args,
+            eta_floor);
+    } else {
+        score_ev_serial<NW>(s_warp + (lane_id * pitch),
+                            s_v_warp + (lane_id * pitch), 1.0F,
+                            static_cast<int>(nbins), s_wc,
+                            my_coord * args.nwidths, args, eta_floor);
+    }
 }
 
 // Warp-per-profile scoring (kernel_snr_boxcar_warp): a warp scan in chunks of
-// 32 bins, the prefix sums written over the e row.
-template <class Src, uint32_t NW>
+// 32 bins, prefix sums written in place over s_e and s_v.
+template <class Src, uint32_t NW, bool kDouble = false>
 __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
                                         Src src,
                                         uint32_t ncoords_cur,
                                         uint32_t nbins,
-                                        FFAFinalScoreArgs args) {
+                                        FFAFinalScoreArgs args,
+                                        float eta_floor) {
     extern __shared__ float smem[]; // NOLINT
     __shared__ WidthConsts s_wc;
     const uint32_t nwarps = blockDim.x / kWarpSize;
@@ -455,18 +272,27 @@ __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
     if (warp_id >= nprof) {
         return;
     }
-    score_ev_warp<NW>(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
-                      args.fold_scale, static_cast<int>(nbins), s_wc,
-                      tile_order(p0 + warp_id, args) * args.nwidths, args,
-                      lane_id);
+    if constexpr (kDouble) {
+        score_ev_double_glrt_warp_ffa(
+            s_e + (warp_id * nbins), s_v + (warp_id * nbins), args.fold_scale,
+            static_cast<int>(nbins), s_wc,
+            tile_order(p0 + warp_id, args) * args.nwidths, args, lane_id,
+            eta_floor);
+    } else {
+        score_ev_warp<NW>(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
+                          args.fold_scale, static_cast<int>(nbins), s_wc,
+                          tile_order(p0 + warp_id, args) * args.nwidths, args,
+                          lane_id, eta_floor);
+    }
 }
 
-template <class Src, uint32_t NW>
+template <class Src, uint32_t NW, bool kDouble = false>
 void launch_final_score_nw(const float* fold_in,
                            const Src& src,
                            SizeType ncoords_cur,
                            SizeType nbins,
                            const FFAFinalScoreArgs& args,
+                           float eta_floor,
                            cudaStream_t stream) {
     // Kernels see the end of the profile range as their level size.
     const SizeType end    = std::min<SizeType>(ncoords_cur, args.profile_end);
@@ -478,15 +304,17 @@ void launch_final_score_nw(const float* fold_in,
     constexpr SizeType kThreadRegimeMinProfiles = 1U << 16U;
     if (nbins <= kThreadRegimeMaxBins &&
         ncoords_cur >= kThreadRegimeMinProfiles) {
-        const SizeType smem = kSerialProfiles * (nbins + 1) * sizeof(float);
+        const SizeType smem =
+            kSerialProfiles * 2 * (nbins | 1U) * sizeof(float);
         const dim3 grid((nrange + kSerialProfiles - 1) / kSerialProfiles);
-        const dim3 block(kSerialThreads);
+        const dim3 block(static_cast<uint32_t>(kSerialProfiles));
         cuda_utils::check_kernel_launch_params(grid, block, smem);
         // Occupancy is bound by shared memory: prefer the largest carveout.
         cuda_utils::prefer_max_shared_carveout(
-            kernel_final_score_serial<Src, NW>);
-        kernel_final_score_serial<Src, NW>
-            <<<grid, block, smem, stream>>>(fold_in, src, ncur, nb, args);
+            kernel_final_score_serial<Src, NW, kDouble>);
+        kernel_final_score_serial<Src, NW, kDouble>
+            <<<grid, block, smem, stream>>>(fold_in, src, ncur, nb, args,
+                                            eta_floor);
         cuda_utils::check_last_cuda_error(
             "kernel_final_score_serial launch failed");
         return;
@@ -500,9 +328,10 @@ void launch_final_score_nw(const float* fold_in,
     const dim3 grid((nrange + nwarps - 1) / nwarps);
     const dim3 block(static_cast<uint32_t>(nwarps * kWarpSize));
     cuda_utils::check_kernel_launch_params(grid, block, smem);
-    cuda_utils::prefer_max_shared_carveout(kernel_final_score_warp<Src, NW>);
-    kernel_final_score_warp<Src, NW>
-        <<<grid, block, smem, stream>>>(fold_in, src, ncur, nb, args);
+    cuda_utils::prefer_max_shared_carveout(
+        kernel_final_score_warp<Src, NW, kDouble>);
+    kernel_final_score_warp<Src, NW, kDouble><<<grid, block, smem, stream>>>(
+        fold_in, src, ncur, nb, args, eta_floor);
     cuda_utils::check_last_cuda_error("kernel_final_score_warp launch failed");
 }
 
@@ -523,23 +352,29 @@ void launch_final_score(const float* fold_in,
     error_check::check_less_equal(
         ncoords_cur * args.nwidths, SizeType{UINT32_MAX},
         "ffa_final_score_cuda: score index exceeds 32 bits");
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
+    if (args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt) {
+        launch_final_score_nw<Src, 8, true>(fold_in, src, ncoords_cur, nbins,
+                                            args, kEtaFloor, stream);
+        return;
+    }
     // Width buckets: the per-width maxima live in registers, and slots past
     // nwidths are predicated off.
     if (args.nwidths <= 8) {
         launch_final_score_nw<Src, 8>(fold_in, src, ncoords_cur, nbins, args,
-                                      stream);
+                                      kEtaFloor, stream);
     } else if (args.nwidths <= 12) {
         launch_final_score_nw<Src, 12>(fold_in, src, ncoords_cur, nbins, args,
-                                       stream);
+                                       kEtaFloor, stream);
     } else if (args.nwidths <= 16) {
         launch_final_score_nw<Src, 16>(fold_in, src, ncoords_cur, nbins, args,
-                                       stream);
+                                       kEtaFloor, stream);
     } else if (args.nwidths <= 24) {
         launch_final_score_nw<Src, 24>(fold_in, src, ncoords_cur, nbins, args,
-                                       stream);
+                                       kEtaFloor, stream);
     } else {
-        launch_final_score_nw<Src, kMaxWidths>(fold_in, src, ncoords_cur, nbins,
-                                               args, stream);
+        launch_final_score_nw<Src, kMaxWidthGroup>(
+            fold_in, src, ncoords_cur, nbins, args, kEtaFloor, stream);
     }
 }
 

@@ -75,6 +75,13 @@ struct RefoldOptions {
     /// none).
     SizeType split{0};
     int nthreads{1};
+    /// Boxcar width grid parameters (default 0.5, 1.0 gives 1..nbins/2).
+    double ducy_max{0.5};
+    double wtsp{1.0};
+    /// Optional diagnostics evaluated on the best fold (never replace S/N).
+    bool all_widths_diag{false};
+    bool z2m_diag{false};
+    bool double_diag{false};
 };
 
 struct RefoldResult {
@@ -95,6 +102,16 @@ struct RefoldResult {
     /// The best fold: baseline-subtracted signal over the root of its
     /// variance, per bin.
     std::vector<float> profile;
+    /// Optional all-width (1..nbins-1) GLRT diagnostic on the best fold.
+    float snr_all_widths{0.0F};
+    SizeType width_all_widths{0};
+    /// Optional Fourier Z^2_m harmonic diagnostic on the best fold.
+    float z2m_stat{0.0F};
+    SizeType z2m_harmonics{0};
+    /// Optional exhaustive double-boxcar GLRT diagnostic on the best fold.
+    float snr_double{0.0F};
+    SizeType double_w1{0};
+    SizeType double_w2{0};
 };
 
 /**
@@ -105,8 +122,9 @@ struct RefoldResult {
  * leaf). Each subintegration is folded exactly at the target phase with
  * algorithms::fold_phase; offsets df, dfd shift subintegration s by
  * df * t_s + dfd * t_s^2 / 2 cycles (t_s its mid time from t_ref) before the
- * subintegrations are summed. S/N is the maximum over boxcar widths
- * 1..nbins/2 and start bins of the heteroscedastic GLRT
+ * subintegrations are summed. S/N is the maximum over the boxcar widths
+ * generated from (ducy_max, wtsp) (default 1..nbins/2) and start bins of the
+ * heteroscedastic GLRT
  * (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) / V_tot).
  */
 [[nodiscard]] RefoldResult refold(std::span<const float> ts_e,

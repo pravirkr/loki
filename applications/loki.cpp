@@ -44,6 +44,7 @@
 #include "loki/common/plans.hpp"
 #include "loki/common/progress.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/io/candidate_file.hpp"
 #include "loki/io/preprocess.hpp"
 #include "loki/io/search_series.hpp"
@@ -295,10 +296,12 @@ int run_simulate(double period,
                  const std::filesystem::path& output,
                  const std::string& mod_type,
                  const loki::simulation::ModulatorParams& mod,
-                 const std::optional<double>& mod_tref) {
+                 const std::optional<double>& mod_tref,
+                 double ducy_max = 0.0,
+                 double wtsp     = 1.5) {
     loki::simulation::PulseSignalConfig config(period, dt, nsamps, snr, ducy,
                                                mod_type, mod, mod_tref, seed);
-    auto series = config.generate(shape, phi0);
+    auto series = config.generate(shape, phi0, 5, 1e-2, ducy_max, wtsp);
     // Writes a unit-variance file. For --no-preprocess.
     const auto ts_v = series.get_ts_v();
     if (ts_v.empty() || !(ts_v.front() > 0.0F)) {
@@ -1966,7 +1969,8 @@ int run_inject(loki::search::EPTomlConfig toml_cfg,
         1.0 / cli.freq, dt, actual_nsamps, cli.snr, cli.ducy, mod_type, mod,
         t_ref, cli.noise_seed);
     const double scale =
-        pulse_cfg.inject(ts_e, ts_v, ep_cfg.get_nbins(), cli.shape, cli.phi0);
+        pulse_cfg.inject(ts_e, ts_v, ep_cfg.get_nbins(), cli.shape, cli.phi0,
+                         ep_cfg.get_ducy_max(), ep_cfg.get_wtsp());
     SPDLOG_INFO("Injected signal-only pulse: f={:.6f} Hz, S/N={:.2f}, "
                 "ducy={:.3f}, nbins={}, scale={:.4g}",
                 cli.freq, cli.snr, cli.ducy, ep_cfg.get_nbins(), scale);
@@ -2456,6 +2460,8 @@ struct RefoldCli {
     bool json{false};
     bool profile{false};
     int threads{0};
+    std::optional<double> ducy_max;
+    std::optional<double> wtsp;
     loki::search::RefoldOptions options;
 };
 
@@ -2546,6 +2552,8 @@ struct RefoldSetup {
     bool preprocess{true};
     loki::io::PreprocessOptions options;
     double propagator_significance{2.0};
+    std::optional<double> ducy_max;
+    std::optional<double> wtsp;
     std::string source{"defaults"};
 };
 
@@ -2570,6 +2578,8 @@ RefoldSetup refold_setup(const std::optional<std::string>& text,
             setup.preprocess              = cfg.preprocess;
             setup.options                 = cfg.to_preprocess_options();
             setup.propagator_significance = cfg.propagator_significance;
+            setup.ducy_max                = cfg.ducy_max;
+            setup.wtsp                    = cfg.wtsp;
             setup.source                  = std::move(source);
             return setup;
         } catch (const std::exception& e) {
@@ -2584,6 +2594,8 @@ RefoldSetup refold_setup(const std::optional<std::string>& text,
                     : loki::search::FFATomlConfig::load(config_file);
             setup.preprocess = cfg.preprocess;
             setup.options    = cfg.to_preprocess_options();
+            setup.ducy_max   = cfg.ducy_max;
+            setup.wtsp       = cfg.wtsp;
             setup.source     = std::move(source);
             return setup;
         } catch (const std::exception& e) {
@@ -2676,6 +2688,20 @@ refold_json(const RefoldCli& cli,
             json_number(r.snr), r.width, r.start_bin, json_number(f),
             json_number(fd), json_number(accel), list(r.split_snr),
             list(r.split_start_bin));
+        if (cli.options.all_widths_diag) {
+            out += fmt::format(
+                ", \"snr_all_widths\": {}, \"width_all_widths\": {}",
+                json_number(r.snr_all_widths), r.width_all_widths);
+        }
+        if (cli.options.z2m_diag) {
+            out += fmt::format(", \"z2m_stat\": {}, \"z2m_harmonics\": {}",
+                               json_number(r.z2m_stat), r.z2m_harmonics);
+        }
+        if (cli.options.double_diag) {
+            out += fmt::format(
+                ", \"snr_double\": {}, \"double_w1\": {}, \"double_w2\": {}",
+                json_number(r.snr_double), r.double_w1, r.double_w2);
+        }
         if (cli.profile) {
             out += fmt::format(", \"profile\": {}", list(r.profile));
         }
@@ -2702,9 +2728,11 @@ refold_text(const RefoldCli& cli,
         "preprocessing: {}, nsub {}\n",
         nsamps, nsamps_file, tsamp, static_cast<double>(nsamps) * tsamp, t_ref,
         setup.preprocess ? setup.source : "off", cli.options.nsub);
-    out += con.muted("  S/N: best boxcar (widths 1..nbins/2) of the refold; a "
-                     "rejection test only (noise also refolds near its "
-                     "search S/N)") +
+    out += con.muted(fmt::format(
+               "  S/N: best boxcar (ducy_max {:.3g}, wtsp {:.3g}) of the "
+               "refold; a rejection test only (noise also refolds near its "
+               "search S/N)",
+               cli.options.ducy_max, cli.options.wtsp)) +
            "\n\n";
     out += con.header(fmt::format(
                "  {:<24} {:>8} {:>13} {:>7} {:>14} {:>11} {:>9} {:>7} {:>7}  "
@@ -2744,6 +2772,34 @@ refold_text(const RefoldCli& cli,
                        "width {}):{}",
                        r.split_snr.size(), r.start_bin, r.width, parts)) +
                    "\n";
+        }
+        if (cli.options.all_widths_diag || cli.options.z2m_diag ||
+            cli.options.double_diag) {
+            std::string diag = "    diag:";
+            bool any_diag    = false;
+            if (cli.options.all_widths_diag) {
+                diag +=
+                    fmt::format(" all-widths S/N {:.2f} ({}/{})",
+                                r.snr_all_widths, r.width_all_widths, r.nbins);
+                any_diag = true;
+            }
+            if (cli.options.z2m_diag) {
+                if (any_diag) {
+                    diag += ";";
+                }
+                diag += fmt::format(" Z^2_{} = {:.2f}", r.z2m_harmonics,
+                                    r.z2m_stat);
+                any_diag = true;
+            }
+            if (cli.options.double_diag) {
+                if (any_diag) {
+                    diag += ";";
+                }
+                diag += fmt::format(" double S/N {:.2f} (w1={}, w2={}/{})",
+                                    r.snr_double, r.double_w1, r.double_w2,
+                                    r.nbins);
+            }
+            out += con.muted(diag) + "\n";
         }
         if (cli.profile) {
             std::string prof;
@@ -2800,6 +2856,16 @@ int run_refold(RefoldCli cli) {
                      cli.config.empty() ? summary.algorithm : "", cli.config);
     if (cli.no_preprocess) {
         setup.preprocess = false;
+    }
+    if (cli.ducy_max.has_value()) {
+        cli.options.ducy_max = *cli.ducy_max;
+    } else if (setup.ducy_max.has_value()) {
+        cli.options.ducy_max = *setup.ducy_max;
+    }
+    if (cli.wtsp.has_value()) {
+        cli.options.wtsp = *cli.wtsp;
+    } else if (setup.wtsp.has_value()) {
+        cli.options.wtsp = *setup.wtsp;
     }
 
     std::vector<RefoldItem> items;
@@ -3654,13 +3720,21 @@ int main(int argc, char** argv) {
                          "[optional output path]")
             ->expected(0, 1);
 
-    auto* grp_signal = simulate->add_option_group("Signal Parameters");
+    double sim_ducy_max = 0.0;
+    double sim_wtsp     = 1.5;
+    auto* grp_signal    = simulate->add_option_group("Signal Parameters");
     grp_signal->add_option("--period", sim_cfg.period,
                            "Pulse period in seconds");
     grp_signal->add_option("--dt", sim_cfg.dt, "Sample interval in seconds");
     grp_signal->add_option("--nsamps", sim_cfg.nsamps, "Number of samples");
     grp_signal->add_option("--snr", sim_cfg.snr, "Target folded boxcar SNR");
     grp_signal->add_option("--ducy", sim_cfg.ducy, "Pulse FWTM in phase");
+    grp_signal->add_option(
+        "--ducy-max", sim_ducy_max,
+        "Maximum boxcar duty cycle for SNR calibration (0 = auto)");
+    grp_signal->add_option(
+        "--wtsp", sim_wtsp,
+        "Width stepping factor for SNR calibration (default: 1.5)");
     grp_signal->add_option("--shape", sim_cfg.shape,
                            "Pulse shape: boxcar, gaussian, or von_mises");
     grp_signal->add_option("--phi0", sim_cfg.phi0, "Pulse centre in phase");
@@ -3886,6 +3960,7 @@ int main(int argc, char** argv) {
     grp_range->add_option("--jerk-max", ffa_cfg.jerk_max,
                           "Maximum jerk in m/s^3");
 
+    std::string score_mode_name;
     auto* grp_search = ffa->add_option_group("Detection & Folding Parameters");
     grp_search->add_option("--nbins", ffa_cfg.nbins,
                            "Phase bin count (default: 64)");
@@ -3898,6 +3973,12 @@ int main(int argc, char** argv) {
                            "Maximum duty cycle to evaluate (default: 0.2)");
     grp_search->add_option("--wtsp", ffa_cfg.wtsp,
                            "Width stepping factor (default: 1.5)");
+    grp_search
+        ->add_option("--score-mode", score_mode_name,
+                     "Scoring statistic: boxcar_glrt (default) or "
+                     "double_boxcar_glrt")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                                  CLI::ignore_case));
     grp_search->add_flag(
         "--fourier,!--time", ffa_cfg.use_fourier,
         "Use Fourier-domain FFA folding (default) or Time-domain folding");
@@ -4093,6 +4174,7 @@ int main(int argc, char** argv) {
                                   ep_cfg.candidates.temporary_directory,
                                   "Directory for bounded external sorting");
 
+    std::string ep_score_mode_name;
     auto* ep_grp_search =
         ep->add_option_group("Detection & Folding Parameters");
     ep_grp_search->add_option("--nbins", ep_cfg.nbins,
@@ -4106,6 +4188,12 @@ int main(int argc, char** argv) {
                               "Maximum duty cycle to evaluate (default: 0.2)");
     ep_grp_search->add_option("--wtsp", ep_cfg.wtsp,
                               "Width stepping factor (default: 1.5)");
+    ep_grp_search
+        ->add_option("--score-mode", ep_score_mode_name,
+                     "Scoring statistic: boxcar_glrt (default) or "
+                     "double_boxcar_glrt")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                                  CLI::ignore_case));
     ep_grp_search->add_flag(
         "--fourier,!--time", ep_cfg.use_fourier,
         "Use Fourier-domain folding (default) or time-domain folding");
@@ -4321,6 +4409,23 @@ int main(int argc, char** argv) {
     grp_refold_grid->add_option(
         "--split", refold_cli.options.split,
         "Also score the best point in N contiguous time parts");
+    grp_refold_grid->add_option(
+        "--ducy-max", refold_cli.ducy_max,
+        "Maximum boxcar duty cycle in (0, 1] (default: search config's, else "
+        "0.5)");
+    grp_refold_grid->add_option(
+        "--wtsp", refold_cli.wtsp,
+        "Width stepping factor > 0 (default: search config's, else 1.0)");
+    grp_refold_grid->add_flag(
+        "--all-widths-diag", refold_cli.options.all_widths_diag,
+        "Also report exhaustive all-width (1..nbins-1) GLRT S/N diagnostic");
+    grp_refold_grid->add_flag(
+        "--z2m-diag", refold_cli.options.z2m_diag,
+        "Also report Fourier Z^2_m harmonic diagnostic on the best fold");
+    grp_refold_grid->add_flag(
+        "--double-diag", refold_cli.options.double_diag,
+        "Also report the double-boxcar GLRT diagnostic (anchored same-width, "
+        "as in the search) on the best fold");
     auto* grp_refold_io = refold->add_option_group("Input and output");
     grp_refold_io
         ->add_option("-c,--config", refold_cli.config,
@@ -4449,6 +4554,7 @@ int main(int argc, char** argv) {
     bool inject_no_plan_cache = false;
     std::string inject_plan_cache_path;
     std::string inject_backend_name;
+    std::string inject_score_mode_name;
     std::string inject_preproc_method;
     std::vector<SizeType> inject_ref_segs;
 
@@ -4553,8 +4659,16 @@ int main(int argc, char** argv) {
                            "Minimum final S/N");
     inj_grp_ep->add_option("--ducy-max", inject_ep_cfg.ducy_max,
                            "Maximum duty cycle");
+    inj_grp_ep->add_option("--wtsp", inject_ep_cfg.wtsp,
+                           "Width stepping factor");
     inj_grp_ep->add_flag("--fourier,!--time", inject_ep_cfg.use_fourier,
                          "Use Fourier-domain (default) or time-domain folding");
+    inj_grp_ep
+        ->add_option("--score-mode", inject_score_mode_name,
+                     "Scoring statistic: boxcar_glrt (default) or "
+                     "double_boxcar_glrt")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                                  CLI::ignore_case));
     inj_grp_ep->add_option("--target-snr", inject_ep_cfg.target_snr,
                            "EP target S/N");
     inj_grp_ep->add_option("--min-pd", inject_ep_cfg.min_pd,
@@ -4620,6 +4734,13 @@ int main(int argc, char** argv) {
     if (!ep_backend_name.empty()) {
         ep_cfg.backend = loki::parse_backend(ep_backend_name);
     }
+    if (!score_mode_name.empty()) {
+        ffa_cfg.score_mode = loki::detection::parse_score_mode(score_mode_name);
+    }
+    if (!ep_score_mode_name.empty()) {
+        ep_cfg.score_mode =
+            loki::detection::parse_score_mode(ep_score_mode_name);
+    }
     if (ep_no_plan_cache) {
         ep_cfg.use_plan_cache = false;
     }
@@ -4641,6 +4762,10 @@ int main(int argc, char** argv) {
     }
     if (!inject_backend_name.empty()) {
         inject_ep_cfg.backend = loki::parse_backend(inject_backend_name);
+    }
+    if (!inject_score_mode_name.empty()) {
+        inject_ep_cfg.score_mode =
+            loki::detection::parse_score_mode(inject_score_mode_name);
     }
     if (inject_no_plan_cache) {
         inject_ep_cfg.use_plan_cache = false;
@@ -4700,10 +4825,11 @@ int main(int argc, char** argv) {
             sim_cfg.validate();
 
             const auto path = resolve_output(sim_cfg.output, sim_cfg.format);
-            return run_simulate(
-                sim_cfg.period, sim_cfg.dt, sim_cfg.nsamps, sim_cfg.snr,
-                sim_cfg.ducy, sim_cfg.shape, sim_cfg.phi0, sim_cfg.seed, path,
-                sim_cfg.mod_type, sim_cfg.mod, sim_cfg.mod_tref);
+            return run_simulate(sim_cfg.period, sim_cfg.dt, sim_cfg.nsamps,
+                                sim_cfg.snr, sim_cfg.ducy, sim_cfg.shape,
+                                sim_cfg.phi0, sim_cfg.seed, path,
+                                sim_cfg.mod_type, sim_cfg.mod, sim_cfg.mod_tref,
+                                sim_ducy_max, sim_wtsp);
         }
 
         if (inspect->parsed()) {

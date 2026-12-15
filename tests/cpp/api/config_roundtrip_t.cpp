@@ -11,6 +11,7 @@
 #include <highfive/highfive.hpp>
 
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/io/preprocess.hpp"
 #include "loki/search/configs.hpp"
 #include "loki/search/provenance.hpp"
@@ -57,42 +58,43 @@ void set_non_defaults(FFATomlConfig& cfg) {
         {.freq = 60.0, .width = 0.25, .harmonics = 4, .width_grows = false},
         {.freq = 12.5, .width = 0.05, .harmonics = 0, .width_grows = true},
     };
-    cfg.f_min                    = 0.1;
-    cfg.f_max                    = 123.456;
-    cfg.acc_min                  = -25.0;
-    cfg.acc_max                  = 30.0;
-    cfg.jerk_min                 = -0.5;
-    cfg.jerk_max                 = 0.75;
-    cfg.nbins                    = 128;
-    cfg.eta                      = 0.5;
-    cfg.ducy_max                 = 0.3;
-    cfg.wtsp                     = 1.25;
-    cfg.snr_min                  = 6.5;
-    cfg.use_fourier              = false;
-    cfg.use_boxcar_kadane        = true;
-    cfg.nthreads                 = 3;
-    cfg.device                   = 1;
-    cfg.max_process_memory_gb    = 12.5;
-    cfg.max_host_memory_gb       = 20.0;
-    cfg.region_growth_factor     = 1.5;
-    cfg.nbins_max                = 512;
-    cfg.nbins_min_lossy_bf       = 32;
-    cfg.bseg_brute               = 256;
-    cfg.max_passing_candidates   = 1000;
-    cfg.outdir                   = "out dir/";
-    cfg.prefix                   = "run_7";
-    auto& c                      = cfg.candidates;
-    c.enabled                    = false;
-    c.cluster                    = false;
-    c.grouping                   = "anchored";
-    c.radius                     = 2.0;
-    c.phase_radius               = 0.1;
-    c.retain_detections          = false;
-    c.flag_harmonics             = true;
-    c.remove_harmonics           = true;
-    c.harmonic_denominator_max   = 16;
-    c.harmonic_phase_distance    = 0.5;
-    c.harmonic_snr_distance      = 2.0;
+    cfg.f_min                  = 0.1;
+    cfg.f_max                  = 123.456;
+    cfg.acc_min                = -25.0;
+    cfg.acc_max                = 30.0;
+    cfg.jerk_min               = -0.5;
+    cfg.jerk_max               = 0.75;
+    cfg.nbins                  = 128;
+    cfg.eta                    = 0.5;
+    cfg.ducy_max               = 0.3;
+    cfg.wtsp                   = 1.25;
+    cfg.snr_min                = 6.5;
+    cfg.use_fourier            = false;
+    cfg.use_boxcar_kadane      = true;
+    cfg.score_mode             = loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    cfg.nthreads               = 3;
+    cfg.device                 = 1;
+    cfg.max_process_memory_gb  = 12.5;
+    cfg.max_host_memory_gb     = 20.0;
+    cfg.region_growth_factor   = 1.5;
+    cfg.nbins_max              = 512;
+    cfg.nbins_min_lossy_bf     = 32;
+    cfg.bseg_brute             = 256;
+    cfg.max_passing_candidates = 1000;
+    cfg.outdir                 = "out dir/";
+    cfg.prefix                 = "run_7";
+    auto& c                    = cfg.candidates;
+    c.enabled                  = false;
+    c.cluster                  = false;
+    c.grouping                 = "anchored";
+    c.radius                   = 2.0;
+    c.phase_radius             = 0.1;
+    c.retain_detections        = false;
+    c.flag_harmonics           = true;
+    c.remove_harmonics         = true;
+    c.harmonic_denominator_max = 16;
+    c.harmonic_phase_distance  = 0.5;
+    c.harmonic_snr_distance    = 2.0;
     c.harmonic_doppler_tolerance = 1.0e-4;
     c.harmonic_doppler_min_snr   = 12.0;
     c.max_per_cell               = 1;
@@ -161,6 +163,7 @@ void check_same(const FFATomlConfig& a, const FFATomlConfig& b) {
     CHECK(a.snr_min == b.snr_min);
     CHECK(a.use_fourier == b.use_fourier);
     CHECK(a.use_boxcar_kadane == b.use_boxcar_kadane);
+    CHECK(a.score_mode == b.score_mode);
     CHECK(a.nthreads == b.nthreads);
     CHECK(a.backend == b.backend);
     CHECK(a.device == b.device);
@@ -417,4 +420,92 @@ TEST_CASE("birdies_file merges with inline birdies and expands zap_windows",
     CHECK(co.zap_windows[1].lo == 19.95);
     CHECK(co.zap_windows[6].lo == 150.0 - 0.02);
     CHECK(co.zap_windows[6].hi == 150.0 + 0.02);
+}
+
+TEST_CASE("score_mode round-trips and propagates through search configs",
+          "[config][ffa][ep]") {
+    using loki::detection::ScoreMode;
+    using loki::search::EPSearchConfig;
+    using loki::search::FFASearchConfig;
+
+    // Defaults
+    CHECK(FFATomlConfig{}.score_mode == ScoreMode::kBoxcarGlrt);
+    CHECK(EPTomlConfig{}.score_mode == ScoreMode::kBoxcarGlrt);
+
+    // FFA TOML parsing, round-trip, and conversion
+    const auto ffa_toml = FFATomlConfig::from_string(R"(
+[search]
+f_min = 1.0
+f_max = 10.0
+nbins = 16
+score_mode = "double_boxcar_glrt"
+)");
+    REQUIRE(ffa_toml.score_mode == ScoreMode::kDoubleBoxcarGlrt);
+    const auto ffa_text = ffa_toml.to_toml_string();
+    CHECK_THAT(ffa_text, Catch::Matchers::ContainsSubstring(
+                             R"(score_mode = "double_boxcar_glrt")"));
+    CHECK(FFATomlConfig::from_string(ffa_text).score_mode ==
+          ScoreMode::kDoubleBoxcarGlrt);
+
+    const FFASearchConfig ffa_cfg = ffa_toml.to_search_config(16384, 1e-3);
+    CHECK(ffa_cfg.get_score_mode() == ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ffa_cfg.get_updated_config(32, 1.0, 1.0, 5.0).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ffa_cfg.with_nsegments(8).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ffa_cfg.with_ep_default_nsegments(8).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ffa_cfg.with_eta_schedule({}).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ffa_cfg.with_score_mode(ScoreMode::kBoxcarGlrt).get_score_mode() ==
+          ScoreMode::kBoxcarGlrt);
+
+    // EP TOML parsing, round-trip, and conversion
+    const auto ep_toml = EPTomlConfig::from_string(R"(
+[search]
+f_min = 1.0
+f_max = 10.0
+acc_min = -5.0
+acc_max = 5.0
+nbins = 16
+score_mode = "double_boxcar_glrt"
+[ep]
+nsegments = 8
+)");
+    REQUIRE(ep_toml.score_mode == ScoreMode::kDoubleBoxcarGlrt);
+    const auto ep_text = ep_toml.to_toml_string();
+    CHECK_THAT(ep_text, Catch::Matchers::ContainsSubstring(
+                            R"(score_mode = "double_boxcar_glrt")"));
+    CHECK(EPTomlConfig::from_string(ep_text).score_mode ==
+          ScoreMode::kDoubleBoxcarGlrt);
+
+    const EPSearchConfig ep_cfg = ep_toml.to_ep_search_config(16384, 1e-3);
+    CHECK(ep_cfg.get_score_mode() == ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ep_cfg.get_updated_ep_config(32, 1.0, 1.0, 5.0).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ep_cfg.with_ep_default_nsegments(8).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ep_cfg.with_ffa_eta_schedule({}).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ep_cfg.with_tree_capacity_factor(2.0).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ep_cfg.with_late_archive_top_k(16).get_score_mode() ==
+          ScoreMode::kDoubleBoxcarGlrt);
+    const EPSearchConfig ep_copy(ep_cfg);
+    CHECK(ep_copy.get_score_mode() == ScoreMode::kDoubleBoxcarGlrt);
+    CHECK(ep_cfg.with_score_mode(ScoreMode::kBoxcarGlrt).get_score_mode() ==
+          ScoreMode::kBoxcarGlrt);
+
+    // Unknown or mistyped score_mode must throw std::invalid_argument
+    REQUIRE_THROWS_AS(
+        FFATomlConfig::from_string("[search]\nscore_mode = \"unknown\"\n"),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        EPTomlConfig::from_string("[search]\nscore_mode = \"unknown\"\n"),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS(FFATomlConfig::from_string("[search]\nscore_mode = 1\n"),
+                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        EPTomlConfig::from_string("[search]\nscore_mode = true\n"),
+        std::invalid_argument);
 }

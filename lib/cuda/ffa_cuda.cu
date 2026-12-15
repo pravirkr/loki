@@ -37,6 +37,7 @@
 #include "lib/detail/nvtx.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
 
 namespace loki::algorithms {
 
@@ -1239,9 +1240,16 @@ compute_ffa_scores_gpu(std::span<const float> ts_e,
     }
 
     thrust::device_vector<float> scores_d(ncoords * widths_u32.size());
+    const auto score_mode = cfg.get_score_mode();
+    const float double_c2 =
+        (score_mode == detection::ScoreMode::kDoubleBoxcarGlrt)
+            ? detection::detail::lookup_double_c2(cfg.get_nbins(), score_widths,
+                                                  /*multi_stage=*/false)
+            : 0.0F;
     detection::snr_boxcar_3d_cuda_d(
         cuda_utils::as_span(fold_d, fold_size), cuda_utils::as_span(widths_d),
-        cuda_utils::as_span(scores_d), ncoords, cfg.get_nbins(), stream);
+        cuda_utils::as_span(scores_d), ncoords, cfg.get_nbins(), stream,
+        score_mode, double_c2);
     // The only device -> host copy: the scores.
     std::vector<float> scores(scores_d.size());
     thrust::copy(scores_d.begin(), scores_d.end(), scores.begin());

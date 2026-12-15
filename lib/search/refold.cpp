@@ -5,7 +5,6 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <limits>
 #include <numbers>
 #include <span>
 #include <string>
@@ -15,10 +14,13 @@
 
 #include "loki/algorithms/fold.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/utils/psr_utils.hpp"
 
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
+#include "lib/detection/glrt_ref.hpp"
 #include "lib/utils/fft_impl.hpp"
 
 namespace loki::search {
@@ -29,68 +31,6 @@ constexpr SizeType kParamStride = 2;
 constexpr SizeType kMaxParams   = 5;
 /// Scan points whose folds are inverted in one batch.
 constexpr SizeType kScanBlock = 256;
-/// Floor of a summed variance, as the reference implementation's.
-constexpr double kVarianceFloor = 1e-12;
-
-struct Boxcar {
-    double snr{std::numeric_limits<double>::lowest()};
-    SizeType width{0};
-    SizeType start{0};
-};
-
-/// The best boxcar of a profile: the maximum over widths 1..wmax and start
-/// bins of the heteroscedastic GLRT
-/// (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) / V_tot);
-/// the first width, then the first start bin, wins a tie.
-Boxcar boxcar_snr(std::span<const double> e,
-                  std::span<const double> v,
-                  SizeType wmax,
-                  std::vector<double>& ce,
-                  std::vector<double>& cv) {
-    const SizeType n = e.size();
-    double e_tot     = 0.0;
-    double v_tot     = 0.0;
-    for (SizeType i = 0; i < n; ++i) {
-        e_tot += e[i];
-        v_tot += v[i];
-    }
-    if (!(v_tot > kVarianceFloor)) {
-        return {.snr = 0.0, .width = 0, .start = 0};
-    }
-    const double mean  = e_tot / v_tot;
-    const double v_min = std::max(kVarianceFloor, 1e-12 * v_tot);
-    ce.assign((2 * n) + 1, 0.0);
-    cv.assign((2 * n) + 1, 0.0);
-    for (SizeType i = 0; i < 2 * n; ++i) {
-        const SizeType b = i % n;
-        ce[i + 1]        = ce[i] + (e[b] - (mean * v[b]));
-        cv[i + 1]        = cv[i] + v[b];
-    }
-    Boxcar best;
-    bool any_valid = false;
-    for (SizeType w = 1; w <= wmax; ++w) {
-        Boxcar row;
-        bool row_valid = false;
-        for (SizeType k = 0; k < n; ++k) {
-            const double vw    = cv[w + k] - cv[k];
-            const double v_off = v_tot - vw;
-            if (!(vw > v_min && v_off > v_min)) {
-                continue;
-            }
-            const double s =
-                (ce[w + k] - ce[k]) / std::sqrt(vw * (v_off / v_tot));
-            if (!row_valid || s > row.snr) {
-                row       = {.snr = s, .width = w, .start = k};
-                row_valid = true;
-            }
-        }
-        if (row_valid && (!any_valid || row.snr > best.snr)) {
-            best      = row;
-            any_valid = true;
-        }
-    }
-    return any_valid ? best : Boxcar{.snr = 0.0, .width = 0, .start = 0};
-}
 
 /// numpy.linspace(lo, hi, n).
 std::vector<double> linspace(double lo, double hi, SizeType n) {
@@ -234,6 +174,11 @@ RefoldResult refold(std::span<const float> ts_e,
     error_check::check(utils::is_finite(options.fd_span) &&
                            options.fd_span >= 0.0,
                        "refold: fd_span must be finite and non-negative");
+    error_check::check(utils::is_finite(options.ducy_max) &&
+                           options.ducy_max > 0.0 && options.ducy_max <= 1.0,
+                       "refold: ducy_max must be finite and in (0, 1]");
+    error_check::check(utils::is_finite(options.wtsp) && options.wtsp >= 1.0,
+                       "refold: wtsp must be finite and >= 1.0");
     error_check::check(options.nsub >= 1, "refold: nsub must be positive");
     const SizeType n    = ts_e.size();
     const SizeType nsub = options.nsub;
@@ -262,11 +207,12 @@ RefoldResult refold(std::span<const float> ts_e,
             static_cast<SizeType>(std::min(64.0, std::max(8.0, per_period)));
     }
     error_check::check(nbins >= 2, "refold: nbins must be at least 2");
-    result.nbins        = nbins;
-    const SizeType nk   = (nbins / 2) + 1;
-    const SizeType wmax = nbins / 2;
-    const double tobs   = static_cast<double>(n) * tsamp;
-    const int nthreads  = std::max(options.nthreads, 1);
+    result.nbins      = nbins;
+    const SizeType nk = (nbins / 2) + 1;
+    const auto widths = detection::generate_box_width_trials(
+        nbins, options.ducy_max, options.wtsp);
+    const double tobs  = static_cast<double>(n) * tsamp;
+    const int nthreads = std::max(options.nthreads, 1);
 
     // One exact fold per subintegration at the target.
     std::vector<SizeType> edges(nsub + 1);
@@ -335,7 +281,7 @@ RefoldResult refold(std::span<const float> ts_e,
         SizeType s1{0};
     };
     struct Scored {
-        Boxcar box;
+        detection::detail::GlrtBoxcarResult box;
         std::vector<double> e;
         std::vector<double> v;
     };
@@ -354,33 +300,19 @@ RefoldResult refold(std::span<const float> ts_e,
         }
         math::irfft_batch(rows, profiles, 2 * np, nbins, nthreads);
         std::vector<Scored> out(np);
-        const double var_floor = kVarianceFloor;
 #pragma omp parallel for default(none) num_threads(nthreads) schedule(static)  \
-    firstprivate(np, nbins, wmax, keep_folds, var_floor) shared(profiles, out)
+    firstprivate(np, nbins, keep_folds) shared(profiles, widths, out)
         for (SizeType i = 0; i < np; ++i) {
+            // The folded e and v as the search scores them: no per-bin
+            // cutoff, the GLRT variance floors decide which windows count.
             std::vector<double> e(nbins);
             std::vector<double> v(nbins);
-            double sum_pos_v = 0.0;
             for (SizeType b = 0; b < nbins; ++b) {
-                const double raw_v = profiles[(((2 * i) + 1) * nbins) + b];
-                sum_pos_v += std::max(0.0, raw_v);
+                e[b] = profiles[(2 * i * nbins) + b];
+                v[b] = profiles[(((2 * i) + 1) * nbins) + b];
             }
-            const double mean_v   = sum_pos_v / static_cast<double>(nbins);
-            const double v_cutoff = std::max(var_floor, 1.0e-3 * mean_v);
-            for (SizeType b = 0; b < nbins; ++b) {
-                const double raw_e = profiles[(2 * i * nbins) + b];
-                const double raw_v = profiles[(((2 * i) + 1) * nbins) + b];
-                if (raw_v > v_cutoff) {
-                    e[b] = raw_e;
-                    v[b] = raw_v;
-                } else {
-                    e[b] = 0.0;
-                    v[b] = 0.0;
-                }
-            }
-            std::vector<double> ce;
-            std::vector<double> cv;
-            out[i].box = boxcar_snr(e, v, wmax, ce, cv);
+            out[i].box =
+                detection::detail::glrt_boxcar_profile_f64(e, v, widths);
             if (keep_folds) {
                 out[i].e = std::move(e);
                 out[i].v = std::move(v);
@@ -432,17 +364,43 @@ RefoldResult refold(std::span<const float> ts_e,
     result.start_bin = best_scored.box.start;
     result.df        = best_point.df;
     result.dfd       = best_point.dfd;
-    double e_tot     = 0.0;
-    double v_tot     = 0.0;
+    if (options.all_widths_diag) {
+        const auto all_box = detection::detail::glrt_boxcar_all_widths_f64(
+            best_scored.e, best_scored.v);
+        result.snr_all_widths   = static_cast<float>(all_box.snr);
+        result.width_all_widths = all_box.width;
+    }
+    if (options.z2m_diag) {
+        const auto z2m = detection::detail::z2m_harmonic_diagnostic_f64(
+            best_scored.e, best_scored.v);
+        result.z2m_stat      = static_cast<float>(z2m.stat);
+        result.z2m_harmonics = z2m.harmonics;
+    }
+    if (options.double_diag) {
+        const double c2 = static_cast<double>(
+            detection::detail::lookup_double_c2(nbins, widths,
+                                                /*multi_stage=*/false));
+        const auto dbl = detection::detail::double_boxcar_glrt_anchored_f64(
+            best_scored.e, best_scored.v, widths, c2);
+        result.snr_double = static_cast<float>(dbl.combined_snr);
+        result.double_w1  = dbl.w1;
+        result.double_w2  = dbl.w2;
+    }
+    double e_tot = 0.0;
+    double v_tot = 0.0;
     for (SizeType b = 0; b < nbins; ++b) {
         e_tot += best_scored.e[b];
         v_tot += best_scored.v[b];
     }
     const double mean = v_tot > 0.0 ? (e_tot / v_tot) : 0.0;
+    // Display only: bins with almost no exposure (below 1e-3 of the mean
+    // variance, e.g. FFT round-off in a gap) print 0, not e / sqrt(~0).
+    const double v_show =
+        1.0e-3 * std::max(0.0, v_tot) / static_cast<double>(nbins);
     result.profile.resize(nbins);
     for (SizeType b = 0; b < nbins; ++b) {
         result.profile[b] =
-            best_scored.v[b] > 0.0
+            best_scored.v[b] > v_show
                 ? static_cast<float>(
                       (best_scored.e[b] - (mean * best_scored.v[b])) /
                       std::sqrt(best_scored.v[b]))

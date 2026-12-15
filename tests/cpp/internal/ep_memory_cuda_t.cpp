@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -75,8 +76,7 @@ EPMemoryContext make_ctx(SizeType nparams) {
     return ctx;
 }
 
-PulsarSearchConfig
-make_cfg(SizeType nparams, bool kadane = false, SizeType nbins = kNbins) {
+PulsarSearchConfig make_cfg(SizeType nparams, SizeType nbins = kNbins) {
     std::vector<ParamLimit> limits(nparams,
                                    ParamLimit{.min = -1.0, .max = 1.0});
     limits.back() = ParamLimit{.min = 140.0, .max = 145.0};
@@ -104,7 +104,7 @@ make_cfg(SizeType nparams, bool kadane = false, SizeType nbins = kNbins) {
             /*propagator_significance=*/2.0,
             /*validation_significance=*/5.0,
             /*use_conservative_tile=*/false,
-            /*use_boxcar_kadane=*/kadane};
+            /*use_boxcar_kadane=*/false};
 }
 
 } // namespace
@@ -199,26 +199,21 @@ TEST_CASE("CUDA EP memory model matches the prune irfft scratch",
             static_cast<double>(functs->get_scorer_scratch_memory_gib()) *
             loki::utils::kBytesPerGB));
     };
-    // Boxcar and Kadane (both fused), Fourier and float folds; and Fourier
-    // the maximum supported fold width.
-    constexpr std::array<bool, 2> kKadanes{false, true};
+    // Fused boxcar GLRT scorer for Fourier and float folds, up to the maximum
+    // supported fold width.
     const std::array<SizeType, 2> kBinCounts{kNbins, SizeType{1024}};
-    for (const bool kadane : kKadanes) {
-        for (const SizeType nbins : kBinCounts) {
-            CAPTURE(kadane, nbins);
-            const auto fourier = create_prune_dp_functs_cuda<ComplexTypeCUDA>(
-                "taylor", grid, dparams, kNsegments, /*tseg_ffa=*/1.0,
-                make_cfg(2, kadane, nbins), kBatch, kBranchMax,
-                /*device_id=*/0);
-            CHECK(bytes_of(fourier) ==
-                  ep_cuda_scorer_scratch_bytes(ctx, kBranchMax));
-            const auto time_domain = create_prune_dp_functs_cuda<float>(
-                "taylor", grid, dparams, kNsegments, /*tseg_ffa=*/1.0,
-                make_cfg(2, kadane, nbins), kBatch, kBranchMax,
-                /*device_id=*/0);
-            CHECK(bytes_of(time_domain) ==
-                  ep_cuda_scorer_scratch_bytes(ctx, kBranchMax));
-        }
+    for (const SizeType nbins : kBinCounts) {
+        CAPTURE(nbins);
+        const auto fourier = create_prune_dp_functs_cuda<ComplexTypeCUDA>(
+            "taylor", grid, dparams, kNsegments, /*tseg_ffa=*/1.0,
+            make_cfg(2, nbins), kBatch, kBranchMax, /*device_id=*/0);
+        CHECK(bytes_of(fourier) ==
+              ep_cuda_scorer_scratch_bytes(ctx, kBranchMax));
+        const auto time_domain = create_prune_dp_functs_cuda<float>(
+            "taylor", grid, dparams, kNsegments, /*tseg_ffa=*/1.0,
+            make_cfg(2, nbins), kBatch, kBranchMax, /*device_id=*/0);
+        CHECK(bytes_of(time_domain) ==
+              ep_cuda_scorer_scratch_bytes(ctx, kBranchMax));
     }
 }
 

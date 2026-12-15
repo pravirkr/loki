@@ -12,6 +12,7 @@
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/io/observation.hpp"
 #include "loki/io/preprocess.hpp"
 #include "loki/search/candidates.hpp"
@@ -66,6 +67,8 @@ struct FFATomlConfig {
     /// Enable the default finer lower FFA levels (Fourier acceleration FFA and
     /// Fourier multi-parameter EP); false = uniform eta.
     bool eta_ladder{true};
+    /// Maximum pulse duty cycle in (0, 1] (mirrored log-odds widths up to
+    /// nbins - 1).
     double ducy_max{0.2};
     double wtsp{1.5};
     /// Minimum candidate SNR written to final FFA/EP HDF5. Candidate-enabled
@@ -73,7 +76,14 @@ struct FFATomlConfig {
     /// EP output keeps every final leaf. EP threshold design does not use it.
     double snr_min{7.0};
     bool use_fourier{true};
+    /// Rejected under calibrated GLRT scoring; kept false for schema
+    /// compatibility.
     bool use_boxcar_kadane{false};
+    /// Scoring statistic used by FFA, EP, DTS, and refold:
+    /// "boxcar_glrt" (default heteroscedastic GLRT with relative exposure floor
+    /// eta_floor = 0.1) or "double_boxcar_glrt" (opt-in anchored same-width
+    /// double-peak GLRT).
+    detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
 
     // [performance]
     std::optional<SizeType> nsamps;
@@ -138,24 +148,26 @@ struct FFATomlConfig {
 class FFASearchConfig {
 public:
     FFASearchConfig() = delete;
-    FFASearchConfig(SizeType nsamps,
-                    double tsamp,
-                    SizeType nbins,
-                    double eta,
-                    std::span<const ParamLimit> param_limits,
-                    double ducy_max                    = 0.2,
-                    double wtsp                        = 1.5,
-                    bool use_fourier                   = true,
-                    int nthreads                       = 1,
-                    double max_process_memory_gb       = 8.0,
-                    double region_growth_factor        = 1.5,
-                    SizeType nbins_max                 = 1024,
-                    SizeType nbins_min_lossy_bf        = 64,
-                    std::optional<SizeType> bseg_brute = std::nullopt,
-                    std::optional<SizeType> nsegments  = std::nullopt,
-                    double snr_min                     = 7.0,
-                    SizeType max_passing_candidates    = 1U << 22U, // 4M
-                    bool use_boxcar_kadane             = false);
+    FFASearchConfig(
+        SizeType nsamps,
+        double tsamp,
+        SizeType nbins,
+        double eta,
+        std::span<const ParamLimit> param_limits,
+        double ducy_max                    = 0.2,
+        double wtsp                        = 1.5,
+        bool use_fourier                   = true,
+        int nthreads                       = 1,
+        double max_process_memory_gb       = 8.0,
+        double region_growth_factor        = 1.5,
+        SizeType nbins_max                 = 1024,
+        SizeType nbins_min_lossy_bf        = 64,
+        std::optional<SizeType> bseg_brute = std::nullopt,
+        std::optional<SizeType> nsegments  = std::nullopt,
+        double snr_min                     = 7.0,
+        SizeType max_passing_candidates    = 1U << 22U, // 4M
+        bool use_boxcar_kadane             = false,
+        detection::ScoreMode score_mode    = detection::ScoreMode::kBoxcarGlrt);
 
     virtual ~FFASearchConfig();
     FFASearchConfig(FFASearchConfig&&) noexcept;
@@ -176,6 +188,8 @@ public:
     SizeType get_nbins_f() const noexcept;
     double get_eta() const noexcept;
     std::span<const ParamLimit> get_param_limits() const noexcept;
+    /// Maximum pulse duty cycle in (0, 1] (mirrored log-odds widths up to
+    /// nbins - 1).
     double get_ducy_max() const noexcept;
     double get_wtsp() const noexcept;
     bool get_use_fourier() const noexcept;
@@ -199,10 +213,12 @@ public:
     /// design does not use it.
     double get_snr_min() const noexcept;
     SizeType get_max_passing_candidates() const noexcept;
-    /// EP prunes on the Kadane score, a faster approximation of the boxcar
-    /// score. The threshold scheme and the reported scores always use the
-    /// boxcar widths. FFA sweeps and the TOML configs reject it.
+    /// Deprecated flag; always false. Passing true throws
+    /// std::invalid_argument under calibrated GLRT scoring.
     bool get_use_boxcar_kadane() const noexcept;
+    /// Scoring statistic used by FFA, EP, DTS, and refold ("boxcar_glrt" or
+    /// "double_boxcar_glrt").
+    detection::ScoreMode get_score_mode() const noexcept;
     virtual bool get_use_conservative_tile() const noexcept { return false; }
     double get_tseg_brute() const noexcept;
     double get_tseg_ffa() const noexcept;
@@ -245,6 +261,10 @@ public:
 
     /// The same config with @p nsegments FFA output segments.
     [[nodiscard]] FFASearchConfig with_nsegments(SizeType nsegments) const;
+
+    /// The same config with @p mode as the scoring statistic.
+    [[nodiscard]] FFASearchConfig
+    with_score_mode(detection::ScoreMode mode) const;
 
     /// FFA searches only: the same config with a tolerance per FFA level
     /// below the top. `ratios[k]` scales eta on the level k + 1 below the
@@ -295,33 +315,35 @@ public:
     static constexpr SizeType kDefaultEPSegments = 128;
 
     EPSearchConfig() = delete;
-    EPSearchConfig(SizeType nsamps,
-                   double tsamp,
-                   SizeType nbins,
-                   double eta,
-                   std::span<const ParamLimit> param_limits,
-                   double ducy_max                    = 0.2,
-                   double wtsp                        = 1.5,
-                   bool use_fourier                   = true,
-                   int nthreads                       = 1,
-                   double max_process_memory_gb       = 8.0,
-                   double region_growth_factor        = 1.5,
-                   SizeType nbins_max                 = 1024,
-                   SizeType nbins_min_lossy_bf        = 64,
-                   std::optional<SizeType> bseg_brute = std::nullopt,
-                   std::optional<SizeType> nsegments  = std::nullopt,
-                   double snr_min                     = 7.0,
-                   SizeType max_passing_candidates    = 1U << 22U, // 4M
-                   SizeType prune_poly_order          = 3,
-                   double p_orb_min                   = 1e-5,
-                   double m_c_max                     = 10.0,
-                   double m_p_min                     = 1.4,
-                   double propagator_significance     = 2.0,
-                   double validation_significance     = 5.0,
-                   bool use_conservative_tile         = false,
-                   bool use_boxcar_kadane             = false,
-                   std::optional<double> target_snr   = std::nullopt,
-                   double overflow_keep_fraction      = 0.5);
+    EPSearchConfig(
+        SizeType nsamps,
+        double tsamp,
+        SizeType nbins,
+        double eta,
+        std::span<const ParamLimit> param_limits,
+        double ducy_max                    = 0.2,
+        double wtsp                        = 1.5,
+        bool use_fourier                   = true,
+        int nthreads                       = 1,
+        double max_process_memory_gb       = 8.0,
+        double region_growth_factor        = 1.5,
+        SizeType nbins_max                 = 1024,
+        SizeType nbins_min_lossy_bf        = 64,
+        std::optional<SizeType> bseg_brute = std::nullopt,
+        std::optional<SizeType> nsegments  = std::nullopt,
+        double snr_min                     = 7.0,
+        SizeType max_passing_candidates    = 1U << 22U, // 4M
+        SizeType prune_poly_order          = 3,
+        double p_orb_min                   = 1e-5,
+        double m_c_max                     = 10.0,
+        double m_p_min                     = 1.4,
+        double propagator_significance     = 2.0,
+        double validation_significance     = 5.0,
+        bool use_conservative_tile         = false,
+        bool use_boxcar_kadane             = false,
+        std::optional<double> target_snr   = std::nullopt,
+        double overflow_keep_fraction      = 0.5,
+        detection::ScoreMode score_mode    = detection::ScoreMode::kBoxcarGlrt);
 
     explicit EPSearchConfig(FFASearchConfig ffa_cfg,
                             SizeType prune_poly_order        = 3,
@@ -341,9 +363,11 @@ public:
     EPSearchConfig& operator=(const EPSearchConfig& other);
 
     // EP-only Getters
-    /// Entropic information limit for EP multipass/pipeline threshold design.
-    /// An omitted target uses parameter count: 1/2 -> 8.5, 3 -> 9.2,
-    /// 4 -> 9.8, 5 (circular) -> 10.0. Independent of snr_min.
+    /// Entropic information limit for EP multipass/pipeline threshold design,
+    /// in calibrated boxcar S/N units (the noise-free boxcar S/N of the
+    /// bin-integrated reference pulse). An omitted target uses parameter count:
+    /// 1/2 -> 8.5, 3 -> 9.2, 4 -> 9.8, 5 (circular) -> 10.0. Independent of
+    /// snr_min.
     double get_target_snr() const noexcept;
     SizeType get_prune_poly_order() const noexcept;
     double get_p_orb_min() const noexcept;
@@ -417,6 +441,11 @@ public:
     /// This configuration with get_late_archive_top_k() = @p top_k. Zero
     /// disables the late-level greedy archive completely.
     [[nodiscard]] EPSearchConfig with_late_archive_top_k(SizeType top_k) const;
+
+    /// This configuration with get_score_mode() = @p mode, keeping the EP
+    /// fields.
+    [[nodiscard]] EPSearchConfig
+    with_score_mode(detection::ScoreMode mode) const;
 
     // --- TOML Helpers ---
     static EPSearchConfig
@@ -492,8 +521,8 @@ struct EPTomlConfig : FFATomlConfig {
     EPTomlConfig() { candidates = CandidateOptions::ep_defaults(); }
 
     // [ep]
-    /// Entropic information limit for EP only; empty selects the search
-    /// default.
+    /// Entropic information limit (calibrated boxcar S/N units) for EP only;
+    /// empty selects the search default.
     std::optional<double> target_snr;
     std::string poly_basis{"taylor"}; ///< "taylor" or "chebyshev"
     float min_pd{0.1F};   ///< Requested Pd cutoff, in (0, 1]; shortfalls warn

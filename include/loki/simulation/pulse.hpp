@@ -45,11 +45,16 @@ public:
      * @param phi0 Pulse centre in phase, wrapped into [0, 1).
      * @param max_iter Damped SNR iterations.
      * @param tol Stop when the folded SNR is within this of the target.
+     * @param ducy_max Maximum boxcar duty cycle in (0, 1] for calibration
+     * (<= 0 uses all integer widths up to max(0.5, ducy)).
+     * @param wtsp Boxcar width spacing factor (>= 1, used when ducy_max > 0).
      */
     [[nodiscard]] io::TimeSeries generate(std::string_view shape = "gaussian",
                                           double phi0            = 0.5,
                                           int max_iter           = 5,
-                                          double tol             = 1e-2);
+                                          double tol             = 1e-2,
+                                          double ducy_max        = 0.0,
+                                          double wtsp            = 1.5);
 
     /// Noise only, with the closed-form standard deviation used by pyloki.
     [[nodiscard]] io::TimeSeries generate_noise();
@@ -62,7 +67,9 @@ public:
      * that the signal-only heteroscedastic GLRT boxcar S/N folded at the exact
      * ephemeris into @p nbins phase bins equals `snr()`. Masked samples
      * (`ts_v[i] == 0`) remain zero. When @p nbins is 0, uses
-     * clamp(floor(period / dt), 4, 64).
+     * clamp(floor(period / dt), 4, 64). When @p ducy_max <= 0, uses all
+     * integer widths up to max(0.5, ducy); otherwise uses
+     * generate_box_width_trials(nbins, ducy_max, wtsp).
      *
      * @return The applied amplitude scale per unit template.
      */
@@ -70,7 +77,9 @@ public:
                   std::span<const float> ts_v,
                   SizeType nbins         = 0,
                   std::string_view shape = "gaussian",
-                  double phi0            = 0.5) const;
+                  double phi0            = 0.5,
+                  double ducy_max        = 0.0,
+                  double wtsp            = 1.5) const;
 
     [[nodiscard]] double period() const noexcept;
     [[nodiscard]] double dt() const noexcept;

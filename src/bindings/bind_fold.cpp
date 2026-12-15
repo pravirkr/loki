@@ -88,7 +88,8 @@ Returns shape (2, nbins): the sums of ts_e, then of ts_v, per bin.)doc");
            std::string_view model, double propagator_significance,
            SizeType nbins, SizeType nsub, SizeType df_steps, double df_span_t,
            double df_step_bins, SizeType fd_steps, double fd_span,
-           SizeType split, int nthreads) {
+           SizeType split, int nthreads, double ducy_max, double wtsp,
+           bool all_widths_diag, bool z2m_diag, bool double_diag) {
             if (leaf.ndim() != 2 || leaf.shape(1) != 2 || leaf.shape(0) < 3) {
                 throw std::invalid_argument(
                     "leaf must have shape (n_params + 2, 2), n_params >= 1");
@@ -114,7 +115,13 @@ Returns shape (2, nbins): the sums of ts_e, then of ts_v, per bin.)doc");
                                                 .fd_steps     = fd_steps,
                                                 .fd_span      = fd_span,
                                                 .split        = split,
-                                                .nthreads     = nthreads};
+                                                .nthreads     = nthreads,
+                                                .ducy_max     = ducy_max,
+                                                .wtsp         = wtsp,
+                                                .all_widths_diag =
+                                                    all_widths_diag,
+                                                .z2m_diag    = z2m_diag,
+                                                .double_diag = double_diag};
             const auto r = long_call([&] {
                 return search::refold(ts_e_span, ts_v_span, tsamp, t_ref,
                                       target, options);
@@ -132,8 +139,15 @@ Returns shape (2, nbins): the sums of ts_e, then of ts_v, per bin.)doc");
             out["df"]        = r.df;
             out["dfd"]       = r.dfd;
             out["split_snr"] = as_pyarray(std::vector<float>(r.split_snr));
-            out["split_start_bin"] = r.split_start_bin;
-            out["profile"]         = as_pyarray(std::vector<float>(r.profile));
+            out["split_start_bin"]  = r.split_start_bin;
+            out["profile"]          = as_pyarray(std::vector<float>(r.profile));
+            out["snr_all_widths"]   = r.snr_all_widths;
+            out["width_all_widths"] = r.width_all_widths;
+            out["z2m_stat"]         = r.z2m_stat;
+            out["z2m_harmonics"]    = r.z2m_harmonics;
+            out["snr_double"]       = r.snr_double;
+            out["double_w1"]        = r.double_w1;
+            out["double_w2"]        = r.double_w2;
             return out;
         },
         py::arg("ts_e"), py::arg("ts_v"), py::arg("tsamp"), py::arg("t_ref"),
@@ -142,18 +156,24 @@ Returns shape (2, nbins): the sums of ts_e, then of ts_v, per bin.)doc");
         py::arg("nsub") = 128, py::arg("df_steps") = 0,
         py::arg("df_span_t") = 3.0, py::arg("df_step_bins") = 0.25,
         py::arg("fd_steps") = 0, py::arg("fd_span") = 0.0, py::arg("split") = 0,
-        py::arg("nthreads") = 1,
+        py::arg("nthreads") = 1, py::arg("ducy_max") = 0.5,
+        py::arg("wtsp") = 1.0, py::arg("all_widths_diag") = false,
+        py::arg("z2m_diag") = false, py::arg("double_diag") = false,
         R"doc(Refold a series at a leaf and scan a local f (and fdot) grid.
 
 leaf has shape (n_params + 2, 2) as a row of an EP result's param_sets, with
 its parameters at t_ref; sample i is at time i * tsamp. model "taylor" folds
 the Taylor polynomial of its derivatives, "leaf" the search's own model
 (psr_utils.leaf_phase: a circular orbit where a five-parameter search would
-use one). S/N is the best boxcar (widths 1..nbins/2) of the heteroscedastic
-GLRT (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) / V_tot), which
+use one). S/N is the best boxcar over the widths from (ducy_max, wtsp)
+(default 1..nbins/2) of the heteroscedastic GLRT
+(E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) / V_tot), which
 subtracts the off-pulse baseline; profile is the baseline-subtracted fold
-over the root of its variance. A rejection test: noise also refolds near its
-search S/N. Returns a dict (see loki::search::RefoldResult); f_best = freq + df.)doc");
+over the root of its variance. Optional diagnostics all_widths_diag, z2m_diag,
+and double_diag evaluate exhaustive 1..nbins-1 boxcar GLRT, Fourier Z^2_m, and
+exhaustive double-boxcar GLRT on the best fold without altering reported S/N.
+A rejection test: noise also refolds near its search S/N. Returns a dict (see
+loki::search::RefoldResult); f_best = freq + df.)doc");
 }
 
 } // namespace loki

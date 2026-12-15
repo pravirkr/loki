@@ -34,8 +34,7 @@ using loki::ParamLimit;
 using loki::SizeType;
 using loki::search::PulsarSearchConfig;
 
-PulsarSearchConfig
-make_cfg(SizeType nbins, bool use_fourier, bool use_kadane = false) {
+PulsarSearchConfig make_cfg(SizeType nbins, bool use_fourier) {
     constexpr SizeType kNsamps = 1U << 16U;
     const std::vector<ParamLimit> limits{
         ParamLimit{.min = -10.0, .max = 10.0},
@@ -65,7 +64,7 @@ make_cfg(SizeType nbins, bool use_fourier, bool use_kadane = false) {
             /*propagator_significance=*/2.0,
             /*validation_significance=*/5.0,
             /*use_conservative_tile=*/false,
-            use_kadane};
+            /*use_boxcar_kadane=*/false};
 }
 
 template <typename FoldType>
@@ -327,14 +326,11 @@ TEST_CASE("Fused EP shift-add and score matches the unfused chain",
           "[ep][score]") {
     for (const SizeType nbins : {32U, 50U, 64U, 100U}) {
         for (const SizeType n_leaves : {1U, 16U, 37U, 100U}) {
-            for (const bool kadane : {false, true}) {
-                INFO("nbins " << nbins << " n_leaves " << n_leaves << " kadane "
-                              << kadane);
-                check_fused_matches_unfused<ComplexType>(
-                    make_cfg(nbins, true, kadane), n_leaves);
-                check_fused_matches_unfused<float>(
-                    make_cfg(nbins, false, kadane), n_leaves);
-            }
+            INFO("nbins " << nbins << " n_leaves " << n_leaves);
+            check_fused_matches_unfused<ComplexType>(make_cfg(nbins, true),
+                                                     n_leaves);
+            check_fused_matches_unfused<float>(make_cfg(nbins, false),
+                                               n_leaves);
         }
     }
 }

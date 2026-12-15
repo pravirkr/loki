@@ -103,11 +103,46 @@ chunk's `param_limits`, `(nparams, 2)` as `[min, max]` in `param_names`
 order). It is 0 for FFA rows and for spools written before `param_limits`.
 
 The candidate score is the existing run `scores` value: maximum boxcar S/N of
-the final reintegrated fold. `scores_ep` remains the pruning-score diagnostic.
-Candidate options and S/N selection do not change pruning thresholds, survivor
-decisions or RNG streams. Width identity is recovered from the final folds
-using the same backend scorer; the first configured width wins an exact tie.
-Each run now saves this identity in `width`; a chunk saves `scoring_widths`.
+the final reintegrated fold under the configured `score_mode`. `scores_ep`
+remains the pruning-score diagnostic. Candidate options and S/N selection do not
+change pruning thresholds, survivor decisions or RNG streams. Width identity is
+recovered from the final folds using the same backend scorer; the first
+configured width wins an exact tie. In `score_mode = "double_boxcar_glrt"`,
+`final_widths` / `width` records `w1 + w2` (the combined width of the winning
+pair) whenever the double-boxcar branch wins. Each run now saves this identity
+in `width`; a chunk saves `scoring_widths`.
+
+### Unified GLRT scoring and `score_mode`
+
+FFA, EP, `refold`, `inject`, and `simulate` all score `(E, V)` folded profiles
+with the centered-E + centered-V heteroscedastic GLRT:
+
+```text
+Z_W = (E_w - (V_w / V_tot) * E_tot) / sqrt(V_w * (V_tot - V_w) / V_tot)
+```
+
+with a relative exposure floor `eta_floor = 0.1` (`V_w > max(fl_base, 0.1 * (w / nbins) * V_tot)`
+and `V_off > max(fl_base, 0.1 * ((nbins - w) / nbins) * V_tot)`) that suppresses
+low-exposure edge spikes without extra FFT cost. Boxcar trial widths are
+generated over `ducy_max` in `(0, 1]` via mirrored log-odds `floor` stepping up
+to `min(floor(ducy_max * nbins), nbins - 1)` (`wtsp >= 1`) and evaluated
+through complement dual-extrema (`w <-> nbins - w`). A width with no window
+passing both floors scores 0. The search scorers work in FP32 and form
+`V_w * V_off`, so a fold's `V_tot` must stay below about `10^19` (the folded
+variance of a normalised series is many orders of magnitude smaller).
+
+Setting `[search] score_mode = "double_boxcar_glrt"` (default `"boxcar_glrt"`)
+enables opt-in double-peak scoring: an anchored same-width disjoint-partner
+2-window ANOVA GLRT evaluated alongside single-boxcar GLRT via
+`T = sqrt(max(0, Z_1+^2, S_2 - c_2))`, using decimated partner strides at
+`nbins >= 256` (always including the last partner start) and static
+offline-calibrated `c_2(nbins)` penalties (`FAP = 1e-4` for single-stage
+FFA/refold, `FAP = 1e-1` for multi-stage EP/DTS). The `c_2` table is calibrated
+at `ducy_max = 0.2`, `wtsp = 1.5` and applied unchanged at other width grids.
+When the double branch wins, EP `final_widths` and `width` record `w1 + w2`;
+FFA `width` records the narrowest configured trial width `>= w1 + w2`, or the
+widest trial width when `w1 + w2` exceeds it (FFA scores are stored per
+configured width).
 
 This increment supports full-observation Taylor searches (acceleration, jerk,
 snap, and the five-parameter circular-orbit search through crackle), with or
@@ -825,16 +860,23 @@ exactly at the target phase (sample i at time i * tsamp, its start, as the
 search's brute fold), and frequency offsets (`--df-span-t`, +-3 / T, in
 steps of `--df-step-bins` / (nbins T), 0.25) and optionally fdot offsets
 (`--fd-steps`, `--fd-span`) shift the subintegrations before they are
-summed. S/N is the best boxcar, widths 1 to nbins/2, of the
-heteroscedastic GLRT (E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) /
-V_tot), which subtracts the off-pulse baseline, with nbins min(64, max(8,
-samples per period)) unless `--nbins` is given. `--profile` prints the
-baseline-subtracted profile, (E_b - (E_tot / V_tot) V_b) / sqrt(V_b) per
-bin. This is not the search's scoring (its widths and
-nbins), so the output shows the search S/N, width and nbins next to the
-refold. `--split N` also scores the best point in N contiguous parts of
-the observation (a pulsar is present in each; a short burst is not).
-`--json` writes the results for pipelines.
+summed. S/N is the best boxcar over the mirrored log-odds widths from
+`(ducy_max, wtsp)` (default `0.5, 1.0`, giving `1..nbins/2`) of the
+heteroscedastic GLRT `(E_w - (V_w / V_tot) E_tot) / sqrt(V_w (V_tot - V_w) /
+V_tot)` with relative exposure floor `eta_floor = 0.1`, which subtracts the
+off-pulse baseline, with `nbins = min(64, max(8, samples per period))` unless
+`--nbins` is given. `--profile` prints the baseline-subtracted profile,
+`(E_b - (E_tot / V_tot) V_b) / sqrt(V_b)` per bin. Optional diagnostics
+evaluated on the best fold (never replacing the primary S/N) are
+`--all-widths-diag` (exhaustive `1..nbins - 1` GLRT: `snr_all_widths`,
+`width_all_widths`), `--z2m-diag` (Fourier `Z^2_m` harmonic test: `z2m_stat`,
+`z2m_harmonics`), and `--double-diag` (the search's anchored same-width
+double-boxcar GLRT with the single-stage `c_2(nbins)`: `snr_double`,
+`double_w1`, `double_w2`). Because refold defaults can differ
+from the search's widths and `nbins`, the output shows the search S/N, width
+and `nbins` next to the refold. `--split N` also scores the best point in N
+contiguous parts of the observation (a pulsar is present in each; a short burst
+is not). `--json` writes the results for pipelines.
 
 The refold runs on the CPU. A search on a GPU preprocesses on the device,
 so a refold of its data can differ from the search's input at float level.

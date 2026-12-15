@@ -55,18 +55,22 @@ struct ConeScoreCtx {
     // Per-thread scoring seconds, kept only when `timed` is set.
     std::vector<double> seconds;
     bool timed{false};
+    detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
 
     ConeScoreCtx() = default;
-    ConeScoreCtx(std::span<const SizeType> widths_in,
-                 float threshold_in,
-                 int nthreads,
-                 bool timed_in)
+    ConeScoreCtx(
+        std::span<const SizeType> widths_in,
+        float threshold_in,
+        int nthreads,
+        bool timed_in,
+        detection::ScoreMode score_mode_in = detection::ScoreMode::kBoxcarGlrt)
         : widths(widths_in),
           threshold(threshold_in),
           scorers(static_cast<SizeType>(std::max(nthreads, 1))),
           hits(static_cast<SizeType>(std::max(nthreads, 1))),
           seconds(static_cast<SizeType>(std::max(nthreads, 1)), 0.0),
-          timed(timed_in) {}
+          timed(timed_in),
+          score_mode(score_mode_in) {}
 
     /// Hand the hits of every thread to `sink` in thread order (coordinate
     /// order for static contiguous partitions) and free them, so at most one
@@ -167,7 +171,8 @@ void cone_score_tile(const float* profiles,
     }
     auto& scorer = state->scorers[tid];
     if (!scorer.has_value()) {
-        scorer.emplace(nbins, state->widths.data(), state->widths.size());
+        scorer.emplace(nbins, state->widths.data(), state->widths.size(),
+                       state->score_mode, /*multi_stage=*/false);
     }
     detection::detail::append_boxcar_hits(*scorer, profiles, coord_begin,
                                           nprofiles, state->threshold,
@@ -243,7 +248,8 @@ void fourier_score_tile(ComplexType* tile,
     }
     auto& scorer = score.scorers[tid];
     if (!scorer.has_value()) {
-        scorer.emplace(state.nbins, score.widths.data(), score.widths.size());
+        scorer.emplace(state.nbins, score.widths.data(), score.widths.size(),
+                       score.score_mode, /*multi_stage=*/false);
     }
     auto& hits             = score.hits[tid];
     const float threshold  = score.threshold;
@@ -564,7 +570,7 @@ public:
                            std::span<const SizeType> widths,
                            const detail::HitSink& sink) {
         ConeScoreCtx score_ctx(widths, threshold, m_nthreads,
-                               /*timed=*/false);
+                               /*timed=*/false, m_cfg.get_score_mode());
         const SizeType tile  = detail::cpu_final_tile_coords(nbins, false);
         const SizeType batch = hit_batch_coords();
         timing::SimpleTimer timer;
@@ -641,7 +647,7 @@ public:
         const SizeType hit_coords =
             m_hit_batch_override.value_or(detail::kCpuHitBatchCoords);
         ConeScoreCtx score_ctx(widths, threshold, m_nthreads,
-                               /*timed=*/true);
+                               /*timed=*/true, m_cfg.get_score_mode());
         // The lane FFTs of the Fourier scorer, built once per thread.
         std::optional<FourierScoreCtx> fourier_ctx;
         if constexpr (std::is_same_v<FoldType, ComplexType>) {
@@ -1128,8 +1134,9 @@ private:
             ConeScoreCtx score_ctx;
             HitDrain drain{.score = &score_ctx, .sink = sink, .error = {}};
             if (scoring) {
-                score_ctx = ConeScoreCtx(widths, threshold, m_nthreads,
-                                         /*timed=*/false);
+                score_ctx =
+                    ConeScoreCtx(widths, threshold, m_nthreads,
+                                 /*timed=*/false, m_cfg.get_score_mode());
             }
 
             progress::ProgressTracker bar("Computing FFA", n_merge,
@@ -1377,7 +1384,7 @@ private:
             m_last_fuse_levels = steps.front().cone ? steps.front().k : 0;
 
             ConeScoreCtx score_ctx(widths, threshold, m_nthreads,
-                                   /*timed=*/true);
+                                   /*timed=*/true, m_cfg.get_score_mode());
             FourierScoreCtx ctx(&score_ctx, nbins, nbins_f, m_nthreads);
             HitDrain drain{.score = &score_ctx, .sink = &sink, .error = {}};
             ComplexType* buf_a           = ws.fold_internal.data();

@@ -16,6 +16,7 @@
 
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 
 #include "lib/cuda/coord_cuda.cuh"
 #include "lib/cuda/cuda_utils.cuh"
@@ -24,6 +25,7 @@
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/cuda/score_cuda.cuh"
 #include "lib/cuda/workspace_cuda.cuh"
+#include "lib/detection/double_boxcar.hpp"
 
 using loki::Backend;
 using loki::SizeType;
@@ -58,6 +60,20 @@ Hits collect(const thrust::device_vector<float>& scores_d,
         out.scores.push_back(scores[i]);
     }
     return out;
+}
+
+// Same hits; scores within a few FP32 ULPs (relative 2e-6, absolute 1e-5).
+bool near_equal(const Hits& a, const Hits& b) {
+    if (a.indices != b.indices || a.scores.size() != b.scores.size()) {
+        return false;
+    }
+    for (SizeType i = 0; i < a.scores.size(); ++i) {
+        const float tol = std::max(1e-5F, 2e-6F * std::abs(a.scores[i]));
+        if (std::abs(a.scores[i] - b.scores[i]) > tol) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool bit_equal(const Hits& a, const Hits& b) {
@@ -120,7 +136,9 @@ void check_final_score(SizeType nbins,
                        float fold_scale,
                        bool freq_only,
                        std::uint32_t seed,
-                       int depth = 1) {
+                       int depth                       = 1,
+                       loki::detection::ScoreMode mode = {},
+                       float double_c2                 = 0.0F) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::uniform_real_distribution<float> unif(0.0F, 1.0F);
@@ -177,7 +195,7 @@ void check_final_score(SizeType nbins,
         loki::cuda_utils::as_span(fold_d), loki::cuda_utils::as_span(widths_d),
         loki::cuda_utils::as_span(ref_scores_d),
         loki::cuda_utils::as_span(ref_indices_d), threshold, ncoords_cur, nbins,
-        stream, counter, fold_scale);
+        stream, counter, fold_scale, mode, double_c2);
 
     // Fused.
     thrust::device_vector<float> scores_d(nscores);
@@ -190,7 +208,9 @@ void check_final_score(SizeType nbins,
         .fold_scale = fold_scale,
         .scores     = thrust::raw_pointer_cast(scores_d.data()),
         .indices    = thrust::raw_pointer_cast(indices_d.data()),
-        .counter    = counter.data()};
+        .counter    = counter.data(),
+        .score_mode = mode,
+        .double_c2  = double_c2};
     if (freq_only) {
         loki::core::ffa_freq_final_score_cuda(
             source_ptr, fin.freq(), mid.freq(), ncoords_cur, ncoords_mid,
@@ -204,8 +224,15 @@ void check_final_score(SizeType nbins,
 
     REQUIRE(n_ref > 0);
     REQUIRE(n_fused == n_ref);
-    CHECK(bit_equal(collect(ref_scores_d, ref_indices_d, n_ref),
-                    collect(scores_d, indices_d, n_fused)));
+    const auto ref   = collect(ref_scores_d, ref_indices_d, n_ref);
+    const auto fused = collect(scores_d, indices_d, n_fused);
+    if (mode == loki::detection::ScoreMode::kBoxcarGlrt) {
+        CHECK(bit_equal(ref, fused));
+    } else {
+        // The fused and standalone double scorers order the same float
+        // operations differently.
+        CHECK(near_equal(ref, fused));
+    }
 }
 
 // Fourier variant: the unfused complex levels (the sweep's merge kernel), a
@@ -221,7 +248,9 @@ void check_final_score_fourier(SizeType nbins,
                                std::vector<uint32_t> widths,
                                bool freq_only,
                                std::uint32_t seed,
-                               int depth = 1) {
+                               int depth                       = 1,
+                               loki::detection::ScoreMode mode = {},
+                               float double_c2                 = 0.0F) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const SizeType nbins_f = (nbins / 2) + 1;
@@ -286,7 +315,7 @@ void check_final_score_fourier(SizeType nbins,
         loki::cuda_utils::as_span(fold_r), loki::cuda_utils::as_span(widths_d),
         loki::cuda_utils::as_span(ref_scores_d),
         loki::cuda_utils::as_span(ref_indices_d), threshold, ncoords_cur, nbins,
-        stream, counter, 1.0F);
+        stream, counter, 1.0F, mode, double_c2);
 
     thrust::device_vector<float> scores_d(nscores);
     thrust::device_vector<uint32_t> indices_d(nscores);
@@ -303,7 +332,9 @@ void check_final_score_fourier(SizeType nbins,
         .fold_scale = 1.0F / static_cast<float>(nbins),
         .scores     = thrust::raw_pointer_cast(scores_d.data()),
         .indices    = thrust::raw_pointer_cast(indices_d.data()),
-        .counter    = counter.data()};
+        .counter    = counter.data(),
+        .score_mode = mode,
+        .double_c2  = double_c2};
     args.bluestein = thrust::raw_pointer_cast(bluestein_d.data());
     if (freq_only) {
         loki::core::ffa_freq_final_score_fourier_cuda(
@@ -379,6 +410,35 @@ TEST_CASE("Fused final FFA level and score match the unfused path bit for bit",
         check_final_score(nbins, 300, 1201, widths, 1.0F, freq_only, 8, 2);
     }
 }
+TEST_CASE("Fused final FFA level matches the standalone double-boxcar scorer",
+          "[ffa][cuda][score][double_boxcar]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("CUDA backend not available");
+    }
+    const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
+    constexpr auto kDouble = loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    const bool freq_only   = GENERATE(false, true);
+    const auto c2_of = [](SizeType nbins, const std::vector<uint32_t>& widths) {
+        const std::vector<SizeType> w(widths.begin(), widths.end());
+        return loki::detection::detail::lookup_double_c2(nbins, w);
+    };
+    SECTION("thread regime") {
+        const SizeType nbins = GENERATE(32, 64);
+        const auto widths    = geometric_widths(nbins, 8);
+        check_final_score(nbins, 30000, 70001, widths, 1.0F, freq_only, 11, 1,
+                          kDouble, c2_of(nbins, widths));
+    }
+    SECTION("warp regime, decimated partner stride from nbins = 256") {
+        // 259: the decimated scan's terminal offset is not on the stride.
+        const SizeType nbins = GENERATE(50, 128, 256, 259, 1024);
+        const auto widths    = geometric_widths(nbins, 14);
+        check_final_score(nbins, 500, 1201, widths, 1.0F, freq_only, 12, 1,
+                          kDouble, c2_of(nbins, widths));
+        check_final_score(nbins, 300, 1201, widths, 1.0F, freq_only, 13, 2,
+                          kDouble, c2_of(nbins, widths));
+    }
+}
+
 TEST_CASE("Fused Fourier final level and score match cuFFT C2R scoring",
           "[ffa][cuda][score]") {
     if (!loki::is_available(Backend::kCUDA)) {
@@ -398,6 +458,30 @@ TEST_CASE("Fused Fourier final level and score match cuFFT C2R scoring",
     if (nbins <= 64) {
         check_final_score_fourier(nbins, 30000, 70001, widths, freq_only, 6,
                                   depth);
+    }
+}
+
+TEST_CASE("Fused Fourier final level matches the standalone double-boxcar "
+          "scorer",
+          "[ffa][cuda][score][double_boxcar]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("CUDA backend not available");
+    }
+    const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
+    constexpr auto kDouble = loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    // Direct C2R and Bluestein; 259 puts the decimated scan's terminal
+    // partner off the stride.
+    const SizeType nbins = GENERATE(32, 64, 50, 256, 259, 1024);
+    const bool freq_only = GENERATE(false, true);
+    const int depth      = GENERATE(1, 2);
+    const auto widths    = geometric_widths(nbins, 10);
+    const std::vector<SizeType> w(widths.begin(), widths.end());
+    const float c2 = loki::detection::detail::lookup_double_c2(nbins, w);
+    check_final_score_fourier(nbins, 400, 1001, widths, freq_only, 21, depth,
+                              kDouble, c2);
+    if (nbins <= 64) {
+        check_final_score_fourier(nbins, 30000, 70001, widths, freq_only, 22,
+                                  depth, kDouble, c2);
     }
 }
 

@@ -52,7 +52,8 @@ make_thresholds_engine(std::span<const float> branching_pattern,
             branching_pattern, ref_ducy, nbins, ntrials, nprobs, prob_min,
             snr_final, nthresholds, ducy_max, wtsp, beam_width, trials_start,
             mode, exec.nthreads, seed, simulate, guess, shared.min_pd,
-            shared.w_terminal, shared.beam_sigma, shared.reach_sigma);
+            shared.w_terminal, shared.beam_sigma, shared.reach_sigma,
+            shared.score_mode, shared.double_profile);
     }
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
@@ -60,7 +61,8 @@ make_thresholds_engine(std::span<const float> branching_pattern,
             branching_pattern, ref_ducy, nbins, ntrials, nprobs, prob_min,
             snr_final, nthresholds, ducy_max, wtsp, beam_width, trials_start,
             mode, batch_size, exec.device, seed, simulate, guess, shared.min_pd,
-            shared.w_terminal, shared.beam_sigma, shared.reach_sigma);
+            shared.w_terminal, shared.beam_sigma, shared.reach_sigma,
+            shared.score_mode, shared.double_profile);
     }
 #endif
     (void)batch_size;

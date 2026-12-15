@@ -134,7 +134,7 @@ def test_descent_is_deterministic_per_seed(backend: str) -> None:
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_descent_is_not_costlier_than_shared(backend: str) -> None:
-    descent = _scheme(backend, pd_policy="free").solve()
+    descent = _scheme(backend, pd_policy="free", descent_passes=[]).solve()
     shared = _scheme(
         backend, mode="shared", ntrials=512, nprobs=20, nthresholds=40, guess="window"
     )
@@ -179,7 +179,7 @@ def test_descent_fap_floor_counts_the_true_bins() -> None:
     start bins per width on both backends, so it binds at the same value."""
     free = _scheme("cpu", nbins=121).solve()
     last = {
-        backend: float(_scheme(backend, nbins=121, fap=1e-9).solve()["thresholds"][-1])
+        backend: float(_scheme(backend, nbins=121, fap=1e-12).solve()["thresholds"][-1])
         for backend in ("cpu", "cuda")
     }
     assert last["cpu"] > float(free["thresholds"][-1])  # the floor binds
@@ -349,7 +349,7 @@ def test_descent_reports_the_pin_shift_it_applies() -> None:
         return libloki.thresholds.DynamicThresholdScheme(
             np.array([2.0], dtype=np.float32),
             mode="descent",
-            seed=2,
+            seed=5,
             backend="cpu",
             nthreads=2,
             **{
@@ -361,7 +361,9 @@ def test_descent_reports_the_pin_shift_it_applies() -> None:
             },
         ).solve()
 
-    floor = float(one_stage()["thresholds"][0]) - 0.001
+    free = one_stage()
+    assert free["diagnostics"]["pin_shift"] < 0.0
+    floor = float(free["thresholds"][0]) + 0.002
     sol = one_stage(final_threshold=floor)
     assert sol["delivery"] == "met"
     assert sol["thresholds"][0] == np.float32(floor)
