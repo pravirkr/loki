@@ -179,7 +179,7 @@ def test_descent_fap_floor_counts_the_true_bins() -> None:
     start bins per width on both backends, so it binds at the same value."""
     free = _scheme("cpu", nbins=121).solve()
     last = {
-        backend: float(_scheme(backend, nbins=121, fap=1e-9).solve()["thresholds"][-1])
+        backend: float(_scheme(backend, nbins=121, fap=1e-12).solve()["thresholds"][-1])
         for backend in ("cpu", "cuda")
     }
     assert last["cpu"] > float(free["thresholds"][-1])  # the floor binds

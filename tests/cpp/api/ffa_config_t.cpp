@@ -13,6 +13,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/io/preprocess.hpp"
 #include "loki/search/configs.hpp"
 
@@ -73,13 +74,13 @@ TEST_CASE("FFASearchConfig copy, move and get_updated_config",
     const std::vector<loki::ParamLimit> limits = {{2.0, 20.0}};
     const loki::search::FFASearchConfig orig(262144, 0.0002, 64, 1.0, limits,
                                              0.15, 1.4, false, 2, 2.0, 2.0, 512,
-                                             32, 16, 8192, 5.0, 500000, true);
+                                             32, 16, 8192, 5.0, 500000, false);
 
     // Copy construction
     loki::search::FFASearchConfig copied = orig;
     REQUIRE(copied.get_nsamps() == orig.get_nsamps());
     REQUIRE(copied.get_nbins() == orig.get_nbins());
-    REQUIRE(copied.get_use_boxcar_kadane() == true);
+    REQUIRE(copied.get_use_boxcar_kadane() == false);
     REQUIRE(copied.get_use_fourier() == false);
 
     // Move construction
@@ -182,6 +183,21 @@ TEST_CASE("FFASearchConfig validation throws on invalid arguments",
     REQUIRE_THROWS_AS(loki::search::FFASearchConfig(
                           1024, 0.0001, 64, 1.0, valid_limits, 0.2, 1.5, true,
                           1, 8.0, 2.0, 1024, 64, loki::SizeType{513}),
+                      std::invalid_argument);
+
+    // Kadane is rejected under calibrated GLRT and double-boxcar scoring.
+    REQUIRE_THROWS_AS(
+        loki::search::FFASearchConfig(1024, 0.0001, 64, 1.0, valid_limits, 0.2,
+                                      1.5, true, 1, 8.0, 2.0, 1024, 64,
+                                      std::nullopt, std::nullopt, 5.0, 1000,
+                                      /*use_boxcar_kadane=*/true),
+        std::invalid_argument);
+    REQUIRE_THROWS_AS(loki::search::FFASearchConfig(
+                          1024, 0.0001, 64, 1.0, valid_limits, 0.2, 1.5, true,
+                          1, 8.0, 2.0, 1024, 64, std::nullopt, std::nullopt,
+                          5.0, 1000,
+                          /*use_boxcar_kadane=*/true,
+                          loki::detection::ScoreMode::kDoubleBoxcarGlrt),
                       std::invalid_argument);
 }
 

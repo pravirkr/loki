@@ -4,11 +4,14 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <catch2/catch_template_test_macros.hpp>
@@ -323,6 +326,27 @@ TEST_CASE("BoxcarScorer3D max is bit-exact with the scalar max scorer",
     }
 }
 
+struct ScopedEnv {
+    const char* name;
+    std::string prev;
+    bool had_prev{false};
+
+    ScopedEnv(const char* n, const char* val) : name(n) {
+        if (const char* cur = std::getenv(name); cur != nullptr) {
+            prev     = cur;
+            had_prev = true;
+        }
+        ::setenv(name, val, 1);
+    }
+    ~ScopedEnv() {
+        if (had_prev) {
+            ::setenv(name, prev.c_str(), 1);
+        } else {
+            ::unsetenv(name);
+        }
+    }
+};
+
 TEST_CASE("Fused EP shift-add and score matches the unfused chain",
           "[ep][score]") {
     for (const SizeType nbins : {32U, 50U, 64U, 100U}) {
@@ -330,6 +354,10 @@ TEST_CASE("Fused EP shift-add and score matches the unfused chain",
             for (const bool kadane : {false, true}) {
                 INFO("nbins " << nbins << " n_leaves " << n_leaves << " kadane "
                               << kadane);
+                std::optional<ScopedEnv> alpha_guard;
+                if (kadane) {
+                    alpha_guard.emplace("LOKI_BENCH_SINGLE_ARM", "alpha");
+                }
                 check_fused_matches_unfused<ComplexType>(
                     make_cfg(nbins, true, kadane), n_leaves);
                 check_fused_matches_unfused<float>(

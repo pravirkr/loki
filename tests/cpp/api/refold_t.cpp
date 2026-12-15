@@ -204,6 +204,26 @@ TEST_CASE("refold checks its inputs", "[refold]") {
     bad_fd_span.fd_span = -1.0;
     CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_fd_span),
                     std::runtime_error);
+    RefoldOptions bad_ducy;
+    bad_ducy.ducy_max = 0.0;
+    CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_ducy),
+                    std::runtime_error);
+    bad_ducy.ducy_max = 1.1;
+    CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_ducy),
+                    std::runtime_error);
+    bad_ducy.ducy_max = nan;
+    CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_ducy),
+                    std::runtime_error);
+    RefoldOptions bad_wtsp;
+    bad_wtsp.wtsp = 0.0;
+    CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_wtsp),
+                    std::runtime_error);
+    bad_wtsp.wtsp = -1.0;
+    CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_wtsp),
+                    std::runtime_error);
+    bad_wtsp.wtsp = nan;
+    CHECK_THROWS_AS(refold(e, v, kDt, 0.5, target, bad_wtsp),
+                    std::runtime_error);
     CHECK_THROWS_AS(refold(e, v, nan, 0.5, target), std::runtime_error);
     CHECK_THROWS_AS(refold(e, v, kDt, nan, target), std::runtime_error);
     CHECK_THROWS_AS(refold_taylor_target(nan, std::array{0.0}),
@@ -408,4 +428,96 @@ TEST_CASE("refold boxcar GLRT is invariant to DC offset and handles "
         CHECK(res.snr > 0.7 * kSnr);
         CHECK(res.width >= 6U);
     }
+}
+
+TEST_CASE("refold respects (ducy_max, wtsp) including wide pulses and optional "
+          "diagnostics",
+          "[refold]") {
+    constexpr SizeType kBins  = 32;
+    constexpr SizeType kSamps = 16384;
+    constexpr double kF       = 1.0 / (static_cast<double>(kBins) * kDt);
+    constexpr double kMid     = 0.5 * static_cast<double>(kSamps) * kDt;
+    constexpr double kOffset  = -1.2;
+    constexpr double kAmp     = 0.2;
+
+    // 75% duty-cycle boxcar (24 of 32 bins) with heteroscedastic weights.
+    std::vector<float> e(kSamps);
+    std::vector<float> v(kSamps);
+    double v_on  = 0.0;
+    double v_tot = 0.0;
+    for (SizeType i = 0; i < kSamps; ++i) {
+        const SizeType b = i % kBins;
+        const double w   = 0.5 + (0.25 * static_cast<double>(b % 4));
+        const bool on    = (b >= 4 && b < 28);
+        v[i]             = static_cast<float>(w);
+        e[i] = static_cast<float>((kOffset + (on ? kAmp : 0.0)) * w);
+        v_tot += w;
+        if (on) {
+            v_on += w;
+        }
+    }
+    const double expected_wide_snr =
+        kAmp * std::sqrt(v_on * (v_tot - v_on) / v_tot);
+    const auto tgt = refold_taylor_target(kF, std::array<double, 0>{});
+
+    // Narrow search grid without diagnostics.
+    RefoldOptions narrow_opts;
+    narrow_opts.nbins    = kBins;
+    narrow_opts.nsub     = 16;
+    narrow_opts.df_steps = 1;
+    narrow_opts.ducy_max = 0.2;
+    narrow_opts.wtsp     = 1.5;
+    const auto narrow    = refold(e, v, kDt, kMid, tgt, narrow_opts);
+    CHECK(narrow.width <= 6U);
+    CHECK(narrow.snr_all_widths == 0.0F);
+    CHECK(narrow.width_all_widths == 0U);
+    CHECK(narrow.z2m_stat == 0.0F);
+    CHECK(narrow.z2m_harmonics == 0U);
+
+    // Narrow grid WITH diagnostics: reported EP S/N is untouched, while
+    // all_widths_diag recovers the full 24-bin pulse and z2m_diag fires.
+    RefoldOptions narrow_diag_opts   = narrow_opts;
+    narrow_diag_opts.all_widths_diag = true;
+    narrow_diag_opts.z2m_diag        = true;
+    const auto narrow_diag = refold(e, v, kDt, kMid, tgt, narrow_diag_opts);
+    CHECK(narrow_diag.snr == narrow.snr);
+    CHECK(narrow_diag.width == narrow.width);
+    CHECK(narrow_diag.snr_all_widths ==
+          Catch::Approx(expected_wide_snr).epsilon(1e-4));
+    CHECK(narrow_diag.width_all_widths == 24U);
+    CHECK(narrow_diag.snr_all_widths > narrow_diag.snr);
+    CHECK(narrow_diag.z2m_stat > 10.0F);
+    CHECK(narrow_diag.z2m_harmonics >= 1U);
+    CHECK(narrow_diag.z2m_harmonics <= 16U);
+
+    // Wide grid (ducy_max = 0.8) directly recovers the 24-bin pulse.
+    RefoldOptions wide_opts;
+    wide_opts.nbins           = kBins;
+    wide_opts.nsub            = 16;
+    wide_opts.df_steps        = 1;
+    wide_opts.ducy_max        = 0.8;
+    wide_opts.wtsp            = 1.0;
+    wide_opts.all_widths_diag = true;
+    wide_opts.z2m_diag        = true;
+    const auto wide           = refold(e, v, kDt, kMid, tgt, wide_opts);
+    CHECK(wide.snr_in == Catch::Approx(expected_wide_snr).epsilon(1e-4));
+    CHECK(wide.snr == Catch::Approx(expected_wide_snr).epsilon(1e-4));
+    CHECK(wide.width == 24U);
+    CHECK(wide.start_bin == 4U);
+    CHECK(wide.snr > narrow.snr);
+    CHECK(wide.snr_all_widths == Catch::Approx(wide.snr).epsilon(1e-4));
+    CHECK(wide.width_all_widths == 24U);
+    CHECK(wide.z2m_stat > 10.0F);
+    CHECK(wide.z2m_harmonics >= 1U);
+
+    // Coarser wtsp restricts the evaluated widths.
+    RefoldOptions coarse_opts;
+    coarse_opts.nbins    = kBins;
+    coarse_opts.nsub     = 16;
+    coarse_opts.df_steps = 1;
+    coarse_opts.ducy_max = 0.8;
+    coarse_opts.wtsp     = 2.0;
+    const auto coarse    = refold(e, v, kDt, kMid, tgt, coarse_opts);
+    CHECK(coarse.width > kBins / 2);
+    CHECK(coarse.snr <= wide.snr + 1e-4F);
 }

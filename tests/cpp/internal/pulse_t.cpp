@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -13,6 +14,7 @@
 #include "loki/io/timeseries.hpp"
 
 #include "lib/detail/psr_utils.hpp"
+#include "lib/detection/glrt_ref.hpp"
 #include "lib/simulation/pulse_detail.hpp"
 
 using Catch::Matchers::WithinAbs;
@@ -66,31 +68,43 @@ void check_lut(detail::PulseShapeKind shape, double ducy, double phi0) {
     REQUIRE_THAT(width, WithinAbs(ducy, 0.02));
 }
 
-float folded_snr(const loki::io::TimeSeries& series, double period) {
-    const auto nbins  = static_cast<loki::SizeType>(period / series.get_dt());
+double folded_glrt_snr(std::span<const float> intensity,
+                       std::span<const float> variance,
+                       double dt,
+                       double period,
+                       loki::SizeType nbins,
+                       double ducy_max,
+                       double wtsp,
+                       loki::SizeType* best_width = nullptr) {
     const double freq = 1.0 / period;
-    std::vector<float> vals(nbins, 0.0F);
-    std::vector<float> vars(nbins, 0.0F);
-    const auto intensity = series.get_ts_e();
-    const auto variance  = series.get_ts_v();
+    std::vector<double> vals(nbins, 0.0);
+    std::vector<double> vars(nbins, 0.0);
     for (loki::SizeType i = 0; i < intensity.size(); ++i) {
-        const double time = static_cast<double>(i) * series.get_dt();
+        const double time = static_cast<double>(i) * dt;
         const auto bin =
             loki::psr_utils::get_phase_idx_uint(time, freq, nbins, 0.0);
-        vals[bin] += intensity[i];
-        vars[bin] += variance[i];
+        vals[bin] += static_cast<double>(intensity[i]);
+        vars[bin] += static_cast<double>(variance[i]);
     }
-    std::vector<float> profile(nbins);
-    for (loki::SizeType i = 0; i < nbins; ++i) {
-        profile[i] = vals[i] / std::sqrt(vars[i]);
+    const auto widths =
+        loki::detection::generate_box_width_trials(nbins, ducy_max, wtsp);
+    const auto res =
+        loki::detection::detail::glrt_boxcar_profile_f64(vals, vars, widths);
+    if (best_width != nullptr) {
+        *best_width = res.width;
     }
-    std::vector<loki::SizeType> widths;
-    for (loki::SizeType width = 1; width < nbins / 2; ++width) {
-        widths.push_back(width);
-    }
-    std::vector<float> snr(widths.size());
-    loki::detection::snr_boxcar_1d(profile, widths, snr, 1.0F);
-    return std::ranges::max(snr);
+    return res.snr;
+}
+
+double folded_snr(const loki::io::TimeSeries& series,
+                  double period,
+                  double ducy_max            = 0.5,
+                  double wtsp                = 1.0,
+                  loki::SizeType* best_width = nullptr) {
+    const auto nbins = static_cast<loki::SizeType>(period / series.get_dt());
+    return folded_glrt_snr(series.get_ts_e(), series.get_ts_v(),
+                           series.get_dt(), period, nbins, ducy_max, wtsp,
+                           best_width);
 }
 
 } // namespace
@@ -138,8 +152,7 @@ TEST_CASE("generated timeseries hits the target snr", "[simulation]") {
         const auto series = first.generate(shape, 0.5);
         REQUIRE(series.get_nsamps() == kSamps);
         REQUIRE_THAT(series.get_dt(), WithinAbs(kDt, 0.0));
-        REQUIRE_THAT(static_cast<double>(folded_snr(series, kPeriod)),
-                     WithinAbs(kSnr, 0.05));
+        REQUIRE_THAT(folded_snr(series, kPeriod), WithinAbs(kSnr, 0.05));
 
         loki::simulation::PulseSignalConfig repeat(kPeriod, kDt, kSamps, kSnr,
                                                    0.1, "derivative", {},
@@ -157,5 +170,128 @@ TEST_CASE("generated timeseries hits the target snr", "[simulation]") {
             }
         }
         REQUIRE(differs);
+    }
+}
+
+TEST_CASE("generate and inject match GLRT boxcar S/N on narrow and wide "
+          "pulses and skewed/gapped weights",
+          "[simulation]") {
+    constexpr double kPeriod        = 0.032;
+    constexpr double kDt            = 1.0e-3;
+    constexpr loki::SizeType kBins  = 32;
+    constexpr loki::SizeType kSamps = 16384;
+    constexpr double kSnr           = 25.0;
+
+    SECTION("narrow pulse with explicit (ducy_max, wtsp)") {
+        loki::simulation::PulseSignalConfig cfg(kPeriod, kDt, kSamps, kSnr,
+                                                /*ducy=*/0.1, "derivative", {},
+                                                std::nullopt, 101);
+        const auto series = cfg.generate("gaussian", 0.5, 5, 1e-2, 0.2, 1.5);
+        loki::SizeType w  = 0;
+        const double got  = folded_snr(series, kPeriod, 0.2, 1.5, &w);
+        REQUIRE_THAT(got, WithinAbs(kSnr, 0.05));
+        REQUIRE(w >= 1U);
+        REQUIRE(w <= 6U);
+    }
+
+    SECTION("wide pulse (ducy = 0.7, ducy_max = 0.8) in generate") {
+        for (const char* shape : {"boxcar", "gaussian"}) {
+            loki::simulation::PulseSignalConfig cfg(kPeriod, kDt, kSamps, kSnr,
+                                                    /*ducy=*/0.7, "derivative",
+                                                    {}, std::nullopt, 202);
+            const auto series = cfg.generate(shape, 0.5, 5, 1e-2, 0.8, 1.5);
+            loki::SizeType w  = 0;
+            const double got  = folded_snr(series, kPeriod, 0.8, 1.5, &w);
+            REQUIRE_THAT(got, WithinAbs(kSnr, 0.05));
+            if (std::string_view(shape) == "boxcar") {
+                REQUIRE(w > kBins / 2);
+            } else {
+                // Gaussian FWTM = 0.7 has FWHM ~= 0.384 -> optimal boxcar ~12
+                // bins.
+                REQUIRE(w >= 10U);
+            }
+        }
+        // Auto sentinel (ducy_max <= 0) expands to max(0.5, ducy) with wtsp=1.
+        loki::simulation::PulseSignalConfig auto_cfg(kPeriod, kDt, kSamps, kSnr,
+                                                     /*ducy=*/0.7, "derivative",
+                                                     {}, std::nullopt, 203);
+        const auto series = auto_cfg.generate("boxcar", 0.5);
+        loki::SizeType w  = 0;
+        const double got  = folded_snr(series, kPeriod, 0.7, 1.0, &w);
+        REQUIRE_THAT(got, WithinAbs(kSnr, 0.05));
+        REQUIRE(w > kBins / 2);
+    }
+
+    SECTION("inject matches GLRT S/N under skewed and gapped ts_v") {
+        std::vector<float> ts_v(kSamps, 0.0F);
+        for (loki::SizeType i = 0; i < kSamps; ++i) {
+            if ((i >= 2000 && i < 4500) || (i >= 10000 && i < 12000)) {
+                ts_v[i] = 0.0F;
+            } else {
+                const double phase_skew =
+                    0.2 + (2.5 * static_cast<double>(i % kBins) /
+                           static_cast<double>(kBins));
+                const double time_ramp = 0.5 + (static_cast<double>(i) /
+                                                static_cast<double>(kSamps));
+                ts_v[i] = static_cast<float>(phase_skew * time_ramp);
+            }
+        }
+
+        // Narrow pulse (ducy = 0.1, ducy_max = 0.2, wtsp = 1.5)
+        {
+            std::vector<float> ts_e(kSamps, 0.0F);
+            const loki::simulation::PulseSignalConfig cfg(
+                kPeriod, kDt, kSamps, kSnr, /*ducy=*/0.1, "derivative", {},
+                std::nullopt, 301);
+            const double scale =
+                cfg.inject(ts_e, ts_v, kBins, "gaussian", 0.4, 0.2, 1.5);
+            REQUIRE(scale > 0.0);
+            for (loki::SizeType i = 0; i < kSamps; ++i) {
+                if (ts_v[i] == 0.0F) {
+                    REQUIRE(ts_e[i] == 0.0F);
+                }
+            }
+            loki::SizeType w = 0;
+            const double got =
+                folded_glrt_snr(ts_e, ts_v, kDt, kPeriod, kBins, 0.2, 1.5, &w);
+            REQUIRE_THAT(got, WithinAbs(kSnr, 1e-3));
+            REQUIRE(w >= 1U);
+            REQUIRE(w <= 6U);
+        }
+
+        // Wide pulse (ducy = 0.7, ducy_max = 0.8, wtsp = 1.5)
+        {
+            std::vector<float> ts_e(kSamps, 0.0F);
+            const loki::simulation::PulseSignalConfig cfg(
+                kPeriod, kDt, kSamps, kSnr, /*ducy=*/0.7, "derivative", {},
+                std::nullopt, 302);
+            const double scale =
+                cfg.inject(ts_e, ts_v, kBins, "boxcar", 0.5, 0.8, 1.5);
+            REQUIRE(scale > 0.0);
+            for (loki::SizeType i = 0; i < kSamps; ++i) {
+                if (ts_v[i] == 0.0F) {
+                    REQUIRE(ts_e[i] == 0.0F);
+                }
+            }
+            loki::SizeType w = 0;
+            const double got =
+                folded_glrt_snr(ts_e, ts_v, kDt, kPeriod, kBins, 0.8, 1.5, &w);
+            REQUIRE_THAT(got, WithinAbs(kSnr, 1e-3));
+            REQUIRE(w > kBins / 2);
+        }
+    }
+
+    SECTION("invalid ducy_max and wtsp throw") {
+        loki::simulation::PulseSignalConfig cfg(kPeriod, kDt, kSamps, kSnr, 0.1,
+                                                "derivative", {}, std::nullopt,
+                                                401);
+        std::vector<float> ts_e(kSamps, 0.0F);
+        const std::vector<float> ts_v(kSamps, 1.0F);
+        REQUIRE_THROWS(cfg.generate("gaussian", 0.5, 5, 1e-2, 1.2, 1.5));
+        REQUIRE_THROWS(cfg.generate("gaussian", 0.5, 5, 1e-2, 0.5, 0.0));
+        REQUIRE_THROWS(
+            cfg.inject(ts_e, ts_v, kBins, "gaussian", 0.5, 1.2, 1.5));
+        REQUIRE_THROWS(
+            cfg.inject(ts_e, ts_v, kBins, "gaussian", 0.5, 0.5, 0.0));
     }
 }

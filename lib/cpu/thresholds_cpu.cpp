@@ -4,6 +4,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -38,6 +40,7 @@
 #include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/score_engine.hpp"
 #include "lib/detection/thresholds_engine.hpp"
@@ -971,6 +974,53 @@ HighFive::CompoundType create_compound_state() {
     };
 }
 
+void warn_threshold_saturation(std::span<const float> path,
+                               std::span<const float> thresholds,
+                               std::string_view who) {
+    if (path.empty() || thresholds.empty()) {
+        return;
+    }
+    const float ceiling = thresholds.back();
+    for (SizeType s = 0; s < path.size(); ++s) {
+        if (path[s] >= ceiling - 1e-5F) {
+            spdlog::warn(
+                "{}: selected threshold at stage {} ({:.4f}) saturates the "
+                "threshold grid ceiling ({:.4f})",
+                who, s, path[s], ceiling);
+            return;
+        }
+    }
+}
+
+void warn_under_matched_boxcar(std::span<const SizeType> widths,
+                               float ref_ducy,
+                               SizeType nbins,
+                               float s0) {
+    if (widths.empty()) {
+        return;
+    }
+    const double fwhm_bins = static_cast<double>(ref_ducy) *
+                             static_cast<double>(nbins) *
+                             std::sqrt(std::numbers::ln2 / std::numbers::ln10);
+    if (static_cast<double>(widths.back()) < 1.2 * fwhm_bins) {
+        spdlog::warn(
+            "DynamicThresholdScheme: max boxcar width {} is narrower than "
+            "1.2 * FWHM ({:.2f} bins for ref_ducy={:.3g}, nbins={}); "
+            "profile boxcar S/N s0={:.4f} may be under-matched "
+            "(increase ducy_max)",
+            widths.back(), 1.2 * fwhm_bins, ref_ducy, nbins, s0);
+    }
+}
+
+float compute_bias_snr(float snr_final, float profile_s0, SizeType nstages) {
+    const float eff_snr =
+        (profile_s0 == 1.0F)
+            ? snr_final
+            : static_cast<float>(static_cast<double>(snr_final) /
+                                 static_cast<double>(profile_s0));
+    return eff_snr / static_cast<float>(std::sqrt(nstages + 1));
+}
+
 // CPU-specific implementation
 class ThresholdsCpuEngine final : public detail::ThresholdsEngine {
 public:
@@ -996,6 +1046,7 @@ public:
         : m_branching_pattern(branching_pattern.begin(),
                               branching_pattern.end()),
           m_ref_ducy(ref_ducy),
+          m_snr_final(snr_final),
           m_ntrials(ntrials),
           m_ducy_max(ducy_max),
           m_wtsp(wtsp),
@@ -1049,33 +1100,56 @@ public:
                  .batch_size        = 1},
                 1, "ThresholdsCpu");
         }
-        m_profile    = simulation::generate_folded_profile(nbins, ref_ducy);
-        m_thresholds = detail::compute_thresholds(0.1F, snr_final, nthresholds);
-        m_probs      = detail::compute_probs(nprobs, prob_min);
-        m_nprobs     = m_probs.size();
-        m_nbins      = m_profile.size();
-        m_nstages    = m_branching_pattern.size();
-        m_nthresholds = m_thresholds.size();
+        m_profile.assign(nbins, 0.0F);
+        if (!detail::maybe_fill_erf_dts_profile(m_profile, nbins, ref_ducy)) {
+            simulation::generate_folded_profile(m_profile, nbins, ref_ducy);
+        }
+        m_probs   = detail::compute_probs(nprobs, prob_min);
+        m_nprobs  = m_probs.size();
+        m_nbins   = m_profile.size();
+        m_nstages = m_branching_pattern.size();
         m_box_score_widths =
             detection::generate_box_width_trials(m_nbins, m_ducy_max, m_wtsp);
         m_nthreads    = std::max(m_nthreads, 1);
         m_timer_stats = search::TimerStats(m_nthreads);
 
-        m_bias_snr = snr_final / static_cast<float>(std::sqrt(m_nstages + 1));
+        m_profile_s0 = detail::compute_dts_profile_s0(
+            std::span<const float>(m_profile).first(m_nbins),
+            m_box_score_widths);
+        warn_under_matched_boxcar(m_box_score_widths, m_ref_ducy, m_nbins,
+                                  m_profile_s0);
+        m_bias_snr = compute_bias_snr(snr_final, m_profile_s0, m_nstages);
         m_seed     = seed.value_or(std::random_device{}());
         if (beam_guess == detail::BeamGuess::kWindow) {
             // Data-driven beam: every threshold a feasible path may use, and
             // all transitions between consecutive beams (see run()).
-            m_beam = detail::window_scheme(
-                simulate_h1_scores(detail::kWindowTrials,
-                                   detail::derive_seed(m_seed, kPilotSalt)),
-                detail::kWindowTrials, m_nstages, m_probs.front());
+            const auto pilot = simulate_h1_scores(
+                detail::kWindowTrials, detail::derive_seed(m_seed, kPilotSalt));
+            const auto last_row = std::span(pilot).subspan(
+                (m_nstages - 1) * detail::kWindowTrials, detail::kWindowTrials);
+            std::vector<float> last_sorted(last_row.begin(), last_row.end());
+            const SizeType p99_idx = std::min(
+                static_cast<SizeType>(std::floor(
+                    0.99 * static_cast<double>(detail::kWindowTrials))),
+                detail::kWindowTrials - 1);
+            std::ranges::nth_element(last_sorted,
+                                     last_sorted.begin() +
+                                         static_cast<std::ptrdiff_t>(p99_idx));
+            const float pilot_h1_p99 = last_sorted[p99_idx];
+            m_thresholds             = detail::compute_thresholds(
+                0.1F, std::max(snr_final + 5.0F, pilot_h1_p99), nthresholds);
+            m_nthresholds = m_thresholds.size();
+            m_beam        = detail::window_scheme(pilot, detail::kWindowTrials,
+                                                  m_nstages, m_probs.front());
             m_guess_path.resize(m_nstages);
             std::ranges::transform(
                 m_beam.lo, m_beam.hi, m_guess_path.begin(),
                 [](float lo, float hi) { return 0.5F * (lo + hi); });
             m_all_transitions = true;
         } else {
+            m_thresholds =
+                detail::compute_thresholds(0.1F, snr_final + 5.0F, nthresholds);
+            m_nthresholds = m_thresholds.size();
             if (beam_guess == detail::BeamGuess::kPilot) {
                 m_guess_path = detail::pilot_guess_scheme(
                     simulate_h1_scores(detail::kPilotGuessTrials,
@@ -1136,9 +1210,11 @@ public:
 
     std::vector<float> get_best_path_thresholds(float min_pd) const override {
         check_simulate("get_best_path_thresholds");
-        return detail::get_best_path_thresholds(
+        auto path = detail::get_best_path_thresholds(
             std::span<const State>(m_states.data(), m_states.size()),
             m_thresholds, m_probs, m_nstages, m_nthresholds, m_nprobs, min_pd);
+        warn_threshold_saturation(path, m_thresholds, "ThresholdsCpu");
+        return path;
     }
 
     // Methods
@@ -1209,14 +1285,15 @@ public:
             "dynscheme_{}_nstages_{:03d}_nthresh_{:03d}_nprobs_{:03d}_"
             "ntrials_{:04d}_snr_{:04.1f}_ducy_{:04.2f}_beam_{:03.1f}.h5",
             mode_to_string(m_mode), m_nstages, m_nthresholds, m_nprobs,
-            m_ntrials, m_thresholds.back(), m_ref_ducy, m_beam_width);
+            m_ntrials, m_snr_final, m_ref_ducy, m_beam_width);
         std::filesystem::create_directories(outdir);
         const std::filesystem::path filepath =
             std::filesystem::path(outdir) / filebase;
         HighFive::File file(filepath, HighFive::File::Overwrite);
         // Save simple attributes
         file.createAttribute("ntrials", m_ntrials);
-        file.createAttribute("snr_final", m_thresholds.back());
+        file.createAttribute("snr_final", m_snr_final);
+        file.createAttribute("profile_boxcar_s0", m_profile_s0);
         file.createAttribute("ref_ducy", m_ref_ducy);
         file.createAttribute("ducy_max", m_ducy_max);
         file.createAttribute("wtsp", m_wtsp);
@@ -1598,6 +1675,7 @@ private:
 
     std::vector<float> m_branching_pattern;
     float m_ref_ducy;
+    float m_snr_final;
     SizeType m_ntrials;
     float m_ducy_max;
     float m_wtsp;
@@ -1615,6 +1693,7 @@ private:
     SizeType m_nstages;
     SizeType m_nthresholds;
     std::vector<SizeType> m_box_score_widths;
+    float m_profile_s0{1.0F};
     float m_bias_snr;
     std::vector<float> m_guess_path;
     detail::BeamBounds m_beam;
@@ -1978,11 +2057,15 @@ std::vector<State> determine_scheme(std::span<const float> survive_probs,
                              "stages");
 
     const auto nstages = branching_pattern.size();
-    const auto profile = simulation::generate_folded_profile(nbins, ref_ducy);
+    std::vector<float> profile(nbins, 0.0F);
+    if (!detail::maybe_fill_erf_dts_profile(profile, nbins, ref_ducy)) {
+        simulation::generate_folded_profile(profile, nbins, ref_ducy);
+    }
     const auto box_score_widths =
         detection::generate_box_width_trials(nbins, ducy_max, wtsp);
-    const auto bias_snr =
-        snr_final / std::sqrt(static_cast<float>(nstages + 1));
+    const float profile_s0 =
+        detail::compute_dts_profile_s0(profile, box_score_widths);
+    const auto bias_snr      = compute_bias_snr(snr_final, profile_s0, nstages);
     const float var_init     = 1.0F;
     const auto initial_state = State::initial();
     // Stages after the path stops stay empty

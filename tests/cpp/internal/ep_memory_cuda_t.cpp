@@ -7,7 +7,9 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -204,6 +206,16 @@ TEST_CASE("CUDA EP memory model matches the prune irfft scratch",
     constexpr std::array<bool, 2> kKadanes{false, true};
     const std::array<SizeType, 2> kBinCounts{kNbins, SizeType{1024}};
     for (const bool kadane : kKadanes) {
+        std::optional<std::string> prev_arm;
+        bool had_prev = false;
+        if (kadane) {
+            if (const char* cur = std::getenv("LOKI_BENCH_SINGLE_ARM");
+                cur != nullptr) {
+                prev_arm = cur;
+                had_prev = true;
+            }
+            ::setenv("LOKI_BENCH_SINGLE_ARM", "alpha", 1);
+        }
         for (const SizeType nbins : kBinCounts) {
             CAPTURE(kadane, nbins);
             const auto fourier = create_prune_dp_functs_cuda<ComplexTypeCUDA>(
@@ -218,6 +230,13 @@ TEST_CASE("CUDA EP memory model matches the prune irfft scratch",
                 /*device_id=*/0);
             CHECK(bytes_of(time_domain) ==
                   ep_cuda_scorer_scratch_bytes(ctx, kBranchMax));
+        }
+        if (kadane) {
+            if (had_prev) {
+                ::setenv("LOKI_BENCH_SINGLE_ARM", prev_arm->c_str(), 1);
+            } else {
+                ::unsetenv("LOKI_BENCH_SINGLE_ARM");
+            }
         }
     }
 }

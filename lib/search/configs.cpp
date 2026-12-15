@@ -35,6 +35,7 @@
 #include "lib/detail/toml_schema.hpp"
 #include "lib/detail/toml_utils.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/score_variant.hpp"
 #include "lib/search/config_keys.hpp"
 #include "lib/search/ep_support.hpp"
 
@@ -1476,6 +1477,7 @@ public:
     FFASearchConfig with_score_mode(detection::ScoreMode mode) const {
         auto copy          = std::make_unique<Impl>(*this);
         copy->m_score_mode = mode;
+        copy->validate();
         return FFASearchConfig(std::move(copy));
     }
 
@@ -1695,6 +1697,15 @@ private:
                 fmt::format(
                     "param_limits[{}] must be increasing (got [{}, {}])",
                     iparam, param_limit.min, param_limit.max));
+        }
+        if (m_use_boxcar_kadane &&
+            (detection::detail::active_single_boxcar_arm() !=
+                 detection::detail::SingleBoxcarArm::kAlpha ||
+             m_score_mode != detection::ScoreMode::kBoxcarGlrt)) {
+            throw std::invalid_argument(
+                "use_boxcar_kadane is incompatible with calibrated GLRT and "
+                "double-boxcar scoring (requires legacy uncentered alpha arm "
+                "with boxcar_glrt)");
         }
     }
 
