@@ -2697,6 +2697,11 @@ refold_json(const RefoldCli& cli,
             out += fmt::format(", \"z2m_stat\": {}, \"z2m_harmonics\": {}",
                                json_number(r.z2m_stat), r.z2m_harmonics);
         }
+        if (cli.options.double_diag) {
+            out += fmt::format(
+                ", \"snr_double\": {}, \"double_w1\": {}, \"double_w2\": {}",
+                json_number(r.snr_double), r.double_w1, r.double_w2);
+        }
         if (cli.profile) {
             out += fmt::format(", \"profile\": {}", list(r.profile));
         }
@@ -2768,19 +2773,31 @@ refold_text(const RefoldCli& cli,
                        r.split_snr.size(), r.start_bin, r.width, parts)) +
                    "\n";
         }
-        if (cli.options.all_widths_diag || cli.options.z2m_diag) {
+        if (cli.options.all_widths_diag || cli.options.z2m_diag ||
+            cli.options.double_diag) {
             std::string diag = "    diag:";
+            bool any_diag    = false;
             if (cli.options.all_widths_diag) {
                 diag +=
                     fmt::format(" all-widths S/N {:.2f} ({}/{})",
                                 r.snr_all_widths, r.width_all_widths, r.nbins);
+                any_diag = true;
             }
             if (cli.options.z2m_diag) {
-                if (cli.options.all_widths_diag) {
+                if (any_diag) {
                     diag += ";";
                 }
                 diag += fmt::format(" Z^2_{} = {:.2f}", r.z2m_harmonics,
                                     r.z2m_stat);
+                any_diag = true;
+            }
+            if (cli.options.double_diag) {
+                if (any_diag) {
+                    diag += ";";
+                }
+                diag += fmt::format(" double S/N {:.2f} (w1={}, w2={}/{})",
+                                    r.snr_double, r.double_w1, r.double_w2,
+                                    r.nbins);
             }
             out += con.muted(diag) + "\n";
         }
@@ -4405,6 +4422,10 @@ int main(int argc, char** argv) {
     grp_refold_grid->add_flag(
         "--z2m-diag", refold_cli.options.z2m_diag,
         "Also report Fourier Z^2_m harmonic diagnostic on the best fold");
+    grp_refold_grid->add_flag(
+        "--double-diag", refold_cli.options.double_diag,
+        "Also report exhaustive double-boxcar GLRT diagnostic on the best "
+        "fold");
     auto* grp_refold_io = refold->add_option_group("Input and output");
     grp_refold_io
         ->add_option("-c,--config", refold_cli.config,

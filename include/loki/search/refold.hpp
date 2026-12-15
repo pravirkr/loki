@@ -81,6 +81,7 @@ struct RefoldOptions {
     /// Optional diagnostics evaluated on the best fold (never replace S/N).
     bool all_widths_diag{false};
     bool z2m_diag{false};
+    bool double_diag{false};
 };
 
 struct RefoldResult {
@@ -107,6 +108,10 @@ struct RefoldResult {
     /// Optional Fourier Z^2_m harmonic diagnostic on the best fold.
     float z2m_stat{0.0F};
     SizeType z2m_harmonics{0};
+    /// Optional exhaustive double-boxcar GLRT diagnostic on the best fold.
+    float snr_double{0.0F};
+    SizeType double_w1{0};
+    SizeType double_w2{0};
 };
 
 /**

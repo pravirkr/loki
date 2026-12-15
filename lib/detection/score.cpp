@@ -4,7 +4,6 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -113,8 +112,7 @@ snr_boxcar_3d_max_with_cache_impl(const float* __restrict__ arr,
                                   SizeType* __restrict__ indices_filtered,
                                   float threshold,
                                   BoxcarWidthsCache& cache) {
-    const auto arm                   = detail::active_single_boxcar_arm();
-    const float eta_floor            = detail::active_glrt_eta_floor();
+    constexpr float kEtaFloor        = detail::kGlrtDefaultEtaFloor;
     const bool do_filter             = (indices_filtered != nullptr);
     const auto canon_wmax            = cache.canon_wmax;
     const auto ncanon                = cache.canon_widths.size();
@@ -122,119 +120,47 @@ snr_boxcar_3d_max_with_cache_impl(const float* __restrict__ arr,
     const auto* __restrict__ cflags  = cache.canon_flags.data();
     SizeType nprofiles_passing       = 0;
 
-    if (arm == detail::SingleBoxcarArm::kGlrt) {
-        const SizeType psum_len = nbins + canon_wmax;
-        if (cache.psum_buffer.size() < 2 * psum_len) {
-            cache.psum_buffer.resize(2 * psum_len);
-        }
-        float* __restrict__ pc = cache.psum_buffer.data();
-        float* __restrict__ pd = pc + psum_len;
-
-        std::vector<float> eta_frac_w(ncanon);
-        std::vector<float> eta_frac_off(ncanon);
-        for (SizeType ic = 0; ic < ncanon; ++ic) {
-            const auto ef =
-                detail::glrt_eta_frac(nbins, cwidths[ic], eta_floor);
-            eta_frac_w[ic]   = ef.w;
-            eta_frac_off[ic] = ef.off;
-        }
-
-        for (SizeType i = 0; i < nprofiles; ++i) {
-            const SizeType base_idx            = i * 2 * nbins;
-            const float* __restrict__ ts_e_ptr = arr + base_idx;
-            const float* __restrict__ ts_v_ptr = arr + base_idx + nbins;
-            const auto params = detail::ev_glrt_circular_prefix(
-                ts_e_ptr, ts_v_ptr, pc, pd, nbins, psum_len);
-            float max_snr = 0.0F;
-            if (params.valid && ncanon > 0) {
-                max_snr = std::numeric_limits<float>::lowest();
-                for (SizeType ic = 0; ic < ncanon; ++ic) {
-                    if ((cflags[ic] & detail::kCanonNeedNeg) != 0U) {
-                        const auto [snr_pos, snr_neg] =
-                            detail::glrt_scan_width<true>(
-                                pc, pd, nbins, cwidths[ic], params,
-                                eta_frac_w[ic], eta_frac_off[ic]);
-                        if ((cflags[ic] & detail::kCanonNeedPos) != 0U) {
-                            max_snr = std::max(max_snr, snr_pos);
-                        }
-                        max_snr = std::max(max_snr, snr_neg);
-                    } else {
-                        const auto [snr_pos, snr_neg] =
-                            detail::glrt_scan_width<false>(
-                                pc, pd, nbins, cwidths[ic], params,
-                                eta_frac_w[ic], eta_frac_off[ic]);
-                        (void)snr_neg;
-                        max_snr = std::max(max_snr, snr_pos);
-                    }
-                }
-            }
-            out[i] = max_snr;
-            if (do_filter && max_snr >= threshold) {
-                indices_filtered[nprofiles_passing] = i;
-                ++nprofiles_passing;
-            }
-        }
-        return nprofiles_passing;
+    const SizeType psum_len = nbins + canon_wmax;
+    if (cache.psum_buffer.size() < 2 * psum_len) {
+        cache.psum_buffer.resize(2 * psum_len);
     }
+    float* __restrict__ pc = cache.psum_buffer.data();
+    float* __restrict__ pd = pc + psum_len;
 
-    // Use precomputed values from cache (alpha / centred_alpha arms)
-    const auto* __restrict__ widths  = cache.widths.data();
-    const auto wmax                  = cache.wmax;
-    const auto ntemplates            = cache.ntemplates;
-    const auto* __restrict__ h_vals  = cache.h_vals.data();
-    const auto* __restrict__ b_vals  = cache.b_vals.data();
-    auto* __restrict__ psum          = cache.psum_buffer.data();
-    const bool has_wide              = cache.has_wide;
-    const auto* __restrict__ ch_vals = cache.canon_h_vals.data();
-    const auto* __restrict__ cb_vals = cache.canon_b_vals.data();
-    const bool centred      = (arm == detail::SingleBoxcarArm::kCentredAlpha);
-    const SizeType psum_len = nbins + (has_wide ? canon_wmax : wmax);
+    std::vector<float> eta_frac_w(ncanon);
+    std::vector<float> eta_frac_off(ncanon);
+    for (SizeType ic = 0; ic < ncanon; ++ic) {
+        const auto ef    = detail::glrt_eta_frac(nbins, cwidths[ic], kEtaFloor);
+        eta_frac_w[ic]   = ef.w;
+        eta_frac_off[ic] = ef.off;
+    }
 
     for (SizeType i = 0; i < nprofiles; ++i) {
         const SizeType base_idx            = i * 2 * nbins;
         const float* __restrict__ ts_e_ptr = arr + base_idx;
         const float* __restrict__ ts_v_ptr = arr + base_idx + nbins;
-        if (centred) {
-            if (!detail::ev_centred_circular_prefix(ts_e_ptr, ts_v_ptr, psum,
-                                                    nbins, psum_len)) {
-                out[i] = 0.0F;
-                if (do_filter && 0.0F >= threshold) {
-                    indices_filtered[nprofiles_passing] = i;
-                    ++nprofiles_passing;
-                }
-                continue;
-            }
-        } else {
-            detail::ev_circular_prefix(ts_e_ptr, ts_v_ptr, psum, nbins,
-                                       psum_len);
-        }
-        const float sum = psum[nbins - 1];
-
-        // Compute SNR for each width, find maximum
-        float max_snr = std::numeric_limits<float>::lowest();
-        if (!has_wide) {
-            for (SizeType iw = 0; iw < ntemplates; ++iw) {
-                const auto dmax =
-                    utils::diff_max(psum + widths[iw], psum, nbins);
-                const float snr =
-                    ((h_vals[iw] + b_vals[iw]) * dmax) - (b_vals[iw] * sum);
-                max_snr = std::max(max_snr, snr);
-            }
-        } else {
+        const auto params                  = detail::ev_glrt_circular_prefix(
+            ts_e_ptr, ts_v_ptr, pc, pd, nbins, psum_len);
+        float max_snr = 0.0F;
+        if (params.valid && ncanon > 0) {
+            max_snr = std::numeric_limits<float>::lowest();
             for (SizeType ic = 0; ic < ncanon; ++ic) {
-                const float hb    = ch_vals[ic] + cb_vals[ic];
-                const float b_sum = cb_vals[ic] * sum;
                 if ((cflags[ic] & detail::kCanonNeedNeg) != 0U) {
-                    const auto [dmin, dmax] =
-                        detail::diff_min_max(psum + cwidths[ic], psum, nbins);
+                    const auto [snr_pos, snr_neg] =
+                        detail::glrt_scan_width<true>(
+                            pc, pd, nbins, cwidths[ic], params, eta_frac_w[ic],
+                            eta_frac_off[ic]);
                     if ((cflags[ic] & detail::kCanonNeedPos) != 0U) {
-                        max_snr = std::max(max_snr, (hb * dmax) - b_sum);
+                        max_snr = std::max(max_snr, snr_pos);
                     }
-                    max_snr = std::max(max_snr, b_sum - (hb * dmin));
+                    max_snr = std::max(max_snr, snr_neg);
                 } else {
-                    const auto dmax =
-                        utils::diff_max(psum + cwidths[ic], psum, nbins);
-                    max_snr = std::max(max_snr, (hb * dmax) - b_sum);
+                    const auto [snr_pos, snr_neg] =
+                        detail::glrt_scan_width<false>(
+                            pc, pd, nbins, cwidths[ic], params, eta_frac_w[ic],
+                            eta_frac_off[ic]);
+                    (void)snr_neg;
+                    max_snr = std::max(max_snr, snr_pos);
                 }
             }
         }
@@ -415,10 +341,7 @@ BoxcarWidthsCache::BoxcarWidthsCache(std::span<const SizeType> widths,
 
 std::vector<SizeType>
 generate_box_width_trials(SizeType fold_bins, double ducy_max, double wtsp) {
-    const char* env      = std::getenv("LOKI_BENCH_WIDTH_STEP");
-    const bool use_round = env != nullptr && std::string_view(env) == "round";
-    return detail::generate_box_width_trials_impl(fold_bins, ducy_max, wtsp,
-                                                  !use_round);
+    return detail::generate_box_width_trials_impl(fold_bins, ducy_max, wtsp);
 }
 
 void snr_boxcar_1d(std::span<const float> arr,

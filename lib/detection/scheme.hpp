@@ -389,4 +389,45 @@ CalibratedPath calibrate_path(const ThresholdsEngine& engine,
                               float min_pd,
                               const CalibrationOptions& opts);
 
+/// Builds an L2-normalized sum of two bin-integrated wrapped Gaussians (erf)
+/// at center1 = 0.25 and center2 = fmod(0.25 + spec.sep, 1.0) with peak
+/// heights 1.0 and spec.amp_ratio and widths
+/// sigma_k = ducy_k / (2 * sqrt(2 * ln(10))).
+void generate_double_folded_profile(std::span<float> out,
+                                    SizeType nbins,
+                                    const DoubleProfileSpec& spec);
+
+/// Homoscedastic CPU double-boxcar GLRT scorer for DTS (H0 and H1).
+struct DtsDoubleScorer {
+    struct Entry {
+        uint32_t k{1};
+        float hb{0.0F};
+        uint32_t sp{1};
+        uint8_t flags{0};
+    };
+
+    SizeType nbins{0};
+    SizeType max_k{1};
+    float c2{0.0F};
+    std::vector<Entry> entries;
+
+    DtsDoubleScorer() = default;
+    DtsDoubleScorer(SizeType nbins_in,
+                    std::span<const SizeType> widths,
+                    float double_c2);
+
+    /// Score one homoscedastic profile `x[0..nbins-1]` with noise std
+    /// `stdnoise`, using caller scratch `pc` of length >= nbins + max_k + 1.
+    [[nodiscard]] float score_one(std::span<const float> x,
+                                  float stdnoise,
+                                  std::span<float> pc) const noexcept;
+
+    /// Score `nprofiles` contiguous profiles of length `nbins`.
+    void score_batch(std::span<const float> folds,
+                     std::span<float> scores,
+                     SizeType nprofiles,
+                     float stdnoise,
+                     int nthreads) const;
+};
+
 } // namespace loki::detection::detail

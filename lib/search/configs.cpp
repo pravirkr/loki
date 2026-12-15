@@ -35,7 +35,6 @@
 #include "lib/detail/toml_schema.hpp"
 #include "lib/detail/toml_utils.hpp"
 #include "lib/detail/utils.hpp"
-#include "lib/detection/score_variant.hpp"
 #include "lib/search/config_keys.hpp"
 #include "lib/search/ep_support.hpp"
 
@@ -1698,14 +1697,10 @@ private:
                     "param_limits[{}] must be increasing (got [{}, {}])",
                     iparam, param_limit.min, param_limit.max));
         }
-        if (m_use_boxcar_kadane &&
-            (detection::detail::active_single_boxcar_arm() !=
-                 detection::detail::SingleBoxcarArm::kAlpha ||
-             m_score_mode != detection::ScoreMode::kBoxcarGlrt)) {
+        if (m_use_boxcar_kadane) {
             throw std::invalid_argument(
-                "use_boxcar_kadane is incompatible with calibrated GLRT and "
-                "double-boxcar scoring (requires legacy uncentered alpha arm "
-                "with boxcar_glrt)");
+                "use_boxcar_kadane is not supported with calibrated GLRT "
+                "scoring");
         }
     }
 

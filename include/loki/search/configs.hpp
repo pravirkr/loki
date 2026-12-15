@@ -67,6 +67,8 @@ struct FFATomlConfig {
     /// Enable the default finer lower FFA levels (Fourier acceleration FFA and
     /// Fourier multi-parameter EP); false = uniform eta.
     bool eta_ladder{true};
+    /// Maximum pulse duty cycle in (0, 1] (mirrored log-odds widths up to
+    /// nbins - 1).
     double ducy_max{0.2};
     double wtsp{1.5};
     /// Minimum candidate SNR written to final FFA/EP HDF5. Candidate-enabled
@@ -74,9 +76,13 @@ struct FFATomlConfig {
     /// EP output keeps every final leaf. EP threshold design does not use it.
     double snr_min{7.0};
     bool use_fourier{true};
+    /// Rejected under calibrated GLRT scoring; kept false for schema
+    /// compatibility.
     bool use_boxcar_kadane{false};
     /// Scoring statistic used by FFA, EP, DTS, and refold:
-    /// "boxcar_glrt" (default) or "double_boxcar_glrt".
+    /// "boxcar_glrt" (default heteroscedastic GLRT with relative exposure floor
+    /// eta_floor = 0.1) or "double_boxcar_glrt" (opt-in anchored same-width
+    /// double-peak GLRT).
     detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
 
     // [performance]
@@ -182,6 +188,8 @@ public:
     SizeType get_nbins_f() const noexcept;
     double get_eta() const noexcept;
     std::span<const ParamLimit> get_param_limits() const noexcept;
+    /// Maximum pulse duty cycle in (0, 1] (mirrored log-odds widths up to
+    /// nbins - 1).
     double get_ducy_max() const noexcept;
     double get_wtsp() const noexcept;
     bool get_use_fourier() const noexcept;
@@ -205,11 +213,11 @@ public:
     /// design does not use it.
     double get_snr_min() const noexcept;
     SizeType get_max_passing_candidates() const noexcept;
-    /// EP prunes on the Kadane score, a faster approximation of the boxcar
-    /// score. The threshold scheme and the reported scores always use the
-    /// boxcar widths. FFA sweeps and the TOML configs reject it.
+    /// Deprecated flag; always false. Passing true throws
+    /// std::invalid_argument under calibrated GLRT scoring.
     bool get_use_boxcar_kadane() const noexcept;
-    /// Scoring statistic used by FFA, EP, DTS, and refold.
+    /// Scoring statistic used by FFA, EP, DTS, and refold ("boxcar_glrt" or
+    /// "double_boxcar_glrt").
     detection::ScoreMode get_score_mode() const noexcept;
     virtual bool get_use_conservative_tile() const noexcept { return false; }
     double get_tseg_brute() const noexcept;
@@ -355,9 +363,11 @@ public:
     EPSearchConfig& operator=(const EPSearchConfig& other);
 
     // EP-only Getters
-    /// Entropic information limit for EP multipass/pipeline threshold design.
-    /// An omitted target uses parameter count: 1/2 -> 8.5, 3 -> 9.2,
-    /// 4 -> 9.8, 5 (circular) -> 10.0. Independent of snr_min.
+    /// Entropic information limit for EP multipass/pipeline threshold design,
+    /// in calibrated boxcar S/N units (the noise-free boxcar S/N of the
+    /// bin-integrated reference pulse). An omitted target uses parameter count:
+    /// 1/2 -> 8.5, 3 -> 9.2, 4 -> 9.8, 5 (circular) -> 10.0. Independent of
+    /// snr_min.
     double get_target_snr() const noexcept;
     SizeType get_prune_poly_order() const noexcept;
     double get_p_orb_min() const noexcept;
@@ -511,8 +521,8 @@ struct EPTomlConfig : FFATomlConfig {
     EPTomlConfig() { candidates = CandidateOptions::ep_defaults(); }
 
     // [ep]
-    /// Entropic information limit for EP only; empty selects the search
-    /// default.
+    /// Entropic information limit (calibrated boxcar S/N units) for EP only;
+    /// empty selects the search default.
     std::optional<double> target_snr;
     std::string poly_basis{"taylor"}; ///< "taylor" or "chebyshev"
     float min_pd{0.1F};   ///< Requested Pd cutoff, in (0, 1]; shortfalls warn

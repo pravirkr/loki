@@ -25,7 +25,6 @@
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
 #include "loki/detection/thresholds.hpp"
-#include "loki/simulation/simulation.hpp"
 
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/interrupt.hpp"
@@ -33,6 +32,7 @@
 #include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
 #include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/thresholds_engine.hpp"
@@ -119,25 +119,28 @@ void warn_threshold_saturation(std::span<const float> path,
 
 class ThresholdsSharedCpuEngine final : public detail::ThresholdsEngine {
 public:
-    ThresholdsSharedCpuEngine(std::span<const float> branching_pattern,
-                              float ref_ducy,
-                              SizeType nbins,
-                              SizeType ntrials,
-                              SizeType nprobs,
-                              float snr_final,
-                              SizeType nthresholds,
-                              float ducy_max,
-                              float wtsp,
-                              float beam_width,
-                              SizeType trials_start,
-                              int nthreads,
-                              std::optional<uint64_t> seed,
-                              std::string_view guess,
-                              DynamicThresholdMode mode,
-                              float min_pd,
-                              float w_terminal,
-                              float beam_sigma,
-                              float reach_sigma)
+    ThresholdsSharedCpuEngine(
+        std::span<const float> branching_pattern,
+        float ref_ducy,
+        SizeType nbins,
+        SizeType ntrials,
+        SizeType nprobs,
+        float snr_final,
+        SizeType nthresholds,
+        float ducy_max,
+        float wtsp,
+        float beam_width,
+        SizeType trials_start,
+        int nthreads,
+        std::optional<uint64_t> seed,
+        std::string_view guess,
+        DynamicThresholdMode mode,
+        float min_pd,
+        float w_terminal,
+        float beam_sigma,
+        float reach_sigma,
+        ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
+        std::optional<DoubleProfileSpec> double_profile = std::nullopt)
         : m_branching_pattern(branching_pattern.begin(),
                               branching_pattern.end()),
           m_ref_ducy(ref_ducy),
@@ -153,6 +156,7 @@ public:
           m_w(static_cast<double>(w_terminal)),
           m_guess(guess),
           m_mode(mode),
+          m_score_mode(score_mode),
           m_guide_width(beam_sigma),
           m_guide_reach(reach_sigma) {
         if (!is_shared_family(mode)) {
@@ -205,10 +209,14 @@ public:
         m_eval = detail::make_thresholds_cpu(
             branching_pattern, ref_ducy, nbins, ntrials, 2, 0.5F, snr_final,
             nthresholds, ducy_max, wtsp, beam_width, trials_start, "improved",
-            m_nthreads, m_seed, /*simulate=*/false, "analytic");
+            m_nthreads, m_seed, /*simulate=*/false, "analytic", 0.1F, 0.0F,
+            3.0F, 1.0F, m_score_mode, double_profile);
         m_profile.assign(nbins, 0.0F);
-        if (!detail::maybe_fill_erf_dts_profile(m_profile, nbins, ref_ducy)) {
-            simulation::generate_folded_profile(m_profile, nbins, ref_ducy);
+        if (double_profile.has_value()) {
+            detail::generate_double_folded_profile(m_profile, nbins,
+                                                   *double_profile);
+        } else {
+            detail::fill_erf_dts_profile(m_profile, nbins, ref_ducy);
         }
         m_probs   = detail::shared_probability_grid(min_pd, nprobs);
         m_nprobs  = m_probs.size();
@@ -224,6 +232,12 @@ public:
         m_profile_s0 = detail::compute_dts_profile_s0(
             std::span<const float>(m_profile).first(m_nbins),
             m_box_score_widths);
+        if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
+            m_double_c2 = detail::lookup_double_c2(m_nbins, m_box_score_widths,
+                                                   /*multi_stage=*/true);
+            m_double_scorer = detail::DtsDoubleScorer(
+                m_nbins, m_box_score_widths, m_double_c2);
+        }
         m_nh1      = std::min<SizeType>(kSharedH1PerTrial * m_ntrials,
                                         SizeType{1} << 20U);
         m_h1_words = (m_nh1 + 31) / 32;
@@ -438,6 +452,9 @@ public:
         file.createAttribute("wtsp", m_wtsp);
         file.createAttribute("beam_width", m_beam_width);
         file.createAttribute("mode", mode_to_string(m_mode));
+        file.createAttribute("score_mode",
+                             std::string(detection::to_string(m_score_mode)));
+        file.createAttribute("double_c2", m_double_c2);
         file.createAttribute("guess", m_guess);
         file.createAttribute("seed", m_seed);
         file.createAttribute("nthreads", m_nthreads);
@@ -606,6 +623,12 @@ private:
         std::vector<float> noise(m_ntrials * m_nbins);
         std::vector<detection::BoxcarWidthsCache> caches(
             static_cast<SizeType>(m_nthreads), *m_box_cache);
+        std::vector<std::vector<float>> double_pcs;
+        if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
+            double_pcs.assign(
+                static_cast<SizeType>(m_nthreads),
+                std::vector<float>(m_nbins + m_double_scorer.max_k + 1));
+        }
 
         progress::ProgressTracker bar("Computing scheme (shared)", m_nstages,
                                       show_progress);
@@ -732,10 +755,16 @@ private:
                 for (SizeType j = 0; j < m_nbins; ++j) {
                     out[j] = in[j] + nz[j];
                 }
-                m_scores[out_row] = detection::snr_boxcar_max_with_cache(
-                    std::span<const float>(out, m_nbins), m_nbins,
-                    caches[static_cast<SizeType>(omp_get_thread_num())],
-                    stdnoise);
+                const auto tid = static_cast<SizeType>(omp_get_thread_num());
+                if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
+                    m_scores[out_row] = m_double_scorer.score_one(
+                        std::span<const float>(out, m_nbins), stdnoise,
+                        double_pcs[tid]);
+                } else {
+                    m_scores[out_row] = detection::snr_boxcar_max_with_cache(
+                        std::span<const float>(out, m_nbins), m_nbins,
+                        caches[tid], stdnoise);
+                }
             }
             loki::check_interrupt();
 
@@ -900,6 +929,9 @@ private:
     double m_w;
     std::string m_guess;
     DynamicThresholdMode m_mode;
+    ScoreMode m_score_mode{ScoreMode::kBoxcarGlrt};
+    float m_double_c2{0.0F};
+    detail::DtsDoubleScorer m_double_scorer;
     float m_guide_width;
     float m_guide_reach;
 
@@ -960,12 +992,14 @@ make_thresholds_shared_cpu(std::span<const float> branching_pattern,
                            float min_pd,
                            float w_terminal,
                            float beam_sigma,
-                           float reach_sigma) {
+                           float reach_sigma,
+                           ScoreMode score_mode,
+                           std::optional<DoubleProfileSpec> double_profile) {
     return std::make_unique<ThresholdsSharedCpuEngine>(
         branching_pattern, ref_ducy, nbins, ntrials, nprobs, snr_final,
         nthresholds, ducy_max, wtsp, beam_width, trials_start, nthreads, seed,
         guess, dynamic_threshold_mode_from_string(mode), min_pd, w_terminal,
-        beam_sigma, reach_sigma);
+        beam_sigma, reach_sigma, score_mode, double_profile);
 }
 
 } // namespace detail

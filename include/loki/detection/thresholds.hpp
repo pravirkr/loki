@@ -13,6 +13,7 @@
 
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 
 namespace loki::detection {
 
@@ -185,9 +186,18 @@ inline std::string pd_policy_to_string(PdPolicy p) {
     return "unknown";
 }
 
+/// Optional double-Gaussian H1 reference profile for DTS.
+struct DoubleProfileSpec {
+    float sep{0.5F};       ///< Phase separation between peaks in (0, 1)
+    float amp_ratio{1.0F}; ///< Secondary / primary amplitude ratio > 0
+    float ducy1{0.05F};    ///< Primary peak FWTM in (0, 1)
+    float ducy2{0.05F};    ///< Secondary peak FWTM in (0, 1)
+};
+
 /// Settings of modes "shared" and "descent"; mode "improved" ignores
-/// them. Mode "descent" uses min_pd, w_terminal, fap, final_threshold,
-/// pd_policy and the descent_* fields.
+/// them except for score_mode and double_profile. Mode "descent" uses min_pd,
+/// w_terminal, fap, final_threshold, pd_policy, score_mode, double_profile
+/// and the descent_* fields.
 struct SharedOptions {
     /// Target Pd. Anchors the probability grid: @p nprobs bins from min_pd to
     /// 1, plus at most 16 below it down to min_pd / 2 (the constructor's
@@ -232,6 +242,10 @@ struct SharedOptions {
     /// Mode "descent": kPin (default) minimises C at Pd = min_pd; kFree
     /// minimises L = C / Pd subject to Pd >= min_pd.
     PdPolicy pd_policy = PdPolicy::kPin;
+    /// Scoring statistic used for H0 and H1 profiles in DTS.
+    ScoreMode score_mode = ScoreMode::kBoxcarGlrt;
+    /// Optional double-Gaussian reference profile for H1 simulation.
+    std::optional<DoubleProfileSpec> double_profile = std::nullopt;
 };
 
 /// How the Pd of a returned schedule compares with the target.
@@ -483,15 +497,18 @@ private:
 /// Monte Carlo of one fixed threshold per stage, as
 /// DynamicThresholdScheme::evaluate(). Unset `seed` draws a random one;
 /// deterministic per (seed, thresholds, ntrials).
-std::vector<State> evaluate_scheme(std::span<const float> thresholds,
-                                   std::span<const float> branching_pattern,
-                                   float ref_ducy,
-                                   SizeType nbins               = 64,
-                                   SizeType ntrials             = 1024,
-                                   float snr_final              = 8.0F,
-                                   float ducy_max               = 0.3F,
-                                   float wtsp                   = 1.0F,
-                                   std::optional<uint64_t> seed = std::nullopt);
+std::vector<State>
+evaluate_scheme(std::span<const float> thresholds,
+                std::span<const float> branching_pattern,
+                float ref_ducy,
+                SizeType nbins               = 64,
+                SizeType ntrials             = 1024,
+                float snr_final              = 8.0F,
+                float ducy_max               = 0.3F,
+                float wtsp                   = 1.0F,
+                std::optional<uint64_t> seed = std::nullopt,
+                ScoreMode score_mode         = ScoreMode::kBoxcarGlrt,
+                std::optional<DoubleProfileSpec> double_profile = std::nullopt);
 
 /// The thresholds that keep a fraction `survive_probs` of the noise at each
 /// stage. Unset `seed` draws a random one; deterministic per (seed, inputs).

@@ -26,16 +26,6 @@ namespace loki::core::detail {
 
 constexpr uint32_t kWarpSize = 32;
 
-// Same expression as detection::fold_norm_bin (score_cuda.cu).
-__device__ __forceinline__ float fold_norm_bin(float e, float v) {
-    return (v > 0.0F) ? (e * rsqrtf(v)) : 0.0F;
-}
-
-__device__ __forceinline__ float
-centred_fold_norm_bin(float e, float v, float mu_hat) {
-    return (v > 0.0F) ? (fmaf(-mu_hat, v, e) * rsqrtf(v)) : 0.0F;
-}
-
 __device__ __forceinline__ double warp_allreduce_sum_f64(double val) {
     constexpr unsigned int kFullMask = 0xFFFFFFFFU;
     val += __shfl_xor_sync(kFullMask, val, 16);
@@ -270,8 +260,6 @@ constexpr uint32_t kMaxWidthGroup = 32;
 
 struct WidthConsts {
     int w[kMaxWidths];
-    float h[kMaxWidths];
-    float b[kMaxWidths];
     int pos_iw[kMaxWidths];
     int neg_iw[kMaxWidths];
     uint32_t ncanon;
@@ -291,8 +279,6 @@ struct WidthConsts {
 // same accessors as WidthConsts, with metadata stored in shared memory.
 struct WidthConstsView {
     int* w;
-    float* h;
-    float* b;
     int* pos_iw;
     int* neg_iw;
     uint32_t* meta; // [0] = ncanon, [1] = has_wide
@@ -306,21 +292,19 @@ struct WidthConstsView {
 };
 
 __host__ __device__ constexpr uint32_t width_consts_bytes(uint32_t nwidths) {
-    return ((nwidths * 5U) + 2U) * 4U;
+    return ((nwidths * 3U) + 2U) * 4U;
 }
 
 __device__ __forceinline__ WidthConstsView width_consts_at(unsigned char* p,
                                                            uint32_t nwidths) {
     auto* w      = reinterpret_cast<int*>(p);
-    auto* h      = reinterpret_cast<float*>(w + nwidths);
-    auto* b      = h + nwidths;
-    auto* pos_iw = reinterpret_cast<int*>(b + nwidths);
+    auto* pos_iw = w + nwidths;
     auto* neg_iw = pos_iw + nwidths;
     auto* meta   = reinterpret_cast<uint32_t*>(neg_iw + nwidths);
-    return {w, h, b, pos_iw, neg_iw, meta};
+    return {w, pos_iw, neg_iw, meta};
 }
 
-// Per-width boxcar constants, the same expressions as the scorers.
+// Per-width canonical boxcar table.
 // When any width > nb / 2, builds the deduplicated canonical table
 // (k = min(w, nb - w) <= nb / 2) with pos_iw/neg_iw mapping back to original
 // indices. When all widths <= nb / 2, has_wide == 0 and slots match widths[].
@@ -345,14 +329,7 @@ __device__ __forceinline__ void load_width_consts(const uint32_t* widths,
     }
     if (has_wide == 0U) {
         for (uint32_t iw = 0; iw < nwidths; ++iw) {
-            const int w = static_cast<int>(widths[iw]);
-            const float h =
-                sqrtf(static_cast<float>(nb - w) / static_cast<float>(nb * w));
-            const float b =
-                static_cast<float>(w) * h / static_cast<float>(nb - w);
-            s_wc.w[iw]      = w;
-            s_wc.h[iw]      = h;
-            s_wc.b[iw]      = b;
+            s_wc.w[iw]      = static_cast<int>(widths[iw]);
             s_wc.pos_iw[iw] = static_cast<int>(iw);
             s_wc.neg_iw[iw] = -1;
         }
@@ -372,13 +349,7 @@ __device__ __forceinline__ void load_width_consts(const uint32_t* widths,
             }
         }
         if (found == ncanon) {
-            const float h =
-                sqrtf(static_cast<float>(nb - k) / static_cast<float>(nb * k));
-            const float b =
-                static_cast<float>(k) * h / static_cast<float>(nb - k);
             s_wc.w[ncanon]      = k;
-            s_wc.h[ncanon]      = h;
-            s_wc.b[ncanon]      = b;
             s_wc.pos_iw[ncanon] = is_wide ? -1 : static_cast<int>(iw);
             s_wc.neg_iw[ncanon] = is_wide ? static_cast<int>(iw) : -1;
             ++ncanon;
@@ -408,393 +379,6 @@ struct EmitSink {
         emit(args, index_base + iw, snr);
     }
 };
-
-// Boxcar S/N of one profile for every width, one warp per profile. row[i]
-// is the inclusive prefix sum of the normalized bins. Each lane loads a
-// window start once and updates the maximum of every width; the maximum is
-// order-independent. kSerialFormula selects the wrapped-window expression of
-// the thread kernel, (total - lo) + hi; the warp kernel uses
-// (total + hi) - lo. Chunks of 32 window starts where no window wraps (warp
-// uniform) skip the wrap logic.
-// sink(iw, snr) receives the S/N of each width on lane 0, or (kLaneSink) on
-// one lane per width, after a single multi-value reduction of the maxima.
-// Scores widths [iw0, iw0 + NW) of the nwidths.
-template <bool kSerialFormula,
-          uint32_t NW,
-          class WC,
-          class Sink,
-          bool kLaneSink = false>
-__device__ __forceinline__ void score_profile_warp(const float* row,
-                                                   float total_sum,
-                                                   int nb,
-                                                   const WC& s_wc,
-                                                   uint32_t nwidths,
-                                                   Sink&& sink,
-                                                   int lane_id,
-                                                   uint32_t iw0 = 0) {
-    if (s_wc.get_has_wide() == 0U) {
-        nwidths -= iw0;
-        float mx[NW];
-        int wv[NW];
-        int wmax = 1;
-#pragma unroll
-        for (uint32_t iw = 0; iw < NW; ++iw) {
-            mx[iw] = cuda::std::numeric_limits<float>::lowest();
-            wv[iw] = (iw < nwidths) ? s_wc.w[iw0 + iw] : 1;
-            wmax   = max(wmax, wv[iw]);
-        }
-        for (int base = 0; base < nb; base += static_cast<int>(kWarpSize)) {
-            const int j = base + lane_id;
-            if (base + static_cast<int>(kWarpSize) + wmax - 2 < nb) {
-                // No window of this chunk wraps: hi - lo for every width.
-                const float lo    = (j > 0) ? row[j - 1] : 0.0F;
-                const float* hi_p = row + (j - 1);
-#pragma unroll
-                for (uint32_t iw = 0; iw < NW; ++iw) {
-                    if (iw < nwidths) {
-                        mx[iw] = fmaxf(mx[iw], hi_p[wv[iw]] - lo);
-                    }
-                }
-                continue;
-            }
-            if (j >= nb) {
-                continue;
-            }
-            const float lo = (j > 0) ? row[j - 1] : 0.0F;
-#pragma unroll
-            for (uint32_t iw = 0; iw < NW; ++iw) {
-                if (iw < nwidths) {
-                    const int idx   = j + wv[iw] - 1;
-                    const bool wrap = idx >= nb;
-                    const float hi  = row[wrap ? idx - nb : idx];
-                    float window_sum;
-                    if constexpr (kSerialFormula) {
-                        window_sum = wrap ? ((total_sum - lo) + hi) : (hi - lo);
-                    } else {
-                        window_sum = wrap ? ((total_sum + hi) - lo) : (hi - lo);
-                    }
-                    mx[iw] = fmaxf(mx[iw], window_sum);
-                }
-            }
-        }
-        if constexpr (kLaneSink) {
-            // Slots past nwidths hold lowest() and are not emitted.
-            constexpr uint32_t P = NW <= 8 ? 8 : (NW <= 16 ? 16 : 32);
-            static_assert(NW <= 32, "at most 32 widths per group");
-            float vals[P];
-#pragma unroll
-            for (uint32_t iw = 0; iw < P; ++iw) {
-                vals[iw] = iw < NW ? mx[iw]
-                                   : cuda::std::numeric_limits<float>::lowest();
-            }
-            warp_reduce_max_multi<P>(vals, lane_id);
-            const uint32_t iw = warp_max_owner<P>(lane_id);
-            const bool owner  = (lane_id & static_cast<int>((32 / P) - 1)) == 0;
-            if (owner && iw < nwidths && iw < NW) {
-                const float h   = s_wc.h[iw0 + iw];
-                const float b   = s_wc.b[iw0 + iw];
-                const float snr = ((h + b) * vals[0]) - (b * total_sum);
-                sink(iw0 + iw, snr);
-            }
-        } else {
-#pragma unroll
-            for (uint32_t iw = 0; iw < NW; ++iw) {
-                if (iw < nwidths) {
-                    const float max_diff = warp_reduce_max(mx[iw]);
-                    if (lane_id == 0) {
-                        const float h = s_wc.h[iw0 + iw];
-                        const float b = s_wc.b[iw0 + iw];
-                        const float snr =
-                            ((h + b) * max_diff) - (b * total_sum);
-                        sink(iw0 + iw, snr);
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    // Dual-extrema canonical scan for wide widths (k <= nb / 2).
-    const uint32_t rem = s_wc.get_ncanon() - iw0;
-    float mx[NW];
-    float mn[NW];
-    int wv[NW];
-    int wmax = 1;
-#pragma unroll
-    for (uint32_t ic = 0; ic < NW; ++ic) {
-        mx[ic] = cuda::std::numeric_limits<float>::lowest();
-        mn[ic] = cuda::std::numeric_limits<float>::max();
-        wv[ic] = (ic < rem) ? s_wc.w[iw0 + ic] : 1;
-        wmax   = max(wmax, wv[ic]);
-    }
-    for (int base = 0; base < nb; base += static_cast<int>(kWarpSize)) {
-        const int j = base + lane_id;
-        if (base + static_cast<int>(kWarpSize) + wmax - 2 < nb) {
-            const float lo    = (j > 0) ? row[j - 1] : 0.0F;
-            const float* hi_p = row + (j - 1);
-#pragma unroll
-            for (uint32_t ic = 0; ic < NW; ++ic) {
-                if (ic < rem) {
-                    const float window_sum = hi_p[wv[ic]] - lo;
-                    mx[ic]                 = fmaxf(mx[ic], window_sum);
-                    mn[ic]                 = fminf(mn[ic], window_sum);
-                }
-            }
-            continue;
-        }
-        if (j >= nb) {
-            continue;
-        }
-        const float lo = (j > 0) ? row[j - 1] : 0.0F;
-#pragma unroll
-        for (uint32_t ic = 0; ic < NW; ++ic) {
-            if (ic < rem) {
-                const int idx   = j + wv[ic] - 1;
-                const bool wrap = idx >= nb;
-                const float hi  = row[wrap ? idx - nb : idx];
-                float window_sum;
-                if constexpr (kSerialFormula) {
-                    window_sum = wrap ? ((total_sum - lo) + hi) : (hi - lo);
-                } else {
-                    window_sum = wrap ? ((total_sum + hi) - lo) : (hi - lo);
-                }
-                mx[ic] = fmaxf(mx[ic], window_sum);
-                mn[ic] = fminf(mn[ic], window_sum);
-            }
-        }
-    }
-    if constexpr (kLaneSink) {
-        constexpr uint32_t P = NW <= 8 ? 8 : (NW <= 16 ? 16 : 32);
-        static_assert(NW <= 32, "at most 32 widths per group");
-        float vals_max[P];
-        float vals_min[P];
-#pragma unroll
-        for (uint32_t ic = 0; ic < P; ++ic) {
-            vals_max[ic] =
-                ic < NW ? mx[ic] : cuda::std::numeric_limits<float>::lowest();
-            vals_min[ic] =
-                ic < NW ? mn[ic] : cuda::std::numeric_limits<float>::max();
-        }
-        warp_reduce_max_multi<P>(vals_max, lane_id);
-        warp_reduce_min_multi<P>(vals_min, lane_id);
-        const uint32_t ic = warp_max_owner<P>(lane_id);
-        const bool owner  = (lane_id & static_cast<int>((32 / P) - 1)) == 0;
-        if (owner && ic < rem && ic < NW) {
-            const float h    = s_wc.h[iw0 + ic];
-            const float b    = s_wc.b[iw0 + ic];
-            const int pos_iw = s_wc.pos_iw[iw0 + ic];
-            const int neg_iw = s_wc.neg_iw[iw0 + ic];
-            if (pos_iw >= 0) {
-                const float snr_pos = ((h + b) * vals_max[0]) - (b * total_sum);
-                sink(static_cast<uint32_t>(pos_iw), snr_pos);
-            }
-            if (neg_iw >= 0) {
-                const float snr_neg = (b * total_sum) - ((h + b) * vals_min[0]);
-                sink(static_cast<uint32_t>(neg_iw), snr_neg);
-            }
-        }
-    } else {
-#pragma unroll
-        for (uint32_t ic = 0; ic < NW; ++ic) {
-            if (ic < rem) {
-                const int pos_iw = s_wc.pos_iw[iw0 + ic];
-                const int neg_iw = s_wc.neg_iw[iw0 + ic];
-                const float max_diff =
-                    (pos_iw >= 0) ? warp_reduce_max(mx[ic]) : 0.0F;
-                const float min_diff =
-                    (neg_iw >= 0) ? warp_reduce_min(mn[ic]) : 0.0F;
-                if (lane_id == 0) {
-                    const float h = s_wc.h[iw0 + ic];
-                    const float b = s_wc.b[iw0 + ic];
-                    if (pos_iw >= 0) {
-                        const float snr_pos =
-                            ((h + b) * max_diff) - (b * total_sum);
-                        sink(static_cast<uint32_t>(pos_iw), snr_pos);
-                    }
-                    if (neg_iw >= 0) {
-                        const float snr_neg =
-                            (b * total_sum) - ((h + b) * min_diff);
-                        sink(static_cast<uint32_t>(neg_iw), snr_neg);
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Thread-per-profile score (kernel_snr_boxcar_thread). @p row holds the
-// normalized bins and is overwritten with their inclusive prefix sums,
-// summed serially in the thread kernel's order (its psum[k] is row[k - 1],
-// with psum[0] = 0). Window starts run outermost so each row[j - 1] is read
-// once for every width; the window maximum is order-independent.
-// The inclusive prefix sums of row, in place; returns the total.
-__device__ __forceinline__ float prefix_row_serial(float* row, int nb) {
-    float running = 0.0F;
-#pragma unroll 8
-    for (int i = 0; i < nb; ++i) {
-        running += row[i];
-        row[i] = running;
-    }
-    return running;
-}
-
-// Scores widths [iw0, iw0 + NW) of a row of prefix sums.
-template <uint32_t NW, class WC, class Sink>
-__device__ __forceinline__ void score_prefixed_row_serial(const float* row,
-                                                          float total_sum,
-                                                          int nb,
-                                                          const WC& s_wc,
-                                                          uint32_t nwidths,
-                                                          Sink&& sink,
-                                                          uint32_t iw0 = 0) {
-    if (s_wc.get_has_wide() == 0U) {
-        nwidths -= iw0;
-        float mx[NW];
-        int wv[NW];
-        int wmax = 1;
-#pragma unroll
-        for (uint32_t iw = 0; iw < NW; ++iw) {
-            wv[iw] = (iw < nwidths) ? s_wc.w[iw0 + iw] : 1;
-            wmax   = max(wmax, wv[iw]);
-            // j = 0: psum[w] - psum[0]
-            mx[iw] = row[wv[iw] - 1];
-        }
-        // Starts with no wrapped window for any width.
-        const int no_wrap_end = nb - wmax + 1;
-        int j                 = 1;
-        for (; j < no_wrap_end; ++j) {
-            const float lo    = row[j - 1];
-            const float* hi_p = row + (j - 1);
-#pragma unroll
-            for (uint32_t iw = 0; iw < NW; ++iw) {
-                if (iw < nwidths) {
-                    mx[iw] = fmaxf(mx[iw], hi_p[wv[iw]] - lo);
-                }
-            }
-        }
-        for (; j < nb; ++j) {
-            const float lo = row[j - 1];
-#pragma unroll
-            for (uint32_t iw = 0; iw < NW; ++iw) {
-                if (iw < nwidths) {
-                    const int idx = j + wv[iw] - 1;
-                    const float window_sum =
-                        (idx < nb) ? (row[idx] - lo)
-                                   : ((total_sum - lo) + row[idx - nb]);
-                    mx[iw] = fmaxf(mx[iw], window_sum);
-                }
-            }
-        }
-#pragma unroll
-        for (uint32_t iw = 0; iw < NW; ++iw) {
-            if (iw < nwidths) {
-                const float h   = s_wc.h[iw0 + iw];
-                const float b   = s_wc.b[iw0 + iw];
-                const float snr = ((h + b) * mx[iw]) - (b * total_sum);
-                sink(iw0 + iw, snr);
-            }
-        }
-        return;
-    }
-
-    // Dual-extrema canonical scan for wide widths (k <= nb / 2).
-    const uint32_t rem = s_wc.get_ncanon() - iw0;
-    float mx[NW];
-    float mn[NW];
-    int wv[NW];
-    int wmax = 1;
-#pragma unroll
-    for (uint32_t ic = 0; ic < NW; ++ic) {
-        wv[ic] = (ic < rem) ? s_wc.w[iw0 + ic] : 1;
-        wmax   = max(wmax, wv[ic]);
-        // j = 0: psum[w] - psum[0]
-        const float w0 = row[wv[ic] - 1];
-        mx[ic]         = w0;
-        mn[ic]         = w0;
-    }
-    // Starts with no wrapped window for any width.
-    const int no_wrap_end = nb - wmax + 1;
-    int j                 = 1;
-    for (; j < no_wrap_end; ++j) {
-        const float lo    = row[j - 1];
-        const float* hi_p = row + (j - 1);
-#pragma unroll
-        for (uint32_t ic = 0; ic < NW; ++ic) {
-            if (ic < rem) {
-                const float window_sum = hi_p[wv[ic]] - lo;
-                mx[ic]                 = fmaxf(mx[ic], window_sum);
-                mn[ic]                 = fminf(mn[ic], window_sum);
-            }
-        }
-    }
-    for (; j < nb; ++j) {
-        const float lo = row[j - 1];
-#pragma unroll
-        for (uint32_t ic = 0; ic < NW; ++ic) {
-            if (ic < rem) {
-                const int idx = j + wv[ic] - 1;
-                const float window_sum =
-                    (idx < nb) ? (row[idx] - lo)
-                               : ((total_sum - lo) + row[idx - nb]);
-                mx[ic] = fmaxf(mx[ic], window_sum);
-                mn[ic] = fminf(mn[ic], window_sum);
-            }
-        }
-    }
-#pragma unroll
-    for (uint32_t ic = 0; ic < NW; ++ic) {
-        if (ic < rem) {
-            const float h    = s_wc.h[iw0 + ic];
-            const float b    = s_wc.b[iw0 + ic];
-            const int pos_iw = s_wc.pos_iw[iw0 + ic];
-            const int neg_iw = s_wc.neg_iw[iw0 + ic];
-            if (pos_iw >= 0) {
-                const float snr_pos = ((h + b) * mx[ic]) - (b * total_sum);
-                sink(static_cast<uint32_t>(pos_iw), snr_pos);
-            }
-            if (neg_iw >= 0) {
-                const float snr_neg = (b * total_sum) - ((h + b) * mn[ic]);
-                sink(static_cast<uint32_t>(neg_iw), snr_neg);
-            }
-        }
-    }
-}
-
-// Scores every width of a prefixed row in groups of NW.
-template <uint32_t NW, class WC, class Sink>
-__device__ __forceinline__ void score_prefixed_row_serial_all(const float* row,
-                                                              float total_sum,
-                                                              int nb,
-                                                              const WC& s_wc,
-                                                              uint32_t nwidths,
-                                                              Sink&& sink) {
-    const uint32_t n_entries =
-        s_wc.get_has_wide() != 0U ? s_wc.get_ncanon() : nwidths;
-    for (uint32_t iw0 = 0; iw0 < n_entries; iw0 += NW) {
-        score_prefixed_row_serial<NW>(row, total_sum, nb, s_wc, n_entries, sink,
-                                      iw0);
-    }
-}
-
-// Prefix sums, then every width in groups of NW (sink order is irrelevant:
-// the callers take maxima or emit per width).
-template <uint32_t NW, class WC, class Sink>
-__device__ __forceinline__ void score_row_serial_sink(
-    float* row, int nb, const WC& s_wc, uint32_t nwidths, Sink&& sink) {
-    const float total_sum = prefix_row_serial(row, nb);
-    score_prefixed_row_serial_all<NW>(row, total_sum, nb, s_wc, nwidths, sink);
-}
-
-template <uint32_t NW>
-__device__ __forceinline__ void
-score_row_serial(float* row,
-                 int nb,
-                 const WidthConsts& s_wc,
-                 uint32_t index_base,
-                 const FFAFinalScoreArgs& args) {
-    score_row_serial_sink<NW>(row, nb, s_wc, args.nwidths,
-                              EmitSink{args, index_base});
-}
 
 // Centered-E + Centered-V heteroscedastic GLRT warp scorer over prefix sums
 // pc[0..nb-1] (of c_b = e_b - mu_hat * v_b) and pd[0..nb-1] (of d_b = v_b -
@@ -1271,251 +855,788 @@ __device__ __forceinline__ void score_prefixed_glrt_serial(const float* pc,
     }
 }
 
-// Thread-per-profile score over separate (e_row, v_row) buffers in shared
-// memory, overwritten in place with prefix sums.
-template <loki::detection::detail::SingleBoxcarArm Arm,
-          uint32_t NW,
-          class WC,
-          class Sink>
-__device__ __forceinline__ void score_ev_serial_sink(float* e_row,
-                                                     float* v_row,
-                                                     float fold_scale,
-                                                     int nb,
-                                                     const WC& s_wc,
-                                                     uint32_t nwidths,
-                                                     Sink&& sink,
-                                                     float eta_floor = 0.0F) {
-    using loki::detection::detail::SingleBoxcarArm;
-    if constexpr (Arm == SingleBoxcarArm::kAlpha) {
-        (void)eta_floor;
-        float running = 0.0F;
+// Thread-per-profile GLRT score over separate (e_row, v_row) buffers in shared
+// memory, overwritten in place with prefix sums P_c and P_d.
+template <uint32_t NW, class WC, class Sink>
+__device__ __forceinline__ void score_ev_serial_sink(
+    float* e_row,
+    float* v_row,
+    float fold_scale,
+    int nb,
+    const WC& s_wc,
+    uint32_t nwidths,
+    Sink&& sink,
+    float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor) {
+    double e_tot = 0.0;
+    double v_tot = 0.0;
 #pragma unroll 8
-        for (int i = 0; i < nb; ++i) {
-            running +=
-                fold_norm_bin(e_row[i] * fold_scale, v_row[i] * fold_scale);
-            e_row[i] = running;
+    for (int i = 0; i < nb; ++i) {
+        e_tot += static_cast<double>(e_row[i] * fold_scale);
+        v_tot += static_cast<double>(v_row[i] * fold_scale);
+    }
+    if (!(v_tot >
+          static_cast<double>(loki::detection::detail::kGlrtEpsAbs32))) {
+        for (uint32_t iw = 0; iw < nwidths; ++iw) {
+            sink(iw, 0.0F);
         }
-        score_prefixed_row_serial_all<NW>(e_row, running, nb, s_wc, nwidths,
-                                          sink);
-    } else {
-        double e_tot = 0.0;
-        double v_tot = 0.0;
+        return;
+    }
+    const float mu_hat    = static_cast<float>(e_tot / v_tot);
+    const float vtot_f    = static_cast<float>(v_tot);
+    const float v_bar     = static_cast<float>(v_tot / static_cast<double>(nb));
+    const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
+    float running_c       = 0.0F;
+    float running_d       = 0.0F;
 #pragma unroll 8
-        for (int i = 0; i < nb; ++i) {
-            e_tot += static_cast<double>(e_row[i] * fold_scale);
-            v_tot += static_cast<double>(v_row[i] * fold_scale);
-        }
-        if (!(v_tot >
-              static_cast<double>(loki::detection::detail::kGlrtEpsAbs32))) {
+    for (int i = 0; i < nb; ++i) {
+        const float e_val = e_row[i] * fold_scale;
+        const float v_val = v_row[i] * fold_scale;
+        running_c += fmaf(-mu_hat, v_val, e_val);
+        running_d += v_val - v_bar;
+        e_row[i] = running_c;
+        v_row[i] = running_d;
+    }
+    const uint32_t n_entries =
+        s_wc.get_has_wide() != 0U ? s_wc.get_ncanon() : nwidths;
+    for (uint32_t iw0 = 0; iw0 < n_entries; iw0 += NW) {
+        score_prefixed_glrt_serial<NW>(e_row, v_row, running_c, running_d,
+                                       vtot_f, v_bar, sqrt_vtot, eta_floor, nb,
+                                       s_wc, n_entries, sink, iw0);
+    }
+}
+
+template <uint32_t NW>
+__device__ __forceinline__ void score_ev_serial(
+    float* e_row,
+    float* v_row,
+    float fold_scale,
+    int nb,
+    const WidthConsts& s_wc,
+    uint32_t index_base,
+    const FFAFinalScoreArgs& args,
+    float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor) {
+    score_ev_serial_sink<NW>(e_row, v_row, fold_scale, nb, s_wc, args.nwidths,
+                             EmitSink{args, index_base}, eta_floor);
+}
+
+// Warp-per-profile GLRT score (kernel_snr_boxcar_warp): a warp scan in chunks
+// of 32, written in place over e_ptr (P_c) and v_ptr (P_d).
+template <uint32_t NW, class WC, class Sink, bool kLaneSink = false>
+__device__ __forceinline__ void score_ev_warp_sink(
+    float* e_ptr,
+    float* v_ptr,
+    float fold_scale,
+    int nb,
+    const WC& s_wc,
+    uint32_t nwidths,
+    Sink&& sink,
+    int lane_id,
+    float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor) {
+    const int num_chunks =
+        (nb + static_cast<int>(kWarpSize) - 1) / static_cast<int>(kWarpSize);
+    double e_tot_lane = 0.0;
+    double v_tot_lane = 0.0;
+    for (int idx = lane_id; idx < nb; idx += static_cast<int>(kWarpSize)) {
+        e_tot_lane += static_cast<double>(e_ptr[idx] * fold_scale);
+        v_tot_lane += static_cast<double>(v_ptr[idx] * fold_scale);
+    }
+    const double e_tot = warp_allreduce_sum_f64(e_tot_lane);
+    const double v_tot = warp_allreduce_sum_f64(v_tot_lane);
+    if (!(v_tot >
+          static_cast<double>(loki::detection::detail::kGlrtEpsAbs32))) {
+        if (lane_id == 0) {
             for (uint32_t iw = 0; iw < nwidths; ++iw) {
                 sink(iw, 0.0F);
             }
-            return;
         }
-        const float mu_hat = static_cast<float>(e_tot / v_tot);
-        if constexpr (Arm == SingleBoxcarArm::kCentredAlpha) {
-            (void)eta_floor;
-            float running = 0.0F;
-#pragma unroll 8
-            for (int i = 0; i < nb; ++i) {
-                const float e_val = e_row[i] * fold_scale;
-                const float v_val = v_row[i] * fold_scale;
-                const float z     = centred_fold_norm_bin(e_val, v_val, mu_hat);
-                running += z;
-                e_row[i] = running;
-            }
-            score_prefixed_row_serial_all<NW>(e_row, running, nb, s_wc, nwidths,
-                                              sink);
+        return;
+    }
+    const float mu_hat    = static_cast<float>(e_tot / v_tot);
+    const float vtot_f    = static_cast<float>(v_tot);
+    const float v_bar     = static_cast<float>(v_tot / static_cast<double>(nb));
+    const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
+    float* s_pc           = e_ptr;
+    float* s_pd           = v_ptr;
+    float running_c       = 0.0F;
+    float running_d       = 0.0F;
+    for (int chunk = 0; chunk < num_chunks; ++chunk) {
+        const int idx = (chunk * static_cast<int>(kWarpSize)) + lane_id;
+        float c_val   = 0.0F;
+        float d_val   = 0.0F;
+        if (idx < nb) {
+            const float e_val = e_ptr[idx] * fold_scale;
+            const float v_val = v_ptr[idx] * fold_scale;
+            c_val             = fmaf(-mu_hat, v_val, e_val);
+            d_val             = v_val - v_bar;
+        }
+        c_val = warp_inclusive_scan(c_val, lane_id) + running_c;
+        d_val = warp_inclusive_scan(d_val, lane_id) + running_d;
+        if (idx < nb) {
+            s_pc[idx] = c_val;
+            s_pd[idx] = d_val;
+        }
+        running_c =
+            __shfl_sync(0xFFFFFFFF, c_val, static_cast<int>(kWarpSize) - 1);
+        running_d =
+            __shfl_sync(0xFFFFFFFF, d_val, static_cast<int>(kWarpSize) - 1);
+    }
+    __syncwarp();
+    const uint32_t n_entries =
+        s_wc.get_has_wide() != 0U ? s_wc.get_ncanon() : nwidths;
+    for (uint32_t iw0 = 0; iw0 < n_entries; iw0 += NW) {
+        score_profile_glrt_warp</*kSerialFormula=*/false, NW, WC, Sink&,
+                                kLaneSink>(
+            s_pc, s_pd, running_c, running_d, vtot_f, v_bar, sqrt_vtot,
+            eta_floor, nb, s_wc, n_entries, sink, lane_id, iw0);
+    }
+}
+
+template <uint32_t NW>
+__device__ __forceinline__ void
+score_ev_warp(float* e_ptr,
+              float* v_ptr,
+              float fold_scale,
+              int nb,
+              const WidthConsts& s_wc,
+              uint32_t index_base,
+              const FFAFinalScoreArgs& args,
+              int lane_id,
+              float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor) {
+    // EmitSink claims an output slot from any lane.
+    score_ev_warp_sink<NW, WidthConsts, EmitSink, /*kLaneSink=*/true>(
+        e_ptr, v_ptr, fold_scale, nb, s_wc, args.nwidths,
+        EmitSink{args, index_base}, lane_id, eta_floor);
+}
+
+// --- Double-boxcar heteroscedastic GLRT device scorers ----------------------
+//
+// Reuses the exact same two shared-memory rows (e_ptr -> P_c, v_ptr -> P_d)
+// in place with 0 bytes of extra shared memory and 3 registers (i*, c1, v1)
+// for the per-width anchor. Matches double_boxcar_glrt_anchored_f64.
+
+struct DoubleGlrtDeviceResult {
+    float combined{0.0F};
+    uint32_t winning_width{1};
+    bool double_won{false};
+};
+
+struct NullDoubleSink {
+    __device__ __forceinline__ void operator()(uint32_t /*iw*/,
+                                               float /*snr*/) const {}
+};
+
+__device__ __forceinline__ uint32_t double_partner_stride_device(uint32_t nbins,
+                                                                 uint32_t w) {
+    if (nbins < 256U) {
+        return 1U;
+    }
+    const uint32_t a = w / 4U;
+    const uint32_t b = nbins / 64U;
+    const uint32_t m = (a < b) ? a : b;
+    return (m > 1U) ? m : 1U;
+}
+
+__device__ __forceinline__ bool
+double_argmax_better(float z_a, int i_a, float z_b, int i_b) {
+    if (i_a < 0) {
+        return false;
+    }
+    if (i_b < 0) {
+        return true;
+    }
+    return (z_a > z_b) || (z_a == z_b && i_a < i_b);
+}
+
+template <bool kSerialFormula>
+__device__ __forceinline__ void glrt_window_cd(const float* pc,
+                                               const float* pd,
+                                               float tot_c,
+                                               float tot_d,
+                                               int nb,
+                                               int j,
+                                               int w,
+                                               float& c_w,
+                                               float& d_w) {
+    const float lo_c = (j > 0) ? pc[j - 1] : 0.0F;
+    const float lo_d = (j > 0) ? pd[j - 1] : 0.0F;
+    const int idx    = j + w - 1;
+    if (idx < nb) {
+        c_w = pc[idx] - lo_c;
+        d_w = pd[idx] - lo_d;
+    } else {
+        const int hidx = idx - nb;
+        if constexpr (kSerialFormula) {
+            c_w = (tot_c - lo_c) + pc[hidx];
+            d_w = (tot_d - lo_d) + pd[hidx];
         } else {
-            const float vtot_f = static_cast<float>(v_tot);
-            const float v_bar =
-                static_cast<float>(v_tot / static_cast<double>(nb));
-            const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
-            float running_c       = 0.0F;
-            float running_d       = 0.0F;
-#pragma unroll 8
-            for (int i = 0; i < nb; ++i) {
-                const float e_val = e_row[i] * fold_scale;
-                const float v_val = v_row[i] * fold_scale;
-                running_c += fmaf(-mu_hat, v_val, e_val);
-                running_d += v_val - v_bar;
-                e_row[i] = running_c;
-                v_row[i] = running_d;
-            }
-            const uint32_t n_entries =
-                s_wc.get_has_wide() != 0U ? s_wc.get_ncanon() : nwidths;
-            for (uint32_t iw0 = 0; iw0 < n_entries; iw0 += NW) {
-                score_prefixed_glrt_serial<NW>(
-                    e_row, v_row, running_c, running_d, vtot_f, v_bar,
-                    sqrt_vtot, eta_floor, nb, s_wc, n_entries, sink, iw0);
-            }
+            c_w = (tot_c + pc[hidx]) - lo_c;
+            d_w = (tot_d + pd[hidx]) - lo_d;
         }
     }
 }
 
-template <loki::detection::detail::SingleBoxcarArm Arm, uint32_t NW>
-__device__ __forceinline__ void score_ev_serial(float* e_row,
-                                                float* v_row,
-                                                float fold_scale,
-                                                int nb,
-                                                const WidthConsts& s_wc,
-                                                uint32_t index_base,
-                                                const FFAFinalScoreArgs& args,
-                                                float eta_floor = 0.0F) {
-    score_ev_serial_sink<Arm, NW>(e_row, v_row, fold_scale, nb, s_wc,
-                                  args.nwidths, EmitSink{args, index_base},
-                                  eta_floor);
+__device__ __forceinline__ uint32_t map_double_width_to_iw(
+    const uint32_t* widths, uint32_t nwidths, uint32_t best_double_w) {
+    for (uint32_t iw = 0; iw < nwidths; ++iw) {
+        if (widths[iw] >= best_double_w) {
+            return iw;
+        }
+    }
+    return nwidths - 1U;
 }
 
-// Warp-per-profile score (kernel_snr_boxcar_warp): a warp scan in chunks of
-// 32, written in place over e_ptr (and v_ptr for GLRT).
-template <loki::detection::detail::SingleBoxcarArm Arm,
-          uint32_t NW,
-          class WC,
-          class Sink,
-          bool kLaneSink = false>
-__device__ __forceinline__ void score_ev_warp_sink(float* e_ptr,
-                                                   float* v_ptr,
-                                                   float fold_scale,
-                                                   int nb,
-                                                   const WC& s_wc,
-                                                   uint32_t nwidths,
-                                                   Sink&& sink,
-                                                   int lane_id,
-                                                   float eta_floor = 0.0F) {
-    using loki::detection::detail::SingleBoxcarArm;
-    const int num_chunks =
-        (nb + static_cast<int>(kWarpSize) - 1) / static_cast<int>(kWarpSize);
-    if constexpr (Arm == SingleBoxcarArm::kAlpha) {
-        (void)eta_floor;
-        float* s_psum_warp = e_ptr;
-        float running_sum  = 0.0F;
-        for (int chunk = 0; chunk < num_chunks; ++chunk) {
-            const int idx = (chunk * static_cast<int>(kWarpSize)) + lane_id;
-            float val     = (idx < nb) ? fold_norm_bin(e_ptr[idx] * fold_scale,
-                                                       v_ptr[idx] * fold_scale)
-                                       : 0.0F;
-            val           = warp_inclusive_scan(val, lane_id);
-            val += running_sum;
-            if (idx < nb) {
-                s_psum_warp[idx] = val;
-            }
-            running_sum =
-                __shfl_sync(0xFFFFFFFF, val, static_cast<int>(kWarpSize) - 1);
-        }
-        __syncwarp();
-        const uint32_t n_entries =
-            s_wc.get_has_wide() != 0U ? s_wc.get_ncanon() : nwidths;
-        for (uint32_t iw0 = 0; iw0 < n_entries; iw0 += NW) {
-            score_profile_warp</*kSerialFormula=*/false, NW, WC, Sink&,
-                               kLaneSink>(s_psum_warp, running_sum, nb, s_wc,
-                                          n_entries, sink, lane_id, iw0);
-        }
-    } else {
-        double e_tot_lane = 0.0;
-        double v_tot_lane = 0.0;
-        for (int idx = lane_id; idx < nb; idx += static_cast<int>(kWarpSize)) {
-            e_tot_lane += static_cast<double>(e_ptr[idx] * fold_scale);
-            v_tot_lane += static_cast<double>(v_ptr[idx] * fold_scale);
-        }
-        const double e_tot = warp_allreduce_sum_f64(e_tot_lane);
-        const double v_tot = warp_allreduce_sum_f64(v_tot_lane);
-        if (!(v_tot >
-              static_cast<double>(loki::detection::detail::kGlrtEpsAbs32))) {
-            if (lane_id == 0) {
+// Thread-per-profile double-boxcar GLRT scorer (nbins <= 64), reusing e_row
+// and v_row in place for P_c and P_d (0 extra shared memory).
+template <class WC, bool kEmitPerWidth = false, class Sink = NullDoubleSink>
+__device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_serial(
+    float* e_row,
+    float* v_row,
+    float fold_scale,
+    int nb,
+    const WC& s_wc,
+    const uint32_t* widths,
+    uint32_t nwidths,
+    float double_c2,
+    float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor,
+    float threshold = 0.0F,
+    Sink&& sink     = NullDoubleSink{}) {
+    constexpr float kInvalidLo = cuda::std::numeric_limits<float>::lowest();
+    constexpr float kInvalidHi = cuda::std::numeric_limits<float>::max();
+    const uint32_t default_w   = widths[0];
+    if constexpr (!kEmitPerWidth) {
+        (void)threshold;
+        (void)sink;
+    }
+
+    double e_tot = 0.0;
+    double v_tot = 0.0;
+#pragma unroll 8
+    for (int i = 0; i < nb; ++i) {
+        e_tot += static_cast<double>(e_row[i] * fold_scale);
+        v_tot += static_cast<double>(v_row[i] * fold_scale);
+    }
+    if (!(v_tot >
+          static_cast<double>(loki::detection::detail::kGlrtEpsAbs32))) {
+        if constexpr (kEmitPerWidth) {
+            if (0.0F >= threshold) {
                 for (uint32_t iw = 0; iw < nwidths; ++iw) {
                     sink(iw, 0.0F);
                 }
             }
-            return;
         }
-        const float mu_hat = static_cast<float>(e_tot / v_tot);
-        if constexpr (Arm == SingleBoxcarArm::kCentredAlpha) {
-            (void)eta_floor;
-            float* s_psum_warp = e_ptr;
-            float running_sum  = 0.0F;
-            for (int chunk = 0; chunk < num_chunks; ++chunk) {
-                const int idx = (chunk * static_cast<int>(kWarpSize)) + lane_id;
-                float val     = 0.0F;
-                if (idx < nb) {
-                    val =
-                        centred_fold_norm_bin(e_ptr[idx] * fold_scale,
-                                              v_ptr[idx] * fold_scale, mu_hat);
+        return {0.0F, default_w, false};
+    }
+
+    const float mu_hat    = static_cast<float>(e_tot / v_tot);
+    const float vtot_f    = static_cast<float>(v_tot);
+    const float v_bar     = static_cast<float>(v_tot / static_cast<double>(nb));
+    const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
+    const float nb_f      = static_cast<float>(nb);
+    const float floor_base =
+        fmaxf(loki::detection::detail::kGlrtEpsAbs32,
+              loki::detection::detail::kGlrtEpsRel32 * vtot_f);
+    const float eta_vbar = eta_floor * v_bar;
+
+    float running_c = 0.0F;
+    float running_d = 0.0F;
+#pragma unroll 8
+    for (int i = 0; i < nb; ++i) {
+        const float e_val = e_row[i] * fold_scale;
+        const float v_val = v_row[i] * fold_scale;
+        running_c += fmaf(-mu_hat, v_val, e_val);
+        running_d += v_val - v_bar;
+        e_row[i] = running_c;
+        v_row[i] = running_d;
+    }
+    const float tot_c     = running_c;
+    const float tot_d     = running_d;
+    const uint32_t ncanon = s_wc.get_ncanon();
+    const int half        = nb / 2;
+
+    float best_z1          = kInvalidLo;
+    uint32_t w_best1       = default_w;
+    bool has_z1            = false;
+    float best_s2          = 0.0F;
+    uint32_t best_double_w = default_w;
+
+    [[maybe_unused]] uint64_t pass_mask = 0ULL;
+    [[maybe_unused]] float single_snr[kEmitPerWidth ? kMaxWidths : 1];
+
+    for (uint32_t ic = 0; ic < ncanon; ++ic) {
+        const int k        = s_wc.w[ic];
+        const int pos_iw   = s_wc.pos_iw[ic];
+        const int neg_iw   = s_wc.neg_iw[ic];
+        const float fk     = static_cast<float>(k);
+        const float fnk    = nb_f - fk;
+        const float fl_w   = fmaxf(floor_base, fk * eta_vbar);
+        const float fl_off = fmaxf(floor_base, fnk * eta_vbar);
+
+        float max_z    = kInvalidLo;
+        float min_z    = kInvalidHi;
+        int best_i     = -1;
+        float c1       = 0.0F;
+        float v1       = 0.0F;
+        bool valid_any = false;
+
+        for (int j = 0; j < nb; ++j) {
+            float c_w;
+            float d_w;
+            glrt_window_cd<true>(e_row, v_row, tot_c, tot_d, nb, j, k, c_w,
+                                 d_w);
+            const float v_w   = fmaf(fk, v_bar, d_w);
+            const float v_off = fmaf(fnk, v_bar, -d_w);
+            if (v_w > fl_w && v_off > fl_off) {
+                const float z = (c_w * sqrt_vtot) * rsqrtf(v_w * v_off);
+                if (!valid_any || z > max_z) {
+                    max_z  = z;
+                    best_i = j;
+                    c1     = c_w;
+                    v1     = v_w;
                 }
-                val = warp_inclusive_scan(val, lane_id);
-                val += running_sum;
-                if (idx < nb) {
-                    s_psum_warp[idx] = val;
+                if (neg_iw >= 0 && (!valid_any || z < min_z)) {
+                    min_z = z;
                 }
-                running_sum = __shfl_sync(0xFFFFFFFF, val,
-                                          static_cast<int>(kWarpSize) - 1);
+                valid_any = true;
             }
-            __syncwarp();
-            const uint32_t n_entries =
-                s_wc.get_has_wide() != 0U ? s_wc.get_ncanon() : nwidths;
-            for (uint32_t iw0 = 0; iw0 < n_entries; iw0 += NW) {
-                score_profile_warp</*kSerialFormula=*/false, NW, WC, Sink&,
-                                   kLaneSink>(s_psum_warp, running_sum, nb,
-                                              s_wc, n_entries, sink, lane_id,
-                                              iw0);
-            }
-        } else {
-            const float vtot_f = static_cast<float>(v_tot);
-            const float v_bar =
-                static_cast<float>(v_tot / static_cast<double>(nb));
-            const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
-            float* s_pc           = e_ptr;
-            float* s_pd           = v_ptr;
-            float running_c       = 0.0F;
-            float running_d       = 0.0F;
-            for (int chunk = 0; chunk < num_chunks; ++chunk) {
-                const int idx = (chunk * static_cast<int>(kWarpSize)) + lane_id;
-                float c_val   = 0.0F;
-                float d_val   = 0.0F;
-                if (idx < nb) {
-                    const float e_val = e_ptr[idx] * fold_scale;
-                    const float v_val = v_ptr[idx] * fold_scale;
-                    c_val             = fmaf(-mu_hat, v_val, e_val);
-                    d_val             = v_val - v_bar;
+        }
+        if (!valid_any) {
+            if constexpr (kEmitPerWidth) {
+                if (0.0F >= threshold) {
+                    if (pos_iw >= 0) {
+                        pass_mask |= (1ULL << static_cast<uint32_t>(pos_iw));
+                        single_snr[pos_iw] = 0.0F;
+                    }
+                    if (neg_iw >= 0) {
+                        pass_mask |= (1ULL << static_cast<uint32_t>(neg_iw));
+                        single_snr[neg_iw] = 0.0F;
+                    }
                 }
-                c_val = warp_inclusive_scan(c_val, lane_id) + running_c;
-                d_val = warp_inclusive_scan(d_val, lane_id) + running_d;
-                if (idx < nb) {
-                    s_pc[idx] = c_val;
-                    s_pd[idx] = d_val;
-                }
-                running_c = __shfl_sync(0xFFFFFFFF, c_val,
-                                        static_cast<int>(kWarpSize) - 1);
-                running_d = __shfl_sync(0xFFFFFFFF, d_val,
-                                        static_cast<int>(kWarpSize) - 1);
             }
-            __syncwarp();
-            const uint32_t n_entries =
-                s_wc.get_has_wide() != 0U ? s_wc.get_ncanon() : nwidths;
-            for (uint32_t iw0 = 0; iw0 < n_entries; iw0 += NW) {
-                score_profile_glrt_warp</*kSerialFormula=*/false, NW, WC, Sink&,
-                                        kLaneSink>(
-                    s_pc, s_pd, running_c, running_d, vtot_f, v_bar, sqrt_vtot,
-                    eta_floor, nb, s_wc, n_entries, sink, lane_id, iw0);
+            continue;
+        }
+        if (pos_iw >= 0) {
+            if constexpr (kEmitPerWidth) {
+                if (max_z >= threshold) {
+                    pass_mask |= (1ULL << static_cast<uint32_t>(pos_iw));
+                    single_snr[pos_iw] = max_z;
+                }
+            }
+            if (!has_z1 || max_z > best_z1) {
+                best_z1 = max_z;
+                w_best1 = static_cast<uint32_t>(k);
+                has_z1  = true;
+            }
+            if ((2 * k) <= half && v1 > fl_w) {
+                const uint32_t sp = double_partner_stride_device(
+                    static_cast<uint32_t>(nb), static_cast<uint32_t>(k));
+                const int arc = nb - (2 * k) + 1;
+                const float fl_0 =
+                    fmaxf(floor_base, (nb_f - (2.0F * fk)) * eta_vbar);
+                const float c1_term = (c1 * c1) / v1;
+                const int sp_i      = static_cast<int>(sp);
+                for (int offs = 0; offs < arc; offs += sp_i) {
+                    int j = best_i + k + offs;
+                    if (j >= nb) {
+                        j -= nb;
+                    }
+                    if (j >= nb) {
+                        j -= nb;
+                    }
+                    float c2_sum;
+                    float d2;
+                    glrt_window_cd<true>(e_row, v_row, tot_c, tot_d, nb, j, k,
+                                         c2_sum, d2);
+                    const float v2 = fmaf(fk, v_bar, d2);
+                    const float v0 = (vtot_f - v1) - v2;
+                    if (v2 > fl_w && v0 > fl_0) {
+                        const float csum = c1 + c2_sum;
+                        if (fmaf(c1, v0, csum * v1) > 0.0F &&
+                            fmaf(c2_sum, v0, csum * v2) > 0.0F) {
+                            const float s2 = c1_term +
+                                             ((c2_sum * c2_sum) / v2) +
+                                             ((csum * csum) / v0);
+                            if (s2 > best_s2) {
+                                best_s2       = s2;
+                                best_double_w = static_cast<uint32_t>(2 * k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (neg_iw >= 0) {
+            const float z_neg = -min_z;
+            if constexpr (kEmitPerWidth) {
+                if (z_neg >= threshold) {
+                    pass_mask |= (1ULL << static_cast<uint32_t>(neg_iw));
+                    single_snr[neg_iw] = z_neg;
+                }
+            }
+            if (!has_z1 || z_neg > best_z1) {
+                best_z1 = z_neg;
+                w_best1 = static_cast<uint32_t>(nb - k);
+                has_z1  = true;
             }
         }
     }
+
+    const float z1_pos = fmaxf(0.0F, has_z1 ? best_z1 : 0.0F);
+    const float d2_pen = best_s2 - double_c2;
+    DoubleGlrtDeviceResult res{};
+    if (d2_pen > (z1_pos * z1_pos)) {
+        res.combined      = sqrtf(d2_pen);
+        res.winning_width = best_double_w;
+        res.double_won    = true;
+    } else {
+        res.combined      = z1_pos;
+        res.winning_width = w_best1;
+        res.double_won    = false;
+    }
+
+    if constexpr (kEmitPerWidth) {
+        if (res.double_won && res.combined >= threshold) {
+            const uint32_t iw_map =
+                map_double_width_to_iw(widths, nwidths, best_double_w);
+            pass_mask &= ~(1ULL << iw_map);
+            sink(iw_map, res.combined);
+        }
+        while (pass_mask != 0ULL) {
+            const uint32_t iw = static_cast<uint32_t>(
+                __ffsll(static_cast<long long>(pass_mask)) - 1);
+            pass_mask &= (pass_mask - 1ULL);
+            sink(iw, single_snr[iw]);
+        }
+    }
+    return res;
 }
 
-template <loki::detection::detail::SingleBoxcarArm Arm, uint32_t NW>
-__device__ __forceinline__ void score_ev_warp(float* e_ptr,
-                                              float* v_ptr,
-                                              float fold_scale,
-                                              int nb,
-                                              const WidthConsts& s_wc,
-                                              uint32_t index_base,
-                                              const FFAFinalScoreArgs& args,
-                                              int lane_id,
-                                              float eta_floor = 0.0F) {
-    // EmitSink claims an output slot from any lane.
-    score_ev_warp_sink<Arm, NW, WidthConsts, EmitSink, /*kLaneSink=*/true>(
-        e_ptr, v_ptr, fold_scale, nb, s_wc, args.nwidths,
-        EmitSink{args, index_base}, lane_id, eta_floor);
+// Warp-per-profile double-boxcar GLRT scorer, reusing e_ptr and v_ptr in place
+// for P_c and P_d (0 extra shared memory) and 3 anchor registers (i*, c1, v1).
+// Returns the valid DoubleGlrtDeviceResult on lane 0 (and emits per-width hits
+// from lane 0 when kEmitPerWidth is true).
+template <class WC, bool kEmitPerWidth = false, class Sink = NullDoubleSink>
+__device__ __forceinline__ DoubleGlrtDeviceResult score_ev_double_glrt_warp(
+    float* e_ptr,
+    float* v_ptr,
+    float fold_scale,
+    int nb,
+    const WC& s_wc,
+    const uint32_t* widths,
+    uint32_t nwidths,
+    float double_c2,
+    int lane_id,
+    float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor,
+    float threshold = 0.0F,
+    Sink&& sink     = NullDoubleSink{}) {
+    constexpr float kInvalidLo = cuda::std::numeric_limits<float>::lowest();
+    constexpr float kInvalidHi = cuda::std::numeric_limits<float>::max();
+    const uint32_t default_w   = widths[0];
+    if constexpr (!kEmitPerWidth) {
+        (void)threshold;
+        (void)sink;
+    }
+
+    double e_tot_lane = 0.0;
+    double v_tot_lane = 0.0;
+    for (int idx = lane_id; idx < nb; idx += static_cast<int>(kWarpSize)) {
+        e_tot_lane += static_cast<double>(e_ptr[idx] * fold_scale);
+        v_tot_lane += static_cast<double>(v_ptr[idx] * fold_scale);
+    }
+    const double e_tot = warp_allreduce_sum_f64(e_tot_lane);
+    const double v_tot = warp_allreduce_sum_f64(v_tot_lane);
+    if (!(v_tot >
+          static_cast<double>(loki::detection::detail::kGlrtEpsAbs32))) {
+        if constexpr (kEmitPerWidth) {
+            if (lane_id == 0 && 0.0F >= threshold) {
+                for (uint32_t iw = 0; iw < nwidths; ++iw) {
+                    sink(iw, 0.0F);
+                }
+            }
+        }
+        return {0.0F, default_w, false};
+    }
+
+    const float mu_hat    = static_cast<float>(e_tot / v_tot);
+    const float vtot_f    = static_cast<float>(v_tot);
+    const float v_bar     = static_cast<float>(v_tot / static_cast<double>(nb));
+    const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
+    const float nb_f      = static_cast<float>(nb);
+    const float floor_base =
+        fmaxf(loki::detection::detail::kGlrtEpsAbs32,
+              loki::detection::detail::kGlrtEpsRel32 * vtot_f);
+    const float eta_vbar = eta_floor * v_bar;
+
+    float* s_pc     = e_ptr;
+    float* s_pd     = v_ptr;
+    float running_c = 0.0F;
+    float running_d = 0.0F;
+    const int num_chunks =
+        (nb + static_cast<int>(kWarpSize) - 1) / static_cast<int>(kWarpSize);
+    for (int chunk = 0; chunk < num_chunks; ++chunk) {
+        const int idx = (chunk * static_cast<int>(kWarpSize)) + lane_id;
+        float c_val   = 0.0F;
+        float d_val   = 0.0F;
+        if (idx < nb) {
+            const float e_val = e_ptr[idx] * fold_scale;
+            const float v_val = v_ptr[idx] * fold_scale;
+            c_val             = fmaf(-mu_hat, v_val, e_val);
+            d_val             = v_val - v_bar;
+        }
+        c_val = warp_inclusive_scan(c_val, lane_id) + running_c;
+        d_val = warp_inclusive_scan(d_val, lane_id) + running_d;
+        if (idx < nb) {
+            s_pc[idx] = c_val;
+            s_pd[idx] = d_val;
+        }
+        running_c =
+            __shfl_sync(0xFFFFFFFFU, c_val, static_cast<int>(kWarpSize) - 1);
+        running_d =
+            __shfl_sync(0xFFFFFFFFU, d_val, static_cast<int>(kWarpSize) - 1);
+    }
+    __syncwarp();
+
+    const float tot_c     = running_c;
+    const float tot_d     = running_d;
+    const uint32_t ncanon = s_wc.get_ncanon();
+    const int half        = nb / 2;
+
+    float best_z1          = kInvalidLo;
+    uint32_t w_best1       = default_w;
+    bool has_z1            = false;
+    float best_s2          = 0.0F;
+    uint32_t best_double_w = default_w;
+
+    [[maybe_unused]] uint64_t pass_mask = 0ULL;
+    [[maybe_unused]] float single_snr[kEmitPerWidth ? kMaxWidths : 1];
+
+    for (uint32_t ic = 0; ic < ncanon; ++ic) {
+        const int k        = s_wc.w[ic];
+        const int pos_iw   = s_wc.pos_iw[ic];
+        const int neg_iw   = s_wc.neg_iw[ic];
+        const float fk     = static_cast<float>(k);
+        const float fnk    = nb_f - fk;
+        const float fl_w   = fmaxf(floor_base, fk * eta_vbar);
+        const float fl_off = fmaxf(floor_base, fnk * eta_vbar);
+
+        float lane_max_z = kInvalidLo;
+        float lane_min_z = kInvalidHi;
+        int lane_best_i  = -1;
+        float lane_c     = 0.0F;
+        float lane_v     = 0.0F;
+
+        for (int j = lane_id; j < nb; j += static_cast<int>(kWarpSize)) {
+            float c_w;
+            float d_w;
+            glrt_window_cd<false>(s_pc, s_pd, tot_c, tot_d, nb, j, k, c_w, d_w);
+            const float v_w   = fmaf(fk, v_bar, d_w);
+            const float v_off = fmaf(fnk, v_bar, -d_w);
+            if (v_w > fl_w && v_off > fl_off) {
+                const float z = (c_w * sqrt_vtot) * rsqrtf(v_w * v_off);
+                if (lane_best_i < 0 || z > lane_max_z) {
+                    lane_max_z  = z;
+                    lane_best_i = j;
+                    lane_c      = c_w;
+                    lane_v      = v_w;
+                }
+                if (neg_iw >= 0) {
+                    lane_min_z = fminf(lane_min_z, z);
+                }
+            }
+        }
+
+        if (pos_iw >= 0) {
+            float max_z = lane_max_z;
+            int best_i  = lane_best_i;
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float oz = __shfl_xor_sync(0xFFFFFFFFU, max_z, offset);
+                const int oi   = __shfl_xor_sync(0xFFFFFFFFU, best_i, offset);
+                if (double_argmax_better(oz, oi, max_z, best_i)) {
+                    max_z  = oz;
+                    best_i = oi;
+                }
+            }
+            if (best_i < 0) {
+                if constexpr (kEmitPerWidth) {
+                    if (lane_id == 0 && 0.0F >= threshold) {
+                        pass_mask |= (1ULL << static_cast<uint32_t>(pos_iw));
+                        single_snr[pos_iw] = 0.0F;
+                        if (neg_iw >= 0) {
+                            pass_mask |=
+                                (1ULL << static_cast<uint32_t>(neg_iw));
+                            single_snr[neg_iw] = 0.0F;
+                        }
+                    }
+                }
+                continue;
+            }
+            const int win_lane = best_i & 31;
+            const float c1     = __shfl_sync(0xFFFFFFFFU, lane_c, win_lane);
+            const float v1     = __shfl_sync(0xFFFFFFFFU, lane_v, win_lane);
+
+            if (lane_id == 0) {
+                if constexpr (kEmitPerWidth) {
+                    if (max_z >= threshold) {
+                        pass_mask |= (1ULL << static_cast<uint32_t>(pos_iw));
+                        single_snr[pos_iw] = max_z;
+                    }
+                }
+                if (!has_z1 || max_z > best_z1) {
+                    best_z1 = max_z;
+                    w_best1 = static_cast<uint32_t>(k);
+                    has_z1  = true;
+                }
+            }
+            if ((2 * k) <= half && v1 > fl_w) {
+                const uint32_t sp = double_partner_stride_device(
+                    static_cast<uint32_t>(nb), static_cast<uint32_t>(k));
+                const int arc = nb - (2 * k) + 1;
+                const float fl_0 =
+                    fmaxf(floor_base, (nb_f - (2.0F * fk)) * eta_vbar);
+                const float c1_term = (c1 * c1) / v1;
+                const int sp_i      = static_cast<int>(sp);
+                const int step      = static_cast<int>(kWarpSize) * sp_i;
+                float lane_best_s2  = 0.0F;
+                for (int offs = lane_id * sp_i; offs < arc; offs += step) {
+                    int j = best_i + k + offs;
+                    if (j >= nb) {
+                        j -= nb;
+                    }
+                    if (j >= nb) {
+                        j -= nb;
+                    }
+                    float c2_sum;
+                    float d2;
+                    glrt_window_cd<false>(s_pc, s_pd, tot_c, tot_d, nb, j, k,
+                                          c2_sum, d2);
+                    const float v2 = fmaf(fk, v_bar, d2);
+                    const float v0 = (vtot_f - v1) - v2;
+                    if (v2 > fl_w && v0 > fl_0) {
+                        const float csum = c1 + c2_sum;
+                        if (fmaf(c1, v0, csum * v1) > 0.0F &&
+                            fmaf(c2_sum, v0, csum * v2) > 0.0F) {
+                            const float s2 = c1_term +
+                                             ((c2_sum * c2_sum) / v2) +
+                                             ((csum * csum) / v0);
+                            lane_best_s2   = fmaxf(lane_best_s2, s2);
+                        }
+                    }
+                }
+                const float w_s2 = warp_reduce_max(lane_best_s2);
+                if (lane_id == 0 && w_s2 > best_s2) {
+                    best_s2       = w_s2;
+                    best_double_w = static_cast<uint32_t>(2 * k);
+                }
+            }
+            if (neg_iw >= 0) {
+                const float min_z = warp_reduce_min(lane_min_z);
+                if (lane_id == 0) {
+                    const float z_neg = -min_z;
+                    if constexpr (kEmitPerWidth) {
+                        if (z_neg >= threshold) {
+                            pass_mask |=
+                                (1ULL << static_cast<uint32_t>(neg_iw));
+                            single_snr[neg_iw] = z_neg;
+                        }
+                    }
+                    if (!has_z1 || z_neg > best_z1) {
+                        best_z1 = z_neg;
+                        w_best1 = static_cast<uint32_t>(nb - k);
+                        has_z1  = true;
+                    }
+                }
+            }
+        } else if (neg_iw >= 0) {
+            const bool valid_any =
+                (__any_sync(0xFFFFFFFFU, lane_best_i >= 0) != 0);
+            if (!valid_any) {
+                if constexpr (kEmitPerWidth) {
+                    if (lane_id == 0 && 0.0F >= threshold) {
+                        pass_mask |= (1ULL << static_cast<uint32_t>(neg_iw));
+                        single_snr[neg_iw] = 0.0F;
+                    }
+                }
+                continue;
+            }
+            const float min_z = warp_reduce_min(lane_min_z);
+            if (lane_id == 0) {
+                const float z_neg = -min_z;
+                if constexpr (kEmitPerWidth) {
+                    if (z_neg >= threshold) {
+                        pass_mask |= (1ULL << static_cast<uint32_t>(neg_iw));
+                        single_snr[neg_iw] = z_neg;
+                    }
+                }
+                if (!has_z1 || z_neg > best_z1) {
+                    best_z1 = z_neg;
+                    w_best1 = static_cast<uint32_t>(nb - k);
+                    has_z1  = true;
+                }
+            }
+        }
+    }
+
+    DoubleGlrtDeviceResult res{};
+    if (lane_id == 0) {
+        const float z1_pos = fmaxf(0.0F, has_z1 ? best_z1 : 0.0F);
+        const float d2_pen = best_s2 - double_c2;
+        if (d2_pen > (z1_pos * z1_pos)) {
+            res.combined      = sqrtf(d2_pen);
+            res.winning_width = best_double_w;
+            res.double_won    = true;
+        } else {
+            res.combined      = z1_pos;
+            res.winning_width = w_best1;
+            res.double_won    = false;
+        }
+        if constexpr (kEmitPerWidth) {
+            if (res.double_won && res.combined >= threshold) {
+                const uint32_t iw_map =
+                    map_double_width_to_iw(widths, nwidths, best_double_w);
+                pass_mask &= ~(1ULL << iw_map);
+                sink(iw_map, res.combined);
+            }
+            while (pass_mask != 0ULL) {
+                const uint32_t iw = static_cast<uint32_t>(
+                    __ffsll(static_cast<long long>(pass_mask)) - 1);
+                pass_mask &= (pass_mask - 1ULL);
+                sink(iw, single_snr[iw]);
+            }
+        }
+    }
+    return res;
+}
+
+__device__ __forceinline__ void score_ev_double_glrt_serial_ffa(
+    float* e_row,
+    float* v_row,
+    float fold_scale,
+    int nb,
+    const WidthConsts& s_wc,
+    uint32_t index_base,
+    const FFAFinalScoreArgs& args,
+    float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor) {
+    (void)score_ev_double_glrt_serial<WidthConsts, /*kEmitPerWidth=*/true,
+                                      EmitSink>(
+        e_row, v_row, fold_scale, nb, s_wc, args.widths, args.nwidths,
+        args.double_c2, eta_floor, args.threshold, EmitSink{args, index_base});
+}
+
+__device__ __forceinline__ void score_ev_double_glrt_warp_ffa(
+    float* e_ptr,
+    float* v_ptr,
+    float fold_scale,
+    int nb,
+    const WidthConsts& s_wc,
+    uint32_t index_base,
+    const FFAFinalScoreArgs& args,
+    int lane_id,
+    float eta_floor = loki::detection::detail::kGlrtDefaultEtaFloor) {
+    (void)score_ev_double_glrt_warp<WidthConsts, /*kEmitPerWidth=*/true,
+                                    EmitSink>(
+        e_ptr, v_ptr, fold_scale, nb, s_wc, args.widths, args.nwidths,
+        args.double_c2, lane_id, eta_floor, args.threshold,
+        EmitSink{args, index_base});
 }
 
 // --- Fourier-domain merges (frequency sweep path) ---------------------------

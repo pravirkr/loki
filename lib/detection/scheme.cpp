@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include "loki/common/types.hpp"
@@ -22,6 +24,8 @@
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/math.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
+#include "lib/detection/double_boxcar.hpp"
 #include "lib/detection/thresholds_engine.hpp"
 
 namespace loki::detection::detail {
@@ -946,6 +950,204 @@ CalibratedPath calibrate_path(const ThresholdsEngine& engine,
                  best.delta, best.cost, best.pd_inrun, best.cost_inrun,
                  best.ncandidates);
     return best;
+}
+
+void generate_double_folded_profile(std::span<float> out,
+                                    SizeType nbins,
+                                    const DoubleProfileSpec& spec) {
+    error_check::check_greater_equal(
+        out.size(), nbins,
+        "generate_double_folded_profile: output size must be >= nbins");
+    error_check::check(nbins >= 4,
+                       "generate_double_folded_profile: nbins must be >= 4");
+    if (!utils::is_finite(spec.sep) || !(spec.sep > 0.0F && spec.sep < 1.0F)) {
+        throw std::invalid_argument(
+            "DoubleProfileSpec: sep must be finite and in (0, 1)");
+    }
+    if (!utils::is_finite(spec.amp_ratio) || !(spec.amp_ratio > 0.0F)) {
+        throw std::invalid_argument(
+            "DoubleProfileSpec: amp_ratio must be finite and > 0");
+    }
+    if (!utils::is_finite(spec.ducy1) ||
+        !(spec.ducy1 > 0.0F && spec.ducy1 < 1.0F) ||
+        !utils::is_finite(spec.ducy2) ||
+        !(spec.ducy2 > 0.0F && spec.ducy2 < 1.0F)) {
+        throw std::invalid_argument(
+            "DoubleProfileSpec: ducy1 and ducy2 must be finite and in (0, 1)");
+    }
+
+    const double center1 = 0.25;
+    const double center2 = std::fmod(0.25 + static_cast<double>(spec.sep), 1.0);
+    const double fwtm_to_sigma =
+        1.0 / (2.0 * std::sqrt(2.0 * std::numbers::ln10));
+    const double sigma1  = static_cast<double>(spec.ducy1) * fwtm_to_sigma;
+    const double sigma2  = static_cast<double>(spec.ducy2) * fwtm_to_sigma;
+    const double inv_s12 = 1.0 / (sigma1 * std::sqrt(2.0));
+    const double inv_s22 = 1.0 / (sigma2 * std::sqrt(2.0));
+    const double amp2    = static_cast<double>(spec.amp_ratio);
+    const double db      = 1.0 / static_cast<double>(nbins);
+
+    std::vector<double> vals(nbins, 0.0);
+    double norm2 = 0.0;
+    for (SizeType i = 0; i < nbins; ++i) {
+        const double lo = static_cast<double>(i) * db;
+        const double hi = lo + db;
+        double acc1     = 0.0;
+        double acc2     = 0.0;
+        for (int wrap = -1; wrap <= 1; ++wrap) {
+            const double c1 = center1 + static_cast<double>(wrap);
+            const double c2 = center2 + static_cast<double>(wrap);
+            acc1 += 0.5 * (std::erf((hi - c1) * inv_s12) -
+                           std::erf((lo - c1) * inv_s12));
+            acc2 += 0.5 * (std::erf((hi - c2) * inv_s22) -
+                           std::erf((lo - c2) * inv_s22));
+        }
+        // Integral of A_k * exp(-((phi - c_k)^2) / (2 * sigma_k^2)) over
+        // [lo, hi] is sqrt(2 * pi) * A_k * sigma_k * acc_k; the common
+        // sqrt(2 * pi) factor cancels on L2 normalization.
+        const double v = (sigma1 * acc1) + (amp2 * sigma2 * acc2);
+        vals[i]        = v;
+        norm2 += v * v;
+    }
+    const double inv_norm = (norm2 > 0.0) ? (1.0 / std::sqrt(norm2)) : 1.0;
+    for (SizeType i = 0; i < nbins; ++i) {
+        out[i] = static_cast<float>(vals[i] * inv_norm);
+    }
+}
+
+DtsDoubleScorer::DtsDoubleScorer(SizeType nbins_in,
+                                 std::span<const SizeType> widths,
+                                 float double_c2)
+    : nbins(nbins_in),
+      c2(double_c2) {
+    const auto plan = build_canonical_widths(widths, nbins_in);
+    max_k           = plan.max_k;
+    entries.reserve(plan.entries.size());
+    const auto n = static_cast<double>(nbins_in);
+    for (const auto& e : plan.entries) {
+        const auto k = static_cast<double>(e.k);
+        entries.push_back(Entry{
+            .k  = e.k,
+            .hb = static_cast<float>(std::sqrt(n / (k * (n - k)))),
+            .sp = double_partner_stride(static_cast<uint32_t>(nbins_in), e.k),
+            .flags = e.flags,
+        });
+    }
+}
+
+float DtsDoubleScorer::score_one(std::span<const float> x,
+                                 float stdnoise,
+                                 std::span<float> pc) const noexcept {
+    const SizeType nb = nbins;
+    float sum         = 0.0F;
+    for (SizeType b = 0; b < nb; ++b) {
+        sum += x[b];
+    }
+    const float mean = sum / static_cast<float>(nb);
+    pc[0]            = 0.0F;
+    for (SizeType b = 0; b < nb; ++b) {
+        pc[b + 1] = pc[b] + (x[b] - mean);
+    }
+    for (SizeType b = 0; b < max_k; ++b) {
+        pc[nb + b + 1] = pc[nb + b] + (x[b] - mean);
+    }
+
+    const float inv_std = 1.0F / stdnoise;
+    const float inv_var = inv_std * inv_std;
+    const SizeType half = nb / 2;
+    float best_z1       = std::numeric_limits<float>::lowest();
+    float best_s2       = 0.0F;
+
+    for (const auto& entry : entries) {
+        const SizeType k = entry.k;
+        const float fk   = static_cast<float>(k);
+        const float c0   = pc[k] - pc[0];
+        float max_c      = c0;
+        SizeType i_max   = 0;
+
+        if ((entry.flags & kCanonNeedNeg) == 0U) {
+            for (SizeType i = 1; i < nb; ++i) {
+                const float cw = pc[i + k] - pc[i];
+                if (cw > max_c) {
+                    max_c = cw;
+                    i_max = i;
+                }
+            }
+        } else {
+            float min_c = c0;
+            for (SizeType i = 1; i < nb; ++i) {
+                const float cw = pc[i + k] - pc[i];
+                if (cw > max_c) {
+                    max_c = cw;
+                    i_max = i;
+                }
+                if (cw < min_c) {
+                    min_c = cw;
+                }
+            }
+            const float z_neg = (-min_c * inv_std) * entry.hb;
+            best_z1           = std::max(best_z1, z_neg);
+        }
+
+        if ((entry.flags & kCanonNeedPos) != 0U) {
+            const float z_pos = (max_c * inv_std) * entry.hb;
+            best_z1           = std::max(best_z1, z_pos);
+            if ((2 * k) <= half) {
+                const SizeType sp  = entry.sp;
+                const SizeType arc = nb - (2 * k) + 1;
+                float c2_max       = std::numeric_limits<float>::lowest();
+                for (SizeType offs = 0; offs < arc; offs += sp) {
+                    SizeType j = i_max + k + offs;
+                    if (j >= nb) {
+                        j -= nb;
+                    }
+                    c2_max = std::max(c2_max, pc[j + k] - pc[j]);
+                }
+                const float fv0  = static_cast<float>(nb - (2 * k));
+                const float csum = max_c + c2_max;
+                if (((max_c * fv0) + (csum * fk)) > 0.0F &&
+                    ((c2_max * fv0) + (csum * fk)) > 0.0F) {
+                    const float s2 =
+                        ((((max_c * max_c) + (c2_max * c2_max)) / fk) +
+                         ((csum * csum) / fv0)) *
+                        inv_var;
+                    best_s2 = std::max(best_s2, s2);
+                }
+            }
+        }
+    }
+
+    const float z1_pos = std::max(0.0F, best_z1);
+    const float z1_sq  = z1_pos * z1_pos;
+    const float d2_pen = best_s2 - c2;
+    return (d2_pen > z1_sq) ? std::sqrt(d2_pen) : z1_pos;
+}
+
+void DtsDoubleScorer::score_batch(std::span<const float> folds,
+                                  std::span<float> scores,
+                                  SizeType nprofiles,
+                                  float stdnoise,
+                                  int nthreads) const {
+    const SizeType nb    = nbins;
+    const SizeType pc_sz = nb + max_k + 1;
+    if (nthreads <= 1 || nprofiles < 64) {
+        std::vector<float> pc(pc_sz);
+        for (SizeType p = 0; p < nprofiles; ++p) {
+            scores[p] = score_one(folds.subspan(p * nb, nb), stdnoise, pc);
+        }
+        return;
+    }
+    // NOLINTNEXTLINE(openmp-use-default-none): captures spans/this
+#pragma omp parallel num_threads(nthreads)
+    {
+        std::vector<float> pc(pc_sz);
+#pragma omp for schedule(static)
+        for (std::int64_t p = 0; p < static_cast<std::int64_t>(nprofiles);
+             ++p) {
+            const auto pu = static_cast<SizeType>(p);
+            scores[pu]    = score_one(folds.subspan(pu * nb, nb), stdnoise, pc);
+        }
+    }
 }
 
 } // namespace loki::detection::detail

@@ -1,10 +1,9 @@
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -23,7 +22,6 @@
 #include "loki/detection/score.hpp"
 #include "loki/detection/thresholds.hpp"
 #include "loki/search/configs.hpp"
-#include "loki/simulation/simulation.hpp"
 
 #include "temp_dir.hpp"
 
@@ -33,41 +31,6 @@ namespace loki {
 namespace {
 
 using detection::DynamicThresholdScheme;
-using detection::SharedOptions;
-using detection::State;
-
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const char* value) : m_name(name) {
-        if (const char* prev = std::getenv(name); prev != nullptr) {
-            m_prev = prev;
-        }
-        if (value != nullptr) {
-            // NOLINTNEXTLINE(misc-include-cleaner): POSIX setenv
-            setenv(m_name.c_str(), value, 1);
-        } else {
-            // NOLINTNEXTLINE(misc-include-cleaner): POSIX unsetenv
-            unsetenv(m_name.c_str());
-        }
-    }
-    ~ScopedEnv() {
-        if (m_prev.has_value()) {
-            // NOLINTNEXTLINE(misc-include-cleaner): POSIX setenv
-            setenv(m_name.c_str(), m_prev->c_str(), 1);
-        } else {
-            // NOLINTNEXTLINE(misc-include-cleaner): POSIX unsetenv
-            unsetenv(m_name.c_str());
-        }
-    }
-    ScopedEnv(const ScopedEnv&)            = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-    ScopedEnv(ScopedEnv&&)                 = delete;
-    ScopedEnv& operator=(ScopedEnv&&)      = delete;
-
-private:
-    std::string m_name;
-    std::optional<std::string> m_prev;
-};
 
 Exec exec_of(std::string_view backend) {
     return backend == "cuda" ? Exec::cuda() : Exec::cpu(1);
@@ -77,11 +40,42 @@ bool skip_backend(std::string_view backend) {
     return backend == "cuda" && !is_available(Backend::kCUDA);
 }
 
-float compute_profile_s0(SizeType nbins,
-                         float ref_ducy,
-                         float ducy_max,
-                         float wtsp) {
-    const auto profile = simulation::generate_folded_profile(nbins, ref_ducy);
+std::vector<float>
+make_erf_dts_profile(SizeType nbins, float ducy, float center = 0.5F) {
+    const double sigma =
+        static_cast<double>(ducy) / (2.0 * std::sqrt(2.0 * std::numbers::ln10));
+    const double inv_s2 = 1.0 / (sigma * std::sqrt(2.0));
+    const double db     = 1.0 / static_cast<double>(nbins);
+    std::vector<double> vals(nbins, 0.0);
+    for (SizeType i = 0; i < nbins; ++i) {
+        const double lo = static_cast<double>(i) * db;
+        const double hi = lo + db;
+        double acc      = 0.0;
+        for (int wrap = -1; wrap <= 1; ++wrap) {
+            const double c =
+                static_cast<double>(center) + static_cast<double>(wrap);
+            acc += 0.5 *
+                   (std::erf((hi - c) * inv_s2) - std::erf((lo - c) * inv_s2));
+        }
+        vals[i] = acc;
+    }
+    double norm2 = 0.0;
+    for (const double x : vals) {
+        norm2 += x * x;
+    }
+    const double inv_norm = (norm2 > 0.0) ? (1.0 / std::sqrt(norm2)) : 1.0;
+    std::vector<float> profile(nbins);
+    for (SizeType i = 0; i < nbins; ++i) {
+        profile[i] = static_cast<float>(vals[i] * inv_norm);
+    }
+    return profile;
+}
+
+float compute_erf_profile_s0(SizeType nbins,
+                             float ref_ducy,
+                             float ducy_max,
+                             float wtsp) {
+    const auto profile = make_erf_dts_profile(nbins, ref_ducy);
     const auto widths =
         detection::generate_box_width_trials(nbins, ducy_max, wtsp);
     double sum = 0.0;
@@ -98,141 +92,43 @@ float compute_profile_s0(SizeType nbins,
     return *std::ranges::max_element(snrs);
 }
 
-bool same_float_bits(const std::vector<float>& a, const std::vector<float>& b) {
-    return a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin(), [](float x, float y) {
-               return std::bit_cast<uint32_t>(x) == std::bit_cast<uint32_t>(y);
-           });
-}
-
-bool same_state_bits(const State& a, const State& b) {
-    const auto f = [](float x) { return std::bit_cast<uint32_t>(x); };
-    return f(a.success_h0) == f(b.success_h0) &&
-           f(a.success_h1) == f(b.success_h1) &&
-           f(a.complexity) == f(b.complexity) &&
-           f(a.complexity_cumul) == f(b.complexity_cumul) &&
-           f(a.success_h1_cumul) == f(b.success_h1_cumul) &&
-           f(a.nbranches) == f(b.nbranches) &&
-           f(a.threshold) == f(b.threshold) && f(a.cost) == f(b.cost) &&
-           f(a.threshold_prev) == f(b.threshold_prev) &&
-           f(a.success_h1_cumul_prev) == f(b.success_h1_cumul_prev) &&
-           a.is_empty == b.is_empty;
-}
-
-bool same_states_bits(const std::vector<State>& a,
-                      const std::vector<State>& b) {
-    return a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin(),
-                      [](const State& x, const State& y) {
-                          return same_state_bits(x, y);
-                      });
-}
-
 } // namespace
 
-TEST_CASE("DTS s0 normalization satisfies bit-exact T_new = s0 * T_old "
-          "identity",
+TEST_CASE("DTS erf profile s0 is smooth and monotonic across nb = 16, 32, 64",
           "[thresholds][dts_s0]") {
-    const auto* backend = GENERATE("cpu", "cuda");
-    CAPTURE(backend);
-    if (skip_backend(backend)) {
-        SKIP("needs a CUDA build");
-    }
+    constexpr float kRefDucy = 0.1F;
+    constexpr float kDucyMax = 0.3F;
+    constexpr float kWtsp    = 1.5F;
 
-    const std::vector<float> branching = {2.0F, 3.0F, 2.0F, 2.5F, 2.0F, 2.0F};
-    constexpr float kRefDucy           = 0.1F;
-    constexpr SizeType kNbins          = 32;
-    constexpr float kDucyMax           = 0.3F;
-    constexpr float kWtsp              = 1.5F;
-    // Power of two so T_new = s0 * T_old has zero float rounding error.
-    constexpr float kTOld    = 8.0F;
-    constexpr uint64_t kSeed = 42;
-    const float s0    = compute_profile_s0(kNbins, kRefDucy, kDucyMax, kWtsp);
-    const float t_new = s0 * kTOld;
-    REQUIRE(s0 > 0.5F);
-    REQUIRE(s0 < 1.0F);
+    const float s0_16 = compute_erf_profile_s0(16, kRefDucy, kDucyMax, kWtsp);
+    const float s0_32 = compute_erf_profile_s0(32, kRefDucy, kDucyMax, kWtsp);
+    const float s0_64 = compute_erf_profile_s0(64, kRefDucy, kDucyMax, kWtsp);
 
-    const auto exec = exec_of(backend);
+    // No nb=32 point-sampling aliasing dip (point-sampled dropped to ~0.861).
+    REQUIRE(s0_16 >= s0_32);
+    REQUIRE(s0_32 >= s0_64);
+    REQUIRE(s0_32 > 0.92F);
+    REQUIRE(s0_64 > 0.90F);
 
-    SECTION("descent mode solve() is bit-exact") {
-        SharedOptions opts;
-        opts.min_pd          = 0.5F;
-        opts.descent_nsignal = 4096;
-        opts.descent_passes  = {{2048, 0.3F, 0.1F, 4, 1}};
-
-        std::vector<float> thr_old;
-        {
-            const ScopedEnv no_s0("LOKI_BENCH_DTS_NO_S0", "1");
-            DynamicThresholdScheme scheme_old(
-                branching, kRefDucy, kNbins, /*ntrials=*/256, /*nprobs=*/8,
-                0.05F, kTOld, /*nthresholds=*/60, kDucyMax, kWtsp, 0.7F, 1,
-                "descent", kSeed, /*batch_size=*/256, "analytic", opts, exec);
-            thr_old = scheme_old.solve().thresholds;
+    const std::vector<float> branching(4, 2.0F);
+    for (const std::string_view backend : {"cpu", "cuda"}) {
+        if (skip_backend(backend)) {
+            continue;
         }
-        std::vector<float> thr_new;
-        {
-            const ScopedEnv with_s0("LOKI_BENCH_DTS_NO_S0", nullptr);
-            DynamicThresholdScheme scheme_new(
-                branching, kRefDucy, kNbins, /*ntrials=*/256, /*nprobs=*/8,
-                0.05F, t_new, /*nthresholds=*/60, kDucyMax, kWtsp, 0.7F, 1,
-                "descent", kSeed, /*batch_size=*/256, "analytic", opts, exec);
-            thr_new = scheme_new.solve().thresholds;
-        }
-        REQUIRE(thr_old.size() == branching.size());
-        REQUIRE(same_float_bits(thr_old, thr_new));
-    }
-
-    SECTION("evaluate() and simulate_h1_scores() are bit-exact across modes") {
-        const std::vector<float> fixed_thr = {1.5F, 2.0F, 2.5F,
-                                              3.0F, 3.5F, 4.0F};
-        for (const std::string_view mode : {"improved", "shared"}) {
-            CAPTURE(mode);
-            std::vector<float> h1_old;
-            std::vector<State> eval_old;
-            {
-                const ScopedEnv no_s0("LOKI_BENCH_DTS_NO_S0", "1");
-                const DynamicThresholdScheme scheme_old(
-                    branching, kRefDucy, kNbins, /*ntrials=*/128, /*nprobs=*/6,
-                    0.05F, kTOld, /*nthresholds=*/40, kDucyMax, kWtsp, 1.0F, 1,
-                    mode, kSeed, /*batch_size=*/128, exec);
-                h1_old   = scheme_old.simulate_h1_scores(512, 99);
-                eval_old = scheme_old.evaluate(fixed_thr, 512, 77);
+        CAPTURE(backend);
+        for (const SizeType nbins :
+             {SizeType{16}, SizeType{32}, SizeType{64}}) {
+            CAPTURE(nbins);
+            const DynamicThresholdScheme scheme(
+                branching, kRefDucy, nbins, /*ntrials=*/64, /*nprobs=*/4, 0.05F,
+                10.0F, /*nthresholds=*/20, kDucyMax, kWtsp, 0.7F, 1, "descent",
+                /*seed=*/7, /*batch_size=*/64, exec_of(backend));
+            const auto got      = scheme.get_profile();
+            const auto expected = make_erf_dts_profile(nbins, kRefDucy);
+            REQUIRE(got.size() == expected.size());
+            for (SizeType i = 0; i < nbins; ++i) {
+                REQUIRE_THAT(got[i], WithinAbs(expected[i], 1e-6));
             }
-            std::vector<float> h1_new;
-            std::vector<State> eval_new;
-            {
-                const ScopedEnv with_s0("LOKI_BENCH_DTS_NO_S0", nullptr);
-                const DynamicThresholdScheme scheme_new(
-                    branching, kRefDucy, kNbins, /*ntrials=*/128, /*nprobs=*/6,
-                    0.05F, t_new, /*nthresholds=*/40, kDucyMax, kWtsp, 1.0F, 1,
-                    mode, kSeed, /*batch_size=*/128, exec);
-                h1_new   = scheme_new.simulate_h1_scores(512, 99);
-                eval_new = scheme_new.evaluate(fixed_thr, 512, 77);
-            }
-            REQUIRE(same_float_bits(h1_old, h1_new));
-            REQUIRE(same_states_bits(eval_old, eval_new));
-        }
-    }
-
-    if (std::string_view(backend) == "cpu") {
-        SECTION("evaluate_scheme free function is bit-exact") {
-            const std::vector<float> fixed_thr = {1.5F, 2.0F, 2.5F,
-                                                  3.0F, 3.5F, 4.0F};
-            std::vector<State> eval_old;
-            {
-                const ScopedEnv no_s0("LOKI_BENCH_DTS_NO_S0", "1");
-                eval_old = detection::evaluate_scheme(
-                    fixed_thr, branching, kRefDucy, kNbins, /*ntrials=*/512,
-                    kTOld, kDucyMax, kWtsp, /*seed=*/123);
-            }
-            std::vector<State> eval_new;
-            {
-                const ScopedEnv with_s0("LOKI_BENCH_DTS_NO_S0", nullptr);
-                eval_new = detection::evaluate_scheme(
-                    fixed_thr, branching, kRefDucy, kNbins, /*ntrials=*/512,
-                    t_new, kDucyMax, kWtsp, /*seed=*/123);
-            }
-            REQUIRE(same_states_bits(eval_old, eval_new));
         }
     }
 }
@@ -240,7 +136,6 @@ TEST_CASE("DTS s0 normalization satisfies bit-exact T_new = s0 * T_old "
 TEST_CASE("DTS noise-free injection achieves exact target boxcar S/N across "
           "nbins",
           "[thresholds][dts_s0]") {
-    const ScopedEnv with_s0("LOKI_BENCH_DTS_NO_S0", nullptr);
     const std::vector<float> branching(8, 2.0F);
     const SizeType nstages   = branching.size();
     constexpr float kRefDucy = 0.1F;
@@ -252,11 +147,11 @@ TEST_CASE("DTS noise-free injection achieves exact target boxcar S/N across "
          {SizeType{16}, SizeType{32}, SizeType{64}, SizeType{128},
           SizeType{256}, SizeType{1024}}) {
         CAPTURE(nbins);
-        const auto profile =
-            simulation::generate_folded_profile(nbins, kRefDucy);
+        const auto profile = make_erf_dts_profile(nbins, kRefDucy);
         const auto widths =
             detection::generate_box_width_trials(nbins, kDucyMax, kWtsp);
-        const float s0 = compute_profile_s0(nbins, kRefDucy, kDucyMax, kWtsp);
+        const float s0 =
+            compute_erf_profile_s0(nbins, kRefDucy, kDucyMax, kWtsp);
         const float bias_snr = static_cast<float>(static_cast<double>(kTarget) /
                                                   static_cast<double>(s0)) /
                                static_cast<float>(std::sqrt(nstages + 1));
@@ -308,7 +203,6 @@ TEST_CASE("shared and improved threshold grids do not saturate at snr_final = "
         SKIP("needs a CUDA build");
     }
 
-    const ScopedEnv with_s0("LOKI_BENCH_DTS_NO_S0", nullptr);
     const std::vector<float> branching = {2.0F, 3.0F, 2.0F, 2.5F, 2.0F, 2.0F};
     constexpr float kRefDucy           = 0.1F;
     constexpr SizeType kNbins          = 32;
@@ -317,7 +211,7 @@ TEST_CASE("shared and improved threshold grids do not saturate at snr_final = "
     constexpr float kSnrFinal          = 10.0F;
     constexpr SizeType kNthresholds    = 80;
     const float expected_s0 =
-        compute_profile_s0(kNbins, kRefDucy, kDucyMax, kWtsp);
+        compute_erf_profile_s0(kNbins, kRefDucy, kDucyMax, kWtsp);
     const test::TempDir tmp("loki-dts-s0-save");
 
     for (const std::string_view mode : {"shared", "improved"}) {

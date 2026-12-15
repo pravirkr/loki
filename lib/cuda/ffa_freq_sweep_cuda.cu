@@ -33,6 +33,7 @@
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/nvtx.hpp"
 #include "lib/detail/timing.hpp"
+#include "lib/detection/double_boxcar.hpp"
 #include "lib/pipelines/ffa_freq_sweep_engine.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ffa_sweep_candidates.hpp"
@@ -413,6 +414,12 @@ private:
             std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>
                 ? 1.0F / static_cast<float>(cfg.get_nbins())
                 : 1.0F;
+        const auto score_mode = cfg.get_score_mode();
+        const float double_c2 =
+            (score_mode == detection::ScoreMode::kDoubleBoxcarGlrt)
+                ? detection::detail::lookup_double_c2(
+                      cfg.get_nbins(), dec.widths, /*multi_stage=*/false)
+                : 0.0F;
         slot.args = core::FFAFinalScoreArgs{
             .widths     = thrust::raw_pointer_cast(slot.widths_d.data()),
             .nwidths    = static_cast<uint32_t>(dec.widths.size()),
@@ -422,6 +429,8 @@ private:
             .indices    = thrust::raw_pointer_cast(slot.indices_d.data()),
             .counter    = slot.counter.data(),
             .capacity   = static_cast<uint32_t>(slot.scores_d.size()),
+            .score_mode = score_mode,
+            .double_c2  = double_c2,
         };
         const cuda::std::span<DeviceFoldT> work(
             reinterpret_cast<DeviceFoldT*>(
@@ -520,7 +529,13 @@ private:
             std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>
                 ? 1.0F / static_cast<float>(cfg.get_nbins())
                 : 1.0F;
-        const auto threshold = static_cast<float>(cfg.get_snr_min());
+        const auto threshold  = static_cast<float>(cfg.get_snr_min());
+        const auto score_mode = cfg.get_score_mode();
+        const float double_c2 =
+            (score_mode == detection::ScoreMode::kDoubleBoxcarGlrt)
+                ? detection::detail::lookup_double_c2(
+                      cfg.get_nbins(), dec.widths, /*multi_stage=*/false)
+                : 0.0F;
 
         if (algorithms::detail::gpu_fused_score_applies(ffa_plan)) {
             // The last level is merged and scored on chip; the final fold
@@ -534,8 +549,10 @@ private:
                 .scores = thrust::raw_pointer_cast(m_slots[0].scores_d.data()),
                 .indices =
                     thrust::raw_pointer_cast(m_slots[0].indices_d.data()),
-                .counter  = m_passing_counter.data(),
-                .capacity = static_cast<uint32_t>(m_slots[0].scores_d.size()),
+                .counter    = m_passing_counter.data(),
+                .capacity   = static_cast<uint32_t>(m_slots[0].scores_d.size()),
+                .score_mode = score_mode,
+                .double_c2  = double_c2,
             };
             const cuda::std::span<DeviceFoldT> work(
                 reinterpret_cast<DeviceFoldT*>(
@@ -588,7 +605,8 @@ private:
             cuda_utils::as_span(m_widths_d),
             cuda_utils::as_span(m_slots[0].scores_d, n_scores),
             cuda_utils::as_span(m_slots[0].indices_d, n_scores), threshold,
-            dec.ncoords, dec.nbins, stream, m_passing_counter, fold_scale);
+            dec.ncoords, dec.nbins, stream, m_passing_counter, fold_scale,
+            score_mode, double_c2);
         ffa_timer_stats["score"] += timer.stop();
 
         timer.start();

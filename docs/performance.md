@@ -1673,3 +1673,92 @@ Do not retry:
   When a derivative range is symmetric around zero (`vmin < 0 < vmax`, `|vmin + vmax| <= 1e-12 * (vmax - vmin)`) and `ceil((vmax - vmin) / dv)` is even, the count is incremented by 1 so `0.0` always lands on an exact cell centre rather than a cell boundary. For example, on a `2^26`-sample (`60.235 us`), `16`-bin, `eta = 1.0`, `128`-segment search over `804–1013 Hz` with `|a| <= 1835 m/s^2`, `n_accel_init` moves from even `12` (`a = 0` off by `+/-153 m/s^2`) to odd `13` (`min |a_center| = 0.0`). Frequency ranges (`vmin > 0`) and asymmetric boxes are unchanged.
 - **Uniform EP branching across chunk widths (`kBranchShiftRelTol = 5e-2`, `kEPMemoryModelVersion` 20 → 21):**
   Initial FFA frequency grids tile each chunk span via `N_f = ceil(span / d_init)`, making the actual seed width `d_act = span / N_f` slightly narrower than `d_init` by a remainder that depends on arbitrary chunk bounds. With the previous `shift >= eta - 1e-6` trigger, frequency splitting bifurcated between `2^7 = 128` (when `d_act / d_init >= 1 - 1e-6`) and `3^4 = 81` (`1.58x` coarser) on adjacent chunks. Switching all CPU/CUDA EP branching kernels and `generate_bp_*` / DTS forecast simulators to a one-sided signed shift `(d_cur - d_new)` (preventing spurious triggers when `d_cur << d_new`) with threshold `eta * (1 - 5e-2)` (`ratio >= 1.95`) produces a consistent dyadic `2^7 = 128` frequency split product across all tested chunk widths (`676–818`, `804–1013`, `804–1013.123`, and `895.3–905.3 Hz`, `circ_prod` `1.037e15` identical across `804–1013` and `804–1013.123 Hz`, measured 2026-12-12 on contrapn100, RTX 6000 Ada, CUDA 12.4.131, GCC 12.4).
+
+### Unified GLRT scoring, mirrored widths, DTS calibration, and opt-in double-boxcar
+
+Measured on contrapn100 (NVIDIA RTX 6000 Ada 48 GB, `sm_89`, driver `550.54.14`,
+CUDA `12.4.131`, GCC `12.2.0`, Release build, `nthreads = 1` on CUDA and `8` on
+CPU) against `main` (`9b41b25`):
+
+- **Single-pulse heteroscedastic GLRT (`score_mode = "boxcar_glrt"`, default):**
+  Centered-E + centered-V GLRT with relative exposure floor `eta_floor = 0.1`
+  replaces legacy per-bin-normalized `alpha` across all 3D `(E, V)` scorers
+  (FFA, EP, `refold`, `inject`, `simulate`).
+  - Heavy CUDA EP sweeps (`nbins = 16, 64, 1024`): `1.107–1.118x` sweep time
+    (`1.057–1.091x` wall), CPU 8-thread E2E `1.066–1.207x`, peak VRAM
+    `0.999–1.001x` (`+0.0–0.1 %`), identical `nbins = 1024` planner chunk counts
+    (`12 / 5 / 2` at `4 / 12 / 30 GB`), and `0 B` local/stack spills on all
+    fused warp kernels (`nbins = 1024` direct kernel identical at `136` regs,
+    `0 B` stack, `64 B` smem).
+  - Numerical parity vs FP64: ordinary (`N = 20,480`) max `|CPU - FP64| = 9.56e-6`,
+    `|GPU - FP64| = 4.96e-6`, `|CPU - GPU| = 1.17e-5`; adversarial
+    (`N = 40,960`, `10:190` skew, `mu0 = 5`, all-zero `V`) `2.76e-4` CPU /
+    `2.33e-4` GPU / `8.39e-5` CPU–GPU; `100.00 %` non-tie argmax match, `0`
+    NaN/Inf.
+  - Null calibration (`N_H0 = 10^6`, `nbins = 64`): `std_w4 = 0.9987–1.0010`,
+    `10:190` skew `Delta p99 = -0.011` (legacy `alpha` inflates `+3.25`).
+  - Real-survey validation (14 survey observations including RFI and red-noise
+    series): `0` known-pulsar S/N losses `> 2 %` (worst `-0.21 %`; gains
+    `+1.02 %` to `+3.05 %`), RFI candidate counts flat or lower, and `0.0000 %`
+    negative folded `V` bins across `> 10^6` profiles (`min(V)/mean >= 0.063` in
+    EP, `>= 0.22` in FFA).
+- **Relative exposure floor (`eta_floor = 0.1`) on linear Fourier `V`:**
+  On synthetic sharp-gap Fourier ringing (`13`-bin gap, half-bin shift; 4-segment
+  random phase), linear `V` with `eta_floor = 0` spikes to `p99 = 5.53`,
+  `p99.9 = 7.10`; `eta_floor = 0.1` eliminates all spikes (`p99 = 3.88–3.97`,
+  `p99.9 = 4.45–4.52`) at zero extra FFT cost.
+- **Mirrored log-odds `floor` widths (`ducy_max` in `(0, 1]`):**
+  Global worst nearest-template correlation across `nbins = 16..1024`,
+  `ducy_max = 0.2..0.99` (`wtsp = 1.5`) is `0.9042` (`floor`), versus `0.3970`
+  for legacy geometric stepping. E2E `ducy_max = 0.2` overhead vs `main` is
+  `+1.0 %` (`nbins = 64`) and `+4.5 %` (`nbins = 1024`); dual-extrema at
+  `nbins = 1024, ducy_max = 0.8` scans `23` widths in `20` canonical passes
+  (`+4.2 %` vs `ducy_max = 0.2`).
+- **DTS boxcar `s0` normalization and bin-integrated `erf` profile:**
+  `T_new = s0 * T_old` is bit-exact (`0.00e+00`) on CPU and CUDA across
+  `descent`, `shared`, and `improved`; noise-free `|score - T| <= 1.91e-6`
+  (`nbins <= 256`) and `4.77e-6` (`nbins = 1024`). Replacing point-sampled
+  Gaussian H1 profiles with bin-integrated `erf` profiles removes the
+  `nbins = 32` `s0` aliasing dip (`0.964 -> 0.861 -> 0.894`, spread `9.34 %`,
+  which caused `-3.6` to `-12.1 pp` `Pd` loss) and restores monotonic `s0`
+  (`0.934 -> 0.934 -> 0.908`, spread `6.42 %`). Across `2,352` paired GPU EP
+  runs per arm (`nbins = 64, ducy_max = 0.8, s0 = 0.8936`), keeping default
+  `target_snr` at `{8.5, 9.2, 9.8, 10.0}` in boxcar S/N units raises the
+  effective threshold by ~12 % (`-6.46 pp` overall `Pd`, `+30–46 %` `L_run`,
+  fewer RFI candidates), while scaling to `s0 * T` (~`{7.6, 8.2, 8.8, 9.0}`)
+  matches `main`'s sensitivity frontier (`+0.60 pp` overall, `+1.27 pp` near
+  threshold, matched/better `L_run`).
+- **Opt-in double-boxcar GLRT (`score_mode = "double_boxcar_glrt"`):**
+  Anchored same-width partner scan (`anc_sw`, decimated stride at
+  `nbins >= 256`) with static GPU-calibrated `c2(nbins)` (`N_H0 = 10^6`,
+  `FAP = 1e-4` for single-stage FFA/refold, `FAP = 1e-1` for multi-stage EP/DTS):
+  - CUDA kernel cost `1.19–2.08x` single boxcar (`1.19x` at `nbins = 64`,
+    `2.00x` at `128`, `2.08x` at `1024`), `+0 B` extra shared memory, identical
+    `nbins = 1024` max batch (`4096`) and peak VRAM (`1306 MB`). CPU/CUDA parity
+    across `10,000` profiles: `max |diff| = 2.86e-6`. On 8-thread CPU, routing
+    standalone `snr_boxcar_3d_max` through AVX2 `BoxcarScorer3D::score_max`
+    brings it to `1.00x` of the fused scorer (`1.28 ms` at `nbins = 64`,
+    `10.10 ms` at `1024`), and AVX2-vectorizing Pass 2 reduces CPU double-mode
+    kernel cost from `13–23x` to `4.09–5.67x` single boxcar (`nbins = 64..1024`).
+  - Single-profile `Pd` (`FAP = 1e-4, nbins = 64, MF_SNR = 6.5`):
+    PSR J0737-3039A-like `+12.60 pp`, symmetric interpulse `+28.38 pp`, close
+    double `+22.34 pp`, 3-peak `+30.78 pp`, asymmetric-width `+8.86 pp`,
+    single-peak loss `-0.44` to `-0.56 pp`.
+  - 2,400 paired 128-stage GPU EP jerk sweeps (`nbins = 128, MF_SNR = 11.5`):
+    PSR J0737-3039A-like `Pd_run` rises `12.5 % -> 20.8 %` (`+67 %` rel,
+    `L_run = 0.78x`), symmetric interpulse `4.2 % -> 14.2 %` (`3.40x`,
+    `L_run = 0.44x`), asymmetric `10.8 % -> 16.7 %` (`+54 %`, `L_run = 0.79x`),
+    single-peak `L_run = 1.01x`, with `0` overloads across all 2,400 synthetic
+    and 12 real-survey sweeps (`1.04–1.21x` wall) and DTS `Pd` calibration error
+    `+0.11–0.44 pp`.
+
+Do not retry:
+
+| Idea | Why not |
+|---|---|
+| `centred_alpha` (`(E_b - mu_hat V_b) / sqrt(V_b)` into homoscedastic boxcar) as default single-pulse scorer | Saves only `4–9 %` CUDA wall time vs full GLRT while breaking variance calibration on gapped/skewed `V` (`std = 0.715` on gap edges). |
+| Even-$N$ `K^2` Fourier multiplier on `V` to suppress Gibbs ringing | Unnecessary: real survey data (`> 10^6` profiles across 14 observations with up to 39 % gapped tails) had `0.0000 %` negative `V`, and `eta_floor = 0.1` eliminates 100 % of synthetic sharp-gap spikes at zero FFT cost. |
+| `round` stepping in mirrored log-odds width generator | Fails the `rho >= 0.90` nearest-template correlation gate (`0.8819` at `nbins = 16, 32`); `floor` stepping holds `0.9042`. |
+| `use_boxcar_kadane` in calibrated searches | Inflates `H0` `p99` by `+0.438` (`4.30x` FAP at `nbins = 32, ducy_max = 0.05`) and `+0.210` (`2.18x` at `nbins = 64`), and collapses wide-pulse `Pd` at `D = 0.8` from `90.6 %` to `3.0 %` (`nbins = 256`). Rejected unconditionally in `FFASearchConfig` / `EPSearchConfig`. |
+| Asymmetric-width `anc_free` partner scan in `double_boxcar_glrt` | Costs `1.94–3.38x` on CUDA (vs `1.19–2.08x` for `anc_sw`) and loses to `anc_sw` on E2E 128-stage EP `L_run` across every tested morphology. |
+| Unpenalized `c2 = 0` in multi-stage EP `double_boxcar_glrt` | Inflates DTS complexity by `+53 %` and real-survey final leaves by `+21–65 %` (vs `+11 %` for the `FAP = 1e-1` EP `c2` table). |

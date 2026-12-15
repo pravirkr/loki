@@ -62,10 +62,17 @@ direct_glrt_boxcar_snr(const float* e, const float* v, SizeType n, SizeType w) {
     if (!(v_tot > 1e-12)) {
         return 0.0;
     }
-    const double mu    = e_tot / v_tot;
-    const double v_min = std::max(1e-12, 1e-6 * v_tot);
-    double best        = -1e30;
-    bool any_valid     = false;
+    constexpr double kEtaFloor = 0.1;
+    const double mu            = e_tot / v_tot;
+    const double fl_base       = std::max(1e-12, 1e-6 * v_tot);
+    const double fk            = static_cast<double>(w);
+    const double fnmk          = static_cast<double>(n - w);
+    const double fl_w =
+        std::max(fl_base, kEtaFloor * (fk / static_cast<double>(n)) * v_tot);
+    const double fl_off =
+        std::max(fl_base, kEtaFloor * (fnmk / static_cast<double>(n)) * v_tot);
+    double best    = -1e30;
+    bool any_valid = false;
     for (SizeType j = 0; j < n; ++j) {
         double cw = 0.0;
         double vw = 0.0;
@@ -76,7 +83,7 @@ direct_glrt_boxcar_snr(const float* e, const float* v, SizeType n, SizeType w) {
             vw += vb;
         }
         const double voff = v_tot - vw;
-        if (vw > v_min && voff > v_min) {
+        if (vw > fl_w && voff > fl_off) {
             const double s = cw / std::sqrt(vw * (voff / v_tot));
             best           = std::max(best, s);
             any_valid      = true;
@@ -238,8 +245,8 @@ TEST_CASE("GLRT FP64 parity, edge cases, and skewed-DC H0 invariance",
         for (SizeType p = 0; p < np; ++p) {
             for (SizeType b = 0; b < nb; ++b) {
                 const float v = (p == 1 && b < 256)   ? 0.0F
-                                : (p == 2 && b < 512) ? 10.0F
-                                : (p == 2)            ? 190.0F
+                                : (p == 2 && b < 512) ? 12.0F
+                                : (p == 2)            ? 188.0F
                                                       : v_dist(rng);
                 const float e =
                     (v > 0.0F) ? ((5.0F * v) + (z_dist(rng) * std::sqrt(v)))
@@ -288,7 +295,7 @@ TEST_CASE("GLRT FP64 parity, edge cases, and skewed-DC H0 invariance",
         }
     }
 
-    // 2. Skewed V (10:190) + DC mu0 = 0.2 H0 invariance (p99 ~ 3.9, not 7.3)
+    // 2. Skewed V (12:188) + DC mu0 = 0.2 H0 invariance (p99 ~ 3.9, not 7.3)
     {
         constexpr SizeType nb = 64;
         constexpr SizeType np = 4000;
@@ -296,7 +303,7 @@ TEST_CASE("GLRT FP64 parity, edge cases, and skewed-DC H0 invariance",
         std::vector<float> folds(np * 2 * nb);
         for (SizeType p = 0; p < np; ++p) {
             for (SizeType b = 0; b < nb; ++b) {
-                const float v = (b < 32) ? 10.0F : 190.0F;
+                const float v = (b < 32) ? 12.0F : 188.0F;
                 const float e = (0.2F * v) + (z_dist(rng) * std::sqrt(v));
                 folds[(p * 2 * nb) + b]      = e;
                 folds[(p * 2 * nb) + nb + b] = v;
@@ -309,5 +316,31 @@ TEST_CASE("GLRT FP64 parity, edge cases, and skewed-DC H0 invariance",
         const float p99 = scores[static_cast<SizeType>(0.99 * np)];
         REQUIRE(p99 > 3.2F);
         REQUIRE(p99 < 4.5F);
+    }
+
+    // 3. Relative exposure floor (eta_floor = 0.1) rejects tiny-V spikes
+    {
+        constexpr SizeType nb = 64;
+        const std::vector<SizeType> w1{1};
+        std::vector<float> fold(2 * nb, 0.0F);
+        for (SizeType b = 0; b < nb; ++b) {
+            fold[nb + b] = 100.0F;
+        }
+        // Single low-exposure bin: v[0] = 1.0 < 0.1 * v_bar (~9.85)
+        fold[nb] = 1.0F;
+        fold[0]  = 50.0F;
+        std::vector<float> cpu_score(1, -1.0F);
+        loki::detection::snr_boxcar_3d(fold, w1, cpu_score, 1, nb,
+                                       loki::Exec::cpu(1));
+        const double ref =
+            direct_glrt_boxcar_snr(fold.data(), fold.data() + nb, nb, 1);
+        REQUIRE_THAT(cpu_score[0], WithinAbs(ref, 1e-4));
+        REQUIRE(cpu_score[0] < 1.0F);
+        if (loki::is_available(loki::Backend::kCUDA)) {
+            std::vector<float> gpu_score(1, -1.0F);
+            loki::detection::snr_boxcar_3d(fold, w1, gpu_score, 1, nb,
+                                           loki::Exec::cuda());
+            REQUIRE_THAT(gpu_score[0], WithinAbs(cpu_score[0], 1e-4));
+        }
     }
 }

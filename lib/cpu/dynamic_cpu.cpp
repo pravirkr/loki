@@ -55,7 +55,12 @@ public:
         : m_nbins(cfg.get_nbins()),
           m_stride(2 * (kComplex ? cfg.get_nbins_f() : cfg.get_nbins())),
           m_widths(cfg.get_scoring_widths()),
-          m_boxcar(m_nbins, m_widths.data(), m_widths.size()),
+          m_score_mode(cfg.get_score_mode()),
+          m_boxcar(m_nbins,
+                   m_widths.data(),
+                   m_widths.size(),
+                   m_score_mode,
+                   /*multi_stage=*/true),
           m_use_kadane(cfg.get_use_boxcar_kadane()),
           m_kadane(cfg.get_boxcar_kadane_biases(), m_nbins),
           m_tile(kEPScoreTile * m_stride),
@@ -83,8 +88,21 @@ public:
     }
 
     /// Winning boxcar width of m <= kEPScoreTile folds; the first configured
-    /// width wins an exact tie.
+    /// width wins an exact tie. In double_boxcar_glrt mode, reports w1 + w2
+    /// when the double-peak branch wins.
     void widths(const FoldType* folds, SizeType m, std::uint32_t* out) {
+        if (m_score_mode == detection::ScoreMode::kDoubleBoxcarGlrt) {
+            std::array<float, kEPScoreTile> scores{};
+            if constexpr (kComplex) {
+                m_transform->inverse(folds, m);
+                m_boxcar.score_lanes_max_with_widths(m_transform->e_lanes(),
+                                                     m_transform->v_lanes(), m,
+                                                     scores.data(), out);
+            } else {
+                m_boxcar.score_max_with_widths(folds, m, scores.data(), out);
+            }
+            return;
+        }
         std::array<float, kEPScoreTile> best;
         best.fill(std::numeric_limits<float>::lowest());
         std::fill_n(out, m, static_cast<std::uint32_t>(m_widths.front()));
@@ -127,6 +145,7 @@ private:
     SizeType m_nbins;
     SizeType m_stride;
     std::vector<SizeType> m_widths;
+    detection::ScoreMode m_score_mode;
     detection::detail::BoxcarScorer3D m_boxcar;
     bool m_use_kadane;
     detection::BoxcarKadaneCache m_kadane;

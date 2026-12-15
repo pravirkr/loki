@@ -19,6 +19,7 @@
 
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
 #include "lib/detection/glrt_ref.hpp"
 #include "lib/utils/fft_impl.hpp"
 
@@ -390,6 +391,16 @@ RefoldResult refold(std::span<const float> ts_e,
             best_scored.e, best_scored.v);
         result.z2m_stat      = static_cast<float>(z2m.stat);
         result.z2m_harmonics = z2m.harmonics;
+    }
+    if (options.double_diag) {
+        const double c2 = static_cast<double>(
+            detection::detail::lookup_double_c2(nbins, widths,
+                                                /*multi_stage=*/false));
+        const auto dbl = detection::detail::double_boxcar_glrt_oracle_f64(
+            best_scored.e, best_scored.v, widths, c2);
+        result.snr_double = static_cast<float>(dbl.combined_snr);
+        result.double_w1  = dbl.w1;
+        result.double_w2  = dbl.w2;
     }
     double e_tot = 0.0;
     double v_tot = 0.0;

@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 
 #include "lib/cuda/types_cuda.cuh"
 
@@ -73,6 +74,8 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct EPScoreArgs {
     // Direct mode: ep_shift_add_score_tile_words() words, zeroed by the
     // caller (tile states of the ordered compaction, then a ticket).
     unsigned long long* tile_state{nullptr};
+    detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
+    float double_c2{0.0F};
 };
 
 using EPFourierScoreArgs = EPScoreArgs<ComplexTypeCUDA>;
@@ -122,14 +125,17 @@ void ep_shift_add_score_cuda(const EPScoreArgs<FoldTypeCUDA>& args,
  * @p bluestein when ffa_fourier_needs_bluestein(nbins). Does not
  * synchronize.
  */
-void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
-                                SizeType n_rows,
-                                SizeType nbins,
-                                const uint32_t* widths,
-                                SizeType nwidths,
-                                float* scores,
-                                const ComplexTypeCUDA* bluestein,
-                                cudaStream_t stream,
-                                uint32_t* winning_widths = nullptr);
+void ep_score_rows_fourier_cuda(
+    const ComplexTypeCUDA* folds,
+    SizeType n_rows,
+    SizeType nbins,
+    const uint32_t* widths,
+    SizeType nwidths,
+    float* scores,
+    const ComplexTypeCUDA* bluestein,
+    cudaStream_t stream,
+    uint32_t* winning_widths        = nullptr,
+    detection::ScoreMode score_mode = detection::ScoreMode::kBoxcarGlrt,
+    float double_c2                 = 0.0F);
 
 } // namespace loki::core

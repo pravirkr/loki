@@ -33,13 +33,13 @@
 #include "loki/common/interrupt.hpp"
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
-#include "loki/simulation/simulation.hpp"
 
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/math.hpp"
 #include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
 #include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/score_engine.hpp"
@@ -855,7 +855,8 @@ simulate_and_score(const FoldsType& folds_cur,
                    float bias_snr,
                    float var_add,
                    SizeType ntrials,
-                   search::TimerStats::TimerMap* thread_timers = nullptr) {
+                   search::TimerStats::TimerMap* thread_timers  = nullptr,
+                   const detail::DtsDoubleScorer* double_scorer = nullptr) {
     auto rng_h0 = key.stream(0);
     auto rng_h1 = key.stream(1);
     timing::SimpleTimer timer;
@@ -871,10 +872,17 @@ simulate_and_score(const FoldsType& folds_cur,
         (*thread_timers)["io"] += timer.stop();
         timer.start();
     }
-    detection::snr_boxcar_2d_max(folds_h0->data(), box_score_widths,
-                                 scores_h0->data(), folds_h0->ntrials(),
-                                 folds_h0->nbins(),
-                                 std::sqrt(folds_h0->variance()));
+    if (double_scorer != nullptr) {
+        double_scorer->score_batch(folds_h0->data(), scores_h0->data(),
+                                   folds_h0->ntrials(),
+                                   std::sqrt(folds_h0->variance()),
+                                   /*nthreads=*/1);
+    } else {
+        detection::snr_boxcar_2d_max(folds_h0->data(), box_score_widths,
+                                     scores_h0->data(), folds_h0->ntrials(),
+                                     folds_h0->nbins(),
+                                     std::sqrt(folds_h0->variance()));
+    }
     if (thread_timers != nullptr) {
         (*thread_timers)["add_score"] += timer.stop();
     }
@@ -890,10 +898,17 @@ simulate_and_score(const FoldsType& folds_cur,
         (*thread_timers)["io"] += timer.stop();
         timer.start();
     }
-    detection::snr_boxcar_2d_max(folds_h1->data(), box_score_widths,
-                                 scores_h1->data(), folds_h1->ntrials(),
-                                 folds_h1->nbins(),
-                                 std::sqrt(folds_h1->variance()));
+    if (double_scorer != nullptr) {
+        double_scorer->score_batch(folds_h1->data(), scores_h1->data(),
+                                   folds_h1->ntrials(),
+                                   std::sqrt(folds_h1->variance()),
+                                   /*nthreads=*/1);
+    } else {
+        detection::snr_boxcar_2d_max(folds_h1->data(), box_score_widths,
+                                     scores_h1->data(), folds_h1->ntrials(),
+                                     folds_h1->nbins(),
+                                     std::sqrt(folds_h1->variance()));
+    }
     if (thread_timers != nullptr) {
         (*thread_timers)["add_score"] += timer.stop();
     }
@@ -1024,25 +1039,28 @@ float compute_bias_snr(float snr_final, float profile_s0, SizeType nstages) {
 // CPU-specific implementation
 class ThresholdsCpuEngine final : public detail::ThresholdsEngine {
 public:
-    ThresholdsCpuEngine(std::span<const float> branching_pattern,
-                        float ref_ducy,
-                        SizeType nbins,
-                        SizeType ntrials,
-                        SizeType nprobs,
-                        float prob_min,
-                        float snr_final,
-                        SizeType nthresholds,
-                        float ducy_max,
-                        float wtsp,
-                        float beam_width,
-                        SizeType trials_start,
-                        std::string_view mode,
-                        int nthreads,
-                        std::optional<uint64_t> seed,
-                        bool simulate,
-                        std::string_view guess,
-                        float /*min_pd*/,
-                        float /*w_terminal*/)
+    ThresholdsCpuEngine(
+        std::span<const float> branching_pattern,
+        float ref_ducy,
+        SizeType nbins,
+        SizeType ntrials,
+        SizeType nprobs,
+        float prob_min,
+        float snr_final,
+        SizeType nthresholds,
+        float ducy_max,
+        float wtsp,
+        float beam_width,
+        SizeType trials_start,
+        std::string_view mode,
+        int nthreads,
+        std::optional<uint64_t> seed,
+        bool simulate,
+        std::string_view guess,
+        float /*min_pd*/,
+        float /*w_terminal*/,
+        ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
+        std::optional<DoubleProfileSpec> double_profile = std::nullopt)
         : m_branching_pattern(branching_pattern.begin(),
                               branching_pattern.end()),
           m_ref_ducy(ref_ducy),
@@ -1054,6 +1072,7 @@ public:
           m_trials_start(trials_start),
           m_mode(dynamic_threshold_mode_from_string(mode)),
           m_nthreads(nthreads),
+          m_score_mode(score_mode),
           m_simulate(simulate),
           m_guess(guess) {
         const auto beam_guess = detail::beam_guess_from_string(guess);
@@ -1101,8 +1120,11 @@ public:
                 1, "ThresholdsCpu");
         }
         m_profile.assign(nbins, 0.0F);
-        if (!detail::maybe_fill_erf_dts_profile(m_profile, nbins, ref_ducy)) {
-            simulation::generate_folded_profile(m_profile, nbins, ref_ducy);
+        if (double_profile.has_value()) {
+            detail::generate_double_folded_profile(m_profile, nbins,
+                                                   *double_profile);
+        } else {
+            detail::fill_erf_dts_profile(m_profile, nbins, ref_ducy);
         }
         m_probs   = detail::compute_probs(nprobs, prob_min);
         m_nprobs  = m_probs.size();
@@ -1116,10 +1138,23 @@ public:
         m_profile_s0 = detail::compute_dts_profile_s0(
             std::span<const float>(m_profile).first(m_nbins),
             m_box_score_widths);
-        warn_under_matched_boxcar(m_box_score_widths, m_ref_ducy, m_nbins,
-                                  m_profile_s0);
-        m_bias_snr = compute_bias_snr(snr_final, m_profile_s0, m_nstages);
-        m_seed     = seed.value_or(std::random_device{}());
+        if (!double_profile.has_value()) {
+            warn_under_matched_boxcar(m_box_score_widths, m_ref_ducy, m_nbins,
+                                      m_profile_s0);
+        }
+        if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
+            m_double_c2 = detail::lookup_double_c2(m_nbins, m_box_score_widths,
+                                                   /*multi_stage=*/true);
+            m_double_scorer = detail::DtsDoubleScorer(
+                m_nbins, m_box_score_widths, m_double_c2);
+            const float amp = detail::compute_dts_double_amplitude(
+                std::span<const float>(m_profile).first(m_nbins),
+                m_box_score_widths, snr_final, m_double_c2);
+            m_bias_snr = amp / static_cast<float>(std::sqrt(m_nstages + 1));
+        } else {
+            m_bias_snr = compute_bias_snr(snr_final, m_profile_s0, m_nstages);
+        }
+        m_seed = seed.value_or(std::random_device{}());
         if (beam_guess == detail::BeamGuess::kWindow) {
             // Data-driven beam: every threshold a feasible path may use, and
             // all transitions between consecutive beams (see run()).
@@ -1299,6 +1334,9 @@ public:
         file.createAttribute("wtsp", m_wtsp);
         file.createAttribute("beam_width", m_beam_width);
         file.createAttribute("mode", mode_to_string(m_mode));
+        file.createAttribute("score_mode",
+                             std::string(detection::to_string(m_score_mode)));
+        file.createAttribute("double_c2", m_double_c2);
         file.createAttribute("guess", m_guess);
         file.createAttribute("seed", m_seed);
         file.createAttribute("nthreads", m_nthreads);
@@ -1450,6 +1488,10 @@ private:
             std::vector<float> generated(kTile * nbins);
             std::vector<float> noise(kTile * nbins);
             std::vector<float> scores(kTile);
+            std::vector<float> double_pc(
+                m_score_mode == ScoreMode::kDoubleBoxcarGlrt
+                    ? (nbins + m_double_scorer.max_k + 1)
+                    : 0);
             std::array<uint32_t, kTile> active_trial{};
             std::array<float, kTile> run_margin{};
 
@@ -1482,11 +1524,21 @@ private:
                                           generated.data() + (k * nbins));
                     }
                     const float stdnoise = std::sqrt(var_in + 1.0F);
-                    detection::detail::snr_boxcar_2d_max_cpu(
-                        std::span<const float>(generated.data(), n_act * nbins),
-                        m_box_score_widths,
-                        std::span<float>(scores.data(), n_act), n_act, nbins,
-                        stdnoise, /*nthreads=*/1);
+                    if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
+                        for (SizeType k = 0; k < n_act; ++k) {
+                            scores[k] = m_double_scorer.score_one(
+                                std::span<const float>(
+                                    generated.data() + (k * nbins), nbins),
+                                stdnoise, double_pc);
+                        }
+                    } else {
+                        detection::detail::snr_boxcar_2d_max_cpu(
+                            std::span<const float>(generated.data(),
+                                                   n_act * nbins),
+                            m_box_score_widths,
+                            std::span<float>(scores.data(), n_act), n_act,
+                            nbins, stdnoise, /*nthreads=*/1);
+                    }
 
                     if (h1_scores != nullptr) {
                         for (SizeType k = 0; k < n_act; ++k) {
@@ -1607,14 +1659,19 @@ private:
             }
             const float stdnoise = std::sqrt(var_in + 1.0F);
             for (uint32_t branch = 0; branch < branch_hi; ++branch) {
-                detection::detail::snr_boxcar_2d_max_cpu(
-                    std::span<const float>(generated.data() +
-                                               (branch * ntrials * nbins),
-                                           ntrials * nbins),
-                    m_box_score_widths,
-                    std::span<float>(scores.data() + (branch * ntrials),
-                                     ntrials),
-                    ntrials, nbins, stdnoise, nthreads);
+                const auto branch_folds = std::span<const float>(
+                    generated.data() + (branch * ntrials * nbins),
+                    ntrials * nbins);
+                const auto branch_scores = std::span<float>(
+                    scores.data() + (branch * ntrials), ntrials);
+                if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
+                    m_double_scorer.score_batch(branch_folds, branch_scores,
+                                                ntrials, stdnoise, nthreads);
+                } else {
+                    detection::detail::snr_boxcar_2d_max_cpu(
+                        branch_folds, m_box_score_widths, branch_scores,
+                        ntrials, nbins, stdnoise, nthreads);
+                }
             }
             if (genealogy != nullptr) {
                 std::copy_n(scores.data(), ntrials,
@@ -1693,6 +1750,9 @@ private:
     SizeType m_nstages;
     SizeType m_nthresholds;
     std::vector<SizeType> m_box_score_widths;
+    ScoreMode m_score_mode{ScoreMode::kBoxcarGlrt};
+    float m_double_c2{0.0F};
+    detail::DtsDoubleScorer m_double_scorer;
     float m_profile_s0{1.0F};
     float m_bias_snr;
     std::vector<float> m_guess_path;
@@ -1809,9 +1869,13 @@ private:
 
         const auto fold_state     = create_initial_fold_state(*buffers_ptr);
         State const initial_state = State::initial();
+        const auto* double_scorer = m_score_mode == ScoreMode::kDoubleBoxcarGlrt
+                                        ? &m_double_scorer
+                                        : nullptr;
         const auto fold_sim_state = simulate_and_score(
             fold_state, m_profile, step_key(0, 0, kNoTarget), *m_manager,
-            *buffers_ptr, m_box_score_widths, m_bias_snr, 1.0F, m_ntrials);
+            *buffers_ptr, m_box_score_widths, m_bias_snr, 1.0F, m_ntrials,
+            nullptr, double_scorer);
 
         const auto thresholds_idx = get_current_thresholds_idx(0);
         for (SizeType const ithres : thresholds_idx) {
@@ -1863,11 +1927,15 @@ private:
                     continue;
                 }
 
+                const auto* double_scorer =
+                    m_score_mode == ScoreMode::kDoubleBoxcarGlrt
+                        ? &m_double_scorer
+                        : nullptr;
                 sim_folds[fold_idx] = simulate_and_score(
                     prev_fold_state, m_profile,
                     step_key(istage, fold_idx, kNoTarget), *m_manager,
                     *buffers_ptr, m_box_score_widths, m_bias_snr, 1.0F,
-                    m_ntrials, &thread_timers);
+                    m_ntrials, &thread_timers, double_scorer);
             }
         }
         return sim_folds;
@@ -1993,37 +2061,44 @@ make_thresholds_cpu(std::span<const float> branching_pattern,
                     float min_pd,
                     float w_terminal,
                     float beam_sigma,
-                    float reach_sigma) {
+                    float reach_sigma,
+                    ScoreMode score_mode,
+                    std::optional<DoubleProfileSpec> double_profile) {
     if (is_shared_family(dynamic_threshold_mode_from_string(mode))) {
         if (simulate) {
             return make_thresholds_shared_cpu(
                 branching_pattern, ref_ducy, nbins, ntrials, nprobs, snr_final,
                 nthresholds, ducy_max, wtsp, beam_width, trials_start, nthreads,
-                seed, guess, mode, min_pd, w_terminal, beam_sigma, reach_sigma);
+                seed, guess, mode, min_pd, w_terminal, beam_sigma, reach_sigma,
+                score_mode, double_profile);
         }
         // Evaluation only: the physics is the same in every mode.
         return std::make_unique<ThresholdsCpuEngine>(
             branching_pattern, ref_ducy, nbins, ntrials, nprobs, prob_min,
             snr_final, nthresholds, ducy_max, wtsp, beam_width, trials_start,
             "improved", nthreads, seed, /*simulate=*/false, guess, min_pd,
-            w_terminal);
+            w_terminal, score_mode, double_profile);
     }
     return std::make_unique<ThresholdsCpuEngine>(
         branching_pattern, ref_ducy, nbins, ntrials, nprobs, prob_min,
         snr_final, nthresholds, ducy_max, wtsp, beam_width, trials_start, mode,
-        nthreads, seed, simulate, guess, min_pd, w_terminal);
+        nthreads, seed, simulate, guess, min_pd, w_terminal, score_mode,
+        double_profile);
 }
 } // namespace detail
 
-std::vector<State> evaluate_scheme(std::span<const float> thresholds,
-                                   std::span<const float> branching_pattern,
-                                   float ref_ducy,
-                                   SizeType nbins,
-                                   SizeType ntrials,
-                                   float snr_final,
-                                   float ducy_max,
-                                   float wtsp,
-                                   std::optional<uint64_t> seed) {
+std::vector<State>
+evaluate_scheme(std::span<const float> thresholds,
+                std::span<const float> branching_pattern,
+                float ref_ducy,
+                SizeType nbins,
+                SizeType ntrials,
+                float snr_final,
+                float ducy_max,
+                float wtsp,
+                std::optional<uint64_t> seed,
+                ScoreMode score_mode,
+                std::optional<DoubleProfileSpec> double_profile) {
     error_check::check(!thresholds.empty(), "thresholds cannot be empty");
     error_check::check(!branching_pattern.empty(),
                        "branching_pattern cannot be empty");
@@ -2036,7 +2111,8 @@ std::vector<State> evaluate_scheme(std::span<const float> thresholds,
         branching_pattern, ref_ducy, nbins, ntrials, /*nprobs=*/2,
         /*prob_min=*/0.5F, snr_final, /*nthresholds=*/100, ducy_max, wtsp,
         /*beam_width=*/0.7F, /*trials_start=*/1, "improved", /*nthreads=*/1,
-        std::nullopt, /*simulate=*/false);
+        std::nullopt, /*simulate=*/false, "analytic", 0.1F, 0.0F, 3.0F, 1.0F,
+        score_mode, double_profile);
     return engine->evaluate(thresholds, ntrials, seed, /*h0_only=*/false);
 }
 
@@ -2058,9 +2134,7 @@ std::vector<State> determine_scheme(std::span<const float> survive_probs,
 
     const auto nstages = branching_pattern.size();
     std::vector<float> profile(nbins, 0.0F);
-    if (!detail::maybe_fill_erf_dts_profile(profile, nbins, ref_ducy)) {
-        simulation::generate_folded_profile(profile, nbins, ref_ducy);
-    }
+    detail::fill_erf_dts_profile(profile, nbins, ref_ducy);
     const auto box_score_widths =
         detection::generate_box_width_trials(nbins, ducy_max, wtsp);
     const float profile_s0 =

@@ -26,9 +26,22 @@
 #include "lib/cuda/taylor_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
 #include "lib/search/ep_support.hpp"
 
 namespace loki::core {
+
+namespace {
+
+float resolve_double_c2(const search::PulsarSearchConfig& cfg) {
+    if (cfg.get_score_mode() != detection::ScoreMode::kDoubleBoxcarGlrt) {
+        return 0.0F;
+    }
+    return detection::detail::lookup_double_c2(
+        cfg.get_nbins(), cfg.get_scoring_widths(), /*multi_stage=*/true);
+}
+
+} // namespace
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
@@ -128,8 +141,10 @@ void BasePruneDPFunctsCUDA<FoldTypeCUDA>::final_widths(
     cuda::std::span<uint32_t> widths,
     cuda::std::span<float> scores,
     cudaStream_t stream) {
-    const auto n     = widths.size();
-    const auto nbins = m_cfg.get_nbins();
+    const auto n          = widths.size();
+    const auto nbins      = m_cfg.get_nbins();
+    const auto score_mode = m_cfg.get_score_mode();
+    const float c2        = resolve_double_c2(m_cfg);
     if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
         ep_score_rows_fourier_cuda(
             folds.data(), n, nbins,
@@ -138,11 +153,11 @@ void BasePruneDPFunctsCUDA<FoldTypeCUDA>::final_widths(
             m_bluestein_d.empty()
                 ? nullptr
                 : thrust::raw_pointer_cast(m_bluestein_d.data()),
-            stream, widths.data());
+            stream, widths.data(), score_mode, c2);
     } else {
         detection::snr_boxcar_3d_max_cuda_d(
             folds, cuda_utils::as_span(m_boxcar_widths_d), scores, n, nbins,
-            stream, widths.data());
+            stream, widths.data(), score_mode, c2);
     }
 }
 
@@ -161,7 +176,7 @@ void BasePruneDPFunctsCUDA<FoldTypeCUDA>::score_complex_rows(
         m_boxcar_widths_d.size(), scores.data(),
         m_bluestein_d.empty() ? nullptr
                               : thrust::raw_pointer_cast(m_bluestein_d.data()),
-        stream);
+        stream, nullptr, m_cfg.get_score_mode(), resolve_double_c2(m_cfg));
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -279,9 +294,11 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
         .physical_start_idx = static_cast<uint32_t>(physical_start_idx),
         .capacity           = static_cast<uint32_t>(capacity),
         .nbins              = static_cast<uint32_t>(m_cfg.get_nbins()),
-        .bluestein = m_bluestein_d.empty()
-                         ? nullptr
-                         : thrust::raw_pointer_cast(m_bluestein_d.data()),
+        .bluestein  = m_bluestein_d.empty()
+                          ? nullptr
+                          : thrust::raw_pointer_cast(m_bluestein_d.data()),
+        .score_mode = m_cfg.get_score_mode(),
+        .double_c2  = resolve_double_c2(m_cfg),
     };
     if (m_cfg.get_use_boxcar_kadane()) {
         args.kadane_biases =
@@ -371,7 +388,8 @@ void BaseTaylorPruneDPFunctsCUDA<FoldTypeCUDA>::seed(
                                  "fold_segment size mismatch");
         detection::snr_boxcar_3d_max_cuda_d(
             fold_segment, cuda_utils::as_span(this->m_boxcar_widths_d),
-            seed_scores, this->m_n_coords_init, nbins, stream);
+            seed_scores, this->m_n_coords_init, nbins, stream, nullptr,
+            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
     }
 }
 
@@ -410,7 +428,8 @@ void BaseChebyshevPruneDPFunctsCUDA<FoldTypeCUDA>::seed(
                                  "fold_segment size mismatch");
         detection::snr_boxcar_3d_max_cuda_d(
             fold_segment, cuda_utils::as_span(this->m_boxcar_widths_d),
-            seed_scores, this->m_n_coords_init, nbins, stream);
+            seed_scores, this->m_n_coords_init, nbins, stream, nullptr,
+            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
     }
 }
 
@@ -563,7 +582,8 @@ void PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::ascend(
             n_leaves, n_segments, stream);
         detection::snr_boxcar_3d_max_cuda_d(
             folds_tree, cuda_utils::as_span(this->m_boxcar_widths_d),
-            scores_tree, n_leaves, nbins, stream);
+            scores_tree, n_leaves, nbins, stream, nullptr,
+            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
     }
 }
 
@@ -713,7 +733,8 @@ void PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::ascend(
             n_leaves, n_segments, stream);
         detection::snr_boxcar_3d_max_cuda_d(
             folds_tree, cuda_utils::as_span(this->m_boxcar_widths_d),
-            scores_tree, n_leaves, nbins, stream);
+            scores_tree, n_leaves, nbins, stream, nullptr,
+            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
     }
 }
 
@@ -897,7 +918,8 @@ void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::ascend(
             n_leaves, n_segments, stream);
         detection::snr_boxcar_3d_max_cuda_d(
             folds_tree, cuda_utils::as_span(this->m_boxcar_widths_d),
-            scores_tree, n_leaves, nbins, stream);
+            scores_tree, n_leaves, nbins, stream, nullptr,
+            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
     }
 }
 

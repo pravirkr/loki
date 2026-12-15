@@ -34,12 +34,11 @@ struct CanonicalWidthPlan {
 };
 
 /// Generate mirrored log-odds boxcar widths in [1, min(floor(ducy_max *
-/// fold_bins), fold_bins - 1)]. Set @p use_floor to select floor vs round
-/// stepping (for A/B benchmarking).
+/// fold_bins), fold_bins - 1)] using floor stepping (guarantees worst-case
+/// nearest-template correlation >= r^(-1/4) > 0.90 across all nbins).
 inline std::vector<SizeType> generate_box_width_trials_impl(SizeType fold_bins,
                                                             double ducy_max,
-                                                            double wtsp,
-                                                            bool use_floor) {
+                                                            double wtsp) {
     const SizeType max_allowed = fold_bins > 1 ? fold_bins - 1 : SizeType{1};
     const auto raw_l           = static_cast<SizeType>(
         std::max(1.0, std::floor(ducy_max * static_cast<double>(fold_bins))));
@@ -50,14 +49,12 @@ inline std::vector<SizeType> generate_box_width_trials_impl(SizeType fold_bins,
     std::vector<SizeType> narrow = {1};
     const auto n                 = static_cast<double>(fold_bins);
     while (narrow.back() < cap) {
-        const SizeType w_cur = narrow.back();
-        const auto w         = static_cast<double>(w_cur);
-        const double denom   = n + ((wtsp - 1.0) * w);
-        const double raw     = (denom > 0.0) ? ((wtsp * n * w) / denom)
-                                             : static_cast<double>(w_cur + 1);
-        const auto stepped   = static_cast<SizeType>(
-            use_floor ? std::floor(raw)
-                      : static_cast<double>(std::llround(raw)));
+        const SizeType w_cur  = narrow.back();
+        const auto w          = static_cast<double>(w_cur);
+        const double denom    = n + ((wtsp - 1.0) * w);
+        const double raw      = (denom > 0.0) ? ((wtsp * n * w) / denom)
+                                              : static_cast<double>(w_cur + 1);
+        const auto stepped    = static_cast<SizeType>(std::floor(raw));
         const SizeType next_w = std::max(w_cur + 1, stepped);
         narrow.push_back(std::min(next_w, cap));
     }

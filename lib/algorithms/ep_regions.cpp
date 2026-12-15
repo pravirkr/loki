@@ -32,7 +32,6 @@
 #include "loki/detection/score.hpp"
 #include "loki/detection/thresholds.hpp"
 #include "loki/search/configs.hpp"
-#include "loki/simulation/simulation.hpp"
 
 #include "lib/algorithms/ep_chunking.hpp"
 #include "lib/algorithms/ep_memory.hpp"
@@ -41,6 +40,7 @@
 #include "lib/algorithms/prune_engine.hpp"
 #include "lib/common/dispatch.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/double_boxcar.hpp"
 #include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/thresholds_engine.hpp"
@@ -364,6 +364,15 @@ public:
         file.createAttribute("dts_mode", std::string(kDtsMode));
         file.createAttribute("score_mode", std::string(detection::to_string(
                                                m_base_cfg.get_score_mode())));
+        if (m_base_cfg.get_score_mode() ==
+            detection::ScoreMode::kDoubleBoxcarGlrt) {
+            const auto base_widths = detection::generate_box_width_trials(
+                m_base_cfg.get_nbins(), m_base_cfg.get_ducy_max(),
+                m_base_cfg.get_wtsp());
+            const float base_c2 = detection::detail::lookup_double_c2(
+                m_base_cfg.get_nbins(), base_widths, /*multi_stage=*/true);
+            file.createAttribute("double_c2", base_c2);
+        }
         file.createAttribute("ring_margin_z", detail::kEPRingMarginZ);
         const plans::FFAPlan<FoldType> run_plan(m_base_cfg);
         file.createDataSet(
@@ -456,11 +465,8 @@ public:
             {
                 const SizeType chunk_nbins = chunk.cfg.get_nbins();
                 std::vector<float> chunk_profile(chunk_nbins, 0.0F);
-                if (!detection::detail::maybe_fill_erf_dts_profile(
-                        chunk_profile, chunk_nbins, m_ref_ducy)) {
-                    simulation::generate_folded_profile(
-                        chunk_profile, chunk_nbins, m_ref_ducy);
-                }
+                detection::detail::fill_erf_dts_profile(
+                    chunk_profile, chunk_nbins, m_ref_ducy);
                 const auto chunk_widths = detection::generate_box_width_trials(
                     chunk_nbins, static_cast<float>(m_base_cfg.get_ducy_max()),
                     static_cast<float>(m_base_cfg.get_wtsp()));
@@ -468,6 +474,12 @@ public:
                     detection::detail::compute_dts_profile_s0(chunk_profile,
                                                               chunk_widths);
                 chunk_grp.createAttribute("profile_boxcar_s0", chunk_s0);
+                if (m_base_cfg.get_score_mode() ==
+                    detection::ScoreMode::kDoubleBoxcarGlrt) {
+                    const float chunk_c2 = detection::detail::lookup_double_c2(
+                        chunk_nbins, chunk_widths, /*multi_stage=*/true);
+                    chunk_grp.createAttribute("double_c2", chunk_c2);
+                }
             }
             chunk_grp.createAttribute("max_sugg", chunk.max_sugg);
             chunk_grp.createAttribute("branch_max", chunk.branch_max);
@@ -726,6 +738,17 @@ public:
                     "EPRegionPlanner: cache mismatch for 'score_mode': "
                     "expected '{}', found '{}'",
                     expected_score_mode, file_score_mode));
+            }
+            if (m_base_cfg.get_score_mode() ==
+                    detection::ScoreMode::kDoubleBoxcarGlrt &&
+                file.hasAttribute("double_c2")) {
+                const auto base_widths = detection::generate_box_width_trials(
+                    m_base_cfg.get_nbins(), m_base_cfg.get_ducy_max(),
+                    m_base_cfg.get_wtsp());
+                const float expected_c2 = detection::detail::lookup_double_c2(
+                    m_base_cfg.get_nbins(), base_widths, /*multi_stage=*/true);
+                check_attr_double("double_c2",
+                                  static_cast<double>(expected_c2));
             }
         }
         std::vector<SizeType> cached_runs;
@@ -1146,19 +1169,22 @@ private:
         const auto snr      = static_cast<float>(m_base_cfg.get_target_snr());
         const auto ducy_max = static_cast<float>(m_base_cfg.get_ducy_max());
         const auto wtsp     = static_cast<float>(m_base_cfg.get_wtsp());
+        detection::SharedOptions shared;
+        shared.score_mode = m_base_cfg.get_score_mode();
         if (m_exec.backend == Backend::kCPU) {
-            return detection::detail::make_thresholds_cpu(
+            Exec cpu_exec     = m_exec;
+            cpu_exec.nthreads = m_base_cfg.get_nthreads();
+            return detection::detail::make_thresholds_engine(
                 branching_pattern, m_ref_ducy, nbins, kDtsNTrials, kDtsNProbs,
                 kDtsProbMin, snr, kDtsNThresholds, ducy_max, wtsp,
-                kDtsBeamWidth, kDtsTrialsStart, "improved",
-                m_base_cfg.get_nthreads(), seed, /*simulate=*/false);
+                kDtsBeamWidth, kDtsTrialsStart, "improved", seed, kDtsBatchSize,
+                kDtsGuess, /*simulate=*/false, shared, cpu_exec);
         }
-        // Mode improved reads none of the SharedOptions.
         return detection::detail::make_thresholds_engine(
             branching_pattern, m_ref_ducy, nbins, kDtsNTrials, kDtsNProbs,
             kDtsProbMin, snr, kDtsNThresholds, ducy_max, wtsp, kDtsBeamWidth,
             kDtsTrialsStart, "improved", seed, kDtsBatchSize, kDtsGuess,
-            /*simulate=*/false, detection::SharedOptions{}, m_exec);
+            /*simulate=*/false, shared, m_exec);
     }
 
     /// Samples of a design, sized to the memory budget: the host or device

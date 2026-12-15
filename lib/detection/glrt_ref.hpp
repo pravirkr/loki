@@ -41,7 +41,7 @@ inline GlrtBoxcarResult
 glrt_boxcar_profile_f64(std::span<const double> e,
                         std::span<const double> v,
                         std::span<const SizeType> widths,
-                        double eta_floor = 0.0) {
+                        double eta_floor = kGlrtDefaultEtaFloor64) {
     const SizeType n = e.size();
     if (n < 2 || v.size() != n || widths.empty()) {
         return {};
@@ -142,9 +142,10 @@ glrt_boxcar_profile_f64(std::span<const double> e,
 }
 
 /// Exhaustive all-width (1..n-1) double-precision GLRT diagnostic.
-inline GlrtBoxcarResult glrt_boxcar_all_widths_f64(std::span<const double> e,
-                                                   std::span<const double> v,
-                                                   double eta_floor = 0.0) {
+inline GlrtBoxcarResult
+glrt_boxcar_all_widths_f64(std::span<const double> e,
+                           std::span<const double> v,
+                           double eta_floor = kGlrtDefaultEtaFloor64) {
     const SizeType n = e.size();
     if (n < 2) {
         return {};
@@ -233,15 +234,9 @@ inline Z2mResult z2m_harmonic_diagnostic_f64(std::span<const double> e,
 }
 
 /// Deterministic noise-free boxcar S/N (s0) of a reference profile over the
-/// search boxcar width set (Issue #38 normalization factor).
-/// Returns 1.0F if LOKI_BENCH_DTS_NO_S0=1 (for legacy bit-exact identity
-/// tests).
+/// search boxcar width set.
 inline float compute_dts_profile_s0(std::span<const float> profile,
                                     std::span<const SizeType> widths) {
-    const char* no_s0 = std::getenv("LOKI_BENCH_DTS_NO_S0");
-    if (no_s0 != nullptr && std::string_view(no_s0) == "1") {
-        return 1.0F;
-    }
     const SizeType n = profile.size();
     if (n < 2 || widths.empty()) {
         return 1.0F;
@@ -261,16 +256,14 @@ inline float compute_dts_profile_s0(std::span<const float> profile,
     return (s0 > 0.0F) ? s0 : 1.0F;
 }
 
-/// Optional bin-integrated Gaussian (erf) reference profile for Block G
-/// sub-bin phase spread study (enabled only when LOKI_BENCH_DTS_ERF_PROFILE=1).
-inline bool maybe_fill_erf_dts_profile(std::span<float> profile,
-                                       SizeType nbins,
-                                       float ducy,
-                                       float center = 0.5F) {
-    const char* env = std::getenv("LOKI_BENCH_DTS_ERF_PROFILE");
-    if (env == nullptr || std::string_view(env) != "1") {
-        return false;
-    }
+/// Bin-integrated wrapped Gaussian (erf) reference profile for DTS H1
+/// simulation. Integrates the continuous Gaussian over each phase bin
+/// [i/nbins, (i+1)/nbins] (preserving flux for sub-bin narrow pulses at small
+/// nbins) and L2-normalizes the resulting discrete profile.
+inline void fill_erf_dts_profile(std::span<float> profile,
+                                 SizeType nbins,
+                                 float ducy,
+                                 float center = 0.5F) {
     const double sigma =
         static_cast<double>(ducy) / (2.0 * std::sqrt(2.0 * std::numbers::ln10));
     const double inv_s2 = 1.0 / (sigma * std::sqrt(2.0));
@@ -296,7 +289,6 @@ inline bool maybe_fill_erf_dts_profile(std::span<float> profile,
     for (SizeType i = 0; i < nbins; ++i) {
         profile[i] = static_cast<float>(vals[i] * inv_norm);
     }
-    return true;
 }
 
 } // namespace loki::detection::detail

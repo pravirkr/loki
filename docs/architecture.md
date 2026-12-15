@@ -369,6 +369,17 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   of the search are portable block transforms; cuFFT runs only the
   whole-series preprocessing transforms (`lib/cuda/fft_long_cuda.cu`). Fourier results are at float
   level relative to the CPU reference.
+- Scoring contract (`detection::ScoreMode`): `kBoxcarGlrt` (default) and
+  `kDoubleBoxcarGlrt` (opt-in) define the single scoring statistic shared across
+  FFA, EP, DTS, `refold`, `inject`, and `simulate`. All 3D `(E, V)` scorers
+  evaluate the centered-E + centered-V heteroscedastic GLRT with relative
+  exposure floor `eta_floor = 0.1` over mirrored log-odds `floor`-stepped widths
+  (`ducy_max` in `(0, 1]`) via canonical dual-extrema scans (`k <= nbins / 2`,
+  complement `w <-> nbins - w`). Both CPU and CUDA backends implement the same
+  anchored same-width double-boxcar pass with decimated partner stride at
+  `nbins >= 256` and static `c2(nbins)` lookup tables
+  (`lib/detection/double_boxcar.hpp`). `use_boxcar_kadane` is rejected by
+  `FFASearchConfig` and `EPSearchConfig`.
 - Thread counts. The caller's `nthreads` is never capped from above:
   library code clamps only from below, `nthreads = std::max(nthreads, 1)`,
   before using it in `num_threads(...)`. `omp_get_max_threads()` would let

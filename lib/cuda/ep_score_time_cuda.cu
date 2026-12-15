@@ -17,7 +17,6 @@ namespace loki::core {
 namespace {
 
 using detail::EPBlock;
-using detail::fold_norm_bin;
 using detail::kWarpSize;
 using detail::WidthConstsView;
 
@@ -69,15 +68,10 @@ __device__ __forceinline__ uint32_t whole_shift(float phase_shift,
  * score them with the thread or warp scorer of score_and_filter_max_cuda_d,
  * or (kKadane) with the Kadane scorer on one normalized row per leaf.
  */
-template <bool kSerial,
-          bool kKadane,
-          uint32_t NW,
-          loki::detection::detail::SingleBoxcarArm Arm>
+template <bool kSerial, bool kKadane, uint32_t NW, bool kDouble = false>
 __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
     EPTimeScoreArgs a, uint32_t kpb, float eta_floor) {
-    using loki::detection::detail::SingleBoxcarArm;
-    constexpr bool kTwoRows =
-        !kKadane && (!kSerial || Arm != SingleBoxcarArm::kAlpha);
+    constexpr bool kTwoRows = !kKadane;
     extern __shared__ __align__(16) unsigned char smem_raw[]; // NOLINT
     __shared__ EPBlock<kMaxBlockProfiles> b;
     auto* rows = reinterpret_cast<float*>(smem_raw);
@@ -124,8 +118,6 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
         if constexpr (kKadane) {
             // As kernel_kadane_*: e * rsqrt(v), with no guard.
             rows[(q * pitch) + j] = e * rsqrtf(v);
-        } else if constexpr (!kTwoRows) {
-            rows[(q * pitch) + j] = fold_norm_bin(e, v);
         } else {
             rows[(((q * 2) + 0) * pitch) + j] = e;
             rows[(((q * 2) + 1) * pitch) + j] = v;
@@ -144,27 +136,57 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
         (void)eta_floor;
         detail::ep_score_kadane_rows(b, a, rows, pitch, n, p0, nprof, tid,
                                      nthreads, npass);
+    } else if constexpr (kDouble) {
+        if constexpr (kSerial) {
+            if (tid < nprof) {
+                if (b.valid[tid] != 0) {
+                    float* e_row   = rows + ((tid * 2) * pitch);
+                    const auto res = detail::score_ev_double_glrt_serial(
+                        e_row, e_row + pitch, 1.0F, static_cast<int>(n), s_wc,
+                        a.widths, a.nwidths, a.double_c2, eta_floor);
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + tid] = res.winning_width;
+                    }
+                    detail::ep_block_record(b, a, tid, p0, res.combined, npass);
+                } else {
+                    a.filtered_mask[p0 + tid] = 0;
+                }
+            }
+        } else {
+            const uint32_t warp_id = tid / kWarpSize;
+            const auto lane_id     = static_cast<int>(tid % kWarpSize);
+            const uint32_t nwarps  = nthreads / kWarpSize;
+            for (uint32_t p = warp_id; p < nprof; p += nwarps) {
+                if (b.valid[p] == 0) {
+                    if (lane_id == 0) {
+                        a.filtered_mask[p0 + p] = 0;
+                    }
+                    continue;
+                }
+                float* e_row   = rows + ((p * 2) * pitch);
+                const auto res = detail::score_ev_double_glrt_warp(
+                    e_row, e_row + pitch, 1.0F, static_cast<int>(n), s_wc,
+                    a.widths, a.nwidths, a.double_c2, lane_id, eta_floor);
+                if (lane_id == 0) {
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + p] = res.winning_width;
+                    }
+                    detail::ep_block_record(b, a, p, p0, res.combined, npass);
+                }
+            }
+        }
     } else if constexpr (kSerial) {
         if (tid < nprof) {
             if (b.valid[tid] != 0) {
-                float best = cuda::std::numeric_limits<float>::lowest();
-                if constexpr (!kTwoRows) {
-                    (void)eta_floor;
-                    detail::score_row_serial_sink<NW>(
-                        rows + (tid * pitch), static_cast<int>(n), s_wc,
-                        a.nwidths, [&best](uint32_t /*iw*/, float snr) {
-                            best = fmaxf(best, snr);
-                        });
-                } else {
-                    float* e_row = rows + ((tid * 2) * pitch);
-                    detail::score_ev_serial_sink<Arm, NW>(
-                        e_row, e_row + pitch, 1.0F, static_cast<int>(n), s_wc,
-                        a.nwidths,
-                        [&best](uint32_t /*iw*/, float snr) {
-                            best = fmaxf(best, snr);
-                        },
-                        eta_floor);
-                }
+                float best   = cuda::std::numeric_limits<float>::lowest();
+                float* e_row = rows + ((tid * 2) * pitch);
+                detail::score_ev_serial_sink<NW>(
+                    e_row, e_row + pitch, 1.0F, static_cast<int>(n), s_wc,
+                    a.nwidths,
+                    [&best](uint32_t /*iw*/, float snr) {
+                        best = fmaxf(best, snr);
+                    },
+                    eta_floor);
                 detail::ep_block_record(b, a, tid, p0, best, npass);
             } else {
                 a.filtered_mask[p0 + tid] = 0;
@@ -183,7 +205,7 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
             }
             float best   = cuda::std::numeric_limits<float>::lowest();
             float* e_row = rows + ((p * 2) * pitch);
-            detail::score_ev_warp_sink<Arm, NW>(
+            detail::score_ev_warp_sink<NW>(
                 e_row, e_row + pitch, 1.0F, static_cast<int>(n), s_wc,
                 a.nwidths,
                 [&best](uint32_t /*iw*/, float snr) {
@@ -217,24 +239,19 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
     }
 }
 
-template <bool kSerial,
-          bool kKadane,
-          uint32_t NW,
-          loki::detection::detail::SingleBoxcarArm Arm>
+template <bool kSerial, bool kKadane, uint32_t NW, bool kDouble = false>
 void launch_cfg(const EPTimeScoreArgs& args,
                 float eta_floor,
                 cudaStream_t stream) {
-    using loki::detection::detail::SingleBoxcarArm;
-    constexpr bool kTwoRows =
-        !kKadane && (!kSerial || Arm != SingleBoxcarArm::kAlpha);
-    const uint32_t kpb = profiles_per_block(args.nbins, kSerial, kKadane);
+    constexpr bool kTwoRows = !kKadane;
+    const uint32_t kpb      = profiles_per_block(args.nbins, kSerial, kKadane);
     const SizeType smem =
         (static_cast<SizeType>(kpb) * (kTwoRows ? 2U : 1U) * (args.nbins | 1U) *
          sizeof(float)) +
         (kKadane ? SizeType{0}
                  : SizeType{detail::width_consts_bytes(args.nwidths)});
     const auto kernel =
-        kernel_ep_shift_add_score_time<kSerial, kKadane, NW, Arm>;
+        kernel_ep_shift_add_score_time<kSerial, kKadane, NW, kDouble>;
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
     const dim3 grid((args.n_leaves + kpb - 1) / kpb);
     kernel<<<grid, kThreads, smem, stream>>>(args, kpb, eta_floor);
@@ -244,24 +261,14 @@ void launch_cfg(const EPTimeScoreArgs& args,
 
 template <bool kSerial>
 void launch_regime(const EPTimeScoreArgs& args, cudaStream_t stream) {
-    using loki::detection::detail::SingleBoxcarArm;
-    const auto arm        = loki::detection::detail::active_single_boxcar_arm();
-    const float eta_floor = loki::detection::detail::active_glrt_eta_floor();
-    switch (arm) {
-    case SingleBoxcarArm::kAlpha:
-        launch_cfg<kSerial, false, detail::kEPWidthGroup,
-                   SingleBoxcarArm::kAlpha>(args, eta_floor, stream);
-        break;
-    case SingleBoxcarArm::kCentredAlpha:
-        launch_cfg<kSerial, false, detail::kEPWidthGroup,
-                   SingleBoxcarArm::kCentredAlpha>(args, eta_floor, stream);
-        break;
-    case SingleBoxcarArm::kGlrt:
-    default:
-        launch_cfg<kSerial, false, detail::kEPWidthGroup,
-                   SingleBoxcarArm::kGlrt>(args, eta_floor, stream);
-        break;
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
+    if (args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt) {
+        launch_cfg<kSerial, false, detail::kEPWidthGroup, true>(args, kEtaFloor,
+                                                                stream);
+        return;
     }
+    launch_cfg<kSerial, false, detail::kEPWidthGroup, false>(args, kEtaFloor,
+                                                             stream);
 }
 
 } // namespace
@@ -300,9 +307,7 @@ void ep_shift_add_score_cuda<float>(const EPTimeScoreArgs& args,
         error_check::check(args.nbiases == 2 || args.nbiases == 3,
                            "ep_shift_add_score_cuda: Kadane takes 2 or 3 "
                            "biases");
-        launch_cfg<false, true, detail::kEPWidthGroup,
-                   loki::detection::detail::SingleBoxcarArm::kAlpha>(args, 0.0F,
-                                                                     stream);
+        launch_cfg<false, true, detail::kEPWidthGroup>(args, 0.0F, stream);
         return;
     }
     if (serial_regime(args.nbins, args.n_leaves)) {

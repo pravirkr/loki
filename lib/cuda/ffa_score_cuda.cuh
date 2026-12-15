@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 
 #include "lib/cuda/coord_cuda.cuh"
 #include "lib/cuda/taylor_ffa_cuda.cuh"
@@ -56,6 +57,8 @@ struct FFAFinalScoreArgs {
     // Fourier scorers whose nbins is not a power of two in [32, 1024]: the
     // Bluestein table of ffa_fourier_bluestein_table(nbins) on the device.
     const ComplexTypeCUDA* bluestein{nullptr};
+    detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
+    float double_c2{0.0F};
 };
 
 /**
