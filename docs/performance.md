@@ -1537,6 +1537,37 @@ Kept:
   threshold whose ancestry passes the lowest threshold a move can reach.
   Restricting it to the currently alive trials is wrong: a trial a downward
   move revives loses its subtree.
+- The wider first level of `"free"` (4096 trials, margin 0.8, step 0.4,
+  every block size) under `"pin"` too, whenever the flat start is chosen. A
+  pass moves a threshold by at most its level's margin, and from the flat
+  start the late thresholds have to fall further than 0.4 (the margin wall).
+  Measured 2026-12 on the CPU against main `33b9a345`, 12 seeds per case,
+  64 bins, target 0.1 unless given. Each schedule is judged at equal Pd: a
+  common shift to `min_pd` on 2^18 fresh signal trials, then C on 2^19 fresh
+  noise trials. C with the level over C without (geometric mean):
+
+  | case | flat start | C new / old | seeds cheaper | passes old / new |
+  |---|---|---|---|---|
+  | production, first 16 stages | 12 / 12 | 0.999 | 11 / 12 | 3.0 / 4.0 |
+  | production, first 32 stages | 12 / 12 | 0.971 | 12 / 12 | 3.8 / 5.0 |
+  | production, first 36, 40, 44, 48, 52 stages | 12 / 12 each | 0.922-0.934 | 12 / 12 each | 3.8-4.0 / 5.0-5.3 |
+  | production, first 56 stages | 9 / 12 | 0.936 | 9 / 12 | 4.0 / 4.9 |
+  | production, first 60-112 stages, all 127 (targets 0.1, 0.05) | 0 / 12 each | 1 (bit-identical) | | unchanged |
+  | 4 segments, S/N 10, target 0.9 | 12 / 12 | 1.000 | 0 / 12 | 3.0 / 4.0 |
+  | 8 segments, S/N 8.1, target 0.5 | 12 / 12 | 0.999 | 12 / 12 | 3.0 / 4.0 |
+  | 16 segments, S/N 8.1 | 12 / 12 | 0.998 | 12 / 12 | 3.0 / 4.0 |
+  | 32 segments, S/N 6.0 | 12 / 12 | 0.949 | 12 / 12 | 3.0 / 4.3 |
+  | 32 segments, S/N 8.1 | 12 / 12 | 0.964 | 12 / 12 | 3.0 / 4.0 |
+
+  Over the 153 flat-start solves C is 0.957 of before (worst 1.001); the 99
+  smooth-start schedules, and `"free"`, are bit-identical. Where C falls by
+  3 % or more, the last quarter of the thresholds ends 0.47-0.84 S/N lower at
+  equal Pd. The extra pass adds at most 0.05 s to a solve (1-6 %, 4 CPU
+  threads). The level follows the start, not a length: with the scoring of
+  main `9b41b25c` the start switched at about 48 stages instead of about 56,
+  and the flat-start solves gained about as much (0.964, 121 solves). From
+  the smooth start the level does not pay: C 1.003 on 64 stages and 1.031 on
+  all 127 (a research copy of the descent, the `9b41b25c` scoring, 6 seeds).
 
 The converged schedules are smooth in z-scores, with no structure following
 the branching of single stages (9 patterns, each solved and then warm

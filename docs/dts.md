@@ -213,9 +213,10 @@ A genealogy is valid only above its reference, so the descent rebuilds it a
 few times around the current schedule with a shrinking margin and step. The
 default plan has three levels: 4096 trials at margin 0.4 and step 0.2 with
 every block size, 8192 trials at 0.3/0.1 with blocks of at most 32 stages,
-and 8192 trials at 0.2/0.05 with blocks of at most 8 (in `"free"` mode when a
-flat or interior start is chosen, one wider coarse level at 0.8/0.4 is
-prepended so early stages can drop below the flat start without hitting the
+and 8192 trials at 0.2/0.05 with blocks of at most 8. When the flat start is
+chosen (in `"free"` mode also an interior one), one wider coarse level at
+0.8/0.4 is prepended: a pass moves a threshold by at most its level's margin,
+and from such a start some thresholds have to fall further than 0.4 (the
 margin wall). A level runs a second time, on a new genealogy, when its first
 pass lowered the objective by more than 25 % (5 % for flat/interior starts in
 `"free"`); `descent_passes` replaces the plan by a list of passes that each run
