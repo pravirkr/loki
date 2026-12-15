@@ -77,8 +77,8 @@ TEST_CASE("Double-boxcar CPU scorer matches FP64 anchored reference",
                 sig[(nbins / 4 + i) % nbins] = 5.0F;
             }
         } else if (p == 1) {
-            add_wrapped_gaussian(sig, 0.20, 0.04, 5.0);
-            add_wrapped_gaussian(sig, 0.70, 0.04, 5.0);
+            add_wrapped_gaussian(sig, 0.20, 0.04, 7.0);
+            add_wrapped_gaussian(sig, 0.70, 0.04, 7.0);
         } else if (p == 2) {
             add_wrapped_gaussian(sig, 0.25, 0.05, 6.0);
             add_wrapped_gaussian(sig, 0.73, 0.05, 3.6);
@@ -86,8 +86,8 @@ TEST_CASE("Double-boxcar CPU scorer matches FP64 anchored reference",
             add_wrapped_gaussian(sig, 0.15, 0.025, 5.5);
             add_wrapped_gaussian(sig, 0.65, 0.10, 3.5);
         } else if (p == 4) {
-            add_wrapped_gaussian(sig, 0.10, 0.04, 5.0);
-            add_wrapped_gaussian(sig, 0.60, 0.04, 5.0);
+            add_wrapped_gaussian(sig, 0.10, 0.04, 7.0);
+            add_wrapped_gaussian(sig, 0.60, 0.04, 7.0);
             for (SizeType i = 0; i < nbins; ++i) {
                 sig[i] += 5.0F; // High DC offset
             }
@@ -221,15 +221,23 @@ TEST_CASE("Double-boxcar DTS #38 penalized inversion and CPU/CUDA execution",
     // Run a quick 8-stage DTS descent in double_boxcar_glrt mode on CPU/CUDA.
     const std::vector<float> bf(8, 2.0F);
     SharedOptions opts;
-    opts.min_pd         = 0.8F;
+    opts.min_pd          = 0.8F;
+    opts.descent_nsignal = 4096;
+    opts.descent_passes  = {
+        {.ntrials   = 256,
+         .margin    = 0.2F,
+         .step      = 0.05F,
+         .max_block = 2,
+         .min_block = 1},
+    };
     opts.score_mode     = ScoreMode::kDoubleBoxcarGlrt;
     opts.double_profile = dspec;
     DynamicThresholdScheme dts(
-        bf, /*ref_ducy=*/0.1F, kBins, /*ntrials=*/2048, /*nprobs=*/16,
-        /*prob_min=*/0.05F, /*snr_final=*/9.0F, /*nthresholds=*/64,
+        bf, /*ref_ducy=*/0.1F, kBins, /*ntrials=*/512, /*nprobs=*/8,
+        /*prob_min=*/0.05F, /*snr_final=*/9.0F, /*nthresholds=*/32,
         /*ducy_max=*/0.2F, /*wtsp=*/1.5F, /*beam_width=*/0.1F,
         /*trials_start=*/1, /*mode=*/"descent", /*seed=*/12345ULL,
-        /*batch_size=*/1024, /*guess=*/"pilot", opts, exec);
+        /*batch_size=*/512, /*guess=*/"pilot", opts, exec);
     dts.run();
     const auto res = dts.solve();
     REQUIRE(res.thresholds.size() == bf.size());

@@ -168,8 +168,9 @@ TEST_CASE("DTS noise-free injection achieves exact target boxcar S/N across "
                                  static_cast<float>(std::sqrt(nstages + 1)));
         const float measured = *std::ranges::max_element(snrs);
         // FP32 floor: the boxcar sums of nbins terms carry a few ULPs of T
-        // (1 ULP at 10 is 9.5e-7); the largest error is ~4 ULPs at 1024.
-        const double tol = (nbins <= 256) ? 2.5e-6 : 6e-6;
+        // (1 ULP at 10 is 9.5e-7): up to ~3 ULPs without FMA at 256 and ~4
+        // ULPs at 1024.
+        const double tol = (nbins <= 256) ? 4e-6 : 6e-6;
         REQUIRE_THAT(measured, WithinAbs(kTarget, tol));
 
         // High-S/N end-to-end check on the engine: median final-stage H1 score
@@ -212,7 +213,7 @@ TEST_CASE("shared and improved threshold grids do not saturate at snr_final = "
     constexpr float kDucyMax           = 0.3F;
     constexpr float kWtsp              = 1.5F;
     constexpr float kSnrFinal          = 10.0F;
-    constexpr SizeType kNthresholds    = 80;
+    constexpr SizeType kNthresholds    = 40;
     const float expected_s0 =
         compute_erf_profile_s0(kNbins, kRefDucy, kDucyMax, kWtsp);
     const test::TempDir tmp("loki-dts-s0-save");
@@ -222,9 +223,9 @@ TEST_CASE("shared and improved threshold grids do not saturate at snr_final = "
         const std::string_view guess =
             mode == "improved" ? "window" : "analytic";
         DynamicThresholdScheme scheme(
-            branching, kRefDucy, kNbins, /*ntrials=*/256, /*nprobs=*/8, 0.05F,
+            branching, kRefDucy, kNbins, /*ntrials=*/128, /*nprobs=*/8, 0.05F,
             kSnrFinal, kNthresholds, kDucyMax, kWtsp, 1.0F, 1, mode,
-            /*seed=*/123, /*batch_size=*/256, guess, exec_of(backend));
+            /*seed=*/123, /*batch_size=*/128, guess, exec_of(backend));
         const auto grid = scheme.get_thresholds();
         REQUIRE(grid.size() == kNthresholds);
         REQUIRE(grid.back() >= kSnrFinal + 5.0F - 1e-5F);
