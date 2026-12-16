@@ -107,6 +107,11 @@ another loki stops before searching and says so; run it with the run's loki or
 start a new run directory. Writing the new loki into `loki.json`, as the
 message shows, accepts it for the units still to run.
 
+An EP plan also belongs to the loki that built it, named in its
+`plans/ep_<key>.json`: one loki may refuse another's plan. If loki changes
+before any unit has searched, or the new one is accepted in `loki.json`, `plan`
+(and so `run`) builds the plans again.
+
 ## `collect/`
 
 `candidates.h5` holds four tables, each a group of equal-length datasets:

@@ -239,7 +239,7 @@ def search(
         if unit.plan_key is None:
             msg = f"{unit.id} has no EP plan"
             raise ValueError(msg)
-        if not plan_cache_path(run, unit.plan_key).is_file():
+        if site.backend == "cuda" or not plan_cache_path(run, unit.plan_key).is_file():
             # A CUDA unit (or a unit split after plan) builds its own plan.
             build_ep_plan(run, resolved, unit)
         sweep = libloki.prune.EPFreqSweep(
@@ -415,6 +415,14 @@ def finished_loki(run: RunDir, summary: Path) -> str | None:
     with h5py.File(output, "r") as handle:
         code = handle["survey"].attrs.get("versions")
     return None if code is None else loki_identity(json.loads(code))
+
+
+def run_loki(run: RunDir) -> str | None:
+    """Name the loki the run's units search with, or None before any unit did."""
+    if run.loki_json.is_file():
+        return str(read_json(run.loki_json)["loki"])
+    lokis = (finished_loki(run, s) for s in sorted(run.out_dir.glob("*.json")))
+    return next((loki for loki in lokis if loki is not None), None)
 
 
 def pin_loki(run: RunDir, unit_id: str, code: dict[str, str]) -> None:

@@ -17,7 +17,7 @@ from loki_survey.plan import (
     options_record,
     search_config,
 )
-from loki_survey.rundir import RunDir
+from loki_survey.rundir import RunDir, sha256_file
 
 from .conftest import write_site
 
@@ -239,6 +239,41 @@ def test_plan_explains_a_unit_too_small_for_ep(
     write_site(run, unit_python, memory_gb=2.0, overhead_gb=0.5)
     assert main(["run", str(run)]) == 2
     assert "could not plan this EP search with 1.5 GB" in capsys.readouterr().err
+
+
+def test_another_lokis_plan_is_built_again(tmp_path: Path, unit_python: str) -> None:
+    """A run planned with one loki and continued with another plans again."""
+    run = tmp_path / "run"
+    (run / "data").mkdir(parents=True)
+    simulate(run / "data" / "sim_DM10.00.dat")
+    (run / "survey.toml").write_text(SURVEY)
+    write_site(run, unit_python)
+    for step in ("check", "prep", "plan"):
+        assert main([step, str(run)]) == 0
+    (cache,) = (run / "plans").glob("ep_*.h5")
+    record_path = cache.with_suffix(".json")
+    mine = json.loads(record_path.read_text())["loki"]
+
+    # The plan as an older loki left it: a version this loki refuses to load.
+    with h5py.File(cache, "r+") as handle:
+        handle.attrs["ep_plan_cache_version"] = "0.0.0"
+    stale = json.loads(record_path.read_text())
+    stale.update(loki="loki aaaa1111", sha256=sha256_file(cache))
+    record_path.write_text(json.dumps(stale))
+
+    # A run whose units search with the older loki keeps its plan.
+    (run / "loki.json").write_text('{"loki": "loki aaaa1111"}')
+    assert main(["plan", str(run)]) == 0
+    assert json.loads(record_path.read_text()) == stale
+    assert sha256_file(cache) == stale["sha256"]
+
+    # No unit has searched: the plan is built again, and the units take it.
+    (run / "loki.json").unlink()
+    assert main(["run", str(run)]) == 0
+    record = json.loads(record_path.read_text())
+    assert record["loki"] == mine
+    assert record["sha256"] == sha256_file(cache)
+    assert (run / "out" / "sim_DM10.00__mid__b0__ep_accel.json").is_file()
 
 
 def test_cuda_units_build_their_own_ep_plans(

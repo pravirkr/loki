@@ -2,7 +2,8 @@
 
 A unit is one series x region band x search box: the smallest piece that runs
 on its own and writes its own output. EP units with the same search geometry
-share one plan, built here once, pinned by its hash, and only read by units.
+share one plan, built here once, pinned by its hash and by the loki that built
+it, and only read by units.
 """
 
 from __future__ import annotations
@@ -263,6 +264,26 @@ def plan_cache_path(run: RunDir, key: str) -> Path:
     return run.plans_dir / f"ep_{key}.h5"
 
 
+def _built_plan(run: RunDir, cache: Path, loki: str) -> dict[str, Any] | None:
+    """Return the record of the plan in ``cache``, or None if it must be built.
+
+    One loki may refuse another's plan, so a plan of another loki than this one
+    (``loki``) is built again, unless the run's units search with another loki
+    too: those still need it, and a unit with this loki refuses to search.
+    """
+    from loki_survey.unit import run_loki  # noqa: PLC0415
+
+    record_path = cache.with_suffix(".json")
+    if not (cache.is_file() and record_path.is_file()):
+        return None
+    record = read_json(record_path)
+    if record["sha256"] != sha256_file(cache):
+        return None
+    if record.get("loki") != loki and run_loki(run) in (None, loki):
+        return None
+    return record
+
+
 def build_ep_plan(run: RunDir, resolved: Resolved, unit: Unit) -> dict[str, Any]:
     """Build one EP plan cache and record its hash.
 
@@ -270,16 +291,16 @@ def build_ep_plan(run: RunDir, resolved: Resolved, unit: Unit) -> dict[str, Any]
     their GPU): each writes its own file and the first to finish publishes it.
     """
     from loki import libloki  # noqa: PLC0415
+    from loki_survey.unit import loki_identity, versions  # noqa: PLC0415
 
     if unit.plan_key is None:
         msg = f"{unit.id} is not an EP unit"
         raise ValueError(msg)
     cache = plan_cache_path(run, unit.plan_key)
-    record_path = cache.with_suffix(".json")
-    if cache.is_file() and record_path.is_file():
-        record = read_json(record_path)
-        if record["sha256"] == sha256_file(cache):
-            return record
+    loki = loki_identity(versions())
+    record = _built_plan(run, cache, loki)
+    if record is not None:
+        return record
     candidates = candidate_options(resolved, unit.kind)
     tmp = cache.with_name(f".{cache.name}.{os.getpid()}.building")
     tmp.unlink(missing_ok=True)
@@ -304,19 +325,19 @@ def build_ep_plan(run: RunDir, resolved: Resolved, unit: Unit) -> dict[str, Any]
             f"in site.toml): {exc}"
         )
         raise ConfigError(msg) from exc
-    if cache.is_file() and record_path.is_file():
+    record = _built_plan(run, cache, loki)
+    if record is not None:
         # Another unit published this plan while this one was building it.
-        record = read_json(record_path)
-        if record["sha256"] == sha256_file(cache):
-            tmp.unlink(missing_ok=True)
-            return record
+        tmp.unlink(missing_ok=True)
+        return record
     tmp.replace(cache)
     record = {
         "key": unit.plan_key,
         "example_unit": unit.id,
         "sha256": sha256_file(cache),
+        "loki": loki,
     }
-    atomic_write_json(record_path, record)
+    atomic_write_json(cache.with_suffix(".json"), record)
     return record
 
 
