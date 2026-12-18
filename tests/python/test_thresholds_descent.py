@@ -201,11 +201,12 @@ def test_descent_default_plan_chooses_its_start(backend: str) -> None:
     assert sol["delivery"] in ("met", "within_tolerance")
     assert 0.97 * MIN_PD <= sol["pd"] <= 1.05 * MIN_PD
     diag = sol["diagnostics"]
-    # three levels, each run once or twice
-    assert 3 <= diag["descent_passes"] <= 6
-    assert diag["descent_moves"] > 0
     # the cost of the smooth start over the flat one, on one noise sample
     assert diag["start_cost_ratio"] > 0.0
+    # three levels (four from the flat start), each run once or twice
+    nlevels = 4 if diag["start_cost_ratio"] >= 1.0 else 3
+    assert nlevels <= diag["descent_passes"] <= 2 * nlevels
+    assert diag["descent_moves"] > 0
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

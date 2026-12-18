@@ -929,6 +929,7 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
                 g            = std::move(smooth);
                 chose_smooth = true;
             }
+            flat_or_interior_start = !chose_smooth;
         } else {
             const double pd_flat     = signal.pd(g, signal.size());
             const double pd_smooth   = signal.pd(smooth, signal.size());
@@ -1064,10 +1065,11 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
         }
     }
 
-    // In free mode on short/flat starts, early stages often need to drop > 1
-    // S/N below the flat start; prepend one wider coarse level so they are not
-    // blocked by the 0.4 S/N margin wall.
-    if (adaptive && free_pd && flat_or_interior_start) {
+    // A flat start (or an interior one in free mode) leaves thresholds that
+    // need to drop further than the 0.4 S/N margin of the first level lets a
+    // pass move them; prepend one wider coarse level so they are not blocked
+    // by that margin wall (measured: docs/performance.md).
+    if (adaptive && flat_or_interior_start) {
         levels.insert(levels.begin(),
                       {SizeType{1} << 12U, 0.8F, 0.4F, kAll, 1});
     }
