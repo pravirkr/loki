@@ -1431,6 +1431,120 @@ public:
         return genealogy;
     }
 
+    detail::PairedAuditResult paired_union_audit(std::span<const float> base,
+                                                 std::span<const float> trial,
+                                                 double r,
+                                                 double w_terminal,
+                                                 SizeType ntrials,
+                                                 uint64_t seed) const override {
+        detail::check_schedule(base, m_nstages, ntrials,
+                               "ThresholdsCpu::paired_union_audit");
+        detail::check_schedule(trial, m_nstages, ntrials,
+                               "ThresholdsCpu::paired_union_audit");
+        detail::PairedAuditAccumulator acc(m_branching_pattern, r, w_terminal,
+                                           ntrials);
+        const auto n_u       = static_cast<uint32_t>(ntrials);
+        const SizeType nbins = m_nbins;
+        const int nthreads   = m_nthreads;
+        std::vector<float> folds(ntrials * nbins, 0.0F);
+        std::vector<float> generated(ntrials * nbins, 0.0F);
+        std::vector<float> noise(ntrials * nbins, 0.0F);
+        std::vector<float> scores(ntrials, 0.0F);
+
+        std::vector<uint8_t> alive(ntrials, 3U);
+        std::vector<uint32_t> root(ntrials);
+        std::iota(root.begin(), root.end(), 0U);
+
+        std::vector<float> next_folds(ntrials * nbins, 0.0F);
+        std::vector<uint8_t> next_alive(ntrials, 0U);
+        std::vector<uint32_t> next_root(ntrials, 0U);
+        std::vector<uint32_t> surv_idx(ntrials, 0U);
+
+        const auto n_items = static_cast<std::int64_t>(ntrials);
+        // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
+#pragma omp parallel for num_threads(nthreads)
+        for (std::int64_t item = 0; item < n_items; ++item) {
+            init_eval_fold(seed, 0U, static_cast<uint32_t>(item),
+                           folds.data() +
+                               (static_cast<SizeType>(item) * nbins));
+        }
+
+        float var_in = 1.0F;
+        for (SizeType istage = 0; istage < m_nstages; ++istage) {
+            loki::check_interrupt();
+            const auto stage = static_cast<uint32_t>(istage);
+            // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
+#pragma omp parallel for num_threads(nthreads)
+            for (std::int64_t item = 0; item < n_items; ++item) {
+                const auto trial_u = static_cast<uint32_t>(item);
+                advance_eval_fold(
+                    seed, stage, 0U, trial_u,
+                    folds.data() + (static_cast<SizeType>(item) * nbins),
+                    noise.data() + (static_cast<SizeType>(item) * nbins),
+                    generated.data() + (static_cast<SizeType>(item) * nbins));
+            }
+            const float stdnoise = std::sqrt(var_in + 1.0F);
+            if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
+                m_double_scorer.score_batch(generated, scores, ntrials,
+                                            stdnoise, nthreads);
+            } else {
+                detection::detail::snr_boxcar_2d_max_cpu(
+                    generated, m_box_score_widths, scores, ntrials, nbins,
+                    stdnoise, nthreads);
+            }
+
+            const float th0 = base[istage];
+            const float th1 = trial[istage];
+            uint32_t k_u    = 0;
+            for (SizeType i = 0; i < ntrials; ++i) {
+                const float sc     = scores[i];
+                const uint8_t pass = static_cast<uint8_t>((sc > th0 ? 1U : 0U) |
+                                                          (sc > th1 ? 2U : 0U));
+                const uint8_t bits = static_cast<uint8_t>(alive[i] & pass);
+                alive[i]           = bits;
+                if (bits != 0U) {
+                    surv_idx[k_u++] = static_cast<uint32_t>(i);
+                }
+            }
+            const SizeType k = acc.add_stage(istage, alive, root);
+            if (k == 0 || istage + 1 == m_nstages) {
+                break;
+            }
+
+            // Keep one copy of every union survivor in [0, k), refill [k, N)
+            // i.i.d. with keyed streams matching evaluate_impl().
+            for (uint32_t j = 0; j < k_u; ++j) {
+                const uint32_t src = surv_idx[j];
+                std::copy_n(
+                    generated.data() + (static_cast<SizeType>(src) * nbins),
+                    nbins,
+                    next_folds.data() + (static_cast<SizeType>(j) * nbins));
+                next_alive[j] = alive[src];
+                next_root[j]  = root[src];
+            }
+            for (uint32_t j = k_u; j < n_u; ++j) {
+                auto boot =
+                    math::make_keyed_pcg32(seed, 3U, stage + 1U, 0U, 0U, j);
+                const float draw    = unit_interval(boot);
+                const uint32_t slot = std::min(
+                    static_cast<uint32_t>(draw * static_cast<float>(k_u)),
+                    k_u - 1U);
+                const uint32_t src = surv_idx[slot];
+                std::copy_n(
+                    generated.data() + (static_cast<SizeType>(src) * nbins),
+                    nbins,
+                    next_folds.data() + (static_cast<SizeType>(j) * nbins));
+                next_alive[j] = alive[src];
+                next_root[j]  = root[src];
+            }
+            folds.swap(next_folds);
+            alive.swap(next_alive);
+            root.swap(next_root);
+            var_in += 1.0F;
+        }
+        return acc.finish();
+    }
+
     std::vector<SizeType>
     get_current_thresholds_idx(SizeType istage) const override {
         return detail::beam_indices(m_thresholds, m_beam.lo[istage],

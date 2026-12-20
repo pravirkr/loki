@@ -41,8 +41,15 @@ constexpr uint64_t kBankPin       = 0xDE5C0002ULL;
 constexpr uint64_t kBankReport    = 0xDE5C0003ULL;
 constexpr uint64_t kNoiseReport   = 0xDE5C0004ULL;
 constexpr uint64_t kNoiseStart    = 0xDE5C0005ULL;
+constexpr uint64_t kNoiseAudit    = 0xDE5C0006ULL;
+constexpr uint64_t kNoiseProp     = 0xDE5C0007ULL;
 // Noise trials of the evaluation that chooses between the starting schedules.
 constexpr SizeType kStartTrials = SizeType{1} << 12U;
+// Guard parameters of the 2-bit union paired audit (one-sided 95% z-score,
+// minimum effective root count, and maximum single-root weight share).
+constexpr double kAuditKappa        = 1.645;
+constexpr double kAuditMinEffRoots  = 32.0;
+constexpr double kAuditMaxRootShare = 0.10;
 // A level of the default plan runs a second time when its first pass lowered
 // the cost on its genealogy by more than this fraction.
 constexpr double kRepeatDrop = 0.25;
@@ -149,6 +156,43 @@ public:
     /// Mean and standard deviation of every stage's scores.
     std::pair<std::vector<float>, std::vector<float>> moments() const {
         return {m_mean, m_sd};
+    }
+
+    /// Score of trial @p trial at stage @p stage.
+    float score(SizeType trial, SizeType stage) const {
+        return m_scores[(trial * m_nstages) + stage];
+    }
+
+    /// Shifts @p g in units of each stage's signal standard deviation so
+    /// ceil(@p target * m_n) trials survive every stage.
+    void pin_sd(std::vector<float>& g, double target) const {
+        std::vector<double> inv_sd(m_nstages);
+        for (SizeType s = 0; s < m_nstages; ++s) {
+            inv_sd[s] = 1.0 / static_cast<double>(m_sd[s]);
+        }
+        std::vector<double> u(m_n);
+        for (SizeType t = 0; t < m_n; ++t) {
+            const float* row = m_scores.data() + (t * m_nstages);
+            double m         = std::numeric_limits<double>::max();
+            for (SizeType s = 0; s < m_nstages; ++s) {
+                m = std::min(m, (static_cast<double>(row[s]) -
+                                 static_cast<double>(g[s])) *
+                                    inv_sd[s]);
+            }
+            u[t] = m;
+        }
+        const SizeType required = std::clamp<SizeType>(
+            static_cast<SizeType>(std::ceil(target * static_cast<double>(m_n))),
+            1, m_n);
+        const auto rank =
+            u.begin() + static_cast<std::ptrdiff_t>(m_n - required);
+        std::ranges::nth_element(u, rank);
+        const double shift =
+            std::nextafter(*rank, std::numeric_limits<double>::lowest());
+        for (SizeType s = 0; s < m_nstages; ++s) {
+            g[s] = static_cast<float>(static_cast<double>(g[s]) +
+                                      (shift * static_cast<double>(m_sd[s])));
+        }
     }
 
     /// Fraction of the first @p ntrials trials above every threshold.
@@ -711,6 +755,290 @@ std::vector<float> smooth_start(std::span<const float> mean,
     return g;
 }
 
+double normal_cdf(double x) {
+    return 0.5 * std::erfc(-x / std::numbers::sqrt2);
+}
+
+double log_normal_cdf(double x) {
+    if (x >= -25.0) {
+        return std::log(normal_cdf(x));
+    }
+    const double u = -x / std::numbers::sqrt2;
+    return (-u * u) - (0.5 * std::log(4.0 * std::numbers::pi)) - std::log(u) +
+           std::log1p(-0.5 / (u * u));
+}
+
+double log_add_exp(double a, double b) {
+    const double hi = std::max(a, b);
+    return hi + std::log1p(std::exp(-std::abs(a - b)));
+}
+
+/// Log likelihood-ratio transfer from the 1D scalar projection recursion to
+/// the maximum of @p k_eff templates at signal drift @p d and threshold @p m.
+double log_m_transfer(double d, double m, double k_eff) {
+    const double l2 = (d * m) - (0.5 * d * d) - std::log(k_eff);
+    if (k_eff <= 1.0 + 1e-12) {
+        return l2;
+    }
+    const double l1 = std::log(1.0 - (1.0 / k_eff)) + log_normal_cdf(m - d) -
+                      log_normal_cdf(m);
+    return log_add_exp(l1, l2);
+}
+
+/// Infers the effective independent template count K >= 1 whose expected
+/// maximum with one signal template N(d0, 1) matches @p mu0.
+double infer_effective_templates(double mu0, double d0) {
+    double lo = 0.0;
+    double hi = std::log(1e6);
+    for (int iter = 0; iter < 22; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        const double km1 = std::expm1(mid);
+        double v         = d0;
+        for (int j = 0; j < 90; ++j) {
+            const double x = -5.0 + ((static_cast<double>(j) + 0.5) / 6.0);
+            const double log_phi_x = x >= 0.0 ? std::log1p(-normal_cdf(-x))
+                                              : std::log(normal_cdf(x));
+            v -= normal_cdf(x - d0) * std::expm1(km1 * log_phi_x) / 6.0;
+        }
+        (v < mu0 ? lo : hi) = mid;
+    }
+    return std::exp(lo);
+}
+
+/// Solves the 1D scalar projection backward recursion for branching factors
+/// @p branching, cumulative signal drifts @p d, and terminal weight
+/// @p w_terminal. Avoids IEEE infinities for -ffast-math safety.
+std::pair<std::vector<double>, std::vector<uint8_t>>
+solve_scalar_backward(std::span<const float> branching,
+                      std::span<const double> d,
+                      double w_terminal) {
+    constexpr int kBins = 160;
+    constexpr int kQuad = 40;
+    const SizeType m    = branching.size();
+    std::vector<double> b(m, 0.0);
+    std::vector<uint8_t> has_b(m, 0U);
+    std::vector<double> p_dist(kBins + 1, 0.0);
+    std::vector<double> q_dist(kBins + 1, 0.0);
+    std::vector<double> j_mom(kBins + 1, 0.0);
+    std::vector<double> grid_exp(kBins + 1, 0.0);
+    const double dx = 10.0 / static_cast<double>(kBins);
+    for (int j = 0; j <= kBins; ++j) {
+        grid_exp[j] = std::exp(dx * static_cast<double>(j));
+    }
+    std::array<double, kQuad> r_pts{};
+    std::array<double, kQuad> t_pts{};
+    std::array<double, kQuad> weight{};
+    double w_sum = 0.0;
+    for (int i = 0; i < kQuad; ++i) {
+        r_pts[i]  = (14.0 * (static_cast<double>(i) + 0.5) /
+                     static_cast<double>(kQuad)) -
+                    7.0;
+        weight[i] = std::exp(-0.5 * r_pts[i] * r_pts[i]);
+        w_sum += weight[i];
+    }
+    for (double& w : weight) {
+        w /= w_sum;
+    }
+
+    double log_a_cumul = 0.0;
+    for (SizeType s = 0; s < m; ++s) {
+        log_a_cumul +=
+            std::log(std::max(static_cast<double>(branching[s]), 1e-12));
+    }
+    p_dist[0] = 1.0;
+    if (w_terminal > 0.0) {
+        b[m - 1]     = log_a_cumul + std::log(w_terminal);
+        has_b[m - 1] = 1U;
+    }
+    for (SizeType s = m - 1; s-- > 0;) {
+        const double log_b_next =
+            std::log(std::max(static_cast<double>(branching[s + 1]), 1e-12));
+        if (has_b[s + 1] == 0U) {
+            b[s]     = log_a_cumul;
+            has_b[s] = 1U;
+            log_a_cumul -= log_b_next;
+            continue;
+        }
+        const double dt  = std::max(0.0, (d[s + 1] * d[s + 1]) - (d[s] * d[s]));
+        const double sig = std::sqrt(dt);
+        double t_max     = std::numeric_limits<double>::lowest();
+        for (int i = 0; i < kQuad; ++i) {
+            t_pts[i] = sig * r_pts[i];
+            t_max    = std::max(t_max, t_pts[i]);
+        }
+        double sw = 0.0;
+        for (int i = 0; i < kQuad; ++i) {
+            sw += std::exp(t_pts[i] - t_max) * weight[i];
+        }
+        const double shift = t_max + std::log(sw);
+
+        double mass = 0.0;
+        double mom  = 0.0;
+        for (int j = 0; j <= kBins; ++j) {
+            mass += p_dist[j];
+            mom += p_dist[j] * grid_exp[j];
+            q_dist[j] = mass;
+            j_mom[j]  = mom;
+        }
+        const double a = std::exp(std::min(log_a_cumul - b[s + 1], 500.0));
+        double y       = std::log(a + mom);
+        for (int it = 0; it < 32; ++it) {
+            double u_sum = 0.0;
+            double v_sum = 0.0;
+            for (int i = 0; i < kQuad; ++i) {
+                const int j = std::min(
+                    kBins,
+                    static_cast<int>(std::floor((y - t_pts[i] + shift) / dx)));
+                if (j >= 0) {
+                    u_sum += weight[i] * q_dist[j];
+                    v_sum += weight[i] * j_mom[j] * std::exp(t_pts[i] - shift);
+                }
+            }
+            if (u_sum <= 1e-300) {
+                break;
+            }
+            const double z = std::log((a + v_sum) / u_sum);
+            if (std::abs(y - z) < 1e-10) {
+                y = z;
+                break;
+            }
+            y = z;
+        }
+        b[s]     = b[s + 1] + y;
+        has_b[s] = 1U;
+        std::ranges::fill(q_dist, 0.0);
+        const double expm1_dx = std::expm1(dx);
+        for (int i = 0; i < kQuad; ++i) {
+            const double u = (t_pts[i] - shift - y) / dx;
+            const int k    = static_cast<int>(std::floor(u));
+            const double f =
+                std::expm1((u - static_cast<double>(k)) * dx) / expm1_dx;
+            const double c   = weight[i] * (1.0 - f);
+            const double e   = weight[i] * f;
+            const int start  = std::clamp(-k, 0, kBins + 1);
+            const int finish = std::clamp(kBins - k, 0, kBins + 1);
+            if (start > 0) {
+                double head = 0.0;
+                for (int j = 0; j < start; ++j) {
+                    head += p_dist[j];
+                }
+                q_dist[0] += weight[i] * head;
+            }
+            for (int j = start; j < finish; ++j) {
+                q_dist[j + k] += p_dist[j] * c;
+                q_dist[j + k + 1] += p_dist[j] * e;
+            }
+            if (finish <= kBins) {
+                double tail = 0.0;
+                for (int j = finish; j <= kBins; ++j) {
+                    tail += p_dist[j];
+                }
+                q_dist[kBins] += weight[i] * tail;
+            }
+        }
+        p_dist.swap(q_dist);
+        log_a_cumul -= log_b_next;
+    }
+    return {std::move(b), std::move(has_b)};
+}
+
+/// Branching-aware analytical starting schedule: solves the 1D scalar
+/// backward recursion, transfers to boxcar-max scores via the inferred
+/// effective template count K, calibrates on a small pilot of the signal
+/// bank, and pins in signal z-score units. Returns empty on failure or for
+/// single-stage patterns.
+std::vector<float> analytical_start(const SignalSample& signal,
+                                    std::span<const float> mean,
+                                    std::span<const float> sd,
+                                    std::span<const float> branching,
+                                    double target,
+                                    double w_terminal) {
+    const SizeType m = mean.size();
+    if (m < 2 || signal.size() < 2) {
+        return {};
+    }
+    const double mu_last = std::max(static_cast<double>(mean[m - 1]), 1e-6);
+    std::vector<double> d(m);
+    for (SizeType s = 0; s < m; ++s) {
+        d[s] = mu_last * std::sqrt(static_cast<double>(s + 2) /
+                                   static_cast<double>(m + 1));
+    }
+    const auto [b, has_b] = solve_scalar_backward(branching, d, w_terminal);
+    const double k_eff =
+        infer_effective_templates(static_cast<double>(mean[0]), d[0]);
+    const SizeType pilot = std::min<SizeType>(256, signal.size());
+    std::vector<double> a(pilot, std::numeric_limits<double>::lowest());
+    constexpr int kGrid = 80;
+    std::array<double, kGrid + 1> tab{};
+    for (SizeType s = 0; s < m; ++s) {
+        if (has_b[s] == 0U) {
+            continue;
+        }
+        const double x_lo =
+            mean[s] > 16.0F
+                ? std::max(0.0, static_cast<double>(mean[s]) -
+                                    (6.0 * static_cast<double>(sd[s])))
+                : 0.0;
+        const double x_hi =
+            std::max(16.0, static_cast<double>(mean[s]) +
+                               (6.0 * static_cast<double>(sd[s])));
+        const double span     = std::max(x_hi - x_lo, 1.0);
+        const double step     = span / static_cast<double>(kGrid);
+        const double inv_step = static_cast<double>(kGrid) / span;
+        for (int j = 0; j <= kGrid; ++j) {
+            tab[j] = b[s] - log_m_transfer(d[s], x_lo + (j * step), k_eff);
+        }
+        const double hi_clamp = static_cast<double>(kGrid) - 1e-4;
+        for (SizeType i = 0; i < pilot; ++i) {
+            const double u = std::clamp(
+                (static_cast<double>(signal.score(i, s)) - x_lo) * inv_step,
+                0.0, hi_clamp);
+            const auto j = static_cast<int>(u);
+            const double v =
+                tab[j] + ((u - static_cast<double>(j)) * (tab[j + 1] - tab[j]));
+            a[i] = std::max(a[i], v);
+        }
+    }
+    const SizeType k_idx = std::min<SizeType>(
+        static_cast<SizeType>(target * static_cast<double>(pilot)), pilot - 1);
+    std::ranges::nth_element(a, a.begin() + static_cast<std::ptrdiff_t>(k_idx));
+    const double ell = a[k_idx];
+    if (!utils::is_finite(ell)) {
+        return {};
+    }
+    std::vector<float> g(m, 0.0F);
+    for (SizeType s = 0; s < m; ++s) {
+        if (has_b[s] == 0U) {
+            g[s] = mean[s] - (4.0F * sd[s]);
+            continue;
+        }
+        double lo = 0.0;
+        double hi = std::max(20.0, static_cast<double>(mean[s]) +
+                                       (8.0 * static_cast<double>(sd[s])));
+        const double rhs = b[s] - ell;
+        while (log_m_transfer(d[s], hi, k_eff) < rhs && hi < 1e4) {
+            hi *= 2.0;
+        }
+        for (int it = 0; it < 32; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            (log_m_transfer(d[s], mid, k_eff) > rhs ? hi : lo) = mid;
+        }
+        const double floor_z =
+            static_cast<double>(mean[s]) - (2.5 * static_cast<double>(sd[s]));
+        g[s] = static_cast<float>(std::max(hi, floor_z));
+        if (!utils::is_finite(g[s])) {
+            return {};
+        }
+    }
+    signal.pin_sd(g, target);
+    for (const float v : g) {
+        if (!utils::is_finite(v)) {
+            return {};
+        }
+    }
+    return g;
+}
+
 double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
         .count();
@@ -905,12 +1233,21 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
     const double interior_margin =
         std::max(0.15 * std::min(target, 1.0 - target), 6.0 * se_search);
     bool flat_or_interior_start = false;
+    bool chose_analytical       = false;
+    std::vector<float> g_analytical;
     std::vector<float> g;
     if (options.start.empty()) {
         g = zscore_start(signal, mean, sd, target);
         pin(g);
         std::vector<float> smooth = smooth_start(mean, sd);
         pin(smooth);
+        std::vector<float> analytical =
+            analytical_start(signal, mean, sd, branching, target, w_terminal);
+        const bool has_analytical = !analytical.empty();
+        if (has_analytical) {
+            pin(analytical);
+            g_analytical = analytical;
+        }
         const uint64_t noise_seed = derive_seed(seed, kNoiseStart);
         const auto cost_of        = [&](const std::vector<float>& schedule) {
             return total_cost(
@@ -918,18 +1255,32 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
                     .back(),
                 w_terminal);
         };
-        const double cost_flat   = cost_of(g);
-        const double cost_smooth = cost_of(smooth);
+        const double cost_flat       = cost_of(g);
+        const double cost_smooth     = cost_of(smooth);
+        const double cost_analytical = has_analytical
+                                           ? cost_of(analytical)
+                                           : std::numeric_limits<double>::max();
+        const double best_shaped     = std::min(cost_smooth, cost_analytical);
         out.diagnostics.emplace_back("start_cost_ratio",
-                                     cost_smooth / cost_flat);
-        bool chose_smooth = false;
-        double best_rank  = cost_flat;
+                                     best_shaped / cost_flat);
+        if (has_analytical) {
+            out.diagnostics.emplace_back("start_analytical_ratio",
+                                         cost_analytical / cost_flat);
+        }
+        int start_kind   = 0; // 0: flat, 1: smooth, 2: analytical
+        double best_rank = cost_flat;
         if (!free_pd) {
-            if (cost_smooth < cost_flat) {
-                g            = std::move(smooth);
-                chose_smooth = true;
+            if (cost_smooth < best_rank) {
+                g          = std::move(smooth);
+                best_rank  = cost_smooth;
+                start_kind = 1;
             }
-            flat_or_interior_start = !chose_smooth;
+            if (has_analytical && cost_analytical < best_rank) {
+                g          = std::move(analytical);
+                best_rank  = cost_analytical;
+                start_kind = 2;
+            }
+            flat_or_interior_start = (start_kind == 0);
         } else {
             const double pd_flat     = signal.pd(g, signal.size());
             const double pd_smooth   = signal.pd(smooth, signal.size());
@@ -937,9 +1288,19 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
             const double rank_smooth = cost_smooth / std::max(pd_smooth, 1e-9);
             best_rank                = rank_flat;
             if (rank_smooth < best_rank) {
-                g            = std::move(smooth);
-                best_rank    = rank_smooth;
-                chose_smooth = true;
+                g          = std::move(smooth);
+                best_rank  = rank_smooth;
+                start_kind = 1;
+            }
+            if (has_analytical) {
+                const double pd_ana = signal.pd(analytical, signal.size());
+                const double rank_ana =
+                    cost_analytical / std::max(pd_ana, 1e-9);
+                if (rank_ana < best_rank) {
+                    g          = std::move(analytical);
+                    best_rank  = rank_ana;
+                    start_kind = 2;
+                }
             }
             // Flat starts at Pd above the target: a ladder of Pd values
             // (stopped once L = C / Pd is 2 % above the best), then three
@@ -962,10 +1323,10 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
                         {target, rank_flat}, {p_first, rk1}};
                     double best_p = p_first;
                     if (rk1 < best_rank) {
-                        g            = std::move(cand1);
-                        best_rank    = rk1;
-                        best_p       = p_first;
-                        chose_smooth = false;
+                        g          = std::move(cand1);
+                        best_rank  = rk1;
+                        best_p     = p_first;
+                        start_kind = 0;
                     }
                     constexpr std::array<double, 9> kLadder = {
                         0.14, 0.22, 0.35, 0.50, 0.65, 0.80, 0.90, 0.96, 0.995};
@@ -977,10 +1338,10 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
                         auto [cand, pd_c, rk] = probe_flat(p_try);
                         pts.emplace_back(p_try, rk);
                         if (rk < best_rank) {
-                            g            = std::move(cand);
-                            best_rank    = rk;
-                            best_p       = p_try;
-                            chose_smooth = false;
+                            g          = std::move(cand);
+                            best_rank  = rk;
+                            best_p     = p_try;
+                            start_kind = 0;
                         } else if (rk > 1.02 * best_rank) {
                             break;
                         }
@@ -1014,18 +1375,18 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
                             } else {
                                 p_lo = p_mid;
                             }
-                            p_mid        = p_try;
-                            g            = std::move(cand);
-                            best_rank    = rk;
-                            best_p       = p_try;
-                            chose_smooth = false;
+                            p_mid      = p_try;
+                            g          = std::move(cand);
+                            best_rank  = rk;
+                            best_p     = p_try;
+                            start_kind = 0;
                         } else if (p_try < p_mid) {
                             p_lo = p_try;
                         } else {
                             p_hi = p_try;
                         }
                     }
-                    // Also check the smooth profile shifted to best_p.
+                    // Also check smooth and analytical profiles at best_p.
                     if (best_p > target + 1e-4) {
                         std::vector<float> smooth_hi = smooth_start(mean, sd);
                         pin_to(smooth_hi, best_p);
@@ -1034,17 +1395,34 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
                         const double rk_sh =
                             cost_of(smooth_hi) / std::max(pd_sh, 1e-9);
                         if (rk_sh < best_rank) {
-                            g            = std::move(smooth_hi);
-                            best_rank    = rk_sh;
-                            chose_smooth = true;
+                            g          = std::move(smooth_hi);
+                            best_rank  = rk_sh;
+                            start_kind = 1;
+                        }
+                        std::vector<float> ana_hi = analytical_start(
+                            signal, mean, sd, branching, best_p, w_terminal);
+                        if (!ana_hi.empty()) {
+                            pin_to(ana_hi, best_p);
+                            const double pd_ah =
+                                signal.pd(ana_hi, signal.size());
+                            const double rk_ah =
+                                cost_of(ana_hi) / std::max(pd_ah, 1e-9);
+                            if (rk_ah < best_rank) {
+                                g          = std::move(ana_hi);
+                                best_rank  = rk_ah;
+                                start_kind = 2;
+                            }
                         }
                     }
                 }
             }
             const double pd_start = signal.pd(g, signal.size());
             flat_or_interior_start =
-                !chose_smooth || (pd_start > target + interior_margin);
+                (start_kind == 0) || (pd_start > target + interior_margin);
         }
+        chose_analytical = (start_kind == 2);
+        out.diagnostics.emplace_back("start_kind",
+                                     static_cast<double>(start_kind));
     } else {
         g = options.start;
         if (options.start_zscores) {
@@ -1073,9 +1451,10 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
         levels.insert(levels.begin(),
                       {SizeType{1} << 12U, 0.8F, 0.4F, kAll, 1});
     }
-    const auto& passes = adaptive ? levels : options.passes;
-    const double repeat_drop =
-        (free_pd && flat_or_interior_start) ? 0.05 : kRepeatDrop;
+    const auto& passes       = adaptive ? levels : options.passes;
+    const double repeat_drop = (free_pd && flat_or_interior_start)
+                                   ? 0.05
+                                   : (chose_analytical ? 0.10 : kRepeatDrop);
 
     std::vector<SizeType> scales;
     if (free_pd && nstages > 1) {
@@ -1269,15 +1648,34 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
 
     // Pin on a fresh bank (always two-sided under kPin; one-sided repair under
     // kFree when search Pd clears target by more than max(15% of min(target,
-    // 1 - target), 6 SE)), then report on an independent bank, as solve().
+    // 1 - target), 6 SE)), then optionally run a 2-bit union paired audit
+    // against a frozen 1-direction / analytical-rollback challenger before
+    // reporting on independent banks, as solve().
     const SizeType n    = budget.nbank;
     const bool interior = free_pd && (out.search_pd > target + interior_margin);
-    float pin_shift     = 0.0F;
-    {
+    const uint64_t pin_seed = derive_seed(seed, kBankPin);
+    std::unique_ptr<SignalBank> pin_bank;
+    const auto get_pin_bank = [&]() -> const SignalBank& {
+        if (!pin_bank) {
+            pin_bank = engine.make_signal_bank(n, pin_seed);
+        }
+        return *pin_bank;
+    };
+    const auto pin_on_bank = [&](std::vector<float>& sched,
+                                 bool is_interior) -> std::pair<float, double> {
         constexpr float kPinCut = -0.5F;
-        const uint64_t pin_seed = derive_seed(seed, kBankPin);
+        float applied_shift     = 0.0F;
+        double pd_bank          = target;
+        const auto count_above  = [&](const std::vector<float>& margins,
+                                      float sh) {
+            SizeType cnt = 0;
+            for (const float m : margins) {
+                cnt += m > sh ? 1 : 0;
+            }
+            return static_cast<double>(cnt) / static_cast<double>(n);
+        };
         if (!has_floor) {
-            auto margins = engine.h1_margins_above(g, kPinCut, n, pin_seed);
+            auto margins = engine.h1_margins_above(sched, kPinCut, n, pin_seed);
             const SizeType required =
                 std::clamp<SizeType>(static_cast<SizeType>(std::ceil(
                                          target * static_cast<double>(n))),
@@ -1286,64 +1684,169 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
                 margins.begin() + static_cast<std::ptrdiff_t>(n - required);
             std::ranges::nth_element(margins, rank);
             if (*rank > kPinCut) {
-                pin_shift =
+                applied_shift =
                     std::nextafter(*rank, std::numeric_limits<float>::lowest());
+                if (is_interior) {
+                    applied_shift = std::min(0.0F, applied_shift);
+                }
+                pd_bank = count_above(margins, applied_shift);
             } else {
-                const auto bank = engine.make_signal_bank(n, pin_seed);
-                auto full       = bank->margins(g);
-                pin_shift       = SignalSample::shift_of(full, target);
-            }
-            if (interior) {
-                pin_shift = std::min(0.0F, pin_shift);
+                auto full     = get_pin_bank().margins(sched);
+                applied_shift = SignalSample::shift_of(full, target);
+                if (is_interior) {
+                    applied_shift = std::min(0.0F, applied_shift);
+                }
+                pd_bank = count_above(full, applied_shift);
             }
             for (SizeType s = 0; s < nstages; ++s) {
-                g[s] += pin_shift;
+                sched[s] += applied_shift;
+            }
+            return {applied_shift, pd_bank};
+        }
+        const auto& bank     = get_pin_bank();
+        const bool lock_last = sched[nstages - 1] <= floor;
+        std::vector<float> full_margins;
+        if (!lock_last) {
+            full_margins  = bank.margins(sched);
+            applied_shift = SignalSample::shift_of(full_margins, target);
+            if (is_interior) {
+                applied_shift = std::min(0.0F, applied_shift);
+            }
+        }
+        if (!lock_last && sched[nstages - 1] + applied_shift >= floor) {
+            pd_bank = count_above(full_margins, applied_shift);
+            for (SizeType s = 0; s < nstages; ++s) {
+                sched[s] += applied_shift;
+            }
+            return {applied_shift, pd_bank};
+        }
+        // The last threshold rests on the floor: shift the others over
+        // the trials that pass it. applied_shift records the shift applied:
+        // none with one stage, or when too few trials pass the floor
+        // for any shift to reach the target.
+        sched[nstages - 1] = floor;
+        applied_shift      = 0.0F;
+        if (nstages > 1) {
+            std::vector<float> probe = sched;
+            probe[nstages - 1]       = std::numeric_limits<float>::lowest();
+            auto margins             = bank.margins(probe);
+            std::vector<float> last(nstages,
+                                    std::numeric_limits<float>::lowest());
+            last[nstages - 1] = floor;
+            const auto above  = bank.margins(last);
+            for (SizeType t = 0; t < n; ++t) {
+                if (above[t] <= 0.0F) {
+                    margins[t] = std::numeric_limits<float>::lowest();
+                }
+            }
+            float shift = SignalSample::shift_of(margins, target);
+            if (is_interior) {
+                shift = std::min(0.0F, shift);
+            }
+            if (utils::is_finite(shift) &&
+                shift > std::numeric_limits<float>::lowest() / 2) {
+                applied_shift = shift;
+                for (SizeType s = 0; s + 1 < nstages; ++s) {
+                    sched[s] += applied_shift;
+                }
+            }
+            pd_bank = count_above(margins, applied_shift);
+        } else {
+            pd_bank = count_above(bank.margins(sched), 0.0F);
+        }
+        return {applied_shift, pd_bank};
+    };
+
+    auto [pin_shift, pd_base_pin] = pin_on_bank(g, interior);
+
+    // Phase 2 protection: on cold solves with an analytical reference, form
+    // one frozen challenger along d = g_analytical - g_desc (t in {0.25, 0.5,
+    // 1.0}, where t = 1.0 is rollback to g_analytical) on the descent signal
+    // bank + a cheap CRN proposal sample, and accept only if an independent
+    // 2-bit union paired audit clears the Lee-Whiteley variance gate.
+    bool audit_ran      = false;
+    bool audit_accepted = false;
+    double audit_delta  = 0.0;
+    double audit_se     = 0.0;
+    double audit_eff_r  = 0.0;
+    if (options.start.empty() && !g_analytical.empty() && nstages >= 2 &&
+        budget.nnoise >= 2) {
+        std::vector<float> ana_ref;
+        if (interior) {
+            ana_ref = analytical_start(signal, mean, sd, branching,
+                                       out.search_pd, w_terminal);
+            if (!ana_ref.empty()) {
+                pin_to(ana_ref, out.search_pd);
             }
         } else {
-            const auto bank      = engine.make_signal_bank(n, pin_seed);
-            const bool lock_last = g[nstages - 1] <= floor;
-            if (!lock_last) {
-                auto margins = bank->margins(g);
-                pin_shift    = SignalSample::shift_of(margins, target);
-                if (interior) {
-                    pin_shift = std::min(0.0F, pin_shift);
+            ana_ref = g_analytical;
+        }
+        if (!ana_ref.empty()) {
+            const auto& g_desc_search = out.search_thresholds;
+            const uint64_t prop_seed  = derive_seed(seed, kNoiseProp);
+            const auto prop_rank      = [&](const std::vector<float>& sched,
+                                            double pd_s) {
+                const double c = total_cost(
+                    engine.evaluate(sched, kStartTrials, prop_seed, true)
+                        .back(),
+                    w_terminal);
+                return free_pd ? (c / std::max(pd_s, 1e-9)) : c;
+            };
+            const double desc_prop_rk = prop_rank(g_desc_search, out.search_pd);
+            std::vector<float> best_cand;
+            double best_prop_rk = std::numeric_limits<double>::max();
+            constexpr std::array<float, 3> kSteps = {0.25F, 0.5F, 1.0F};
+            for (const float t_step : kSteps) {
+                std::vector<float> cand(nstages);
+                if (t_step >= 1.0F) {
+                    cand = ana_ref;
+                } else {
+                    for (SizeType s = 0; s < nstages; ++s) {
+                        cand[s] = g_desc_search[s] +
+                                  (t_step * (ana_ref[s] - g_desc_search[s]));
+                    }
+                    const double p_pin = interior ? out.search_pd : target;
+                    signal.pin_sd(cand, p_pin);
+                    pin_to(cand, p_pin);
+                }
+                const double pd_c =
+                    free_pd ? signal.pd(cand, signal.size()) : target;
+                const double rk = prop_rank(cand, pd_c);
+                if (rk < best_prop_rk) {
+                    best_prop_rk = rk;
+                    best_cand    = std::move(cand);
                 }
             }
-            if (!lock_last && g[nstages - 1] + pin_shift >= floor) {
-                for (SizeType s = 0; s < nstages; ++s) {
-                    g[s] += pin_shift;
-                }
-            } else {
-                // The last threshold rests on the floor: shift the others over
-                // the trials that pass it. pin_shift records the shift applied:
-                // none with one stage, or when too few trials pass the floor
-                // for any shift to reach the target.
-                g[nstages - 1] = floor;
-                pin_shift      = 0.0F;
-                if (nstages > 1) {
-                    std::vector<float> probe = g;
-                    probe[nstages - 1] = std::numeric_limits<float>::lowest();
-                    auto margins       = bank->margins(probe);
-                    std::vector<float> last(
-                        nstages, std::numeric_limits<float>::lowest());
-                    last[nstages - 1] = floor;
-                    const auto above  = bank->margins(last);
-                    for (SizeType t = 0; t < n; ++t) {
-                        if (above[t] <= 0.0F) {
-                            margins[t] = std::numeric_limits<float>::lowest();
-                        }
-                    }
-                    float shift = SignalSample::shift_of(margins, target);
-                    if (interior) {
-                        shift = std::min(0.0F, shift);
-                    }
-                    if (utils::is_finite(shift) &&
-                        shift > std::numeric_limits<float>::lowest() / 2) {
-                        pin_shift = shift;
-                        for (SizeType s = 0; s + 1 < nstages; ++s) {
-                            g[s] += pin_shift;
-                        }
-                    }
+            float max_diff = 0.0F;
+            for (SizeType s = 0; s < nstages; ++s) {
+                max_diff = std::max(max_diff,
+                                    std::abs(best_cand[s] - g_desc_search[s]));
+            }
+            if (max_diff >= 1e-3F && best_prop_rk < desc_prop_rk) {
+                std::vector<float> g_cand      = best_cand;
+                auto [cand_shift, pd_cand_pin] = pin_on_bank(g_cand, interior);
+                const double r_ratio =
+                    (!free_pd || !interior)
+                        ? 1.0
+                        : (pd_cand_pin / std::max(pd_base_pin, 1e-9));
+                const auto audit = engine.paired_union_audit(
+                    g, g_cand, r_ratio, w_terminal, budget.nnoise,
+                    derive_seed(seed, kNoiseAudit));
+                audit_ran   = true;
+                audit_delta = audit.delta;
+                audit_se =
+                    std::sqrt(std::max({0.0, audit.v_hat, audit.v_root}));
+                audit_eff_r = audit.eff_roots;
+                audit_accepted =
+                    (audit.delta + (kAuditKappa * audit_se) < 0.0) &&
+                    (audit.eff_roots >= kAuditMinEffRoots) &&
+                    (audit.max_root_share <= kAuditMaxRootShare);
+                if (audit_accepted) {
+                    g                     = std::move(g_cand);
+                    pin_shift             = cand_shift;
+                    out.search_thresholds = std::move(best_cand);
+                    out.search_pd =
+                        signal.pd(out.search_thresholds, signal.size());
                 }
             }
         }
@@ -1370,6 +1873,13 @@ SchemeSolution descend_scheme(const ThresholdsEngine& engine,
     out.diagnostics.emplace_back("descent_passes", static_cast<double>(ipass));
     out.diagnostics.emplace_back("descent_moves", static_cast<double>(nmoves));
     out.diagnostics.emplace_back("pin_shift", static_cast<double>(pin_shift));
+    out.diagnostics.emplace_back("audit_ran", audit_ran ? 1.0 : 0.0);
+    out.diagnostics.emplace_back("audit_accepted", audit_accepted ? 1.0 : 0.0);
+    if (audit_ran) {
+        out.diagnostics.emplace_back("audit_delta", audit_delta);
+        out.diagnostics.emplace_back("audit_se", audit_se);
+        out.diagnostics.emplace_back("audit_eff_roots", audit_eff_r);
+    }
     out.diagnostics.emplace_back("seconds_noise", t_noise);
     out.diagnostics.emplace_back("seconds_moves", t_moves);
     out.diagnostics.emplace_back("seconds_total", seconds_since(t_start));

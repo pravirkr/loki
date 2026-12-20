@@ -83,7 +83,8 @@ TEST_CASE("evaluate(h0_only) reproduces the noise states", "[thresholds]") {
 TEST_CASE("simulations reject a non-finite threshold", "[thresholds]") {
     const std::vector<float> bp(4, 2.0F);
     std::vector<float> bad(bp.size(), 1.0F);
-    bad[2] = std::numeric_limits<float>::quiet_NaN();
+    // A NaN from its bits: quiet_NaN() folds under -ffast-math.
+    bad[2] = std::bit_cast<float>(0x7FC00000U);
     for (const auto backend : {Backend::kCPU, Backend::kCUDA}) {
         if (!loki::is_available(backend)) {
             continue;
@@ -100,6 +101,13 @@ TEST_CASE("simulations reject a non-finite threshold", "[thresholds]") {
                                   std::invalid_argument);
                 REQUIRE_THROWS_AS(engine->count_h1_survivors(bad, 64, 1),
                                   std::invalid_argument);
+                const std::vector<float> good(bp.size(), 1.0F);
+                REQUIRE_THROWS_AS(
+                    engine->paired_union_audit(bad, good, 1.0, 1.0, 64, 1),
+                    std::invalid_argument);
+                REQUIRE_THROWS_AS(
+                    engine->paired_union_audit(good, bad, 1.0, 1.0, 64, 1),
+                    std::invalid_argument);
             }
         }
     }
@@ -324,4 +332,111 @@ TEST_CASE("a CUDA evaluation-only engine simulates as the full engine",
     const auto bright = make(bp, 400.0F, false);
     REQUIRE(bright->evaluate(thresholds, 64, 5, false).size() == bp.size());
 #endif
+}
+
+TEST_CASE("paired_union_audit matches evaluate and estimates variance",
+          "[thresholds]") {
+    const std::vector<float> bp(10, 2.0F);
+    std::vector<float> base(bp.size());
+    std::vector<float> trial(bp.size());
+    for (SizeType s = 0; s < bp.size(); ++s) {
+        base[s]  = 1.2F + (0.2F * static_cast<float>(s));
+        trial[s] = base[s] + 0.15F;
+    }
+    for (const auto backend : {Backend::kCPU, Backend::kCUDA}) {
+        if (!loki::is_available(backend)) {
+            continue;
+        }
+        for (const SizeType nbins : {SizeType{32}, SizeType{256}}) {
+            DYNAMIC_SECTION("backend " << loki::to_string(backend) << " nbins "
+                                       << nbins) {
+                const auto engine     = make_engine(backend, bp, nbins, 2);
+                constexpr SizeType kN = 1024;
+                constexpr uint64_t kS = 12345ULL;
+
+                // Identical schedules: zero contrast and variance, matches
+                // evaluate() when the union does not go extinct.
+                const auto eq =
+                    engine->paired_union_audit(base, base, 1.0, 1.0, kN, kS);
+                REQUIRE(eq.stages_run == bp.size());
+                REQUIRE(eq.final_union_k > 0);
+                REQUIRE(eq.c_base == eq.c_trial);
+                REQUIRE(eq.delta == 0.0);
+                REQUIRE(eq.v_hat == 0.0);
+                REQUIRE(eq.v_root == 0.0);
+                const auto ev     = engine->evaluate(base, kN, kS, true);
+                const double c_ev = loki::detection::total_cost(ev.back(), 1.0);
+                REQUIRE(std::abs(eq.c_base - c_ev) <=
+                        1e-4 * std::max(1.0, c_ev));
+
+                // Higher trial thresholds strictly reduce noise cost.
+                const auto diff =
+                    engine->paired_union_audit(base, trial, 1.0, 1.0, kN, kS);
+                REQUIRE(std::abs(diff.delta - (diff.c_trial - diff.c_base)) <=
+                        1e-9 * std::max(1.0, diff.c_base));
+                REQUIRE(diff.delta < 0.0);
+                REQUIRE(diff.v_hat > 0.0);
+                REQUIRE(diff.v_root > 0.0);
+                REQUIRE(diff.eff_roots > 10.0);
+                REQUIRE(diff.max_root_share > 0.0);
+                REQUIRE(diff.max_root_share < 1.0);
+
+                // Non-unit Pd ratio r and w_terminal = 0.
+                const auto scaled =
+                    engine->paired_union_audit(base, trial, 1.2, 0.0, kN, kS);
+                REQUIRE(std::abs(scaled.delta -
+                                 (scaled.c_trial - (1.2 * scaled.c_base))) <=
+                        1e-9 * std::max(1.0, scaled.c_base));
+
+                // Extinction at stage 0: stops cleanly at stages_run == 1.
+                const std::vector<float> extreme(bp.size(), 100.0F);
+                const auto dead = engine->paired_union_audit(extreme, extreme,
+                                                             1.0, 1.0, kN, kS);
+                REQUIRE(dead.stages_run == 1);
+                REQUIRE(dead.final_union_k == 0);
+                REQUIRE(dead.c_base == 1.0 + static_cast<double>(bp[0]));
+                REQUIRE(dead.c_trial == dead.c_base);
+                REQUIRE(dead.delta == 0.0);
+                REQUIRE(dead.v_hat == 0.0);
+
+                if (backend == Backend::kCPU) {
+                    const auto single = make_engine(backend, bp, nbins, 1);
+                    const auto d1 = single->paired_union_audit(base, trial, 1.0,
+                                                               1.0, kN, kS);
+                    REQUIRE(d1.delta == diff.delta);
+                    REQUIRE(d1.c_base == diff.c_base);
+                    REQUIRE(d1.c_trial == diff.c_trial);
+                    REQUIRE(d1.v_hat == diff.v_hat);
+                    REQUIRE(d1.v_root == diff.v_root);
+                }
+            }
+        }
+    }
+
+    // Empirical variance check on CPU across 16 independent seeds.
+    const auto engine = make_engine(Backend::kCPU, bp, 32, 2);
+    std::vector<double> deltas;
+    double sum_vhat      = 0.0;
+    constexpr int kSeeds = 16;
+    for (int k = 0; k < kSeeds; ++k) {
+        const auto res = engine->paired_union_audit(
+            base, trial, 1.0, 1.0, 2048,
+            50000ULL + (static_cast<uint64_t>(k) * 97ULL));
+        deltas.push_back(res.delta);
+        sum_vhat += res.v_hat;
+    }
+    double mean_d = 0.0;
+    for (const double d : deltas) {
+        mean_d += d;
+    }
+    mean_d /= static_cast<double>(kSeeds);
+    double emp_var = 0.0;
+    for (const double d : deltas) {
+        const double e = d - mean_d;
+        emp_var += e * e;
+    }
+    emp_var /= static_cast<double>(kSeeds - 1);
+    const double mean_vhat = sum_vhat / static_cast<double>(kSeeds);
+    REQUIRE(mean_vhat > 0.3 * emp_var);
+    REQUIRE(mean_vhat < 3.0 * emp_var);
 }

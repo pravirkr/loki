@@ -437,4 +437,45 @@ struct DtsDoubleScorer {
                      int nthreads) const;
 };
 
+/// Backend-neutral online Lee-Whiteley distinct-ancestor variance accumulator
+/// for paired_union_audit() under keep-one + refill-iid resampling.
+class PairedAuditAccumulator {
+public:
+    PairedAuditAccumulator(std::span<const float> branching,
+                           double r,
+                           double w_terminal,
+                           SizeType ntrials);
+
+    /// Incorporates stage @p istage (bit 0 of @p alive_bits: base survived;
+    /// bit 1: trial survived; @p root: stage-0 ancestor slot in [0, ntrials)).
+    /// Returns the union survivor count k at this stage.
+    SizeType add_stage(SizeType istage,
+                       std::span<const uint8_t> alive_bits,
+                       std::span<const uint32_t> root);
+
+    /// Finalizes the paired contrast, variances and root-support diagnostics.
+    [[nodiscard]] PairedAuditResult finish() const;
+
+private:
+    SizeType m_nstages;
+    SizeType m_n;
+    double m_n_d;
+    double m_r;
+    double m_w;
+    double m_c0;
+    std::vector<double> m_cumul_b;
+    std::vector<double> m_x;
+    std::vector<double> m_w_acc;
+    std::vector<double> m_x_tot;
+    double m_u{0.0};
+    double m_w_plus{0.0};
+    double m_v_hat{0.0};
+    double m_c_s{1.0};
+    double m_z{1.0};
+    double m_c_base{0.0};
+    double m_c_trial{0.0};
+    SizeType m_stages_run{0};
+    SizeType m_final_k{0};
+};
+
 } // namespace loki::detection::detail

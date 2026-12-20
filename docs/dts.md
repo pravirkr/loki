@@ -218,33 +218,49 @@ chosen (in `"free"` mode also an interior one), one wider coarse level at
 0.8/0.4 is prepended: a pass moves a threshold by at most its level's margin,
 and from such a start some thresholds have to fall further than 0.4 (the
 margin wall). A level runs a second time, on a new genealogy, when its first
-pass lowered the objective by more than 25 % (5 % for flat/interior starts in
-`"free"`); `descent_passes` replaces the plan by a list of passes that each run
-once.
+pass lowered the objective by more than 25 % (10 % when the analytical start
+was chosen, 5 % for flat/interior starts in `"free"`); `descent_passes`
+replaces the plan by a list of passes that each run once.
 
-**The start.** The schedules of long branching patterns share a shape in
-units of the unpruned signal score, z_s = (mean_s - γ_s) / σ_s: loose at the
-very first stages (z about 2), at the mean signal score within the first few
-percent of the stages (z about 0), then rising steadily to z about 1.7 at the
-end. The descent builds that shape and a flat-z candidate at the target,
-evaluates both on one noise sample (4096 trials, the same for all) and starts
-from the cheaper one. In `"free"` mode it also tests one upward step above the
-target; if L drops there, a bracketing and bisection search over Pd up to 0.995
-locates a lower-L starting Pd (deep high-cost trees reject the first upward
-probe immediately). On 127-stage patterns the smooth shape is 1.1 to 6.8 times
-cheaper than the flat start at targets up to 0.5 and is chosen there; on
-patterns of 4-32 segments a higher-Pd start is chosen under `"free"` when L
-falls above `min_pd`. The shape is only a start: the moves are free, and a
-start that is far off makes the levels repeat.
+**The start.** The descent compares three starting schedules on one noise sample
+(4096 trials, the same for all) and starts from the cheapest one:
+
+1. a flat-z candidate at the target;
+2. a fixed smooth z-profile capturing the shape of long branching patterns
+   (loose at the very first stages, z about 2; at the mean signal score within
+   the first few percent of the stages, z about 0; then rising steadily to z
+   about 1.7 at the end);
+3. a branching-aware analytical candidate (~1-2 ms on the host) that solves the
+   1D scalar-projection backward recursion for the pattern's branching factors
+   and cumulative signal drifts, transfers to boxcar-max scores via an inferred
+   effective template count K, calibrates on a small pilot of the signal bank
+   and pins in signal z-score units.
+
+In `"free"` mode it also tests one upward step above the target; if L drops
+there, a bracketing and bisection search over Pd up to 0.995 locates a lower-L
+starting Pd (deep high-cost trees reject the first upward probe immediately),
+then checks both the smooth and analytical profiles at that Pd. The start is
+only an initial point: the moves are free, and a start that is far off makes the
+levels repeat.
 
 After the descent the schedule is measured on samples that took no part in
 it, as in `shared`: under `"pin"`, a common shift of either sign pins Pd to
 `min_pd` + 2 binomial standard errors on a fresh bank of 2^17 signal trials;
 under `"free"`, if the search Pd exceeds the target by more than
 `max(0.15 * min(target, 1 - target), 6 * SE_search)`, a one-sided repair shifts
-down only if Pd fell below the target (otherwise two-sided pinning applies). A
-second fresh bank reports Pd (evaluated with stage-wise pruning of dead signal
-trials above 128 bins on GPU and L2-tiled trajectories on CPU), and a fresh
+down only if Pd fell below the target (otherwise two-sided pinning applies).
+On cold solves with at least two stages, a frozen 1-direction challenger along
+`d = γ_analytical - γ_descent` (`t ∈ {0.25, 0.5, 1.0}`, where `t = 1.0` guards
+against descent degrading the analytical start) is proposed on the descent
+signal bank and a 4096-trial common-random-numbers noise sample; if it beats the
+descent schedule there, both schedules are pinned on the pin bank and compared
+on an independent 2-bit union-reference noise audit (`paired_union_audit`,
+2^15 trials) with a multi-stage Lee–Whiteley distinct-ancestor variance
+estimator under keep-one + refill-i.i.d. resampling. The challenger replaces the
+descent schedule only when `Δ̂ + 1.645 SE < 0` with at least 32 effective
+contributing roots and maximum single-root share ≤ 0.10. A second fresh signal
+bank reports Pd (evaluated with stage-wise pruning of dead signal trials above
+128 bins on GPU and L2-tiled trajectories on CPU), and an independent fresh
 noise evaluation reports C.
 
 **The last threshold.** `final_threshold` is an optional floor on γ_{M-1};

@@ -22,6 +22,21 @@ namespace loki::detection::detail {
 
 // make_*_cpu is defined in lib/cpu/, make_*_gpu in lib/cuda/ (GPU builds only).
 
+/// Result of ThresholdsEngine::paired_union_audit(): a 2-bit union-reference
+/// paired H0 comparison of two frozen schedules (`base` vs `trial`) with the
+/// multi-stage Lee-Whiteley distinct-ancestor variance estimator.
+struct PairedAuditResult {
+    double delta{0.0};          ///< C(trial) - r * C(base)
+    double c_base{0.0};         ///< estimated C(base)
+    double c_trial{0.0};        ///< estimated C(trial)
+    double v_hat{0.0};          ///< Lee-Whiteley unbiased variance of delta
+    double v_root{0.0};         ///< conservative root-clustered variance
+    double eff_roots{0.0};      ///< effective number of contributing roots
+    double max_root_share{0.0}; ///< largest single-root share of sum |X_r|
+    SizeType stages_run{0};     ///< stages executed before extinction or end
+    SizeType final_union_k{0};  ///< union survivors at the last stage run
+};
+
 /// Sizes of the fresh samples of solve(): the signal bank of the selection,
 /// repair and report steps (each uses its own, independent bank), and the
 /// noise sample of every cost comparison. Resource knobs of the backend, not
@@ -149,6 +164,20 @@ public:
                           uint64_t /*seed*/) const {
         throw std::logic_error(
             "simulate_h0_genealogy: not implemented on this backend");
+    }
+    /// Paired 2-bit union-reference H0 audit of @p base vs @p trial for the
+    /// contrast C(trial) - @p r * C(base) with terminal weight @p w_terminal,
+    /// returning the contrast estimate and its multi-stage Lee-Whiteley
+    /// distinct-ancestor variance.
+    virtual PairedAuditResult
+    paired_union_audit(std::span<const float> /*base*/,
+                       std::span<const float> /*trial*/,
+                       double /*r*/,
+                       double /*w_terminal*/,
+                       SizeType /*ntrials*/,
+                       uint64_t /*seed*/) const {
+        throw std::logic_error(
+            "paired_union_audit: not implemented on this backend");
     }
     /// A signal bank of simulate_h1_scores(n, seed); the default keeps the
     /// matrix on the host.

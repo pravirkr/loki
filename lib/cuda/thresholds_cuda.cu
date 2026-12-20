@@ -511,6 +511,11 @@ struct PositiveFloat {
     __device__ bool operator()(float x) const { return x > 0.0F; }
 };
 
+struct NonZeroByte {
+    const uint8_t* flags;
+    __device__ bool operator()(uint32_t i) const { return flags[i] != 0U; }
+};
+
 // One thread per (branch, output row): copies survivor idx[branch][i] to
 // row i of the branch.
 __global__ void evaluate_gather_kernel(const float* __restrict__ folds,
@@ -589,6 +594,78 @@ __global__ void genealogy_parent_kernel(const uint32_t* __restrict__ idx,
                   nsurv - 1U);
     }
     parent[t] = idx[src];
+}
+
+__global__ void union_audit_init_kernel(uint8_t* __restrict__ alive_in,
+                                        uint32_t* __restrict__ root_in,
+                                        uint32_t ntrials) {
+    const uint32_t t = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (t >= ntrials) {
+        return;
+    }
+    alive_in[t] = 3U;
+    root_in[t]  = t;
+}
+
+// Updates 2-bit survival (bit 0: base, bit 1: trial) and root ancestor for
+// every slot using the exact same keep-one + refill-iid parent draw as
+// evaluate_stage_kernel() / evaluate_stage_warp_kernel().
+__global__ void union_audit_mark_kernel(const float* __restrict__ scores,
+                                        const uint8_t* __restrict__ alive_in,
+                                        const uint32_t* __restrict__ root_in,
+                                        const uint32_t* __restrict__ n_in,
+                                        uint8_t* __restrict__ alive_out,
+                                        uint32_t* __restrict__ root_out,
+                                        float th0,
+                                        float th1,
+                                        uint64_t seed,
+                                        uint32_t stage,
+                                        uint32_t ntrials) {
+    const uint32_t t = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (t >= ntrials) {
+        return;
+    }
+    const uint32_t nsurv = n_in[0];
+    uint32_t src         = t;
+    if (t >= nsurv) {
+        const float u = eval_uniform(seed, eval_subseq(3U, stage, 0U, 0U, t));
+        src = min(static_cast<uint32_t>(u * static_cast<float>(nsurv)),
+                  nsurv - 1U);
+    }
+    const uint8_t prev = alive_in[src];
+    const float sc     = scores[t];
+    const uint8_t pass =
+        static_cast<uint8_t>((sc > th0 ? 1U : 0U) | (sc > th1 ? 2U : 0U));
+    alive_out[t] = static_cast<uint8_t>(prev & pass);
+    root_out[t]  = root_in[src];
+}
+
+// Compacts union-survivor metadata into [0, k) and writes n_in[0] = max(k, 1).
+// When k == 0, sets alive_in[0] = 0 so later stages stay extinct without a
+// host-device sync inside the stage loop.
+__global__ void
+union_audit_compact_meta_kernel(const uint8_t* __restrict__ alive_out,
+                                const uint32_t* __restrict__ root_out,
+                                const uint32_t* __restrict__ idx,
+                                const uint32_t* __restrict__ n_sel,
+                                uint8_t* __restrict__ alive_in,
+                                uint32_t* __restrict__ root_in,
+                                uint32_t* __restrict__ n_in,
+                                uint32_t ntrials) {
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    const uint32_t k = n_sel[0];
+    if (i == 0U) {
+        n_in[0] = (k > 0U) ? k : 1U;
+        if (k == 0U) {
+            alive_in[0] = 0U;
+            root_in[0]  = 0U;
+        }
+    }
+    if (i < k && i < ntrials) {
+        const uint32_t src = idx[i];
+        alive_in[i]        = alive_out[src];
+        root_in[i]         = root_out[src];
+    }
 }
 
 // Owning wrapper for a CUDA stream.
@@ -1951,6 +2028,145 @@ public:
         return out;
     }
 
+    /// Paired 2-bit union-reference H0 audit of @p base vs @p trial on the
+    /// GPU. Reuses evaluate_stage() and evaluate_gather_kernel() without
+    /// mid-loop host syncs, then runs the shared Lee-Whiteley accumulator on
+    /// the downloaded 2-bit survival and root arrays.
+    detail::PairedAuditResult paired_union_audit(std::span<const float> base,
+                                                 std::span<const float> trial,
+                                                 double r,
+                                                 double w_terminal,
+                                                 SizeType ntrials,
+                                                 uint64_t seed) const {
+        detail::check_schedule(base, m_nstages, ntrials,
+                               "ThresholdsCuda::paired_union_audit");
+        detail::check_schedule(trial, m_nstages, ntrials,
+                               "ThresholdsCuda::paired_union_audit");
+        detail::PairedAuditAccumulator acc(m_branching_pattern, r, w_terminal,
+                                           ntrials);
+        const auto ntrials_u = static_cast<uint32_t>(ntrials);
+        const auto padded    = static_cast<uint32_t>(m_nbins_padded);
+        const SizeType rows  = ntrials * m_nbins_padded;
+
+        cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
+        const CudaStream stream;
+        thrust::device_vector<float> buf_a(rows, 0.0F);
+        thrust::device_vector<float> buf_b(rows, 0.0F);
+        thrust::device_vector<float> stage_scores(ntrials, 0.0F);
+        thrust::device_vector<uint32_t> idx(ntrials);
+        thrust::device_vector<uint32_t> n_sel(2, 0U);
+        thrust::device_vector<uint32_t> n_in(2, ntrials_u);
+        thrust::device_vector<uint8_t> alive_in(ntrials, 3U);
+        thrust::device_vector<uint32_t> root_in(ntrials, 0U);
+        thrust::device_vector<uint8_t> all_alive(m_nstages * ntrials, 0U);
+        thrust::device_vector<uint32_t> all_root(m_nstages * ntrials, 0U);
+
+        size_t temp_bytes = 0;
+        cuda_utils::check_cuda_call(
+            cub::DeviceSelect::If(
+                nullptr, temp_bytes, thrust::counting_iterator<uint32_t>(0),
+                thrust::raw_pointer_cast(idx.data()),
+                thrust::raw_pointer_cast(n_sel.data()), ntrials_u,
+                NonZeroByte{thrust::raw_pointer_cast(all_alive.data())},
+                stream),
+            "cub::DeviceSelect::If size query failed");
+        thrust::device_vector<uint8_t> temp(temp_bytes);
+
+        constexpr uint32_t kBlock = 256;
+        const dim3 grid((ntrials_u + kBlock - 1) / kBlock);
+        cuda_utils::check_kernel_launch_params(grid, dim3(kBlock));
+        simulate_folds_init_eval_kernel<<<grid, kBlock, 0, stream>>>(
+            thrust::raw_pointer_cast(buf_a.data()),
+            thrust::raw_pointer_cast(m_profile_d.data()), padded, m_bias_snr,
+            1.0F, seed, ntrials_u, 0U, 1U);
+        cuda_utils::check_last_cuda_error("simulate_folds_init_eval_kernel");
+        union_audit_init_kernel<<<grid, kBlock, 0, stream>>>(
+            thrust::raw_pointer_cast(alive_in.data()),
+            thrust::raw_pointer_cast(root_in.data()), ntrials_u);
+        cuda_utils::check_last_cuda_error("union_audit_init_kernel");
+
+        float var_in            = 1.0F;
+        constexpr float kVarAdd = 1.0F;
+        float* cur_in           = thrust::raw_pointer_cast(buf_a.data());
+        float* cur_out          = thrust::raw_pointer_cast(buf_b.data());
+        float* scores_ptr       = thrust::raw_pointer_cast(stage_scores.data());
+        uint32_t* n_in_ptr      = thrust::raw_pointer_cast(n_in.data());
+        uint32_t* n_sel_ptr     = thrust::raw_pointer_cast(n_sel.data());
+        uint32_t* idx_ptr       = thrust::raw_pointer_cast(idx.data());
+        uint8_t* alive_in_ptr   = thrust::raw_pointer_cast(alive_in.data());
+        uint32_t* root_in_ptr   = thrust::raw_pointer_cast(root_in.data());
+
+        for (SizeType istage = 0; istage < m_nstages; ++istage) {
+            TrialSimParams params = trial_sim_params(var_in, kVarAdd);
+            params.seed           = seed;
+            const auto stage_u    = static_cast<uint32_t>(istage);
+            with_scorer([&]<typename Scorer>() {
+                ScorerLaunch<Scorer>::evaluate_stage(
+                    grid, kBlock, stream, cur_in, n_in_ptr, cur_out, scores_ptr,
+                    params, ntrials_u, stage_u, 0U, 0U, ntrials_u);
+            });
+            cuda_utils::check_last_cuda_error("evaluate_stage_kernel");
+
+            uint8_t* stage_alive =
+                thrust::raw_pointer_cast(all_alive.data()) + (istage * ntrials);
+            uint32_t* stage_root =
+                thrust::raw_pointer_cast(all_root.data()) + (istage * ntrials);
+            union_audit_mark_kernel<<<grid, kBlock, 0, stream>>>(
+                scores_ptr, alive_in_ptr, root_in_ptr, n_in_ptr, stage_alive,
+                stage_root, base[istage], trial[istage], seed, stage_u,
+                ntrials_u);
+            cuda_utils::check_last_cuda_error("union_audit_mark_kernel");
+
+            if (istage + 1 < m_nstages) {
+                cuda_utils::check_cuda_call(
+                    cub::DeviceSelect::If(
+                        thrust::raw_pointer_cast(temp.data()), temp_bytes,
+                        thrust::counting_iterator<uint32_t>(0), idx_ptr,
+                        n_sel_ptr, ntrials_u, NonZeroByte{stage_alive}, stream),
+                    "cub::DeviceSelect::If failed");
+                evaluate_gather_kernel<<<grid, kBlock, 0, stream>>>(
+                    cur_out, idx_ptr, n_sel_ptr, cur_in, ntrials_u, padded, 1U);
+                cuda_utils::check_last_cuda_error("evaluate_gather_kernel");
+                union_audit_compact_meta_kernel<<<grid, kBlock, 0, stream>>>(
+                    stage_alive, stage_root, idx_ptr, n_sel_ptr, alive_in_ptr,
+                    root_in_ptr, n_in_ptr, ntrials_u);
+                cuda_utils::check_last_cuda_error(
+                    "union_audit_compact_meta_kernel");
+            }
+            var_in += kVarAdd;
+        }
+
+        std::vector<uint8_t> all_alive_h(m_nstages * ntrials);
+        std::vector<uint32_t> all_root_h(m_nstages * ntrials);
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(all_alive_h.data(),
+                            thrust::raw_pointer_cast(all_alive.data()),
+                            all_alive_h.size() * sizeof(uint8_t),
+                            cudaMemcpyDeviceToHost, stream),
+            "cudaMemcpyAsync failed");
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(all_root_h.data(),
+                            thrust::raw_pointer_cast(all_root.data()),
+                            all_root_h.size() * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, stream),
+            "cudaMemcpyAsync failed");
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "cudaStreamSynchronize failed");
+
+        for (SizeType istage = 0; istage < m_nstages; ++istage) {
+            const SizeType k = acc.add_stage(
+                istage,
+                std::span<const uint8_t>(
+                    all_alive_h.data() + (istage * ntrials), ntrials),
+                std::span<const uint32_t>(
+                    all_root_h.data() + (istage * ntrials), ntrials));
+            if (k == 0) {
+                break;
+            }
+        }
+        return acc.finish();
+    }
+
     /// evaluate()'s H1 trials for @p seed with nothing pruned: the same
     /// streams and arithmetic, H1 branch only, no compaction and no host
     /// syncs between stages. Stage-major (nstages x ntrials).
@@ -2566,6 +2782,15 @@ public:
                           SizeType ntrials,
                           uint64_t seed) const override {
         return m_impl.simulate_h0_genealogy(thresholds, ntrials, seed);
+    }
+    detail::PairedAuditResult paired_union_audit(std::span<const float> base,
+                                                 std::span<const float> trial,
+                                                 double r,
+                                                 double w_terminal,
+                                                 SizeType ntrials,
+                                                 uint64_t seed) const override {
+        return m_impl.paired_union_audit(base, trial, r, w_terminal, ntrials,
+                                         seed);
     }
     std::unique_ptr<detail::SignalBank>
     make_signal_bank(SizeType n, uint64_t seed) const override {

@@ -207,6 +207,18 @@ def test_descent_default_plan_chooses_its_start(backend: str) -> None:
     nlevels = 4 if diag["start_cost_ratio"] >= 1.0 else 3
     assert nlevels <= diag["descent_passes"] <= 2 * nlevels
     assert diag["descent_moves"] > 0
+    assert diag["start_kind"] in (0.0, 1.0, 2.0)
+    assert diag["audit_ran"] in (0.0, 1.0)
+    assert diag["audit_accepted"] in (0.0, 1.0)
+    assert diag["audit_accepted"] <= diag["audit_ran"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_descent_handles_zero_terminal_weight(backend: str) -> None:
+    sol = _scheme(backend, w_terminal=0.0).solve()
+    assert sol["delivery"] in ("met", "within_tolerance")
+    assert np.all(np.isfinite(sol["thresholds"]))
+    assert 0.97 * MIN_PD <= sol["pd"] <= 1.05 * MIN_PD
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
