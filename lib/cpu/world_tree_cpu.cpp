@@ -376,6 +376,7 @@ void WorldTree<FoldType>::add_initial(std::span<const double> leaves_batch,
     std::copy_n(folds_batch.begin(), slots_to_write * m_folds_stride,
                 m_folds.begin());
     std::copy_n(scores_batch.begin(), slots_to_write, m_scores.begin());
+    std::copy_n(scores_batch.begin(), slots_to_write, m_scores_ep.begin());
     m_size = slots_to_write;
     error_check::check_less_equal(m_size, m_capacity,
                                   "WorldTree: Invalid size after add_initial.");
@@ -409,7 +410,7 @@ void WorldTree<FoldType>::add_initial_scattered(
     reset(); // Start fresh; write head is at slot 0
     scatter_to_circular_copy(leaves_batch.data(), folds_batch.data(),
                              scores_batch.data(), indices_batch.data(),
-                             slots_to_write);
+                             slots_to_write, scores_batch.data());
     error_check::check_equal(m_size, slots_to_write,
                              "WorldTree: Invalid size after "
                              "add_initial_scattered.");
@@ -425,8 +426,9 @@ bool WorldTree<FoldType>::add(std::span<const double> leaf,
     const auto write_idx = m_write_head;
     std::ranges::copy(leaf, m_leaves.begin() + (write_idx * m_leaves_stride));
     std::ranges::copy(fold, m_folds.begin() + (write_idx * m_folds_stride));
-    m_scores[write_idx] = score;
-    m_write_head        = get_circular_index(1, m_write_head, m_capacity);
+    m_scores[write_idx]    = score;
+    m_scores_ep[write_idx] = score;
+    m_write_head           = get_circular_index(1, m_write_head, m_capacity);
     ++m_size;
     return true;
 }
@@ -475,13 +477,16 @@ float WorldTree<FoldType>::add_batch_scattered(
     std::span<const SizeType> indices_batch,
     float current_threshold,
     SizeType slots_to_write,
-    double keep_fraction) {
+    double keep_fraction,
+    std::span<const float> report_scores_batch) {
     error_check::check(m_is_updating,
                        "WorldTree: add_batch only allowed during updates");
     // Always use scores_batch to get the correct batch size
     if (slots_to_write == 0) {
         return current_threshold;
     }
+    const float* const report_ptr =
+        report_scores_batch.empty() ? nullptr : report_scores_batch.data();
     // Fast path: Check if we have enough space immediately
     SizeType space_left = calculate_space_left();
     error_check::check_greater_equal(
@@ -489,7 +494,7 @@ float WorldTree<FoldType>::add_batch_scattered(
     if (slots_to_write <= space_left) {
         scatter_to_circular_copy(leaves_batch.data(), folds_batch.data(),
                                  scores_batch.data(), indices_batch.data(),
-                                 slots_to_write);
+                                 slots_to_write, report_ptr);
         return current_threshold;
     }
 
@@ -529,7 +534,7 @@ float WorldTree<FoldType>::add_batch_scattered(
     }
     scatter_to_circular_copy(leaves_batch.data(), folds_batch.data(),
                              scores_batch.data(), pending_indices.data(),
-                             n_to_add);
+                             n_to_add, report_ptr);
     return effective_threshold;
 }
 
@@ -538,12 +543,15 @@ void WorldTree<FoldType>::add_batch_scattered_prefolded(
     std::span<const double> leaves_batch,
     std::span<const float> scores_batch,
     std::span<const SizeType> indices_batch,
-    SizeType slots_to_write) {
+    SizeType slots_to_write,
+    std::span<const float> report_scores_batch) {
     error_check::check(m_is_updating,
                        "WorldTree: add_batch only allowed during updates");
     error_check::check_less_equal(
         slots_to_write, calculate_space_left(),
         "WorldTree: prefolded batch exceeds the free slots");
+    const float* const report_ptr =
+        report_scores_batch.empty() ? nullptr : report_scores_batch.data();
     for (SizeType i = 0; i < slots_to_write; ++i) {
         const auto src_idx = indices_batch[i];
         const auto dst_idx = m_write_head;
@@ -551,6 +559,9 @@ void WorldTree<FoldType>::add_batch_scattered_prefolded(
                     m_leaves_stride,
                     m_leaves.begin() + (dst_idx * m_leaves_stride));
         m_scores[dst_idx] = scores_batch[src_idx];
+        if (report_ptr != nullptr) {
+            m_scores_ep[dst_idx] = report_ptr[src_idx];
+        }
         m_write_head++;
         if (m_write_head == m_capacity) {
             m_write_head = 0;
@@ -648,7 +659,8 @@ void WorldTree<FoldType>::scatter_to_circular_copy(
     const FoldType* __restrict__ src_folds,
     const float* __restrict__ src_scores,
     const SizeType* __restrict__ src_indices,
-    SizeType slots_to_write) noexcept {
+    SizeType slots_to_write,
+    const float* __restrict__ src_report_scores) noexcept {
     for (SizeType i = 0; i < slots_to_write; ++i) {
         const auto src_idx = src_indices[i];
         const auto dst_idx = m_write_head;
@@ -657,6 +669,9 @@ void WorldTree<FoldType>::scatter_to_circular_copy(
         std::copy_n(src_folds + (src_idx * m_folds_stride), m_folds_stride,
                     m_folds.begin() + (dst_idx * m_folds_stride));
         m_scores[dst_idx] = src_scores[src_idx];
+        if (src_report_scores != nullptr) {
+            m_scores_ep[dst_idx] = src_report_scores[src_idx];
+        }
         m_write_head++;
         if (m_write_head == m_capacity) {
             m_write_head = 0;
@@ -793,7 +808,8 @@ void WorldTree<FoldType>::prune_on_overload(float threshold) {
                 std::copy_n(m_folds.begin() + (phys_read * m_folds_stride),
                             m_folds_stride,
                             m_folds.begin() + (phys_write * m_folds_stride));
-                m_scores[phys_write] = m_scores[phys_read];
+                m_scores[phys_write]    = m_scores[phys_read];
+                m_scores_ep[phys_write] = m_scores_ep[phys_read];
             }
             // Advance write pointer (with wrap)
             kept_count++;
@@ -850,7 +866,8 @@ void WorldTree<FoldType>::keep(std::span<const uint8_t> keep_mask) {
                 std::copy_n(m_folds.begin() + (phys_read * m_folds_stride),
                             m_folds_stride,
                             m_folds.begin() + (phys_write * m_folds_stride));
-                m_scores[phys_write] = m_scores[phys_read];
+                m_scores[phys_write]    = m_scores[phys_read];
+                m_scores_ep[phys_write] = m_scores_ep[phys_read];
             }
             // Advance write pointer (with wrap)
             kept_count++;

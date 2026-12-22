@@ -60,7 +60,9 @@ public:
                    m_widths.data(),
                    m_widths.size(),
                    m_score_mode,
-                   /*multi_stage=*/true),
+                   /*multi_stage=*/true,
+                   detection::detail::kGlrtDefaultEtaFloor,
+                   cfg.get_wlse_priors()),
           m_use_kadane(cfg.get_use_boxcar_kadane()),
           m_kadane(cfg.get_boxcar_kadane_biases(), m_nbins),
           m_tile(kEPScoreTile * m_stride),
@@ -121,10 +123,40 @@ public:
         }
     }
 
+    /// Stage-tempered WLSE score (and optional raw M_max report score) of
+    /// m <= kEPScoreTile folds [m][stride].
+    void score_wlse(const FoldType* folds,
+                    SizeType m,
+                    float wlse_tau,
+                    float* prune_scores,
+                    float* report_scores = nullptr) {
+        if constexpr (kComplex) {
+            m_transform->inverse(folds, m);
+            m_boxcar.score_lanes_wlse(m_transform->e_lanes(),
+                                      m_transform->v_lanes(), m, wlse_tau,
+                                      prune_scores, report_scores);
+        } else {
+            m_boxcar.score_wlse(folds, m, wlse_tau, prune_scores,
+                                report_scores);
+        }
+    }
+
     /// The configured score (boxcar or Kadane) of m <= kEPScoreTile folds.
-    void score(const FoldType* folds, SizeType m, float* scores) {
+    void score(const FoldType* folds,
+               SizeType m,
+               float* scores,
+               float wlse_tau       = 0.0F,
+               float* report_scores = nullptr) {
         if (!m_use_kadane) {
+            if (detection::is_wlse_score_mode(m_score_mode) &&
+                wlse_tau > 0.0F) {
+                score_wlse(folds, m, wlse_tau, scores, report_scores);
+                return;
+            }
             boxcar(folds, m, scores);
+            if (report_scores != nullptr) {
+                std::copy_n(scores, m, report_scores);
+            }
             return;
         }
         const float* rows = nullptr;
@@ -139,6 +171,9 @@ public:
             std::span(rows, m * 2 * m_nbins), std::span(scores, m),
             std::span(m_kadane_idx), std::numeric_limits<float>::lowest(), m,
             m_nbins, m_kadane);
+        if (report_scores != nullptr) {
+            std::copy_n(scores, m, report_scores);
+        }
     }
 
 private:
@@ -284,18 +319,41 @@ void BasePruneDPFuncts<FoldType>::shift_add(
 }
 
 template <SupportedFoldType FoldType>
+void BasePruneDPFuncts<FoldType>::score_folds_wlse(
+    std::span<const FoldType> folds,
+    std::span<float> scores,
+    SizeType n_leaves,
+    float wlse_tau) {
+    const auto stride = m_scorer->stride();
+    error_check::check_greater_equal(folds.size(), n_leaves * stride,
+                                     "score_folds_wlse: folds size mismatch");
+    error_check::check_greater_equal(scores.size(), n_leaves,
+                                     "score_folds_wlse: scores size mismatch");
+    for (SizeType p0 = 0; p0 < n_leaves; p0 += detail::kEPScoreTile) {
+        const SizeType m = std::min(detail::kEPScoreTile, n_leaves - p0);
+        m_scorer->score_wlse(folds.data() + (p0 * stride), m, wlse_tau,
+                             scores.data() + p0);
+    }
+}
+
+template <SupportedFoldType FoldType>
 SizeType BasePruneDPFuncts<FoldType>::score_and_filter(
     std::span<const FoldType> folds_tree,
     std::span<float> scores_tree,
     std::span<SizeType> indices_tree,
     float threshold,
-    SizeType n_leaves) {
+    SizeType n_leaves,
+    float wlse_tau,
+    std::span<float> report_scores_out) {
     const auto stride  = m_scorer->stride();
     SizeType n_passing = 0;
+    float* report_ptr =
+        report_scores_out.empty() ? nullptr : report_scores_out.data();
     for (SizeType p0 = 0; p0 < n_leaves; p0 += detail::kEPScoreTile) {
         const SizeType m = std::min(detail::kEPScoreTile, n_leaves - p0);
         m_scorer->score(folds_tree.data() + (p0 * stride), m,
-                        scores_tree.data() + p0);
+                        scores_tree.data() + p0, wlse_tau,
+                        report_ptr != nullptr ? (report_ptr + p0) : nullptr);
         for (SizeType i = p0; i < p0 + m; ++i) {
             if (scores_tree[i] >= threshold) {
                 indices_tree[n_passing++] = i;
@@ -317,10 +375,14 @@ SizeType BasePruneDPFuncts<FoldType>::shift_add_score(
     float threshold,
     SizeType n_leaves,
     SizeType physical_start_idx,
-    SizeType capacity) {
+    SizeType capacity,
+    float wlse_tau,
+    std::span<float> report_scores_out) {
     const auto stride  = m_scorer->stride();
     FoldType* tile     = m_scorer->tile();
     SizeType n_passing = 0;
+    float* report_ptr =
+        report_scores_out.empty() ? nullptr : report_scores_out.data();
     for (SizeType p0 = 0; p0 < n_leaves; p0 += detail::kEPScoreTile) {
         const SizeType m = std::min(detail::kEPScoreTile, n_leaves - p0);
         // Reads the origins of leaves [p0, p0 + m) before any passing index
@@ -328,7 +390,8 @@ SizeType BasePruneDPFuncts<FoldType>::shift_add_score(
         shift_add(folds_tree, indices_tree.subspan(p0, m), folds_ffa,
                   indices_ffa.subspan(p0, m), phase_shift.subspan(p0, m),
                   std::span(tile, m * stride), m, physical_start_idx, capacity);
-        m_scorer->score(tile, m, scores_out.data() + p0);
+        m_scorer->score(tile, m, scores_out.data() + p0, wlse_tau,
+                        report_ptr != nullptr ? (report_ptr + p0) : nullptr);
         for (SizeType i = 0; i < m; ++i) {
             if (scores_out[p0 + i] >= threshold) {
                 SizeType slot = p0 + i;

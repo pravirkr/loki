@@ -396,6 +396,12 @@ public:
     /// extended greedily (best child per parent, no threshold pruning) at the
     /// end of each run. Zero disables the archive completely.
     SizeType get_late_archive_top_k() const noexcept;
+    /// WLSE temperature multiplier (> 0, default 1.0); used only when
+    /// is_wlse_score_mode(get_score_mode()).
+    double get_wlse_tau_scale() const noexcept;
+    /// Optional custom WLSE width priors aligned with get_scoring_widths();
+    /// empty selects the analytic prior of get_score_mode().
+    std::span<const float> get_wlse_priors() const noexcept;
 
     /// Same as FFASearchConfig::get_updated_config, but keeps the EP fields.
     /// A distinct name, so it never hides the base overloads: through an
@@ -446,6 +452,17 @@ public:
     /// fields.
     [[nodiscard]] EPSearchConfig
     with_score_mode(detection::ScoreMode mode) const;
+
+    /// This configuration with get_wlse_tau_scale() = @p scale (> 0, finite).
+    /// Throws std::invalid_argument if get_score_mode() is not a WLSE mode and
+    /// @p scale != 1.0.
+    [[nodiscard]] EPSearchConfig with_wlse_tau_scale(double scale) const;
+
+    /// This configuration with custom WLSE width priors (empty = analytic
+    /// prior for get_score_mode()). Every entry must be finite and strictly
+    /// positive. Throws std::invalid_argument if non-empty for a non-WLSE mode.
+    [[nodiscard]] EPSearchConfig
+    with_wlse_priors(std::vector<float> priors) const;
 
     // --- TOML Helpers ---
     static EPSearchConfig

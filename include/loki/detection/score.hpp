@@ -15,7 +15,14 @@ namespace loki::detection {
 enum class ScoreMode : std::uint8_t {
     kBoxcarGlrt       = 0,
     kDoubleBoxcarGlrt = 1,
+    kBoxcarWlseOup4   = 2,
+    kBoxcarWlseUsh6   = 3,
 };
+
+[[nodiscard]] constexpr bool is_wlse_score_mode(ScoreMode mode) noexcept {
+    return mode == ScoreMode::kBoxcarWlseOup4 ||
+           mode == ScoreMode::kBoxcarWlseUsh6;
+}
 
 [[nodiscard]] std::string_view to_string(ScoreMode mode) noexcept;
 [[nodiscard]] ScoreMode parse_score_mode(std::string_view name);

@@ -80,25 +80,90 @@ __device__ inline uint32_t tile_exclusive_prefix(unsigned long long* state,
 /// of 8).
 inline constexpr uint32_t kEPWidthGroup = 8;
 
+/// Streaming 2-register WLSE accumulator for fused CUDA EP kernels.
+struct WlseDeviceAccum {
+    bool has_valid{false};
+    bool all_zero{true};
+    float m_max{0.0F};
+    float lse_acc{0.0F};
+    uint32_t best_iw{0U};
+
+    __device__ __forceinline__ void
+    update(uint32_t iw, float snr, float prior, float tau) {
+        if ((__float_as_uint(snr) & 0x7F800000U) == 0x7F800000U) {
+            snr = 0.0F;
+        }
+        all_zero = all_zero && (snr == 0.0F);
+        if (!has_valid) {
+            m_max     = snr;
+            lse_acc   = prior;
+            best_iw   = iw;
+            has_valid = true;
+        } else if (snr > m_max) {
+            lse_acc = fmaf(lse_acc, expf(tau * (m_max - snr)), prior);
+            m_max   = snr;
+            best_iw = iw;
+        } else {
+            if (snr == m_max && iw < best_iw) {
+                best_iw = iw;
+            }
+            lse_acc = fmaf(prior, expf(tau * (snr - m_max)), lse_acc);
+        }
+    }
+
+    [[nodiscard]] __device__ __forceinline__ float
+    prune_score(float tau, uint32_t nwidths) const {
+        if (!has_valid || all_zero) {
+            return 0.0F;
+        }
+        if (nwidths <= 1U) {
+            return m_max;
+        }
+        const float safe_acc = fmaxf(lse_acc, 1.17549435e-38F);
+        return m_max + (logf(safe_acc) / tau);
+    }
+
+    [[nodiscard]] __device__ __forceinline__ float report_score() const {
+        return (has_valid && !all_zero) ? m_max : 0.0F;
+    }
+};
+
 /// Shared-memory state of a block of at most kMaxPB leaves.
-template <uint32_t kMaxPB> struct EPBlock {
+template <uint32_t kMaxPB, bool kTrackReport = false> struct EPBlock {
     uint32_t tree[kMaxPB]; // physical parent row
     uint32_t ffa[kMaxPB];  // FFA row
     float shift[kMaxPB];   // phase shift (bins)
     uint8_t valid[kMaxPB]; // validation mask
     uint8_t flag[kMaxPB];  // passes the threshold
     uint32_t rank[kMaxPB]; // rank among the block's survivors
-    float best[kMaxPB];    // max S/N
+    float best[kMaxPB];    // pruning score (S_wlse in WLSE mode, M_max else)
     uint32_t pass;         // survivors in the block
-    uint32_t key_max;      // ep_score_key of the max score
-    uint32_t key_min_inv;  // ~ep_score_key of the min score
+    uint32_t key_max;      // ep_score_key of the max pruning score
+    uint32_t key_min_inv;  // ~ep_score_key of the min pruning score
     uint32_t tile;         // the block's tile (ticket order when direct)
     uint32_t base;         // survivors in the tiles before it
 };
 
+template <uint32_t kMaxPB> struct EPBlock<kMaxPB, true> {
+    uint32_t tree[kMaxPB];
+    uint32_t ffa[kMaxPB];
+    float shift[kMaxPB];
+    uint8_t valid[kMaxPB];
+    uint8_t flag[kMaxPB];
+    uint32_t rank[kMaxPB];
+    float best[kMaxPB];
+    float report[kMaxPB];
+    uint32_t pass;
+    uint32_t key_max;
+    uint32_t key_min_inv;
+    uint32_t key_report_max;
+    uint32_t tile;
+    uint32_t base;
+};
+
 /// Takes the block's tile and loads its first leaf p0 and nprof leaves.
-template <uint32_t kMaxPB, class FoldT>
-__device__ __forceinline__ void ep_block_begin(EPBlock<kMaxPB>& b,
+template <uint32_t kMaxPB, bool kTrackReport, class FoldT>
+__device__ __forceinline__ void ep_block_begin(EPBlock<kMaxPB, kTrackReport>& b,
                                                const EPScoreArgs<FoldT>& a,
                                                uint32_t kpb,
                                                uint32_t tid,
@@ -112,6 +177,9 @@ __device__ __forceinline__ void ep_block_begin(EPBlock<kMaxPB>& b,
         b.pass = 0;
         b.key_max     = 0;
         b.key_min_inv = 0;
+        if constexpr (kTrackReport) {
+            b.key_report_max = 0;
+        }
     }
     __syncthreads();
     p0    = b.tile * kpb;
@@ -139,7 +207,7 @@ __device__ __forceinline__ void ep_block_begin(EPBlock<kMaxPB>& b,
 
 /// Records the max S/N @p best of valid leaf q (one thread).
 template <uint32_t kMaxPB, class FoldT>
-__device__ __forceinline__ void ep_block_record(EPBlock<kMaxPB>& b,
+__device__ __forceinline__ void ep_block_record(EPBlock<kMaxPB, false>& b,
                                                 const EPScoreArgs<FoldT>& a,
                                                 uint32_t q,
                                                 uint32_t p0,
@@ -156,6 +224,38 @@ __device__ __forceinline__ void ep_block_record(EPBlock<kMaxPB>& b,
     const uint32_t key = ep_score_key(__float_as_uint(best));
     atomicMax(&b.key_max, key);
     atomicMax(&b.key_min_inv, ~key);
+}
+
+/// WLSE overload: compares @p prune_score against threshold, stores
+/// @p prune_score in a.scores / b.best, and optionally writes raw @p
+/// report_score (M_max) for harvest gating and recording.
+template <uint32_t kMaxPB, class FoldT>
+__device__ __forceinline__ void ep_block_record(EPBlock<kMaxPB, true>& b,
+                                                const EPScoreArgs<FoldT>& a,
+                                                uint32_t q,
+                                                uint32_t p0,
+                                                float prune_score,
+                                                float report_score,
+                                                uint32_t& npass) {
+    const bool pass  = prune_score >= a.threshold;
+    a.scores[p0 + q] = prune_score;
+    if (a.report_scores != nullptr && a.tree_folds == nullptr) {
+        a.report_scores[p0 + q] = report_score;
+    }
+    if (a.filtered_mask != nullptr) {
+        a.filtered_mask[p0 + q] = static_cast<uint8_t>(pass);
+    }
+    b.flag[q]   = static_cast<uint8_t>(pass);
+    b.best[q]   = prune_score;
+    b.report[q] = report_score;
+    npass += pass ? 1U : 0U;
+    const uint32_t key = ep_score_key(__float_as_uint(prune_score));
+    atomicMax(&b.key_max, key);
+    atomicMax(&b.key_min_inv, ~key);
+    if (a.report_max_key != nullptr) {
+        const uint32_t rkey = ep_score_key(__float_as_uint(report_score));
+        atomicMax(&b.key_report_max, rkey);
+    }
 }
 
 /**
@@ -207,14 +307,15 @@ ep_score_kadane_rows(EPBlock<kMaxPB>& b,
  * and scores into the tree; returns true, and the caller writes their folds
  * at ep_block_slot(). Called by every thread.
  */
-template <uint32_t kMaxPB, class FoldT>
-__device__ __forceinline__ bool ep_block_finish(EPBlock<kMaxPB>& b,
-                                                const EPScoreArgs<FoldT>& a,
-                                                uint32_t npass,
-                                                uint32_t p0,
-                                                uint32_t nprof,
-                                                uint32_t tid,
-                                                uint32_t nthreads) {
+template <uint32_t kMaxPB, bool kTrackReport, class FoldT>
+__device__ __forceinline__ bool
+ep_block_finish(EPBlock<kMaxPB, kTrackReport>& b,
+                const EPScoreArgs<FoldT>& a,
+                uint32_t npass,
+                uint32_t p0,
+                uint32_t nprof,
+                uint32_t tid,
+                uint32_t nthreads) {
     if (npass != 0) {
         atomicAdd(&b.pass, npass);
     }
@@ -230,6 +331,11 @@ __device__ __forceinline__ bool ep_block_finish(EPBlock<kMaxPB>& b,
             nvalid += static_cast<uint32_t>(b.valid[i] != 0);
         }
         atomicAdd(a.stats + 3, nvalid);
+        if constexpr (kTrackReport) {
+            if (b.key_report_max != 0 && a.report_max_key != nullptr) {
+                atomicMax(a.report_max_key, b.key_report_max);
+            }
+        }
     }
     if (a.tree_folds == nullptr) {
         return false;
@@ -252,7 +358,8 @@ __device__ __forceinline__ bool ep_block_finish(EPBlock<kMaxPB>& b,
     __syncthreads();
     for (uint32_t i = tid; i < nprof; i += nthreads) {
         if (b.flag[i] != 0) {
-            uint32_t slot = a.tree_write_head + b.base + b.rank[i];
+            const uint32_t comp_idx = b.base + b.rank[i];
+            uint32_t slot           = a.tree_write_head + comp_idx;
             if (slot >= a.capacity) {
                 slot -= a.capacity;
             }
@@ -265,16 +372,22 @@ __device__ __forceinline__ bool ep_block_finish(EPBlock<kMaxPB>& b,
                 dst[j] = src[j];
             }
             a.tree_scores[slot] = b.best[i];
+            if constexpr (kTrackReport) {
+                if (a.report_scores != nullptr) {
+                    a.report_scores[comp_idx] = b.report[i];
+                }
+            }
         }
     }
     return true;
 }
 
 /// Tree slot of survivor q after ep_block_finish.
-template <uint32_t kMaxPB, class FoldT>
-__device__ __forceinline__ uint32_t ep_block_slot(const EPBlock<kMaxPB>& b,
-                                                  const EPScoreArgs<FoldT>& a,
-                                                  uint32_t q) {
+template <uint32_t kMaxPB, bool kTrackReport, class FoldT>
+__device__ __forceinline__ uint32_t
+ep_block_slot(const EPBlock<kMaxPB, kTrackReport>& b,
+              const EPScoreArgs<FoldT>& a,
+              uint32_t q) {
     uint32_t slot = a.tree_write_head + b.base + b.rank[q];
     if (slot >= a.capacity) {
         slot -= a.capacity;

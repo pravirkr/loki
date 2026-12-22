@@ -246,6 +246,12 @@ struct SharedOptions {
     ScoreMode score_mode = ScoreMode::kBoxcarGlrt;
     /// Optional double-Gaussian reference profile for H1 simulation.
     std::optional<DoubleProfileSpec> double_profile = std::nullopt;
+    /// Multiplier on the WLSE stage temperature law (WLSE modes only; default
+    /// 1.0).
+    float wlse_tau_scale = 1.0F;
+    /// Optional custom WLSE prior weights aligned with the generated boxcar
+    /// widths (empty: use the ScoreMode's analytic priors; WLSE modes only).
+    std::vector<float> wlse_priors{};
 };
 
 /// How the Pd of a returned schedule compares with the target.
@@ -508,7 +514,9 @@ evaluate_scheme(std::span<const float> thresholds,
                 float wtsp                   = 1.0F,
                 std::optional<uint64_t> seed = std::nullopt,
                 ScoreMode score_mode         = ScoreMode::kBoxcarGlrt,
-                std::optional<DoubleProfileSpec> double_profile = std::nullopt);
+                std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+                float wlse_tau_scale                            = 1.0F,
+                std::span<const float> wlse_priors              = {});
 
 /// The thresholds that keep a fraction `survive_probs` of the noise at each
 /// stage. Unset `seed` draws a random one; deterministic per (seed, inputs).

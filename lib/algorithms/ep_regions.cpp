@@ -40,6 +40,7 @@
 #include "lib/algorithms/prune_engine.hpp"
 #include "lib/common/dispatch.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/double_boxcar.hpp"
 #include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
@@ -110,7 +111,7 @@ constexpr SizeType kDtsNoiseMin           = SizeType{1} << 11U;
 // Threads of the descent's host passes: more do not help (only the block
 // deltas run in parallel) and the result does not depend on the count.
 constexpr int kDtsMaxThreads = 4;
-// Bumped with any change of the threshold pipeline.
+// Bumped when old plans must be invalidated.
 constexpr std::string_view kDtsAlgorithm = "descent-chained-v2";
 constexpr auto kDtsPdPolicy              = detection::PdPolicy::kPin;
 
@@ -188,11 +189,12 @@ make_memory_context(const search::PulsarSearchConfig& cfg,
                     const Exec& exec) {
     search::detail::check_ep_supported(cfg, "EPRegionPlanner");
     detail::EPMemoryContext ctx{
-        .nparams    = cfg.get_nparams(),
-        .nsamps     = cfg.get_nsamps(),
-        .n_workers  = resolve_n_workers(cfg.get_nthreads(), n_workers),
-        .harvest    = detail::EPHarvestBound::from(rfi_config),
-        .rfi_active = rfi_config.is_active(),
+        .nparams     = cfg.get_nparams(),
+        .nsamps      = cfg.get_nsamps(),
+        .n_workers   = resolve_n_workers(cfg.get_nthreads(), n_workers),
+        .harvest     = detail::EPHarvestBound::from(rfi_config),
+        .rfi_active  = rfi_config.is_active(),
+        .wlse_active = detection::is_wlse_score_mode(cfg.get_score_mode()),
     };
     if (exec.backend == Backend::kCPU) {
         return ctx;
@@ -372,6 +374,15 @@ public:
             const float base_c2 = detection::detail::lookup_double_c2(
                 m_base_cfg.get_nbins(), base_widths, /*multi_stage=*/true);
             file.createAttribute("double_c2", base_c2);
+        } else if (detection::is_wlse_score_mode(m_base_cfg.get_score_mode())) {
+            file.createAttribute("wlse_version",
+                                 detection::detail::kWlseVersion);
+            file.createAttribute("wlse_tau_scale",
+                                 m_base_cfg.get_wlse_tau_scale());
+            file.createAttribute("nsegments", m_base_cfg.get_nsegments());
+            file.createAttribute(
+                "has_custom_wlse_priors",
+                static_cast<uint8_t>(!m_base_cfg.get_wlse_priors().empty()));
         }
         file.createAttribute("ring_margin_z", detail::kEPRingMarginZ);
         const plans::FFAPlan<FoldType> run_plan(m_base_cfg);
@@ -479,6 +490,15 @@ public:
                     const float chunk_c2 = detection::detail::lookup_double_c2(
                         chunk_nbins, chunk_widths, /*multi_stage=*/true);
                     chunk_grp.createAttribute("double_c2", chunk_c2);
+                } else if (detection::is_wlse_score_mode(
+                               m_base_cfg.get_score_mode())) {
+                    const auto chunk_priors =
+                        detection::detail::compute_wlse_priors(
+                            chunk_nbins, chunk_widths,
+                            m_base_cfg.get_score_mode(),
+                            m_base_cfg.get_wlse_priors());
+                    chunk_grp.createDataSet("wlse_widths", chunk_widths);
+                    chunk_grp.createDataSet("wlse_priors", chunk_priors);
                 }
             }
             chunk_grp.createAttribute("max_sugg", chunk.max_sugg);
@@ -749,6 +769,44 @@ public:
                     m_base_cfg.get_nbins(), base_widths, /*multi_stage=*/true);
                 check_attr_double("double_c2",
                                   static_cast<double>(expected_c2));
+            } else if (detection::is_wlse_score_mode(
+                           m_base_cfg.get_score_mode())) {
+                if (!file.hasAttribute("wlse_version") ||
+                    !file.hasAttribute("wlse_tau_scale") ||
+                    !file.hasAttribute("nsegments") ||
+                    !file.hasAttribute("has_custom_wlse_priors")) {
+                    throw std::invalid_argument(fmt::format(
+                        "EPRegionPlanner: cache file '{}' is missing WLSE "
+                        "metadata attributes",
+                        filepath.string()));
+                }
+                uint32_t file_wlse_ver{};
+                file.getAttribute("wlse_version").read(file_wlse_ver);
+                if (file_wlse_ver != detection::detail::kWlseVersion) {
+                    throw std::invalid_argument(fmt::format(
+                        "EPRegionPlanner: cache mismatch for 'wlse_version': "
+                        "expected {}, found {}",
+                        detection::detail::kWlseVersion, file_wlse_ver));
+                }
+                double file_tau_scale{};
+                file.getAttribute("wlse_tau_scale").read(file_tau_scale);
+                if (std::bit_cast<uint64_t>(file_tau_scale) !=
+                    std::bit_cast<uint64_t>(m_base_cfg.get_wlse_tau_scale())) {
+                    throw std::invalid_argument(fmt::format(
+                        "EPRegionPlanner: cache mismatch for 'wlse_tau_scale': "
+                        "expected {:.8f}, found {:.8f}",
+                        m_base_cfg.get_wlse_tau_scale(), file_tau_scale));
+                }
+                check_attr_size("nsegments", m_base_cfg.get_nsegments());
+                uint8_t file_custom{};
+                file.getAttribute("has_custom_wlse_priors").read(file_custom);
+                const bool expected_custom =
+                    !m_base_cfg.get_wlse_priors().empty();
+                if (static_cast<bool>(file_custom) != expected_custom) {
+                    throw std::invalid_argument(
+                        "EPRegionPlanner: cache mismatch for "
+                        "'has_custom_wlse_priors'");
+                }
             }
         }
         std::vector<SizeType> cached_runs;
@@ -891,6 +949,48 @@ public:
             std::vector<float> branching_pattern;
             chunk_grp.getDataSet("threshold_scheme").read(threshold_scheme);
             chunk_grp.getDataSet("branching_pattern").read(branching_pattern);
+            if (detection::is_wlse_score_mode(m_base_cfg.get_score_mode())) {
+                if (!chunk_grp.exist("wlse_widths") ||
+                    !chunk_grp.exist("wlse_priors")) {
+                    throw std::invalid_argument(fmt::format(
+                        "EPRegionPlanner: cached chunk_{:04d} is missing WLSE "
+                        "prior datasets",
+                        i));
+                }
+                std::vector<SizeType> file_widths;
+                std::vector<float> file_priors;
+                chunk_grp.getDataSet("wlse_widths").read(file_widths);
+                chunk_grp.getDataSet("wlse_priors").read(file_priors);
+                const auto expected_widths =
+                    detection::generate_box_width_trials(
+                        nbins, static_cast<float>(m_base_cfg.get_ducy_max()),
+                        static_cast<float>(m_base_cfg.get_wtsp()));
+                const auto expected_priors =
+                    detection::detail::compute_wlse_priors(
+                        nbins, expected_widths, m_base_cfg.get_score_mode(),
+                        m_base_cfg.get_wlse_priors());
+                if (file_widths != expected_widths) {
+                    throw std::invalid_argument(fmt::format(
+                        "EPRegionPlanner: cache mismatch for chunk_{:04d} "
+                        "'wlse_widths'",
+                        i));
+                }
+                if (file_priors.size() != expected_priors.size()) {
+                    throw std::invalid_argument(fmt::format(
+                        "EPRegionPlanner: cache mismatch for chunk_{:04d} "
+                        "'wlse_priors' length",
+                        i));
+                }
+                for (SizeType k = 0; k < expected_priors.size(); ++k) {
+                    if (std::bit_cast<uint32_t>(file_priors[k]) !=
+                        std::bit_cast<uint32_t>(expected_priors[k])) {
+                        throw std::invalid_argument(fmt::format(
+                            "EPRegionPlanner: cache mismatch for chunk_{:04d} "
+                            "'wlse_priors'[{}]",
+                            i, k));
+                    }
+                }
+            }
 
             auto chunk_cfg = m_base_cfg.get_updated_ep_config(
                 nbins, eta, actual_f_start, actual_f_end);
@@ -1171,6 +1271,10 @@ private:
         const auto wtsp     = static_cast<float>(m_base_cfg.get_wtsp());
         detection::SharedOptions shared;
         shared.score_mode = m_base_cfg.get_score_mode();
+        shared.wlse_tau_scale =
+            static_cast<float>(m_base_cfg.get_wlse_tau_scale());
+        const auto priors = m_base_cfg.get_wlse_priors();
+        shared.wlse_priors.assign(priors.begin(), priors.end());
         if (m_exec.backend == Backend::kCPU) {
             Exec cpu_exec     = m_exec;
             cpu_exec.nthreads = m_base_cfg.get_nthreads();
@@ -1189,7 +1293,7 @@ private:
 
     /// Samples of a design, sized to the memory budget: the host or device
     /// buffers of a simulation are about 24 B per trial and bin (a signal
-    /// sample) and 12 B (a noise evaluation).
+    /// sample) and 16 B (a CPU paired-audit / noise evaluation).
     static detection::detail::SolveBudget
     sample_budget(SizeType nbins, double memory_limit_gb) {
         const double bytes =
@@ -1203,7 +1307,7 @@ private:
         const double per_bin = static_cast<double>(nbins);
         return {.nbank  = floor_pow2(bytes / (24.0 * per_bin), kDtsBankMin,
                                      SizeType{1} << 17U),
-                .nnoise = floor_pow2(bytes / (12.0 * per_bin), kDtsNoiseMin,
+                .nnoise = floor_pow2(bytes / (16.0 * per_bin), kDtsNoiseMin,
                                      SizeType{1} << 15U)};
     }
 

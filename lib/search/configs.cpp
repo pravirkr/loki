@@ -35,6 +35,7 @@
 #include "lib/detail/toml_schema.hpp"
 #include "lib/detail/toml_utils.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/search/config_keys.hpp"
 #include "lib/search/ep_support.hpp"
 
@@ -202,6 +203,10 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
                   detection::ScoreMode::kBoxcarGlrt},
         std::pair{std::string_view{"double_boxcar_glrt"},
                   detection::ScoreMode::kDoubleBoxcarGlrt},
+        std::pair{std::string_view{"boxcar_wlse_oup4"},
+                  detection::ScoreMode::kBoxcarWlseOup4},
+        std::pair{std::string_view{"boxcar_wlse_ush6"},
+                  detection::ScoreMode::kBoxcarWlseUsh6},
     };
     return {
         // [input]
@@ -1133,6 +1138,13 @@ FFATomlConfig::to_search_config(std::optional<SizeType> override_nsamps,
             "to <= {}.",
             eff_f_max, nbins, nbins_f_max, final_tsamp, nbins_f_max,
             max_nbins));
+    }
+
+    if (detection::is_wlse_score_mode(score_mode)) {
+        throw std::invalid_argument(fmt::format(
+            "score_mode '{}' is an EP stage-tempered pruning statistic and is "
+            "not supported for standalone FFA searches",
+            detection::to_string(score_mode)));
     }
 
     // Entry point: 0 (or less) means "all threads". Below this layer the
@@ -2362,6 +2374,8 @@ public:
     double m_overflow_keep_fraction;
     double m_tree_capacity_factor{1.0};
     SizeType m_late_archive_top_k{64};
+    double m_wlse_tau_scale{1.0};
+    std::vector<float> m_wlse_priors;
 
     double get_x_mass_const() const noexcept {
         constexpr double kSafety = 1.1;
@@ -2497,6 +2511,8 @@ EPSearchConfig::EPSearchConfig(FFASearchConfig ffa_cfg, const EPImpl& ep_impl)
     m_ep_impl->m_p_orb_max            = ep_impl.m_p_orb_max;
     m_ep_impl->m_tree_capacity_factor = ep_impl.m_tree_capacity_factor;
     m_ep_impl->m_late_archive_top_k   = ep_impl.m_late_archive_top_k;
+    m_ep_impl->m_wlse_tau_scale       = ep_impl.m_wlse_tau_scale;
+    m_ep_impl->m_wlse_priors          = ep_impl.m_wlse_priors;
 }
 
 EPSearchConfig::~EPSearchConfig()                                    = default;
@@ -2552,6 +2568,12 @@ double EPSearchConfig::get_tree_capacity_factor() const noexcept {
 }
 SizeType EPSearchConfig::get_late_archive_top_k() const noexcept {
     return m_ep_impl->m_late_archive_top_k;
+}
+double EPSearchConfig::get_wlse_tau_scale() const noexcept {
+    return m_ep_impl->m_wlse_tau_scale;
+}
+std::span<const float> EPSearchConfig::get_wlse_priors() const noexcept {
+    return m_ep_impl->m_wlse_priors;
 }
 
 EPSearchConfig EPSearchConfig::get_updated_ep_config(
@@ -2619,7 +2641,26 @@ EPSearchConfig EPSearchConfig::with_late_archive_top_k(SizeType top_k) const {
 
 EPSearchConfig
 EPSearchConfig::with_score_mode(detection::ScoreMode mode) const {
+    detection::detail::validate_wlse_mode_compat(
+        mode, m_ep_impl->m_wlse_tau_scale, m_ep_impl->m_wlse_priors);
     return {FFASearchConfig::with_score_mode(mode), *m_ep_impl};
+}
+
+EPSearchConfig EPSearchConfig::with_wlse_tau_scale(double scale) const {
+    detection::detail::validate_wlse_mode_compat(get_score_mode(), scale,
+                                                 m_ep_impl->m_wlse_priors);
+    auto out                        = *this;
+    out.m_ep_impl->m_wlse_tau_scale = scale;
+    return out;
+}
+
+EPSearchConfig
+EPSearchConfig::with_wlse_priors(std::vector<float> priors) const {
+    detection::detail::validate_wlse_mode_compat(
+        get_score_mode(), m_ep_impl->m_wlse_tau_scale, priors);
+    auto out                     = *this;
+    out.m_ep_impl->m_wlse_priors = std::move(priors);
+    return out;
 }
 
 EPSearchConfig EPSearchConfig::from_toml(const std::filesystem::path& path,
@@ -2859,7 +2900,8 @@ use_fourier = true
 # Peak detection must be the multi-width boxcar; Kadane is not supported
 use_boxcar_kadane = false
 
-# Scoring statistic: "boxcar_glrt" (default) or "double_boxcar_glrt"
+# Scoring statistic: "boxcar_glrt" (default), "double_boxcar_glrt",
+# "boxcar_wlse_oup4", or "boxcar_wlse_ush6"
 score_mode = "boxcar_glrt"
 
 [ep]
@@ -3125,8 +3167,14 @@ EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
     // reference-segment pool); the library prunes every pool segment.
     // Switch to the EP default eta policy before segmenting so bseg_brute,
     // whole-segment truncation, and tobs reflect the EP FFA schedule.
-    const EPSearchConfig base_ep(
-        to_search_config(override_nsamps, override_tsamp));
+    FFATomlConfig base_toml = *this;
+    if (detection::is_wlse_score_mode(base_toml.score_mode)) {
+        base_toml.score_mode = detection::ScoreMode::kBoxcarGlrt;
+    }
+    const EPSearchConfig base_ep =
+        EPSearchConfig(
+            base_toml.to_search_config(override_nsamps, override_tsamp))
+            .with_score_mode(score_mode);
     auto ffa = nsegments.has_value() ? base_ep.with_nsegments(*nsegments)
                                      : base_ep.with_ep_default_nsegments(
                                            EPSearchConfig::kDefaultEPSegments);

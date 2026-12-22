@@ -402,6 +402,11 @@ public:
     explicit Impl(search::FFASearchConfig cfg, bool use_gpu)
         : m_base_cfg(std::move(cfg)),
           m_use_gpu(use_gpu) {
+        if (detection::is_wlse_score_mode(m_base_cfg.get_score_mode())) {
+            throw std::invalid_argument(
+                "FFARegionPlanner: WLSE score modes are EP-only and not "
+                "supported for standalone FFA searches");
+        }
         plan_regions();
     }
 

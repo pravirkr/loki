@@ -24,9 +24,9 @@ namespace loki::core {
 template <SupportedFoldTypeCUDA FoldTypeCUDA> struct EPScoreArgs {
     // Parent folds in the circular world tree, indexed by the logical
     // indices_tree + physical_start_idx (mod capacity). Rows mode
-    // (indices_tree == nullptr, Fourier only): leaf i is row i of
-    // folds_tree, scored as it is (no FFA term, every leaf valid, no mask
-    // or statistics).
+    // (indices_tree == nullptr; Fourier, or time domain with WLSE): leaf i
+    // is row i of folds_tree, scored as it is (no FFA term, every leaf
+    // valid, no mask or statistics).
     const FoldTypeCUDA* folds_tree{nullptr};
     const uint32_t* indices_tree{nullptr};
     const uint8_t* validation_mask{nullptr};
@@ -76,6 +76,14 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct EPScoreArgs {
     unsigned long long* tile_state{nullptr};
     detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
     float double_c2{0.0F};
+    // WLSE pruning (active only when is_wlse_score_mode(score_mode) &&
+    // wlse_tau > 0 && wlse_priors != nullptr). report_scores (optional,
+    // size >= n_leaves) receives raw M_max: indexed by leaf in non-direct mode,
+    // or compacted survivor rank [0..n_passing) in direct mode.
+    const float* wlse_priors{nullptr};
+    float wlse_tau{0.0F};
+    float* report_scores{nullptr};
+    uint32_t* report_max_key{nullptr};
 };
 
 using EPFourierScoreArgs = EPScoreArgs<ComplexTypeCUDA>;
@@ -136,6 +144,23 @@ void ep_score_rows_fourier_cuda(
     cudaStream_t stream,
     uint32_t* winning_widths        = nullptr,
     detection::ScoreMode score_mode = detection::ScoreMode::kBoxcarGlrt,
-    float double_c2                 = 0.0F);
+    float double_c2                 = 0.0F,
+    const float* wlse_priors        = nullptr,
+    float wlse_tau                  = 0.0F);
+
+/// Score @p n_rows time-domain (e, v) folds on chip (rows mode; used for
+/// terminal WLSE scoring of ascended late-archive rows).
+void ep_score_rows_time_cuda(
+    const float* folds,
+    SizeType n_rows,
+    SizeType nbins,
+    const uint32_t* widths,
+    SizeType nwidths,
+    float* scores,
+    cudaStream_t stream,
+    detection::ScoreMode score_mode = detection::ScoreMode::kBoxcarGlrt,
+    float double_c2                 = 0.0F,
+    const float* wlse_priors        = nullptr,
+    float wlse_tau                  = 0.0F);
 
 } // namespace loki::core

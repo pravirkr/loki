@@ -60,6 +60,11 @@ FFAFreqSweep::FFAFreqSweep(const search::FFASearchConfig& cfg,
                            const search::CandidateOptions& candidates,
                            bool show_progress,
                            Exec exec) {
+    if (detection::is_wlse_score_mode(cfg.get_score_mode())) {
+        throw std::invalid_argument(
+            "FFAFreqSweep: WLSE score modes are EP-only and not supported for "
+            "standalone FFA searches");
+    }
     candidates.validate();
     // On CPU both the persistent engine workspace and postprocessing are
     // resident. Reserve postprocessing before fitting the search chunks.

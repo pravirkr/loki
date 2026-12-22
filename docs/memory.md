@@ -114,7 +114,7 @@ peak = n_workers * thread_bytes(group) + shared_bytes + input_bytes
 
 | Term | Contents | Lifetime |
 | --- | --- | --- |
-| `thread_bytes` | `ep_workspace_bytes` (world tree, prune and branch scratch, FFA seeds) + `ep_harvest_bytes`, and on the CPU the final leaves a run holds between its seed slices (see Seed slices). The pruning functors score in tiles of 16 leaves and hold no batch-sized scoring scratch | one group |
+| `thread_bytes` | `ep_workspace_bytes` (world tree, prune and branch scratch, FFA seeds) + `ep_harvest_bytes`, on the CPU the final leaves a run holds between its seed slices (see Seed slices), and with a `boxcar_wlse_*` score mode and active RFI control the raw `M_max` of one branched batch (`batch_size * branch_max` floats). The pruning functors score in tiles of 16 leaves and hold no batch-sized scoring scratch | one group |
 | `shared_bytes` | FFA workspace fold buffer and coordinates + output fold buffer, sized from the global maxima of `buffer_size` and `coord_size` | whole sweep |
 | `input_bytes` | `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
 
@@ -188,7 +188,7 @@ fitted to.
 
 | Term | Contents | Lifetime |
 | --- | --- | --- |
-| group workspace | `ep_cuda_ep_workspace_bytes` (`WorldTreeCUDA`, `PruneWorkspaceCUDA`, `BranchingWorkspaceCUDA`, `CUBScratchArena`, seeds, segment coordinates) + `ep_cuda_scorer_scratch_bytes` (the fused pruning kernel's statistics and tile states, one 8-byte word per branched leaf at most; no IRFFT fold scratch) | one group |
+| group workspace | `ep_cuda_ep_workspace_bytes` (`WorldTreeCUDA`, `PruneWorkspaceCUDA`, `BranchingWorkspaceCUDA`, `CUBScratchArena`, seeds, segment coordinates, and with a `boxcar_wlse_*` score mode and harvesting the raw `M_max` of one branched batch) + `ep_cuda_scorer_scratch_bytes` (the fused pruning kernel's statistics and tile states, one 8-byte word per branched leaf at most; no IRFFT fold scratch) | one group |
 | shared | `ep_cuda_shared_bytes`: logical FFA internal fold size, coordinates, and seed-output fold buffer; internal/tree overlap is subtracted once from the group total | coordinates/output: whole sweep; shared fold arena: one group |
 | inputs | the device copy of `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
 | RFI control | with an active `[ep.rfi]`, `ep_cuda_rfi_bytes`: the device mask bitset and seed index list (one cell per FFA coordinate) and, with harvesting enabled, the staging of one batch's harvest candidates (reported leaves and scores, at most `batch_size * branch_max`) and of the recorded folds. Zero without RFI control, so default plans do not change. The run's harvest store is host memory and not counted | one group |

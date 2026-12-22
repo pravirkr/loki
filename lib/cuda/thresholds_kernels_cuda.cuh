@@ -464,6 +464,214 @@ double_boxcar_snr_from_prefix_warp(const float* __restrict__ s_prefix,
     return (d2_pen > z1_sq) ? __fsqrt_rn(d2_pen) : z1_pos;
 }
 
+// Streaming 2-register WLSE accumulator for CUDA DTS scorers.
+// Uses exact expf/logf and bit-level finite guards (safe under -use_fast_math).
+struct WlseDtsAccum {
+    bool has_valid{false};
+    bool all_zero{true};
+    float m_max{0.0F};
+    float lse_acc{0.0F};
+
+    __device__ __forceinline__ void
+    update(float snr, float prior, float tau) noexcept {
+        if ((__float_as_uint(snr) & 0x7F800000U) == 0x7F800000U) {
+            snr = 0.0F;
+        }
+        all_zero = all_zero && (snr == 0.0F);
+        if (!has_valid) {
+            m_max     = snr;
+            lse_acc   = prior;
+            has_valid = true;
+        } else if (snr > m_max) {
+            lse_acc = fmaf(lse_acc, expf(tau * (m_max - snr)), prior);
+            m_max   = snr;
+        } else {
+            lse_acc = fmaf(prior, expf(tau * (snr - m_max)), lse_acc);
+        }
+    }
+
+    __device__ __forceinline__ float
+    finish(float tau, uint32_t logical_nwidths) const noexcept {
+        if (!has_valid || all_zero) {
+            return 0.0F;
+        }
+        if (logical_nwidths <= 1U) {
+            return m_max;
+        }
+        const float safe_acc =
+            fmaxf(lse_acc, cuda::std::numeric_limits<float>::min());
+        return m_max + (logf(safe_acc) / tau);
+    }
+};
+
+// Homoscedastic WLSE boxcar score from an inclusive prefix sum (thread path).
+__device__ __forceinline__ float
+wlse_boxcar_snr_from_prefix(const float* __restrict__ prefix,
+                            uint32_t nbins,
+                            const BoxWidth* __restrict__ widths,
+                            const float2* __restrict__ wlse_priors,
+                            uint32_t nwidths,
+                            float inv_stdnoise,
+                            float wlse_tau,
+                            uint32_t wlse_nwidths) {
+    const float total_sum = prefix[nbins - 1U];
+    WlseDtsAccum acc;
+
+    for (uint32_t iw = 0U; iw < nwidths; ++iw) {
+        const BoxWidth box  = widths[iw];
+        const float2 priors = wlse_priors[iw];
+        const uint32_t w    = box.w;
+        if ((box.flags & kBoxNeedNeg) == 0U) {
+            float max_diff            = prefix[w - 1U];
+            const uint32_t loop_limit = nbins - w;
+            for (uint32_t j = 1U; j <= loop_limit; ++j) {
+                const float diff =
+                    __fsub_rn(prefix[j + w - 1U], prefix[j - 1U]);
+                max_diff = fmaxf(max_diff, diff);
+            }
+            for (uint32_t j = loop_limit + 1U; j < nbins; ++j) {
+                const float diff =
+                    __fadd_rn(__fsub_rn(total_sum, prefix[j - 1U]),
+                              prefix[j + w - 1U - nbins]);
+                max_diff = fmaxf(max_diff, diff);
+            }
+            const float snr = __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                                  __fmul_rn(box.b, total_sum)),
+                                        inv_stdnoise);
+            acc.update(snr, priors.x, wlse_tau);
+        } else {
+            const float w0            = prefix[w - 1U];
+            float max_diff            = w0;
+            float min_diff            = w0;
+            const uint32_t loop_limit = nbins - w;
+            for (uint32_t j = 1U; j <= loop_limit; ++j) {
+                const float diff =
+                    __fsub_rn(prefix[j + w - 1U], prefix[j - 1U]);
+                max_diff = fmaxf(max_diff, diff);
+                min_diff = fminf(min_diff, diff);
+            }
+            for (uint32_t j = loop_limit + 1U; j < nbins; ++j) {
+                const float diff =
+                    __fadd_rn(__fsub_rn(total_sum, prefix[j - 1U]),
+                              prefix[j + w - 1U - nbins]);
+                max_diff = fmaxf(max_diff, diff);
+                min_diff = fminf(min_diff, diff);
+            }
+            if ((box.flags & kBoxNeedPos) != 0U) {
+                const float snr_pos =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                        __fmul_rn(box.b, total_sum)),
+                              inv_stdnoise);
+                acc.update(snr_pos, priors.x, wlse_tau);
+            }
+            const float snr_neg =
+                __fmul_rn(__fsub_rn(__fmul_rn(box.b, total_sum),
+                                    __fmul_rn(box.hb, min_diff)),
+                          inv_stdnoise);
+            acc.update(snr_neg, priors.y, wlse_tau);
+        }
+    }
+    return acc.finish(wlse_tau, wlse_nwidths);
+}
+
+// Warp-collaborative counterpart of wlse_boxcar_snr_from_prefix (lane 0
+// accumulates the 2-register LSE; collective __shfl_sync broadcasts result).
+__device__ __forceinline__ float
+wlse_boxcar_snr_from_prefix_warp(const float* __restrict__ s_prefix,
+                                 uint32_t nbins,
+                                 const BoxWidth* __restrict__ widths,
+                                 const float2* __restrict__ wlse_priors,
+                                 uint32_t nwidths,
+                                 float inv_stdnoise,
+                                 float wlse_tau,
+                                 uint32_t wlse_nwidths,
+                                 uint32_t lane) {
+    const float total_sum = s_prefix[nbins - 1U];
+    WlseDtsAccum acc;
+
+    for (uint32_t iw = 0U; iw < nwidths; ++iw) {
+        const BoxWidth box = widths[iw];
+        const uint32_t w   = box.w;
+        if ((box.flags & kBoxNeedNeg) == 0U) {
+            float max_diff = cuda::std::numeric_limits<float>::lowest();
+            if (lane == 0U) {
+                max_diff = s_prefix[w - 1U];
+            }
+            const uint32_t loop_limit = nbins - w;
+            for (uint32_t j = 1U + lane; j <= loop_limit; j += 32U) {
+                const float diff =
+                    __fsub_rn(s_prefix[j + w - 1U], s_prefix[j - 1U]);
+                max_diff = fmaxf(max_diff, diff);
+            }
+            for (uint32_t j = loop_limit + 1U + lane; j < nbins; j += 32U) {
+                const float diff =
+                    __fadd_rn(__fsub_rn(total_sum, s_prefix[j - 1U]),
+                              s_prefix[j + w - 1U - nbins]);
+                max_diff = fmaxf(max_diff, diff);
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                max_diff = fmaxf(
+                    max_diff, __shfl_xor_sync(0xFFFFFFFFU, max_diff, offset));
+            }
+            if (lane == 0U) {
+                const float snr =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                        __fmul_rn(box.b, total_sum)),
+                              inv_stdnoise);
+                acc.update(snr, wlse_priors[iw].x, wlse_tau);
+            }
+        } else {
+            float max_diff = cuda::std::numeric_limits<float>::lowest();
+            float min_diff = cuda::std::numeric_limits<float>::max();
+            if (lane == 0U) {
+                const float w0 = s_prefix[w - 1U];
+                max_diff       = w0;
+                min_diff       = w0;
+            }
+            const uint32_t loop_limit = nbins - w;
+            for (uint32_t j = 1U + lane; j <= loop_limit; j += 32U) {
+                const float diff =
+                    __fsub_rn(s_prefix[j + w - 1U], s_prefix[j - 1U]);
+                max_diff = fmaxf(max_diff, diff);
+                min_diff = fminf(min_diff, diff);
+            }
+            for (uint32_t j = loop_limit + 1U + lane; j < nbins; j += 32U) {
+                const float diff =
+                    __fadd_rn(__fsub_rn(total_sum, s_prefix[j - 1U]),
+                              s_prefix[j + w - 1U - nbins]);
+                max_diff = fmaxf(max_diff, diff);
+                min_diff = fminf(min_diff, diff);
+            }
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                max_diff = fmaxf(
+                    max_diff, __shfl_xor_sync(0xFFFFFFFFU, max_diff, offset));
+                min_diff = fminf(
+                    min_diff, __shfl_xor_sync(0xFFFFFFFFU, min_diff, offset));
+            }
+            if (lane == 0U) {
+                const float2 priors = wlse_priors[iw];
+                if ((box.flags & kBoxNeedPos) != 0U) {
+                    const float snr_pos =
+                        __fmul_rn(__fsub_rn(__fmul_rn(box.hb, max_diff),
+                                            __fmul_rn(box.b, total_sum)),
+                                  inv_stdnoise);
+                    acc.update(snr_pos, priors.x, wlse_tau);
+                }
+                const float snr_neg =
+                    __fmul_rn(__fsub_rn(__fmul_rn(box.b, total_sum),
+                                        __fmul_rn(box.hb, min_diff)),
+                              inv_stdnoise);
+                acc.update(snr_neg, priors.y, wlse_tau);
+            }
+        }
+    }
+    const float result =
+        (lane == 0U) ? acc.finish(wlse_tau, wlse_nwidths) : 0.0F;
+    return __shfl_sync(0xFFFFFFFFU, result, 0);
+}
+
 // Packs a candidate's (complexity_cumul, global work index) into one ordered
 // key. complexity_cumul >= 0, so its IEEE bits order like the float. The
 // smallest key per output cell is the winner: lowest complexity_cumul, ties
@@ -535,6 +743,9 @@ struct TrialSimParams {
     uint64_t seed;
     float double_c2{0.0F};
     uint32_t use_double{0U};
+    const float2* __restrict__ wlse_priors{nullptr};
+    float wlse_tau{0.0F};
+    uint32_t wlse_nwidths{0U};
 };
 
 // Philox stream bases for one simulated trial: distinct subsequence per
@@ -697,7 +908,7 @@ template <uint32_t NB, uint32_t WMAX> struct RegScorer {
     }
 };
 
-template <uint32_t MAX_BINS> struct GenericScorer {
+template <uint32_t MAX_BINS, bool kWlse = false> struct GenericScorer {
     static constexpr uint32_t kMaxVec  = MAX_BINS / 4;
     static constexpr uint32_t kMaxBins = MAX_BINS;
     static constexpr bool kHasWarpRun  = MAX_BINS >= 128;
@@ -745,6 +956,11 @@ template <uint32_t MAX_BINS> struct GenericScorer {
             prefix[(4 * j) + 3] = acc;
         }
         const float inv_stdnoise = inv_stdnoise_of(p.var_in, p.var_add);
+        if constexpr (kWlse) {
+            return wlse_boxcar_snr_from_prefix(
+                prefix, p.nbins, p.widths, p.wlse_priors, p.nwidths,
+                inv_stdnoise, p.wlse_tau, p.wlse_nwidths);
+        }
         if (p.use_double != 0U) {
             return double_boxcar_snr_from_prefix(prefix, p.nbins, p.widths,
                                                  p.nwidths, inv_stdnoise,
@@ -810,6 +1026,12 @@ template <uint32_t MAX_BINS> struct GenericScorer {
         }
         __syncwarp();
 
+        if constexpr (kWlse) {
+            return wlse_boxcar_snr_from_prefix_warp(
+                s_prefix, p.nbins, p.widths, p.wlse_priors, p.nwidths,
+                inv_stdnoise_of(p.var_in, p.var_add), p.wlse_tau,
+                p.wlse_nwidths, lane);
+        }
         if (p.use_double != 0U) {
             return double_boxcar_snr_from_prefix_warp(
                 s_prefix, p.nbins, p.widths, p.nwidths,
@@ -908,7 +1130,30 @@ void dispatch_scorer(SizeType nbins,
                      SizeType nbins_padded,
                      SizeType wmax,
                      bool allow_reg,
+                     bool use_wlse,
                      F&& f) {
+    if (use_wlse) {
+        if (nbins_padded <= 32) {
+            return f.template operator()<GenericScorer<32, true>>();
+        }
+        if (nbins_padded <= 64) {
+            return f.template operator()<GenericScorer<64, true>>();
+        }
+        if (nbins_padded <= 128) {
+            return f.template operator()<GenericScorer<128, true>>();
+        }
+        if (nbins_padded <= 256) {
+            return f.template operator()<GenericScorer<256, true>>();
+        }
+        if (nbins_padded <= 512) {
+            return f.template operator()<GenericScorer<512, true>>();
+        }
+        if (nbins_padded <= 1024) {
+            return f.template operator()<GenericScorer<1024, true>>();
+        }
+        throw std::runtime_error("ThresholdsCuda: nbins exceeds the "
+                                 "compiled limit of 1024");
+    }
     // Register path instantiations: NB in {32, 64, 128} and the smallest
     // WMAX in {16, 32, 64} (capped at NB) covering the widest box. Wider
     // boxes use the generic scorer, keeping the unrolled code bounded.
@@ -1536,5 +1781,11 @@ extern template struct ScorerLaunch<GenericScorer<128>>;
 extern template struct ScorerLaunch<GenericScorer<256>>;
 extern template struct ScorerLaunch<GenericScorer<512>>;
 extern template struct ScorerLaunch<GenericScorer<1024>>;
+extern template struct ScorerLaunch<GenericScorer<32, true>>;
+extern template struct ScorerLaunch<GenericScorer<64, true>>;
+extern template struct ScorerLaunch<GenericScorer<128, true>>;
+extern template struct ScorerLaunch<GenericScorer<256, true>>;
+extern template struct ScorerLaunch<GenericScorer<512, true>>;
+extern template struct ScorerLaunch<GenericScorer<1024, true>>;
 
 } // namespace loki::detection::detail

@@ -1568,6 +1568,37 @@ Kept:
   and the flat-start solves gained about as much (0.964, 121 solves). From
   the smooth start the level does not pay: C 1.003 on 64 stages and 1.031 on
   all 127 (a research copy of the descent, the `9b41b25c` scoring, 6 seeds).
+- Branching-aware analytical start (`analytical_start`, ~1-2 ms on host) plus a
+  2-bit union-reference paired audit (`paired_union_audit`) with the multi-stage
+  Lee–Whiteley distinct-ancestor variance gate (`κ = 1.645`, `eff_roots >= 32`,
+  `max_root_share <= 0.10`) guarding a frozen 1-direction / analytical-rollback
+  challenger (`t ∈ {0.25, 0.5, 1.0}`) on cold solves. Measured 2026-12 on the
+  CPU (2 threads) against `a2c92d6` across 22 cases (4-6 widely spaced seeds per
+  case, 2 at 256 bins; judged on fresh 2^17 H1 and 2^17 H0 trials, plus equal-Pd
+  shifted C for `"pin"`):
+
+  | case | Ceq new / old (`pin`) or L new / old (`free`) | C new / old | passes old / new | audit accepts |
+  |---|---|---|---|---|
+  | production 127, S/N 10, `min_pd` 0.10 (`pin`) | 1.014 | 1.005 | 3.8 / 4.2 | 0 / 4 |
+  | production 127, S/N 10, `min_pd` 0.05 (`pin`) | 1.009 | 0.997 | 3.5 / 3.7 | 0 / 4 |
+  | production 127, S/N 7.5, `min_pd` 0.10 (`pin`) | 0.978 | 0.983 | 5.0 / 5.2 | 0 / 3 |
+  | production 127 reversed, S/N 10 (`pin`) | 0.992 | 0.998 | 4.0 / 3.0 | 2 / 2 |
+  | production 127, `final_threshold` 7.0 (`pin`) | 0.983 | 1.013 | 3.8 / 4.0 | 0 / 3 |
+  | production 127, 16 bins (`pin`) | 0.959 | 0.964 | 4.5 / 4.2 | 4 / 4 |
+  | production 127, 256 bins (`pin`) | 1.000 | 1.000 | 4.0 / 4.0 | 0 / 0 |
+  | production 64 (`pin` / `free`) | 0.985 / 0.995 | 1.000 / 0.994 | 4.0 / 4.2-4.7 | 0 / 1, 0 / 0 |
+  | production 48 (`pin`) | 0.996 | 0.997 | 5.2 / 3.8 | 0 / 1 |
+  | production 32 (`pin` / `free`) | 0.998 / 0.995 | 0.997 / 1.011 | 5.0 / 3.0, 6.2 / 5.7 | 3 / 6, 2 / 6 |
+  | 32 segments, S/N 8.1 (`pin` / `free`) | 0.987 / 0.998 | 0.987 / 0.999 | 4.0 / 3.0, 5.0 / 4.7 | 2 / 6, 0 / 5 |
+  | 32 segments, S/N 6.0 (`pin` / `free`) | 0.997 / 0.999 | 0.994 / 1.028 | 4.3 / 3.2, 5.3 / 4.8 | 0 / 3, 0 / 4 |
+  | 16 / 8 / 4 segments (`pin` and `free`) | 0.999-1.000 | 0.999-1.000 | 4.0-5.0 / 3.0-4.2 | 0 |
+
+  Analytical starts use a 10 % repeat threshold (instead of 25 %) because they
+  start closer to the optimum and otherwise stop at 3 passes prematurely on
+  mid-length patterns (`prod64_free` was 1.048× at 25 % vs 0.995× at 10 %).
+  Zero regressions across all 22 cases; `evaluate()` is untouched. Lee–Whiteley
+  variance estimates matched empirical variance over 16 seeds within 3-9 % in SE
+  at both S/N 10 and S/N 7.5 with zero negative estimates.
 
 The converged schedules are smooth in z-scores, with no structure following
 the branching of single stages (9 patterns, each solved and then warm
@@ -1590,6 +1621,7 @@ Do not retry:
 | More host threads for the descent | Only the block deltas run in parallel; the forward and backward passes are sequential over stages, and idle threads spinning between the parallel loops slow them. |
 | Smooth-min differentiable genealogy (log-sum-exp survival margin on the noise genealogy and signal sample, optimised with L-BFGS-B and augmented Lagrangian) | C 1.108 of the block coordinate descent on the 127-stage production pattern (6.8 s on CPU against 0.08 s for the host moves): per-element exp/log evaluations and flat gradients on sparse late-stage survivor trees lose both time and cost to exact finite-step block counts. |
 | Strided outer-trial OpenMP transpose and OpenMP `pin_shift` / `prepare_pass` with early break in `SignalSample` | Reading `stage_major[s * n + t]` with `n = 2^15` (128 KB stride) caused L1/TLB set-aliasing (+35-45 ms), the inner `if (m <= -1.0F) break` prevented AVX vectorisation, and short OpenMP regions slowed 16-64 bin solves by 40-50 % (0.21-0.27 s against 0.13-0.17 s with a 64 × 32 cache-blocked serial transpose and vectorised active-trial `pin_shift`). |
+| Unguarded non-local two-group exchange on a wide `margin = 0.8` 8192-trial `NoiseBank` (`exch2`) | Depleted noise paths overfit badly out-of-sample (1.587× cost at `min_pd = 0.05` on 127 stages, CV 0.306). Guarded paired auditing on an independent 2-bit union reference eliminates the overfitting. |
 
 ### Circular crackle–jerk validation and greedy late archive
 
@@ -1816,3 +1848,21 @@ Do not retry:
 | `use_boxcar_kadane` in calibrated searches | Inflates `H0` `p99` by `+0.438` (`4.30x` FAP at `nbins = 32, ducy_max = 0.05`) and `+0.210` (`2.18x` at `nbins = 64`), and collapses wide-pulse `Pd` at `D = 0.8` from `90.6 %` to `3.0 %` (`nbins = 256`). Rejected unconditionally in `FFASearchConfig` / `EPSearchConfig`. |
 | Asymmetric-width `anc_free` partner scan in `double_boxcar_glrt` | Costs `1.94–3.38x` on CUDA (vs `1.19–2.08x` for `anc_sw`) and loses to `anc_sw` on E2E 128-stage EP `L_run` across every tested morphology. |
 | Unpenalized `c2 = 0` in multi-stage EP `double_boxcar_glrt` | Inflates DTS complexity by `+53 %` and real-survey final leaves by `+21–65 %` (vs `+11 %` for the `FAP = 1e-1` EP `c2` table). |
+
+- **Opt-in width-marginalised log-sum-exp EP pruning (`boxcar_wlse_oup4`, `boxcar_wlse_ush6`, pluggable `wlse_tau_scale` + `wlse_priors`; `boxcar_glrt` remains default):**
+  Measured 2026-12-20 on `contrapn100` (1× RTX 6000 Ada, driver `550.54.14`, CUDA `12.4.131`, GCC `12.4`, `Release` preset) comparing `G` (`boxcar_glrt`), `O` (`oup4 @ 1.0τ`), `O_cool` (`oup4 @ 0.78τ`), `T78` (custom non-built-in `wlse_priors` with `wlse_tau_scale = 0.78`), and `ush6` (`@ 1.0τ`):
+  - **Custom `T78` weight vectors (`ducy_max = 0.3, wtsp = 1.5`, passed via `wlse_priors` with `wlse_tau_scale = 0.78`; not a built-in `ScoreMode`):**
+    - `N = 64, SNR = 10.0` (`K = 10`, widths `[1,2,3,4,5,7,9,12,16,19]`): `[0.20722397, 0.16279410, 0.05134252, 0.11784199, 0.07282970, 0.03912630, 0.06293716, 0.09859448, 0.06023920, 0.12707058]` (`SNR = 7.5`: `[0.19693291, 0.16263248, 0.05125625, 0.11764396, 0.07270732, 0.03906055, 0.06490825, 0.10168229, 0.06212579, 0.13105021]`).
+    - `N = 256, SNR = 10.0` (`K = 14`, widths `[1,2,3,4,5,7,10,14,20,28,39,54,73,76]`): `[0.16834986, 0.09122813, 0.08733074, 0.08789008, 0.03606770, 0.02335560, 0.05246634, 0.09598389, 0.08179692, 0.02178684, 0.06979469, 0.07137387, 0.03292960, 0.07964574]` (`SNR = 7.5`: `[0.16503392, 0.08917669, 0.08536694, 0.08591371, 0.03525665, 0.02406708, 0.05406462, 0.09890784, 0.08428869, 0.02245053, 0.07027039, 0.07186033, 0.03315404, 0.08018858]`).
+  - **PTXAS & correctness:** `0 B` local/stack spills on all CUDA Fourier (`64..1024`), Time, and warp DTS WLSE kernels (`boxcar_glrt` register counts unchanged); `749/749` `ctest` pass; `compute-sanitizer` `memcheck`/`synccheck`/`racecheck` clean; pruning score (`S_wlse`) is strictly separated from reported `M_max` S/N, `harvest_min_snr`, `winning_widths`, and `impulsive_veto`.
+  - **8-seed CUDA DTS + 7-morphology guarded audit (`BRANCHING_PROD[:127]`, `wtsp = 1.5`, `min_pd = 0.10`):**
+    `T78` achieves `C/C0 = 0.805` (`Call7 = 0.843`) at `N = 64, SNR = 10` (`0.767` / `0.808` at `SNR = 7.5`), and `0.726` (`Call7 = 0.835`) at `N = 256, SNR = 10` (`0.692` / `0.803` at `SNR = 7.5`), plus OOD `ref_ducy = 0.02` `0.859` (`N = 64`) / `0.787` (`N = 256`), and neutral `0.995–1.000` on short `BRANCHING_ISSUE15` trees. `O_cool` (`Call7 = 1.055` at `N = 64`) and `ush6` (`Call7 = 1.119–1.145`) regress on narrow/impulse shapes.
+  - **Live GPU EP sweeps (synthetic `2^25`, `wtsp = 1.2`, `n_runs = 16`, uncontended):**
+    - `N = 64` (`140–145 Hz`): leaves `−12.2 %` (`O`) to `−16.8 %` (`T78`), `sweep_s` `−2.7 %` to `−4.3 %` (`0.879 -> 0.841–0.855 s`; `39.9 %` GPU busy, `score_ns/leaf` `8.61 -> 9.89–10.28 ns`).
+    - `N = 256` (`35–38 Hz`): leaves `−14.2 %` (`O`) to `−21.2 %` (`ush6`), `sweep_s` `−10.8 %` (`O`), `−12.4 %` (`T78`), `−12.9 %` (`O_cool`), `−15.1 %` (`ush6`) (`2.259 -> 1.918–2.014 s`; `score_ns/leaf` `18.81 -> 19.59–19.73 ns`, `+4.2–4.9 %`).
+    - Morphology recovery (`n_runs = 8`): identical `M_max` on all single-peak pulses; `T78` recovered `10/14` injected cases vs `9/14` (`G`, `O`) and `8/14` (`O_cool`, `ush6`). Specifically, `O` (as well as `O_cool` and `ush6`) missed an `N = 256` double-pulse case (`dblS_snr10`) that `G` (`7.85`) and `T78` (`7.62`) recovered, while `O` and `T78` recovered an `N = 64` double-pulse case (`dblS_snr12`, `8.07`) that `G` missed.
+  - **Real survey EP sweeps (`wtsp = 1.5`, `n_runs = 16`, robust preprocessing, `zap_periodic = false`):**
+    - **MeerKAT UHF M79 (`35–42 Hz`, `N = 256`, clean, `0` overloads, `488M` leaves):** empirical leaf reduction matches DTS forecast (`−23.6 %` `O`, `−23.7 %` `T78`, `−26.1 %` `ush6`, `−27.5 %` `O_cool`), `nsys score_kernel_s` drops **`−21.0 %`** (`T78`: `6.374 -> 5.034 s`, `13.05 -> 13.51 ns/leaf`, `+3.5 %`), and `sweep_s` drops **`−9.6 %` (`O`), `−11.6 %` (`T78`), `−12.9 %` (`ush6`), `−17.5 %` (`O_cool`)** (`10.99 -> 9.07–9.94 s`). Top blind candidate S/N drops slightly from `9.90` (`G`) to `9.79` under all WLSE rules.
+    - **FAST M71E (`218–232 Hz`, `N = 64`, clean, `0` overloads, `1.67B` leaves):** M71E stays rank 1 at identical `M_max = 9.72` across all 5 rules (`52 -> 25` clusters for `O`/`T78`); leaves drop `−7.7 %` (`O`), `−10.4 %` (`T78`), `−15.2 %` (`ush6`), but exact `expf()` adds `+0.434 ns/leaf` (`3.877 -> 4.311 ns/leaf`, **`+11.2 %`** at `85.4 %` GPU busy), cancelling the `N = 64` leaf cut (`sweep_s` `9.04 -> 9.14 s` `O`, `8.89 s` `T78` `−1.6 %`, `8.49 s` `ush6` `−6.1 %`).
+    - **Overloaded bright-source / unzapped-birdie bands (FAST M5G `N = 32` with 71–89σ birdie, `222–285` overloads; MeerKAT M79 `N = 64` with 21.7σ PSR J0524-2431B, `61–81` overloads):** early-stage noise leaves drop `20–30 %`, but once bright-source sidelobes hit the world-tree cap (`rate = 1.0` at late stages), total leaves are cap-dominated (`T78`: `+1.4 %` on M79 `N = 64`, `+12.6 %` on M5G raw+RFI; on cleaned M5G, `O_cool` increases leaves `+10.5 %` / sweep `+11.8 %` and `ush6` `+13.7 %` / `+16.8 %`, while `T78` is `−0.2 %` / `+3.1 %`).
+  - **Verdict:** Keep **opt-in only** (not default); beneficial on clean/whitened `nbins >= 256` searches (`−12–18 %` GPU `sweep_s`), neutral at `nbins <= 64` due to exact `expf()` ALU overhead (`~0.44 ns/leaf`). Future `N = 64` speedup requires testing hardware SFU `__expf` against DTS calibration.

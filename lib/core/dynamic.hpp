@@ -80,11 +80,14 @@ public:
                            SizeType physical_start_idx,
                            SizeType capacity) noexcept = 0;
 
-    virtual SizeType score_and_filter(std::span<const FoldType> folds_tree,
-                                      std::span<float> scores_tree,
-                                      std::span<SizeType> indices_tree,
-                                      float threshold,
-                                      SizeType n_leaves) = 0;
+    virtual SizeType
+    score_and_filter(std::span<const FoldType> folds_tree,
+                     std::span<float> scores_tree,
+                     std::span<SizeType> indices_tree,
+                     float threshold,
+                     SizeType n_leaves,
+                     float wlse_tau                     = 0.0F,
+                     std::span<float> report_scores_out = {}) = 0;
 
     /**
      * shift_add followed by score_and_filter, fused over small tiles of
@@ -93,17 +96,27 @@ public:
      * are written, to @p folds_out. @p indices_tree holds the tree origins
      * on entry and the passing local indices on return.
      */
-    virtual SizeType shift_add_score(std::span<const FoldType> folds_tree,
-                                     std::span<SizeType> indices_tree,
-                                     std::span<const FoldType> folds_ffa,
-                                     std::span<const SizeType> indices_ffa,
-                                     std::span<const float> phase_shift,
-                                     PassingFolds<FoldType> folds_out,
-                                     std::span<float> scores_out,
-                                     float threshold,
-                                     SizeType n_leaves,
-                                     SizeType physical_start_idx,
-                                     SizeType capacity) = 0;
+    virtual SizeType
+    shift_add_score(std::span<const FoldType> folds_tree,
+                    std::span<SizeType> indices_tree,
+                    std::span<const FoldType> folds_ffa,
+                    std::span<const SizeType> indices_ffa,
+                    std::span<const float> phase_shift,
+                    PassingFolds<FoldType> folds_out,
+                    std::span<float> scores_out,
+                    float threshold,
+                    SizeType n_leaves,
+                    SizeType physical_start_idx,
+                    SizeType capacity,
+                    float wlse_tau                     = 0.0F,
+                    std::span<float> report_scores_out = {}) = 0;
+
+    /// Stage-tempered WLSE score of @p n_leaves folds (for terminal rescued
+    /// archive filtering in WLSE mode).
+    virtual void score_folds_wlse(std::span<const FoldType> folds,
+                                  std::span<float> scores,
+                                  SizeType n_leaves,
+                                  float wlse_tau) = 0;
 
     virtual void transform(std::span<double> leaves_tree,
                            std::span<SizeType> indices_tree,
@@ -213,7 +226,9 @@ public:
                               std::span<float> scores_tree,
                               std::span<SizeType> indices_tree,
                               float threshold,
-                              SizeType n_leaves) override;
+                              SizeType n_leaves,
+                              float wlse_tau                     = 0.0F,
+                              std::span<float> report_scores_out = {}) override;
 
     SizeType shift_add_score(std::span<const FoldType> folds_tree,
                              std::span<SizeType> indices_tree,
@@ -225,7 +240,14 @@ public:
                              float threshold,
                              SizeType n_leaves,
                              SizeType physical_start_idx,
-                             SizeType capacity) override;
+                             SizeType capacity,
+                             float wlse_tau                     = 0.0F,
+                             std::span<float> report_scores_out = {}) override;
+
+    void score_folds_wlse(std::span<const FoldType> folds,
+                          std::span<float> scores,
+                          SizeType n_leaves,
+                          float wlse_tau) override;
 
     std::vector<double>
     get_transform_matrix(std::pair<double, double> coord_cur,

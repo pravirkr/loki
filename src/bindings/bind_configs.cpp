@@ -202,78 +202,83 @@ void bind_configs(py::module_& m) {
 
     py::class_<PulsarSearchConfig, FFASearchConfig>(m_configs,
                                                     "PulsarSearchConfig")
-        .def(py::init(
-                 [](SizeType nsamps, double tsamp, SizeType nbins, double eta,
-                    const PyArrayT<double>& param_limits, double ducy_max,
-                    double wtsp, bool use_fourier, int nthreads,
-                    double max_process_memory_gb, double region_growth_factor,
-                    SizeType nbins_max, SizeType nbins_min_lossy_bf,
-                    std::optional<SizeType> bseg_brute,
-                    std::optional<SizeType> nsegments, double snr_min,
-                    SizeType max_passing_candidates, SizeType prune_poly_order,
-                    double p_orb_min, double m_c_max, double m_p_min,
-                    double propagator_significance,
-                    double validation_significance, bool use_conservative_tile,
-                    bool use_boxcar_kadane, std::optional<double> target_snr,
-                    double overflow_keep_fraction,
-                    std::optional<double> p_orb_max,
-                    double tree_capacity_factor, SizeType late_archive_top_k,
-                    const ScoreModeArg& score_mode) {
-                     if (param_limits.ndim() != 2 ||
-                         param_limits.shape(1) != 2) {
-                         throw std::invalid_argument(
-                             "param_limits must be a 2D NumPy array with shape "
-                             "(n_params, 2)");
-                     }
+        .def(
+            py::init(
+                [](SizeType nsamps, double tsamp, SizeType nbins, double eta,
+                   const PyArrayT<double>& param_limits, double ducy_max,
+                   double wtsp, bool use_fourier, int nthreads,
+                   double max_process_memory_gb, double region_growth_factor,
+                   SizeType nbins_max, SizeType nbins_min_lossy_bf,
+                   std::optional<SizeType> bseg_brute,
+                   std::optional<SizeType> nsegments, double snr_min,
+                   SizeType max_passing_candidates, SizeType prune_poly_order,
+                   double p_orb_min, double m_c_max, double m_p_min,
+                   double propagator_significance,
+                   double validation_significance, bool use_conservative_tile,
+                   bool use_boxcar_kadane, std::optional<double> target_snr,
+                   double overflow_keep_fraction,
+                   std::optional<double> p_orb_max, double tree_capacity_factor,
+                   SizeType late_archive_top_k, const ScoreModeArg& score_mode,
+                   double wlse_tau_scale, std::vector<float> wlse_priors) {
+                    if (param_limits.ndim() != 2 ||
+                        param_limits.shape(1) != 2) {
+                        throw std::invalid_argument(
+                            "param_limits must be a 2D NumPy array with shape "
+                            "(n_params, 2)");
+                    }
 
-                     const auto n_params =
-                         static_cast<SizeType>(param_limits.shape(0));
+                    const auto n_params =
+                        static_cast<SizeType>(param_limits.shape(0));
 
-                     std::vector<ParamLimit> limits(n_params);
-                     for (SizeType i = 0; i < n_params; ++i) {
-                         limits[i] = {
-                             .min = *param_limits.data(i, 0),
-                             .max = *param_limits.data(i, 1),
-                         };
-                     }
-                     return std::make_unique<PulsarSearchConfig>(
-                         PulsarSearchConfig(
-                             nsamps, tsamp, nbins, eta, limits, ducy_max, wtsp,
-                             use_fourier, nthreads, max_process_memory_gb,
-                             region_growth_factor, nbins_max,
-                             nbins_min_lossy_bf, bseg_brute, nsegments, snr_min,
-                             max_passing_candidates, prune_poly_order,
-                             p_orb_min, m_c_max, m_p_min,
-                             propagator_significance, validation_significance,
-                             use_conservative_tile, use_boxcar_kadane,
-                             target_snr, overflow_keep_fraction,
-                             resolve_score_mode(score_mode))
-                             .with_p_orb_max(p_orb_max)
-                             .with_tree_capacity_factor(tree_capacity_factor)
-                             .with_late_archive_top_k(late_archive_top_k));
-                 }),
-             py::arg("nsamps"), py::arg("tsamp"), py::arg("nbins"),
-             py::arg("eta"), py::arg("param_limits"), py::arg("ducy_max") = 0.2,
-             py::arg("wtsp") = 1.5, py::arg("use_fourier") = true,
-             py::arg("nthreads") = 1, py::arg("max_process_memory_gb") = 8.0,
-             py::arg("region_growth_factor") = 1.5, py::arg("nbins_max") = 1024,
-             py::arg("nbins_min_lossy_bf") = 64,
-             py::arg("bseg_brute")         = std::nullopt,
-             py::arg("nsegments") = std::nullopt, py::arg("snr_min") = 7.0,
-             py::arg("max_passing_candidates") = 1U << 22U, // 4M
-             py::arg("prune_poly_order") = 3, py::arg("p_orb_min") = 1e-5,
-             py::arg("m_c_max") = 10.0, py::arg("m_p_min") = 1.4,
-             py::arg("propagator_significance") = 2.0,
-             py::arg("validation_significance") = 5.0,
-             py::arg("use_conservative_tile")   = false,
-             py::arg("use_boxcar_kadane")       = false, py::kw_only(),
-             py::arg("target_snr")              = std::nullopt,
-             py::arg("overflow_keep_fraction")  = 0.5,
-             py::arg("p_orb_max")               = std::nullopt,
-             py::arg("tree_capacity_factor")    = 1.0,
-             py::arg("late_archive_top_k")      = 64,
-             py::arg("score_mode") =
-                 ScoreModeArg{detection::ScoreMode::kBoxcarGlrt})
+                    std::vector<ParamLimit> limits(n_params);
+                    for (SizeType i = 0; i < n_params; ++i) {
+                        limits[i] = {
+                            .min = *param_limits.data(i, 0),
+                            .max = *param_limits.data(i, 1),
+                        };
+                    }
+                    return std::make_unique<PulsarSearchConfig>(
+                        PulsarSearchConfig(
+                            nsamps, tsamp, nbins, eta, limits, ducy_max, wtsp,
+                            use_fourier, nthreads, max_process_memory_gb,
+                            region_growth_factor, nbins_max, nbins_min_lossy_bf,
+                            bseg_brute, nsegments, snr_min,
+                            max_passing_candidates, prune_poly_order, p_orb_min,
+                            m_c_max, m_p_min, propagator_significance,
+                            validation_significance, use_conservative_tile,
+                            use_boxcar_kadane, target_snr,
+                            overflow_keep_fraction,
+                            resolve_score_mode(score_mode))
+                            .with_p_orb_max(p_orb_max)
+                            .with_tree_capacity_factor(tree_capacity_factor)
+                            .with_late_archive_top_k(late_archive_top_k)
+                            .with_wlse_tau_scale(wlse_tau_scale)
+                            .with_wlse_priors(std::move(wlse_priors)));
+                }),
+            py::arg("nsamps"), py::arg("tsamp"), py::arg("nbins"),
+            py::arg("eta"), py::arg("param_limits"), py::arg("ducy_max") = 0.2,
+            py::arg("wtsp") = 1.5, py::arg("use_fourier") = true,
+            py::arg("nthreads") = 1, py::arg("max_process_memory_gb") = 8.0,
+            py::arg("region_growth_factor") = 1.5, py::arg("nbins_max") = 1024,
+            py::arg("nbins_min_lossy_bf") = 64,
+            py::arg("bseg_brute")         = std::nullopt,
+            py::arg("nsegments") = std::nullopt, py::arg("snr_min") = 7.0,
+            py::arg("max_passing_candidates") = 1U << 22U, // 4M
+            py::arg("prune_poly_order") = 3, py::arg("p_orb_min") = 1e-5,
+            py::arg("m_c_max") = 10.0, py::arg("m_p_min") = 1.4,
+            py::arg("propagator_significance") = 2.0,
+            py::arg("validation_significance") = 5.0,
+            py::arg("use_conservative_tile")   = false,
+            py::arg("use_boxcar_kadane")       = false, py::kw_only(),
+            py::arg("target_snr")              = std::nullopt,
+            py::arg("overflow_keep_fraction")  = 0.5,
+            py::arg("p_orb_max")               = std::nullopt,
+            py::arg("tree_capacity_factor")    = 1.0,
+            py::arg("late_archive_top_k")      = 64,
+            py::arg("score_mode") =
+                ScoreModeArg{detection::ScoreMode::kBoxcarGlrt},
+            py::arg("wlse_tau_scale") = 1.0,
+            py::arg("wlse_priors")    = std::vector<float>{})
         .def_property_readonly(
             "target_snr", &PulsarSearchConfig::get_target_snr,
             "EP entropic information limit; None selects the parameter-count "
@@ -319,6 +324,24 @@ void bind_configs(py::module_& m) {
             py::arg("score_mode"),
             "Return a copy with the given scoring statistic (ScoreMode or "
             "string), keeping EP fields.")
+        .def_property_readonly(
+            "wlse_tau_scale", &PulsarSearchConfig::get_wlse_tau_scale,
+            "Multiplier on the WLSE stage temperature law (default 1.0).")
+        .def_property_readonly(
+            "wlse_priors",
+            [](const PulsarSearchConfig& self) {
+                return as_pyarray_ref(self.get_wlse_priors());
+            },
+            "Custom WLSE prior weights aligned with score_widths (empty: "
+            "analytic mode priors).")
+        .def("with_wlse_tau_scale", &PulsarSearchConfig::with_wlse_tau_scale,
+             py::arg("scale"),
+             "Return a copy with the given WLSE temperature multiplier "
+             "(WLSE score modes only).")
+        .def("with_wlse_priors", &PulsarSearchConfig::with_wlse_priors,
+             py::arg("priors"),
+             "Return a copy with custom WLSE prior weights (WLSE score modes "
+             "only; empty resets to analytic priors).")
         .def("with_ep_default_nsegments",
              &PulsarSearchConfig::with_ep_default_nsegments,
              py::arg("target_n_segs") = PulsarSearchConfig::kDefaultEPSegments)

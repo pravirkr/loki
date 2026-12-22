@@ -22,6 +22,21 @@ namespace loki::detection::detail {
 
 // make_*_cpu is defined in lib/cpu/, make_*_gpu in lib/cuda/ (GPU builds only).
 
+/// Result of ThresholdsEngine::paired_union_audit(): a 2-bit union-reference
+/// paired H0 comparison of two frozen schedules (`base` vs `trial`) with the
+/// multi-stage Lee-Whiteley distinct-ancestor variance estimator.
+struct PairedAuditResult {
+    double delta{0.0};          ///< C(trial) - r * C(base)
+    double c_base{0.0};         ///< estimated C(base)
+    double c_trial{0.0};        ///< estimated C(trial)
+    double v_hat{0.0};          ///< Lee-Whiteley unbiased variance of delta
+    double v_root{0.0};         ///< conservative root-clustered variance
+    double eff_roots{0.0};      ///< effective number of contributing roots
+    double max_root_share{0.0}; ///< largest single-root share of sum |X_r|
+    SizeType stages_run{0};     ///< stages executed before extinction or end
+    SizeType final_union_k{0};  ///< union survivors at the last stage run
+};
+
 /// Sizes of the fresh samples of solve(): the signal bank of the selection,
 /// repair and report steps (each uses its own, independent bank), and the
 /// noise sample of every cost comparison. Resource knobs of the backend, not
@@ -150,6 +165,20 @@ public:
         throw std::logic_error(
             "simulate_h0_genealogy: not implemented on this backend");
     }
+    /// Paired 2-bit union-reference H0 audit of @p base vs @p trial for the
+    /// contrast C(trial) - @p r * C(base) with terminal weight @p w_terminal,
+    /// returning the contrast estimate and its multi-stage Lee-Whiteley
+    /// distinct-ancestor variance.
+    virtual PairedAuditResult
+    paired_union_audit(std::span<const float> /*base*/,
+                       std::span<const float> /*trial*/,
+                       double /*r*/,
+                       double /*w_terminal*/,
+                       SizeType /*ntrials*/,
+                       uint64_t /*seed*/) const {
+        throw std::logic_error(
+            "paired_union_audit: not implemented on this backend");
+    }
     /// A signal bank of simulate_h1_scores(n, seed); the default keeps the
     /// matrix on the host.
     virtual std::unique_ptr<SignalBank> make_signal_bank(SizeType n,
@@ -214,7 +243,9 @@ std::unique_ptr<ThresholdsEngine> make_thresholds_cpu(
     float beam_sigma                                = 3.0F,
     float reach_sigma                               = 1.0F,
     ScoreMode score_mode                            = ScoreMode::kBoxcarGlrt,
-    std::optional<DoubleProfileSpec> double_profile = std::nullopt);
+    std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+    float wlse_tau_scale                            = 1.0F,
+    std::span<const float> wlse_priors              = {});
 
 /// Mode "shared" on the CPU (lib/cpu/thresholds_shared_cpu.cpp):
 /// @p nprobs bins from @p min_pd to 1, the guided beam.
@@ -239,7 +270,9 @@ std::unique_ptr<ThresholdsEngine> make_thresholds_shared_cpu(
     float beam_sigma,
     float reach_sigma,
     ScoreMode score_mode                            = ScoreMode::kBoxcarGlrt,
-    std::optional<DoubleProfileSpec> double_profile = std::nullopt);
+    std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+    float wlse_tau_scale                            = 1.0F,
+    std::span<const float> wlse_priors              = {});
 
 std::unique_ptr<ThresholdsEngine> make_thresholds_gpu(
     std::span<const float> branching_pattern,
@@ -265,7 +298,9 @@ std::unique_ptr<ThresholdsEngine> make_thresholds_gpu(
     float beam_sigma                                = 3.0F,
     float reach_sigma                               = 1.0F,
     ScoreMode score_mode                            = ScoreMode::kBoxcarGlrt,
-    std::optional<DoubleProfileSpec> double_profile = std::nullopt);
+    std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+    float wlse_tau_scale                            = 1.0F,
+    std::span<const float> wlse_priors              = {});
 
 // The facade's backend dispatch, for internal callers that need the engine
 // itself (the EP planner's threshold designs). @p simulate false builds an

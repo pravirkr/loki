@@ -39,6 +39,7 @@
 #include "lib/detail/psr_utils.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
@@ -268,6 +269,7 @@ private:
     search::HarvestBuffer<FoldType> m_harvest;
     SizeType m_n_harvested_total{}; ///< Includes harvests beyond the cap
     std::vector<double> m_leaf_scratch;
+    std::vector<float> m_branched_report_scores;
     search::detail::LateArchive<FoldType> m_late_archive;
 
     [[nodiscard]] memory::EPWorkspaceCPU<FoldType>& get_workspace() noexcept {
@@ -497,8 +499,8 @@ private:
                      const std::filesystem::path& log_file,
                      progress::ProgressTracker* bar,
                      SizeType progress_offset) {
-        const auto& world_tree = get_workspace().world_tree;
-        const auto nsegments   = m_ffa_plan.get_nsegments_active();
+        auto& world_tree     = get_workspace().world_tree;
+        const auto nsegments = m_ffa_plan.get_nsegments_active();
         for (SizeType iter = 0; iter < nsegments - 1; ++iter) {
             loki::check_interrupt();
             execute_iteration(ffa_fold, log_file);
@@ -514,6 +516,23 @@ private:
                 std::ranges::find(ascend_levels, m_prune_level) !=
                     ascend_levels.end()) {
                 ascend_survivors_batched(ffa_fold);
+                // ascend() backs up pre-ascend scores (S_wlse in WLSE mode)
+                // into scores_ep and writes fresh raw M_max into scores.
+                // After a mid-run ascend, copy raw M_max into scores_ep so the
+                // next level's impulsive veto compares child M_max against
+                // ascended parent M_max rather than S_wlse. Leave the final
+                // ascend alone so scores_ep keeps the pre-ascend backup.
+                if (iter + 1 < nsegments - 1 &&
+                    detection::is_wlse_score_mode(m_cfg.get_score_mode())) {
+                    const auto scores_cv =
+                        world_tree.get_scores_circular_view();
+                    const auto scores_ep_cv =
+                        world_tree.get_scores_ep_circular_view();
+                    std::ranges::copy(scores_cv.first,
+                                      scores_ep_cv.first.begin());
+                    std::ranges::copy(scores_cv.second,
+                                      scores_ep_cv.second.begin());
+                }
             }
             if (bar != nullptr) {
                 bar->set_score(world_tree.get_score_max());
@@ -999,6 +1018,23 @@ private:
         // harvesting).
         const bool post_score_active = veto_active || harvest_active;
 
+        const bool is_wlse =
+            detection::is_wlse_score_mode(m_cfg.get_score_mode());
+        const float wlse_tau =
+            is_wlse ? detection::detail::wlse_stage_tau(
+                          m_cfg.get_target_snr(), m_prune_level - 1,
+                          m_threshold_scheme.size(), m_cfg.get_wlse_tau_scale())
+                    : 0.0F;
+        // Carry raw M_max alongside S_wlse whenever harvest or impulsive veto
+        // can inspect scores (impulsive veto needs parent M_max at all levels).
+        const bool veto_configured = m_rfi != nullptr && m_rfi->impulsive_veto;
+        const bool track_report_scores =
+            is_wlse && (post_score_active || veto_configured);
+        if (track_report_scores &&
+            m_branched_report_scores.size() < prune_ws.max_branched_leaves) {
+            m_branched_report_scores.resize(prune_ws.max_branched_leaves);
+        }
+
         timing::SimpleTimer timer;
 
         // Process branches in batches
@@ -1083,9 +1119,10 @@ private:
             if (veto_active) {
                 timer.start();
                 gather_parent_scores(
-                    world_tree.get_scores(), prune_ws.branched_indices,
-                    prune_ws.branched_parent_scores, n_leaves_active,
-                    physical_start_idx, capacity);
+                    is_wlse ? world_tree.get_scores_ep()
+                            : world_tree.get_scores(),
+                    prune_ws.branched_indices, prune_ws.branched_parent_scores,
+                    n_leaves_active, physical_start_idx, capacity);
                 stats.batch_timers["rfi"] += timer.stop();
             }
 
@@ -1109,12 +1146,16 @@ private:
                     : core::PassingFolds<FoldType>{
                           .data = prune_ws.branched_folds.data()};
             timer.start();
+            const std::span<float> report_span =
+                track_report_scores ? std::span<float>(m_branched_report_scores)
+                                          .first(n_leaves_active)
+                                    : std::span<float>{};
             SizeType n_leaves_passing = m_prune_funcs->shift_add_score(
                 world_tree.get_folds(), prune_ws.branched_indices,
                 ffa_fold_segment, prune_ws.branched_param_idx,
                 prune_ws.branched_phase_shift, passing_folds,
                 prune_ws.branched_scores, current_threshold, n_leaves_active,
-                physical_start_idx, capacity);
+                physical_start_idx, capacity, wlse_tau, report_span);
             auto const branched_scores_span =
                 std::span<const float>(prune_ws.branched_scores)
                     .first(n_leaves_active);
@@ -1150,16 +1191,22 @@ private:
 
             // Add batch to output suggestions
             timer.start();
+            const std::span<const float> tree_report_span =
+                (is_wlse && veto_configured)
+                    ? std::span<const float>(m_branched_report_scores)
+                          .first(n_leaves_active)
+                    : std::span<const float>{};
             if (direct_folds) {
                 world_tree.add_batch_scattered_prefolded(
                     prune_ws.branched_leaves, prune_ws.branched_scores,
-                    prune_ws.branched_indices, n_leaves_passing);
+                    prune_ws.branched_indices, n_leaves_passing,
+                    tree_report_span);
             } else {
                 current_threshold = world_tree.add_batch_scattered(
                     prune_ws.branched_leaves, prune_ws.branched_folds,
                     prune_ws.branched_scores, prune_ws.branched_indices,
                     current_threshold, n_leaves_passing,
-                    m_cfg.get_overflow_keep_fraction());
+                    m_cfg.get_overflow_keep_fraction(), tree_report_span);
             }
             stats.batch_timers["batch_add"] += timer.stop();
             // Notify the buffer that a batch of the old suggestions has been
@@ -1204,8 +1251,11 @@ private:
                                   float harvest_threshold,
                                   SizeType n_passing,
                                   search::PruneIterationStats& stats) {
-        auto& indices         = prune_ws.branched_indices;
-        const auto& scores    = prune_ws.branched_scores;
+        auto& indices = prune_ws.branched_indices;
+        const auto& scores =
+            detection::is_wlse_score_mode(m_cfg.get_score_mode())
+                ? m_branched_report_scores
+                : prune_ws.branched_scores;
         const auto& parents   = prune_ws.branched_parent_scores;
         const auto& param_idx = prune_ws.branched_param_idx;
         const auto n_seg      = m_prune_level; // segments in the parent
@@ -1476,9 +1526,18 @@ private:
                     prune_ws.branched_param_idx, prune_ws.branched_phase_shift,
                     prune_ws.branched_folds, n_act, 0, n_in);
                 pass_idx.resize(n_act);
-                (void)m_prune_funcs->score_and_filter(prune_ws.branched_folds,
-                                                      prune_ws.branched_scores,
-                                                      pass_idx, -1e30F, n_act);
+                const bool is_wlse =
+                    detection::is_wlse_score_mode(m_cfg.get_score_mode());
+                const float lvl_wlse_tau =
+                    (is_wlse && !m_threshold_scheme.empty())
+                        ? detection::detail::wlse_stage_tau(
+                              m_cfg.get_target_snr(), lvl - 1,
+                              m_threshold_scheme.size(),
+                              m_cfg.get_wlse_tau_scale())
+                        : 0.0F;
+                (void)m_prune_funcs->score_and_filter(
+                    prune_ws.branched_folds, prune_ws.branched_scores, pass_idx,
+                    -1e30F, n_act, lvl_wlse_tau);
 
                 auto winners = search::detail::select_greedy_winners(
                     std::span<const SizeType>(prune_ws.branched_indices)
@@ -1563,10 +1622,24 @@ private:
         const float final_thresh = m_threshold_scheme.empty()
                                        ? static_cast<float>(m_cfg.get_snr_min())
                                        : m_threshold_scheme.back();
+        const bool is_wlse_final =
+            detection::is_wlse_score_mode(m_cfg.get_score_mode()) &&
+            !m_threshold_scheme.empty();
+        std::vector<float> front_wlse;
+        if (is_wlse_final) {
+            front_wlse.resize(front_count, 0.0F);
+            const float final_tau = detection::detail::wlse_stage_tau(
+                m_cfg.get_target_snr(), m_threshold_scheme.size() - 1,
+                m_threshold_scheme.size(), m_cfg.get_wlse_tau_scale());
+            m_prune_funcs->score_folds_wlse(front_folds, front_wlse,
+                                            front_count, final_tau);
+        }
         std::vector<SizeType> kept;
         kept.reserve(front_count);
         for (SizeType i = 0; i < front_count; ++i) {
-            if (front_scores[i] >= final_thresh) {
+            const float gate_score =
+                is_wlse_final ? front_wlse[i] : front_scores[i];
+            if (gate_score >= final_thresh) {
                 kept.push_back(i);
             }
         }

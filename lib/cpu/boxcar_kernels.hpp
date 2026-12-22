@@ -525,7 +525,8 @@ public:
                    SizeType nwidths,
                    ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
                    bool multi_stage     = false,
-                   float eta_floor      = kGlrtDefaultEtaFloor)
+                   float eta_floor      = kGlrtDefaultEtaFloor,
+                   std::span<const float> custom_priors = {})
         : m_nbins(nbins),
           m_widths(widths, widths + nwidths),
           m_canon(build_canonical_widths({widths, nwidths}, nbins)),
@@ -536,6 +537,13 @@ public:
           m_psum_d((nbins + m_wmax) * kGroup),
           m_snr(nwidths * kGroup),
           m_dummy(2 * nbins, 1.0F) {
+        if (is_wlse_score_mode(m_score_mode)) {
+            m_wlse_priors = compute_wlse_priors(nbins, m_widths, m_score_mode,
+                                                custom_priors);
+        } else if (!custom_priors.empty()) {
+            throw std::invalid_argument(
+                "BoxcarScorer3D: custom_priors require a WLSE ScoreMode");
+        }
         const SizeType nc = m_canon.entries.size();
         m_eta_frac_w.resize(nc);
         m_eta_frac_off.resize(nc);
@@ -648,6 +656,22 @@ public:
         }
     }
 
+    /// Stage-tempered WLSE pruning score (and optional raw M_max report score)
+    /// for [nprofiles][2][nbins] profiles.
+    void score_wlse(const float* __restrict__ folds,
+                    SizeType nprofiles,
+                    float wlse_tau,
+                    float* __restrict__ prune_out,
+                    float* __restrict__ report_out = nullptr) {
+        for (SizeType p0 = 0; p0 < nprofiles; p0 += kGroup) {
+            const SizeType nvalid = std::min(kGroup, nprofiles - p0);
+            score_group(folds + (p0 * 2 * m_nbins), nvalid);
+            group_wlse(wlse_tau, prune_out + p0,
+                       report_out != nullptr ? (report_out + p0) : nullptr,
+                       nvalid);
+        }
+    }
+
     /// Lane stride of score_lanes() input.
     static constexpr SizeType kLaneStride = 16;
 
@@ -730,6 +754,33 @@ public:
 #endif
     }
 
+    /// Stage-tempered WLSE pruning score (and optional raw M_max report score)
+    /// for lane-layout profiles.
+    void score_lanes_wlse(const float* __restrict__ e,
+                          const float* __restrict__ v,
+                          SizeType nvalid,
+                          float wlse_tau,
+                          float* __restrict__ prune_out,
+                          float* __restrict__ report_out = nullptr) {
+#if defined(__AVX2__) && defined(__FMA__)
+        scan_lanes(e, v);
+        finish_group(nvalid);
+        group_wlse(wlse_tau, prune_out, report_out, nvalid);
+#else
+        const SizeType nbins = m_nbins;
+        for (SizeType lane = 0; lane < nvalid; ++lane) {
+            for (SizeType j = 0; j < nbins; ++j) {
+                m_row[j]         = e[(j * kLaneStride) + lane];
+                m_row[nbins + j] = v[(j * kLaneStride) + lane];
+            }
+            score_group(m_row.data(), 1);
+            group_wlse(wlse_tau, prune_out + lane,
+                       report_out != nullptr ? (report_out + lane) : nullptr,
+                       1);
+        }
+#endif
+    }
+
 private:
 #if defined(__AVX2__) && defined(__FMA__)
     static constexpr SizeType kGroup = 16; // two 8-lane chains in flight
@@ -751,6 +802,7 @@ private:
     ScoreMode m_score_mode{ScoreMode::kBoxcarGlrt};
     float m_eta_floor{kGlrtDefaultEtaFloor};
     float m_c2{0.0F};
+    std::vector<float> m_wlse_priors;
     std::vector<float> m_eta_frac_w;      // eta_floor * (k / nbins)
     std::vector<float> m_eta_frac_off;    // eta_floor * ((nbins - k) / nbins)
     std::vector<float> m_eta_frac_2k_off; // eta_floor * ((nbins - 2k) / nbins)
@@ -776,8 +828,38 @@ private:
     utils::UninitVector<float> m_pc_lane;   // [2 * nbins] contiguous lane P_c
     utils::UninitVector<float> m_pd_lane;   // [2 * nbins] contiguous lane P_d
 #else
+    std::array<uint32_t, kGroup> m_lane_valid_mask{};
     std::vector<float> m_row = std::vector<float>(2 * m_nbins);
 #endif
+
+    /// Stage-tempered WLSE reduction across widths for each lane in the group.
+    void group_wlse(float wlse_tau,
+                    float* __restrict__ prune_out,
+                    float* __restrict__ report_out,
+                    SizeType nvalid) const noexcept {
+        const SizeType n  = std::min(nvalid, kGroup);
+        const SizeType nw = m_widths.size();
+        const bool one_w  = nw == 1;
+        for (SizeType lane = 0; lane < n; ++lane) {
+            if (m_lane_valid_mask[lane] == 0U) {
+                prune_out[lane] = 0.0F;
+                if (report_out != nullptr) {
+                    report_out[lane] = 0.0F;
+                }
+                continue;
+            }
+            WlseAccumulator acc;
+            for (SizeType iw = 0; iw < nw; ++iw) {
+                acc.update(m_snr[(iw * kGroup) + lane], m_wlse_priors[iw],
+                           wlse_tau);
+            }
+            const auto res  = acc.finalize(wlse_tau, one_w);
+            prune_out[lane] = res.prune;
+            if (report_out != nullptr) {
+                report_out[lane] = res.report;
+            }
+        }
+    }
 
     /// Max over widths of the scored group in m_snr (exact in any order).
     void group_max(float* __restrict__ out, SizeType nvalid) const noexcept {
@@ -1781,6 +1863,7 @@ private:
         const auto params =
             ev_glrt_circular_prefix(folds, folds + nbins, m_psum.data(),
                                     m_psum_d.data(), nbins, nbins + m_wmax);
+        m_lane_valid_mask[0] = params.valid ? 0xFFFFFFFFU : 0U;
         if (!params.valid) {
             std::fill_n(m_snr.data(), m_widths.size(), 0.0F);
             m_double_max[0] = 0.0F;

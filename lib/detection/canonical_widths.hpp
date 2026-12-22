@@ -7,13 +7,17 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 
 namespace loki::detection::detail {
 
@@ -121,5 +125,239 @@ build_canonical_widths(std::span<const SizeType> widths, SizeType nbins) {
     }
     return plan;
 }
+
+/// Calibration-version tag for WLSE (covers analytic prior formulas, stage
+/// temperature law with 0.5 floor, and score semantics).
+inline constexpr uint32_t kWlseVersion = 1U;
+
+[[nodiscard]] inline bool is_finite_f32_bits(float x) noexcept {
+    const auto bits = std::bit_cast<uint32_t>(x);
+    return (bits & 0x7F800000U) != 0x7F800000U;
+}
+
+[[nodiscard]] inline bool is_finite_f64_bits(double x) noexcept {
+    const auto bits = std::bit_cast<uint64_t>(x);
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+/// Validate WLSE temperature scale multiplier (> 0 and finite).
+inline void validate_wlse_tau_scale(double tau_scale) {
+    if (!is_finite_f64_bits(tau_scale) || !(tau_scale > 0.0)) {
+        throw std::invalid_argument(
+            "wlse_tau_scale must be finite and positive");
+    }
+}
+
+/// Validate optional WLSE prior values (every entry finite and strictly > 0).
+inline void validate_wlse_prior_values(std::span<const float> custom_priors) {
+    for (const float p : custom_priors) {
+        if (!is_finite_f32_bits(p) || !(p > 0.0F)) {
+            throw std::invalid_argument(
+                "wlse_priors entries must be finite and strictly positive");
+        }
+    }
+}
+
+/// Validate that non-default WLSE overrides are not attached to a non-WLSE
+/// ScoreMode.
+inline void validate_wlse_mode_compat(ScoreMode mode,
+                                      double tau_scale,
+                                      std::span<const float> custom_priors) {
+    validate_wlse_tau_scale(tau_scale);
+    validate_wlse_prior_values(custom_priors);
+    if (!is_wlse_score_mode(mode)) {
+        if (tau_scale != 1.0 || !custom_priors.empty()) {
+            throw std::invalid_argument(
+                "wlse_tau_scale and wlse_priors require a WLSE score_mode "
+                "('boxcar_wlse_oup4' or 'boxcar_wlse_ush6')");
+        }
+    }
+}
+
+/// Nominal stage temperature tau_s = max(0.5, tau_scale * snr_ref *
+/// sqrt((stage + 2) / (nstages + 1))), computed in double and cast to float.
+[[nodiscard]] inline float wlse_stage_tau(double snr_ref,
+                                          SizeType stage,
+                                          SizeType nstages,
+                                          double tau_scale = 1.0) {
+    if (!is_finite_f64_bits(snr_ref) || !(snr_ref > 0.0)) {
+        throw std::invalid_argument(
+            "wlse_stage_tau: snr_ref must be finite and positive");
+    }
+    validate_wlse_tau_scale(tau_scale);
+    if (nstages == 0 || stage >= nstages) {
+        throw std::invalid_argument(
+            "wlse_stage_tau: stage must be in [0, nstages - 1]");
+    }
+    const double frac =
+        static_cast<double>(stage + 2) / static_cast<double>(nstages + 1);
+    const double tau = std::max(0.5, tau_scale * snr_ref * std::sqrt(frac));
+    const auto tau_f = static_cast<float>(tau);
+    if (!is_finite_f32_bits(tau_f) || !(tau_f >= 0.5F)) {
+        throw std::invalid_argument("wlse_stage_tau: computed tau is invalid");
+    }
+    return tau_f;
+}
+
+/// Compute normalized FP32 WLSE width priors aligned 1:1 with @p widths.
+/// Normalizes in double precision, casts to float, and verifies every stored
+/// weight is a finite positive normal FP32 value (>= FLT_MIN) so FTZ under
+/// -use_fast_math can never zero a prior.
+[[nodiscard]] inline std::vector<float>
+compute_wlse_priors(SizeType nbins,
+                    std::span<const SizeType> widths,
+                    ScoreMode mode,
+                    std::span<const float> custom_priors = {}) {
+    if (!is_wlse_score_mode(mode)) {
+        throw std::invalid_argument(
+            "compute_wlse_priors: requires a WLSE ScoreMode");
+    }
+    if (widths.empty()) {
+        throw std::invalid_argument("compute_wlse_priors: widths is empty");
+    }
+    validate_box_widths(widths, nbins);
+    const SizeType k = widths.size();
+
+    auto finalize_f64 = [k](const std::vector<double>& u) {
+        double sum = 0.0;
+        for (const double v : u) {
+            sum += v;
+        }
+        if (!is_finite_f64_bits(sum) || !(sum > 0.0)) {
+            throw std::invalid_argument(
+                "compute_wlse_priors: prior sum must be finite and positive");
+        }
+        std::vector<float> out(k);
+        constexpr float kMinNormal = std::numeric_limits<float>::min();
+        for (SizeType i = 0; i < k; ++i) {
+            const auto pf = static_cast<float>(u[i] / sum);
+            if (!is_finite_f32_bits(pf) || !(pf >= kMinNormal)) {
+                throw std::invalid_argument(
+                    "compute_wlse_priors: normalized prior underflows normal "
+                    "FP32 range");
+            }
+            out[i] = pf;
+        }
+        return out;
+    };
+
+    if (!custom_priors.empty()) {
+        if (custom_priors.size() != k) {
+            throw std::invalid_argument(
+                "compute_wlse_priors: custom wlse_priors length must match "
+                "widths length");
+        }
+        validate_wlse_prior_values(custom_priors);
+        std::vector<double> u(k);
+        for (SizeType i = 0; i < k; ++i) {
+            u[i] = static_cast<double>(custom_priors[i]);
+        }
+        return finalize_f64(u);
+    }
+
+    if (k == 1) {
+        return {1.0F};
+    }
+
+    // Sort indices by width to evaluate the exact correlation matrix on the
+    // ordered deduplicated bank, then scatter back to the caller's width order.
+    std::vector<SizeType> order(k);
+    std::iota(order.begin(), order.end(), SizeType{0});
+    std::sort(order.begin(), order.end(), [&widths](SizeType a, SizeType b) {
+        return widths[a] < widths[b];
+    });
+    for (SizeType i = 1; i < k; ++i) {
+        if (widths[order[i]] == widths[order[i - 1]]) {
+            throw std::invalid_argument(
+                "compute_wlse_priors: duplicate widths are not allowed");
+        }
+    }
+
+    const auto n_d = static_cast<double>(nbins);
+    const auto rho = [n_d](SizeType w1, SizeType w2) noexcept -> double {
+        const auto wlo = static_cast<double>(std::min(w1, w2));
+        const auto whi = static_cast<double>(std::max(w1, w2));
+        return std::sqrt((wlo * (n_d - whi)) / (whi * (n_d - wlo)));
+    };
+
+    std::vector<double> u_sorted(k, 0.0);
+    if (mode == ScoreMode::kBoxcarWlseOup4) {
+        std::vector<double> r(k - 1);
+        for (SizeType i = 0; i + 1 < k; ++i) {
+            const double c  = rho(widths[order[i]], widths[order[i + 1]]);
+            const double c2 = c * c;
+            r[i]            = c2 * c2;
+        }
+        u_sorted[0]     = 1.0 / (1.0 + r[0]);
+        u_sorted[k - 1] = 1.0 / (1.0 + r[k - 2]);
+        for (SizeType i = 1; i + 1 < k; ++i) {
+            u_sorted[i] = (1.0 / (1.0 + r[i - 1])) + (1.0 / (1.0 + r[i])) - 1.0;
+        }
+    } else {
+        // ScoreMode::kBoxcarWlseUsh6: inverse 6th-power correlation row sum.
+        for (SizeType i = 0; i < k; ++i) {
+            const SizeType wi = widths[order[i]];
+            double row_sum    = 0.0;
+            for (SizeType j = 0; j < k; ++j) {
+                const double c  = rho(wi, widths[order[j]]);
+                const double c2 = c * c;
+                row_sum += c2 * c2 * c2;
+            }
+            u_sorted[i] = 1.0 / row_sum;
+        }
+    }
+
+    std::vector<double> u(k);
+    for (SizeType i = 0; i < k; ++i) {
+        u[order[i]] = u_sorted[i];
+    }
+    return finalize_f64(u);
+}
+
+struct WlseScores {
+    float prune{0.0F};
+    float report{0.0F};
+};
+
+/// Streaming 2-register WLSE accumulator shared by host scorers.
+struct WlseAccumulator {
+    bool has_valid{false};
+    bool all_zero{true};
+    float m_max{0.0F};
+    float lse_acc{0.0F};
+
+    void update(float snr, float prior, float tau) noexcept {
+        if (!is_finite_f32_bits(snr)) {
+            snr = 0.0F;
+        }
+        all_zero = all_zero && (snr == 0.0F);
+        if (!has_valid) {
+            m_max     = snr;
+            lse_acc   = prior;
+            has_valid = true;
+        } else if (snr > m_max) {
+            lse_acc = (lse_acc * std::exp(tau * (m_max - snr))) + prior;
+            m_max   = snr;
+        } else {
+            lse_acc += prior * std::exp(tau * (snr - m_max));
+        }
+    }
+
+    [[nodiscard]] WlseScores
+    finalize(float tau, bool single_width = false) const noexcept {
+        if (!has_valid || all_zero) {
+            return {.prune = 0.0F, .report = 0.0F};
+        }
+        if (single_width) {
+            return {.prune = m_max, .report = m_max};
+        }
+        const float safe_acc =
+            std::max(lse_acc, std::numeric_limits<float>::min());
+        return {
+            .prune  = m_max + (std::log(safe_acc) / tau),
+            .report = m_max,
+        };
+    }
+};
 
 } // namespace loki::detection::detail
