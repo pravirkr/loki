@@ -278,7 +278,7 @@ TEST_CASE("WLSE Golden ASTRA P2 check matches verify_wlse_isolated.py",
     CHECK(wlse_stage_tau(0.1F, 0, 127, 1.0F) == 0.5F);
 
     // Direct WlseAccumulator check on impulse response z_unit / z_unit[0] * 4.0
-    const auto z_unit = [kNb](SizeType w) {
+    const auto z_unit = [](SizeType w) {
         const auto n  = static_cast<double>(kNb);
         const auto dw = static_cast<double>(w);
         return std::sqrt((n - dw) / (n * dw));
