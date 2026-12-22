@@ -11,5 +11,11 @@ template struct ScorerLaunch<GenericScorer<128>>;
 template struct ScorerLaunch<GenericScorer<256>>;
 template struct ScorerLaunch<GenericScorer<512>>;
 template struct ScorerLaunch<GenericScorer<1024>>;
+template struct ScorerLaunch<GenericScorer<32, true>>;
+template struct ScorerLaunch<GenericScorer<64, true>>;
+template struct ScorerLaunch<GenericScorer<128, true>>;
+template struct ScorerLaunch<GenericScorer<256, true>>;
+template struct ScorerLaunch<GenericScorer<512, true>>;
+template struct ScorerLaunch<GenericScorer<1024, true>>;
 
 } // namespace loki::detection::detail

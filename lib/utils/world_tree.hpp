@@ -90,6 +90,9 @@ public:
     [[nodiscard]] const std::vector<float>& get_scores() const noexcept {
         return m_scores;
     }
+    [[nodiscard]] const std::vector<float>& get_scores_ep() const noexcept {
+        return m_scores_ep;
+    }
     [[nodiscard]] SizeType get_capacity() const noexcept { return m_capacity; }
     [[nodiscard]] SizeType get_nparams() const noexcept { return m_nparams; }
     [[nodiscard]] SizeType get_nbins() const noexcept { return m_nbins; }
@@ -257,7 +260,8 @@ public:
                         std::span<const SizeType> indices_batch,
                         float current_threshold,
                         SizeType slots_to_write,
-                        double keep_fraction);
+                        double keep_fraction,
+                        std::span<const float> report_scores_batch = {});
 
     /// Free slots of the write region during an update: slots
     /// [write_head, write_head + n) mod capacity hold no live leaf.
@@ -280,10 +284,12 @@ public:
      * get_space_left()), so the tree is not trimmed, as in the fast path of
      * add_batch_scattered.
      */
-    void add_batch_scattered_prefolded(std::span<const double> leaves_batch,
-                                       std::span<const float> scores_batch,
-                                       std::span<const SizeType> indices_batch,
-                                       SizeType slots_to_write);
+    void add_batch_scattered_prefolded(
+        std::span<const double> leaves_batch,
+        std::span<const float> scores_batch,
+        std::span<const SizeType> indices_batch,
+        SizeType slots_to_write,
+        std::span<const float> report_scores_batch = {});
 
     // Prune to keep only unique candidates
     void deduplicate();
@@ -348,11 +354,13 @@ private:
                           SizeType slots,
                           SizeType stride) const noexcept;
 
-    void scatter_to_circular_copy(const double* __restrict__ src_leaves,
-                                  const FoldType* __restrict__ src_folds,
-                                  const float* __restrict__ src_scores,
-                                  const SizeType* __restrict__ src_indices,
-                                  SizeType slots_to_write) noexcept;
+    void scatter_to_circular_copy(
+        const double* __restrict__ src_leaves,
+        const FoldType* __restrict__ src_folds,
+        const float* __restrict__ src_scores,
+        const SizeType* __restrict__ src_indices,
+        SizeType slots_to_write,
+        const float* __restrict__ src_report_scores = nullptr) noexcept;
 
     /**
      * @brief Copy slots from circular buffer to contiguous destination

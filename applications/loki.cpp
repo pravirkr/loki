@@ -4190,9 +4190,11 @@ int main(int argc, char** argv) {
                               "Width stepping factor (default: 1.5)");
     ep_grp_search
         ->add_option("--score-mode", ep_score_mode_name,
-                     "Scoring statistic: boxcar_glrt (default) or "
-                     "double_boxcar_glrt")
-        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                     "Scoring statistic: boxcar_glrt (default), "
+                     "double_boxcar_glrt, boxcar_wlse_oup4, or "
+                     "boxcar_wlse_ush6")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt",
+                                   "boxcar_wlse_oup4", "boxcar_wlse_ush6"},
                                   CLI::ignore_case));
     ep_grp_search->add_flag(
         "--fourier,!--time", ep_cfg.use_fourier,
@@ -4665,9 +4667,11 @@ int main(int argc, char** argv) {
                          "Use Fourier-domain (default) or time-domain folding");
     inj_grp_ep
         ->add_option("--score-mode", inject_score_mode_name,
-                     "Scoring statistic: boxcar_glrt (default) or "
-                     "double_boxcar_glrt")
-        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt"},
+                     "Scoring statistic: boxcar_glrt (default), "
+                     "double_boxcar_glrt, boxcar_wlse_oup4, or "
+                     "boxcar_wlse_ush6")
+        ->transform(CLI::IsMember({"boxcar_glrt", "double_boxcar_glrt",
+                                   "boxcar_wlse_oup4", "boxcar_wlse_ush6"},
                                   CLI::ignore_case));
     inj_grp_ep->add_option("--target-snr", inject_ep_cfg.target_snr,
                            "EP target S/N");

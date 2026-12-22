@@ -93,6 +93,7 @@ if(CMAKE_CUDA_COMPILER)
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/thresholds_warp_scorer_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/portable_cbrt_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/double_boxcar_cuda_t.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/internal/wlse_cuda_t.cpp
     PROPERTIES LANGUAGE CUDA
   )
   if(TARGET ${PROJECT_NAME}_cuda_options)

@@ -75,7 +75,8 @@ template <class FFT,
           bool kSerial,
           bool kKadane,
           uint32_t NW,
-          bool kDouble = false>
+          bool kDouble = false,
+          bool kWlse   = false>
 __global__
 __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c(
     EPFourierScoreArgs a, float eta_floor) {
@@ -96,7 +97,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
     static_assert(!(kSerial && kKadane), "one scorer");
 
     extern __shared__ __align__(16) unsigned char smem_raw[]; // NOLINT
-    __shared__ EPBlock<kPB> b;
+    __shared__ EPBlock<kPB, kWlse> b;
     auto* fft_smem = reinterpret_cast<complex_type*>(smem_raw);
     auto* s_half   = reinterpret_cast<ComplexTypeCUDA*>(
         smem_raw + align_up(FFT::shared_memory_size, 16U));
@@ -279,6 +280,62 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
                 }
             }
         }
+    } else if constexpr (kWlse) {
+        const float s = 1.0F / static_cast<float>(n);
+        if constexpr (kSerial) {
+            if (tid < nprof) {
+                if (b.valid[tid] != 0) {
+                    detail::WlseDeviceAccum acc;
+                    float* e_row = rows + ((tid * 2) * pitch);
+                    detail::score_ev_serial_sink<NW>(
+                        e_row, e_row + pitch, s, static_cast<int>(n), s_wc,
+                        a.nwidths,
+                        [&acc, priors = a.wlse_priors,
+                         tau = a.wlse_tau](uint32_t iw, float snr) {
+                            acc.update(iw, snr, __ldg(priors + iw), tau);
+                        },
+                        eta_floor);
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + tid] = a.widths[acc.best_iw];
+                    }
+                    detail::ep_block_record(
+                        b, a, tid, p0, acc.prune_score(a.wlse_tau, a.nwidths),
+                        acc.report_score(), npass);
+                } else {
+                    a.filtered_mask[p0 + tid] = 0;
+                }
+            }
+        } else {
+            const uint32_t warp_id = tid / kWarpSize;
+            const auto lane_id     = static_cast<int>(tid % kWarpSize);
+            const uint32_t nwarps  = nthreads / kWarpSize;
+            for (uint32_t p = warp_id; p < nprof; p += nwarps) {
+                if (b.valid[p] == 0) {
+                    if (lane_id == 0) {
+                        a.filtered_mask[p0 + p] = 0; // not in rows mode
+                    }
+                    continue;
+                }
+                detail::WlseDeviceAccum acc;
+                float* e_row = rows + ((p * 2) * pitch);
+                detail::score_ev_warp_sink<NW>(
+                    e_row, e_row + pitch, s, static_cast<int>(n), s_wc,
+                    a.nwidths,
+                    [&acc, priors = a.wlse_priors,
+                     tau = a.wlse_tau](uint32_t iw, float snr) {
+                        acc.update(iw, snr, __ldg(priors + iw), tau);
+                    },
+                    lane_id, eta_floor);
+                if (lane_id == 0) {
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + p] = a.widths[acc.best_iw];
+                    }
+                    detail::ep_block_record(
+                        b, a, p, p0, acc.prune_score(a.wlse_tau, a.nwidths),
+                        acc.report_score(), npass);
+                }
+            }
+        }
     } else if constexpr (kSerial) {
         if (tid < nprof) {
             if (b.valid[tid] != 0) {
@@ -375,7 +432,8 @@ template <class FFT,
           bool kSerial,
           bool kKadane,
           uint32_t NW,
-          bool kDouble = false>
+          bool kDouble = false,
+          bool kWlse   = false>
 void launch_cfg(const EPFourierScoreArgs& args,
                 float eta_floor,
                 cudaStream_t stream) {
@@ -384,8 +442,9 @@ void launch_cfg(const EPFourierScoreArgs& args,
     constexpr uint32_t kNFMax = (kNMax / 2) + 1;
     constexpr bool kTwoRows   = !kKadane;
     using Layout              = RowLayout<kNMax, kSerial, F, kKadane, kTwoRows>;
-    const auto kernel   = kernel_ep_shift_add_score_c2c<FFT, M, kChirp, kSerial,
-                                                        kKadane, NW, kDouble>;
+    const auto kernel =
+        kernel_ep_shift_add_score_c2c<FFT, M, kChirp, kSerial, kKadane, NW,
+                                      kDouble, kWlse>;
     const SizeType smem = align_up(FFT::shared_memory_size, 16U) +
                           (F * 2 * kNFMax * sizeof(ComplexTypeCUDA)) +
                           Layout::kRowBytes +
@@ -418,6 +477,8 @@ void launch_m(const EPFourierScoreArgs& args,
     }
     const bool is_double =
         args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    const bool is_wlse = loki::detection::is_wlse_score_mode(args.score_mode) &&
+                         args.wlse_priors != nullptr && args.wlse_tau > 0.0F;
     constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     const auto launch         = [&]<bool kSerial>() {
         if (profiles_per_block != nullptr) {
@@ -427,10 +488,15 @@ void launch_m(const EPFourierScoreArgs& args,
         }
         if (is_double) {
             launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup,
-                       true>(args, kEtaFloor, stream);
+                       true, false>(args, kEtaFloor, stream);
             return;
         }
-        launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup,
+        if (is_wlse) {
+            launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup,
+                       false, true>(args, kEtaFloor, stream);
+            return;
+        }
+        launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup, false,
                    false>(args, kEtaFloor, stream);
     };
     // Same regime choice as score_and_filter_max_cuda_d.
@@ -531,7 +597,9 @@ void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
                                 cudaStream_t stream,
                                 uint32_t* winning_widths,
                                 detection::ScoreMode score_mode,
-                                float double_c2) {
+                                float double_c2,
+                                const float* wlse_priors,
+                                float wlse_tau) {
     if (n_rows == 0) {
         return;
     }
@@ -549,6 +617,8 @@ void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
     args.bluestein      = bluestein;
     args.score_mode     = score_mode;
     args.double_c2      = double_c2;
+    args.wlse_priors    = wlse_priors;
+    args.wlse_tau       = wlse_tau;
     dispatch(args, stream, nullptr);
 }
 

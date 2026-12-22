@@ -243,7 +243,9 @@ std::unique_ptr<ThresholdsEngine> make_thresholds_cpu(
     float beam_sigma                                = 3.0F,
     float reach_sigma                               = 1.0F,
     ScoreMode score_mode                            = ScoreMode::kBoxcarGlrt,
-    std::optional<DoubleProfileSpec> double_profile = std::nullopt);
+    std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+    float wlse_tau_scale                            = 1.0F,
+    std::span<const float> wlse_priors              = {});
 
 /// Mode "shared" on the CPU (lib/cpu/thresholds_shared_cpu.cpp):
 /// @p nprobs bins from @p min_pd to 1, the guided beam.
@@ -268,7 +270,9 @@ std::unique_ptr<ThresholdsEngine> make_thresholds_shared_cpu(
     float beam_sigma,
     float reach_sigma,
     ScoreMode score_mode                            = ScoreMode::kBoxcarGlrt,
-    std::optional<DoubleProfileSpec> double_profile = std::nullopt);
+    std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+    float wlse_tau_scale                            = 1.0F,
+    std::span<const float> wlse_priors              = {});
 
 std::unique_ptr<ThresholdsEngine> make_thresholds_gpu(
     std::span<const float> branching_pattern,
@@ -294,7 +298,9 @@ std::unique_ptr<ThresholdsEngine> make_thresholds_gpu(
     float beam_sigma                                = 3.0F,
     float reach_sigma                               = 1.0F,
     ScoreMode score_mode                            = ScoreMode::kBoxcarGlrt,
-    std::optional<DoubleProfileSpec> double_profile = std::nullopt);
+    std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+    float wlse_tau_scale                            = 1.0F,
+    std::span<const float> wlse_priors              = {});
 
 // The facade's backend dispatch, for internal callers that need the engine
 // itself (the EP planner's threshold designs). @p simulate false builds an

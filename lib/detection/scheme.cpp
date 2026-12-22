@@ -1172,6 +1172,114 @@ void DtsDoubleScorer::score_batch(std::span<const float> folds,
     }
 }
 
+DtsWlseScorer::DtsWlseScorer(SizeType nbins_in,
+                             std::span<const SizeType> widths,
+                             std::span<const float> priors)
+    : nbins(nbins_in),
+      nwidths(widths.size()) {
+    error_check::check_equal(priors.size(), widths.size(),
+                             "DtsWlseScorer: priors length must match widths");
+    const auto plan = build_canonical_widths(widths, nbins_in);
+    max_k           = plan.max_k;
+    entries.reserve(plan.entries.size());
+    const auto n = static_cast<double>(nbins_in);
+    for (const auto& e : plan.entries) {
+        const auto k       = static_cast<double>(e.k);
+        const float pi_pos = ((e.flags & kCanonNeedPos) != 0U && e.pos_iw >= 0)
+                                 ? priors[static_cast<SizeType>(e.pos_iw)]
+                                 : 0.0F;
+        const float pi_neg = ((e.flags & kCanonNeedNeg) != 0U && e.neg_iw >= 0)
+                                 ? priors[static_cast<SizeType>(e.neg_iw)]
+                                 : 0.0F;
+        entries.push_back(Entry{
+            .k      = e.k,
+            .hb     = static_cast<float>(std::sqrt(n / (k * (n - k)))),
+            .pi_pos = pi_pos,
+            .pi_neg = pi_neg,
+            .flags  = e.flags,
+        });
+    }
+}
+
+float DtsWlseScorer::score_one(std::span<const float> x,
+                               float stdnoise,
+                               float wlse_tau,
+                               std::span<float> pc) const noexcept {
+    const SizeType nb = nbins;
+    float sum         = 0.0F;
+    for (SizeType b = 0; b < nb; ++b) {
+        sum += x[b];
+    }
+    const float mean = sum / static_cast<float>(nb);
+    pc[0]            = 0.0F;
+    for (SizeType b = 0; b < nb; ++b) {
+        pc[b + 1] = pc[b] + (x[b] - mean);
+    }
+    for (SizeType b = 0; b < max_k; ++b) {
+        pc[nb + b + 1] = pc[nb + b] + (x[b] - mean);
+    }
+
+    const float inv_std = 1.0F / stdnoise;
+    WlseAccumulator acc;
+    for (const auto& entry : entries) {
+        const SizeType k = entry.k;
+        const float c0   = pc[k] - pc[0];
+        if ((entry.flags & kCanonNeedNeg) == 0U) {
+            float max_c = c0;
+            for (SizeType i = 1; i < nb; ++i) {
+                max_c = std::max(max_c, pc[i + k] - pc[i]);
+            }
+            const float z_pos = (max_c * inv_std) * entry.hb;
+            acc.update(z_pos, entry.pi_pos, wlse_tau);
+        } else {
+            float max_c = c0;
+            float min_c = c0;
+            for (SizeType i = 1; i < nb; ++i) {
+                const float cw = pc[i + k] - pc[i];
+                max_c          = std::max(max_c, cw);
+                min_c          = std::min(min_c, cw);
+            }
+            if ((entry.flags & kCanonNeedPos) != 0U) {
+                const float z_pos = (max_c * inv_std) * entry.hb;
+                acc.update(z_pos, entry.pi_pos, wlse_tau);
+            }
+            const float z_neg = (-min_c * inv_std) * entry.hb;
+            acc.update(z_neg, entry.pi_neg, wlse_tau);
+        }
+    }
+    return acc.finalize(wlse_tau, nwidths <= 1).prune;
+}
+
+void DtsWlseScorer::score_batch(std::span<const float> folds,
+                                std::span<float> scores,
+                                SizeType nprofiles,
+                                float stdnoise,
+                                float wlse_tau,
+                                int nthreads) const {
+    const SizeType nb    = nbins;
+    const SizeType pc_sz = nb + max_k + 1;
+    if (nthreads <= 1 || nprofiles < 64) {
+        std::vector<float> pc(pc_sz);
+        for (SizeType p = 0; p < nprofiles; ++p) {
+            scores[p] =
+                score_one(folds.subspan(p * nb, nb), stdnoise, wlse_tau, pc);
+        }
+        return;
+    }
+    // NOLINTNEXTLINE(openmp-use-default-none): captures spans/this
+#pragma omp parallel num_threads(nthreads)
+    {
+        std::vector<float> pc(pc_sz);
+#pragma omp for schedule(static)
+        for (std::int64_t p = 0; p < static_cast<std::int64_t>(nprofiles);
+             ++p) {
+            const auto pu = static_cast<SizeType>(p);
+            scores[pu] =
+                score_one(folds.subspan(pu * nb, nb), stdnoise, wlse_tau, pc);
+        }
+    }
+}
+
 PairedAuditAccumulator::PairedAuditAccumulator(std::span<const float> branching,
                                                double r,
                                                double w_terminal,

@@ -153,13 +153,25 @@ public:
                     cudaStream_t stream,
                     const EPDirectWriteCUDA<FoldTypeCUDA>* direct = nullptr,
                     MinMaxFloat* minmax                           = nullptr,
-                    SizeType* n_valid_out = nullptr) = 0;
+                    SizeType* n_valid_out                         = nullptr,
+                    float wlse_tau                                = 0.0F,
+                    cuda::std::span<float> report_scores          = {},
+                    float* report_max_out = nullptr) = 0;
 
     /// Results of the last direct-mode shift_add_score (waits for it):
     /// the number of passing leaves, and their min/max in @p minmax.
     virtual SizeType
     collect_shift_add_score(MinMaxFloat& minmax,
-                            SizeType* n_valid_out = nullptr) = 0;
+                            SizeType* n_valid_out = nullptr,
+                            float* report_max_out = nullptr) = 0;
+
+    /// Stage-tempered WLSE score of @p n_rows folds (for terminal rescued
+    /// archive filtering in WLSE mode).
+    virtual void score_folds_wlse(cuda::std::span<const FoldTypeCUDA> folds,
+                                  SizeType n_rows,
+                                  cuda::std::span<float> scores,
+                                  float wlse_tau,
+                                  cudaStream_t stream) = 0;
 
     /// Transform the first @p n_leaves leaves to @p coord_next. An empty
     /// @p validation_mask means every leaf is valid (all three bases honour
@@ -226,6 +238,10 @@ protected:
     thrust::device_vector<ParamLimit> m_param_limits_d;
     thrust::device_vector<uint32_t> m_boxcar_widths_d;
     thrust::device_vector<float> m_boxcar_kadane_biases_d;
+    thrust::device_vector<float> m_wlse_priors_d;
+    thrust::device_vector<uint32_t> m_report_max_key_d;
+    std::unique_ptr<uint32_t, void (*)(uint32_t*)> m_report_max_key_h{nullptr,
+                                                                      nullptr};
 
     // On-chip scoring, including Bluestein for non-power-of-two widths.
     thrust::device_vector<ComplexTypeCUDA> m_bluestein_d;
@@ -242,7 +258,8 @@ protected:
 
     /// Passing count, valid count, and min/max from the pinned statistics.
     SizeType decode_stats(MinMaxFloat* minmax,
-                          SizeType* n_valid_out = nullptr) const;
+                          SizeType* n_valid_out = nullptr,
+                          float* report_max_out = nullptr) const;
 
     // Constructor for all derived classes
     BasePruneDPFunctsCUDA(std::span<const SizeType> param_grid_count_init,
@@ -311,10 +328,20 @@ public:
                     cudaStream_t stream,
                     const EPDirectWriteCUDA<FoldTypeCUDA>* direct = nullptr,
                     MinMaxFloat* minmax                           = nullptr,
-                    SizeType* n_valid_out = nullptr) override;
+                    SizeType* n_valid_out                         = nullptr,
+                    float wlse_tau                                = 0.0F,
+                    cuda::std::span<float> report_scores          = {},
+                    float* report_max_out = nullptr) override;
 
     SizeType collect_shift_add_score(MinMaxFloat& minmax,
-                                     SizeType* n_valid_out = nullptr) override;
+                                     SizeType* n_valid_out = nullptr,
+                                     float* report_max_out = nullptr) override;
+
+    void score_folds_wlse(cuda::std::span<const FoldTypeCUDA> folds,
+                          SizeType n_rows,
+                          cuda::std::span<float> scores,
+                          float wlse_tau,
+                          cudaStream_t stream) override;
 
     [[nodiscard]] float get_scorer_scratch_memory_gib() const noexcept override;
 };

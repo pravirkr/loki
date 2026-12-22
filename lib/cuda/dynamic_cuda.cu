@@ -26,6 +26,7 @@
 #include "lib/cuda/taylor_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/double_boxcar.hpp"
 #include "lib/search/ep_support.hpp"
 
@@ -64,7 +65,20 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
     search::detail::check_ep_seed_grid(param_grid_count_init, "CUDA EP");
     m_boxcar_widths_d        = m_cfg.get_scoring_widths();
     m_boxcar_kadane_biases_d = m_cfg.get_boxcar_kadane_biases();
-    const auto param_limits  = m_cfg.get_param_limits();
+    if (detection::is_wlse_score_mode(m_cfg.get_score_mode())) {
+        const auto priors = detection::detail::compute_wlse_priors(
+            m_cfg.get_nbins(), m_cfg.get_scoring_widths(),
+            m_cfg.get_score_mode(), m_cfg.get_wlse_priors());
+        m_wlse_priors_d.assign(priors.begin(), priors.end());
+        m_report_max_key_d.resize(1, 0U);
+        uint32_t* key_h = nullptr;
+        cuda_utils::check_cuda_call(
+            cudaMallocHost(&key_h, sizeof(uint32_t)),
+            "BasePruneDPFunctsCUDA: report_max cudaMallocHost failed");
+        *key_h             = 0U;
+        m_report_max_key_h = {key_h, [](uint32_t* p) { cudaFreeHost(p); }};
+    }
+    const auto param_limits = m_cfg.get_param_limits();
 
     SizeType n_coords_init = 1;
     for (const auto count : param_grid_count_init) {
@@ -180,6 +194,37 @@ void BasePruneDPFunctsCUDA<FoldTypeCUDA>::score_complex_rows(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void BasePruneDPFunctsCUDA<FoldTypeCUDA>::score_folds_wlse(
+    cuda::std::span<const FoldTypeCUDA> folds,
+    SizeType n_rows,
+    cuda::std::span<float> scores,
+    float wlse_tau,
+    cudaStream_t stream) {
+    const auto nbins = m_cfg.get_nbins();
+    const float* priors_ptr =
+        m_wlse_priors_d.empty()
+            ? nullptr
+            : thrust::raw_pointer_cast(m_wlse_priors_d.data());
+    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
+        ep_score_rows_fourier_cuda(
+            folds.data(), n_rows, nbins,
+            thrust::raw_pointer_cast(m_boxcar_widths_d.data()),
+            m_boxcar_widths_d.size(), scores.data(),
+            m_bluestein_d.empty()
+                ? nullptr
+                : thrust::raw_pointer_cast(m_bluestein_d.data()),
+            stream, nullptr, m_cfg.get_score_mode(), 0.0F, priors_ptr,
+            wlse_tau);
+    } else {
+        ep_score_rows_time_cuda(
+            folds.data(), n_rows, nbins,
+            thrust::raw_pointer_cast(m_boxcar_widths_d.data()),
+            m_boxcar_widths_d.size(), scores.data(), stream,
+            m_cfg.get_score_mode(), 0.0F, priors_ptr, wlse_tau);
+    }
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
 float BasePruneDPFunctsCUDA<FoldTypeCUDA>::get_scorer_scratch_memory_gib()
     const noexcept {
     const auto bytes = m_tile_state_d.size() * sizeof(unsigned long long);
@@ -260,7 +305,10 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
     cudaStream_t stream,
     const EPDirectWriteCUDA<FoldTypeCUDA>* direct,
     MinMaxFloat* minmax,
-    SizeType* n_valid_out) {
+    SizeType* n_valid_out,
+    float wlse_tau,
+    cuda::std::span<float> report_scores,
+    float* report_max_out) {
     (void)scratch_ws;
     auto* const stats_d = reinterpret_cast<uint32_t*>(
         thrust::raw_pointer_cast(m_tile_state_d.data()));
@@ -276,6 +324,17 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
     cuda_utils::check_cuda_call(
         cudaMemsetAsync(stats_d, 0, words * sizeof(unsigned long long), stream),
         "shift_add_score: statistics reset failed");
+    const bool wlse_active =
+        detection::is_wlse_score_mode(m_cfg.get_score_mode()) &&
+        wlse_tau > 0.0F && !m_wlse_priors_d.empty();
+    const bool track_report = wlse_active && !report_scores.empty();
+    uint32_t* report_key_d  = nullptr;
+    if (track_report) {
+        report_key_d = thrust::raw_pointer_cast(m_report_max_key_d.data());
+        cuda_utils::check_cuda_call(
+            cudaMemsetAsync(report_key_d, 0, sizeof(uint32_t), stream),
+            "shift_add_score: report_max reset failed");
+    }
     EPScoreArgs<FoldTypeCUDA> args{
         .folds_tree      = folds_tree.data(),
         .indices_tree    = indices_tree.data(),
@@ -294,11 +353,17 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
         .physical_start_idx = static_cast<uint32_t>(physical_start_idx),
         .capacity           = static_cast<uint32_t>(capacity),
         .nbins              = static_cast<uint32_t>(m_cfg.get_nbins()),
-        .bluestein  = m_bluestein_d.empty()
-                          ? nullptr
-                          : thrust::raw_pointer_cast(m_bluestein_d.data()),
-        .score_mode = m_cfg.get_score_mode(),
-        .double_c2  = resolve_double_c2(m_cfg),
+        .bluestein      = m_bluestein_d.empty()
+                              ? nullptr
+                              : thrust::raw_pointer_cast(m_bluestein_d.data()),
+        .score_mode     = m_cfg.get_score_mode(),
+        .double_c2      = resolve_double_c2(m_cfg),
+        .wlse_priors    = wlse_active
+                              ? thrust::raw_pointer_cast(m_wlse_priors_d.data())
+                              : nullptr,
+        .wlse_tau       = wlse_active ? wlse_tau : 0.0F,
+        .report_scores  = track_report ? report_scores.data() : nullptr,
+        .report_max_key = report_key_d,
     };
     if (m_cfg.get_use_boxcar_kadane()) {
         args.kadane_biases =
@@ -320,6 +385,12 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
                                                 4 * sizeof(uint32_t),
                                                 cudaMemcpyDeviceToHost, stream),
                                 "shift_add_score: statistics copy failed");
+    if (track_report) {
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(m_report_max_key_h.get(), report_key_d,
+                            sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
+            "shift_add_score: report_max copy failed");
+    }
     if (direct != nullptr) {
         cuda_utils::check_cuda_call(
             cudaEventRecord(m_stats_ready.get(), stream),
@@ -328,13 +399,13 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
     }
     cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
                                 "shift_add_score: sync failed");
-    return decode_stats(minmax, n_valid_out);
+    return decode_stats(minmax, n_valid_out,
+                        track_report ? report_max_out : nullptr);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-SizeType
-BasePruneDPFunctsCUDA<FoldTypeCUDA>::decode_stats(MinMaxFloat* minmax,
-                                                  SizeType* n_valid_out) const {
+SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::decode_stats(
+    MinMaxFloat* minmax, SizeType* n_valid_out, float* report_max_out) const {
     const uint32_t* const stats_h = m_stats_h.get();
     if (minmax != nullptr) {
         *minmax = {std::numeric_limits<float>::max(),
@@ -347,15 +418,22 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::decode_stats(MinMaxFloat* minmax,
     if (n_valid_out != nullptr) {
         *n_valid_out = stats_h[3];
     }
+    if (report_max_out != nullptr) {
+        *report_max_out = std::numeric_limits<float>::lowest();
+        if (m_report_max_key_h != nullptr && *m_report_max_key_h != 0U) {
+            *report_max_out =
+                std::bit_cast<float>(ep_score_key_bits(*m_report_max_key_h));
+        }
+    }
     return stats_h[0];
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::collect_shift_add_score(
-    MinMaxFloat& minmax, SizeType* n_valid_out) {
+    MinMaxFloat& minmax, SizeType* n_valid_out, float* report_max_out) {
     cuda_utils::check_cuda_call(cudaEventSynchronize(m_stats_ready.get()),
                                 "collect_shift_add_score: sync failed");
-    return decode_stats(&minmax, n_valid_out);
+    return decode_stats(&minmax, n_valid_out, report_max_out);
 }
 
 // Intermediate implementation for Taylor basis

@@ -26,10 +26,11 @@ S/N of its fold) and keeps the children above the threshold γ_s. A schedule
   S/N (`snr_final`) survives every stage.
 
 The scheme simulates the configured scoring statistic (`ScoreMode`:
-`boxcar_glrt` by default, or opt-in `double_boxcar_glrt`) over the mirrored
-log-odds boxcar widths (`ducy_max` in `(0, 1]`, `wtsp`). `use_boxcar_kadane` is
-rejected by `FFASearchConfig` and `EPSearchConfig` because Kadane scoring does
-not match the calibrated GLRT null distribution or wide-pulse coverage.
+`boxcar_glrt` by default, or opt-in `double_boxcar_glrt`, `boxcar_wlse_oup4`,
+`boxcar_wlse_ush6`) over the mirrored log-odds boxcar widths (`ducy_max` in
+`(0, 1]`, `wtsp`). `use_boxcar_kadane` is rejected by `FFASearchConfig` and
+`EPSearchConfig` because Kadane scoring does not match the calibrated GLRT
+null distribution or wide-pulse coverage.
 
 ### Boxcar S/N calibration (`snr_final`), `erf` reference profile, and `double_boxcar_glrt`
 
@@ -61,9 +62,34 @@ not match the calibrated GLRT null distribution or wide-pulse coverage.
   double-Gaussian H1 reference profile and solves the exact penalized amplitude
   inversion `a = min(T / Z1, sqrt((T^2 + c2) / S2))` so the noise-free combined
   score equals `snr_final`.
+- **Opt-in `boxcar_wlse_oup4` / `boxcar_wlse_ush6` modes (EP only):** Setting
+  `SharedOptions::score_mode` to `ScoreMode::kBoxcarWlseOup4` or
+  `ScoreMode::kBoxcarWlseUsh6` keeps the inner `(phase, width)` boxcar GLRT
+  scan unchanged and replaces only the final reduction across the `K` trial
+  widths with a stage-tempered log-sum-exp:
+  `S_s = M_max + log(sum_w pi_w exp(tau_s * (M_w - M_max))) / tau_s`, where
+  `tau_s = max(0.5, wlse_tau_scale * snr_final * sqrt((s + 2) / (M + 1)))`
+  from the nominal stage index `s` (`0..M-1`), `wlse_tau_scale` defaults to
+  `1.0`, and `pi_w` is computed in `double` from the deduplicated width bank
+  (`oup4`: tridiagonal `(R^4)^-1 1`; `ush6`: `(sum_j rho^6)^-1`; `K = 1` gives
+  `pi_0 = 1.0`), or supplied via `SharedOptions::wlse_priors`. Both DTS and
+  live CPU/CUDA EP use exact `std::exp`/`expf` and keep `S_s` strictly for
+  stage pruning while reporting raw `M_max` for final candidate S/N,
+  `harvest_min_snr`, winning widths, and `impulsive_veto`. Standalone FFA
+  rejects WLSE modes. `boxcar_wlse_ush6`, and `boxcar_wlse_oup4` with
+  `wlse_tau_scale = 0.78` at `nbins = 64`, regress on narrow/impulse pulses;
+  GPU wall-clock gains are small at `nbins <= 64`, and overloaded
+  bright-source bands can evaluate more leaves (see
+  [performance.md](performance.md)). Manual `DynamicThresholdScheme` ->
+  `EPMultiPass` runs must pass identical `target_snr`, `wlse_tau_scale`, and
+  `wlse_priors` to both the scheme and `PulsarSearchConfig`; `wlse_tau_scale`
+  and `wlse_priors` are C++/Python API options and cannot be set in TOML.
 - **Plan cache version `1.25.0`:** `EPRegionPlanner` writes
   `ep_plan_cache_version = "1.25.0"`, records and validates `score_mode` on
-  cache load, and stores `profile_boxcar_s0` on each chunk group.
+  cache load, and stores `profile_boxcar_s0` on each chunk group. For WLSE
+  modes, the cache also records and validates `wlse_version`,
+  `wlse_tau_scale`, `nsegments`, `has_custom_wlse_priors`, and per-chunk
+  `wlse_widths` / `wlse_priors` datasets.
 
 The objective is to minimise the cost per detection L = C / Pd subject to
 Pd ≥ `min_pd`. A Pd above `min_pd` is allowed when it lowers L (short patterns
@@ -395,9 +421,11 @@ default solve, reported `met`).
 `ref_ducy` is the reference pulse's full width at a tenth of maximum (FWTM),
 in turns: the simulated pulse is a bin-integrated wrapped Gaussian of rms width
 σ = `ref_ducy` / (2 sqrt(2 ln 10)). For a pulse of measured FWHM duty d, set
-`ref_ducy` = sqrt(ln 10 / ln 2) d ≈ 1.82 d. `SharedOptions::score_mode`
-(`kBoxcarGlrt` or `kDoubleBoxcarGlrt`) and optional `SharedOptions::double_profile`
-(`DoubleProfileSpec`) apply to all three modes (`improved`, `shared`, `descent`).
+`ref_ducy` = sqrt(ln 10 / ln 2) d ≈ 1.82 d. `SharedOptions::score_mode` (`kBoxcarGlrt`, `kDoubleBoxcarGlrt`,
+`kBoxcarWlseOup4`, or `kBoxcarWlseUsh6`), `SharedOptions::wlse_tau_scale`,
+`SharedOptions::wlse_priors`, and optional `SharedOptions::double_profile`
+(`DoubleProfileSpec`) apply to all three modes (`improved`, `shared`,
+`descent`).
 
 The bin width is the resolution at which the search trades Pd against cost,
 and it matters most for L. Run time and run() memory grow linearly with

@@ -103,14 +103,16 @@ chunk's `param_limits`, `(nparams, 2)` as `[min, max]` in `param_names`
 order). It is 0 for FFA rows and for spools written before `param_limits`.
 
 The candidate score is the existing run `scores` value: maximum boxcar S/N of
-the final reintegrated fold under the configured `score_mode`. `scores_ep`
-remains the pruning-score diagnostic. Candidate options and S/N selection do not
-change pruning thresholds, survivor decisions or RNG streams. Width identity is
-recovered from the final folds using the same backend scorer; the first
-configured width wins an exact tie. In `score_mode = "double_boxcar_glrt"`,
-`final_widths` / `width` records `w1 + w2` (the combined width of the winning
-pair) whenever the double-boxcar branch wins. Each run now saves this identity
-in `width`; a chunk saves `scoring_widths`.
+the final reintegrated fold under the configured `score_mode` (raw `M_max`
+single-boxcar GLRT for both `boxcar_glrt` and the EP-only `boxcar_wlse_*`
+modes). `scores_ep` remains the pruning-score diagnostic. Candidate options
+and S/N selection do not change pruning thresholds, survivor decisions or RNG
+streams. Width identity is recovered from the final folds using the same
+backend scorer; the first configured width wins an exact tie. In
+`score_mode = "double_boxcar_glrt"`, `final_widths` / `width` records
+`w1 + w2` (the combined width of the winning pair) whenever the double-boxcar
+branch wins. Each run now saves this identity in `width`; a chunk saves
+`scoring_widths`.
 
 ### Unified GLRT scoring and `score_mode`
 
@@ -143,6 +145,17 @@ When the double branch wins, EP `final_widths` and `width` record `w1 + w2`;
 FFA `width` records the narrowest configured trial width `>= w1 + w2`, or the
 widest trial width when `w1 + w2` exceeds it (FFA scores are stored per
 configured width).
+
+Setting `score_mode = "boxcar_wlse_oup4"` or `"boxcar_wlse_ush6"` (EP only;
+rejected by FFA) enables opt-in width-marginalised log-sum-exp pruning
+(`docs/dts.md`) with optional `wlse_tau_scale` (default `1.0`) and
+`wlse_priors` overrides. Only the stage pruning decision uses `S_wlse`; final
+reintegrated candidate scores, `winning_widths`, `harvest_min_snr`, and
+`impulsive_veto` always use raw single-boxcar `M_max`. Note that
+`boxcar_wlse_ush6` (and `boxcar_wlse_oup4` at `wlse_tau_scale = 0.78`,
+`nbins = 64`) regresses on narrow/impulse pulses; GPU wall-clock gains are
+small at `nbins <= 64` and overloaded bright-source bands can evaluate more
+leaves (see [performance.md](performance.md)).
 
 This increment supports full-observation Taylor searches (acceleration, jerk,
 snap, and the five-parameter circular-orbit search through crackle), with or

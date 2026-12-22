@@ -19,6 +19,7 @@
 
 #include "lib/common/dispatch.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/thresholds_engine.hpp"
 
@@ -47,13 +48,17 @@ make_thresholds_engine(std::span<const float> branching_pattern,
                        bool simulate,
                        const SharedOptions& shared,
                        Exec exec) {
+    validate_wlse_mode_compat(shared.score_mode,
+                              static_cast<double>(shared.wlse_tau_scale),
+                              shared.wlse_priors);
     if (exec.backend == Backend::kCPU) {
         return detail::make_thresholds_cpu(
             branching_pattern, ref_ducy, nbins, ntrials, nprobs, prob_min,
             snr_final, nthresholds, ducy_max, wtsp, beam_width, trials_start,
             mode, exec.nthreads, seed, simulate, guess, shared.min_pd,
             shared.w_terminal, shared.beam_sigma, shared.reach_sigma,
-            shared.score_mode, shared.double_profile);
+            shared.score_mode, shared.double_profile, shared.wlse_tau_scale,
+            shared.wlse_priors);
     }
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
@@ -62,7 +67,8 @@ make_thresholds_engine(std::span<const float> branching_pattern,
             snr_final, nthresholds, ducy_max, wtsp, beam_width, trials_start,
             mode, batch_size, exec.device, seed, simulate, guess, shared.min_pd,
             shared.w_terminal, shared.beam_sigma, shared.reach_sigma,
-            shared.score_mode, shared.double_profile);
+            shared.score_mode, shared.double_profile, shared.wlse_tau_scale,
+            shared.wlse_priors);
     }
 #endif
     (void)batch_size;

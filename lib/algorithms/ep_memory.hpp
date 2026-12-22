@@ -153,6 +153,9 @@ struct EPMemoryContext {
     /// RFI control is active (pulsar mask or harvest): the CUDA policy counts
     /// its device buffers.
     bool rfi_active{false};
+    /// Width-marginalised log-sum-exp pruning is active (counts the raw
+    /// M_max report-score buffer when harvest or impulsive veto tracks it).
+    bool wlse_active{false};
     EPMemoryKind kind{EPMemoryKind::kCpu};
     /// CUDA policy: the device the sweep runs on.
     int device{0};
@@ -479,9 +482,12 @@ SizeType ep_cuda_ep_workspace_bytes(const EPMemoryContext& ctx,
                                 (ncoords_ffa * sizeof(float));
     const SizeType segment_bytes =
         nsegments * (sizeof(std::uint32_t) + (2 * sizeof(double)));
+    const SizeType wlse_report_bytes = (ctx.wlse_active && ctx.harvest.enabled)
+                                           ? (max_batch_size * sizeof(float))
+                                           : 0;
 
     return world_tree_bytes + prune_bytes + branch_bytes + cub_bytes +
-           seed_bytes + segment_bytes;
+           seed_bytes + segment_bytes + wlse_report_bytes;
 }
 
 /// Per-group device bytes of the CUDA policy: the EP workspace plus the
@@ -632,11 +638,15 @@ SizeType ep_thread_bytes(const EPMemoryContext& ctx,
         return ep_cuda_workspace_bytes<FoldType>(
             ctx, nbins, nsegments, ncoords_ffa, max_sugg, branch_max);
     }
+    const SizeType wlse_report_bytes =
+        (ctx.wlse_active && (ctx.harvest.enabled || ctx.rfi_active))
+            ? (ctx.batch_size * branch_max * sizeof(float))
+            : 0;
     return ep_workspace_bytes<FoldType>(ctx.nparams, nbins, nsegments,
                                         ncoords_ffa, max_sugg, branch_max,
                                         ctx.batch_size) +
            ep_harvest_bytes<FoldType>(ctx.nparams, nbins, ctx.harvest) +
-           max_sugg * sizeof(std::uint32_t) +
+           wlse_report_bytes + max_sugg * sizeof(std::uint32_t) +
            held_leaves * ep_held_leaf_bytes(ctx.nparams);
 }
 

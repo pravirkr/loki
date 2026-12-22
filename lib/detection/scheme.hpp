@@ -437,6 +437,43 @@ struct DtsDoubleScorer {
                      int nthreads) const;
 };
 
+/// Homoscedastic CPU WLSE boxcar scorer for DTS (H0 and H1).
+struct DtsWlseScorer {
+    struct Entry {
+        uint32_t k{1};
+        float hb{0.0F};
+        float pi_pos{0.0F};
+        float pi_neg{0.0F};
+        uint8_t flags{0};
+    };
+
+    SizeType nbins{0};
+    SizeType max_k{1};
+    SizeType nwidths{0};
+    std::vector<Entry> entries;
+
+    DtsWlseScorer() = default;
+    DtsWlseScorer(SizeType nbins_in,
+                  std::span<const SizeType> widths,
+                  std::span<const float> priors);
+
+    /// Score one homoscedastic profile `x[0..nbins-1]` with noise std
+    /// `stdnoise` and stage temperature `wlse_tau`, using caller scratch `pc`
+    /// of length >= nbins + max_k + 1.
+    [[nodiscard]] float score_one(std::span<const float> x,
+                                  float stdnoise,
+                                  float wlse_tau,
+                                  std::span<float> pc) const noexcept;
+
+    /// Score `nprofiles` contiguous profiles of length `nbins`.
+    void score_batch(std::span<const float> folds,
+                     std::span<float> scores,
+                     SizeType nprofiles,
+                     float stdnoise,
+                     float wlse_tau,
+                     int nthreads) const;
+};
+
 /// Backend-neutral online Lee-Whiteley distinct-ancestor variance accumulator
 /// for paired_union_audit() under keep-one + refill-iid resampling.
 class PairedAuditAccumulator {

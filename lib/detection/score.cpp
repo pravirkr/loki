@@ -181,20 +181,26 @@ std::string_view to_string(ScoreMode mode) noexcept {
         return "boxcar_glrt";
     case ScoreMode::kDoubleBoxcarGlrt:
         return "double_boxcar_glrt";
+    case ScoreMode::kBoxcarWlseOup4:
+        return "boxcar_wlse_oup4";
+    case ScoreMode::kBoxcarWlseUsh6:
+        return "boxcar_wlse_ush6";
     }
     return "unknown";
 }
 
 ScoreMode parse_score_mode(std::string_view name) {
     for (const auto mode :
-         {ScoreMode::kBoxcarGlrt, ScoreMode::kDoubleBoxcarGlrt}) {
+         {ScoreMode::kBoxcarGlrt, ScoreMode::kDoubleBoxcarGlrt,
+          ScoreMode::kBoxcarWlseOup4, ScoreMode::kBoxcarWlseUsh6}) {
         if (name == to_string(mode)) {
             return mode;
         }
     }
     throw std::invalid_argument(
-        fmt::format("Unknown score_mode '{}'. Expected 'boxcar_glrt' or "
-                    "'double_boxcar_glrt'",
+        fmt::format("Unknown score_mode '{}'. Expected 'boxcar_glrt', "
+                    "'double_boxcar_glrt', 'boxcar_wlse_oup4', or "
+                    "'boxcar_wlse_ush6'",
                     name));
 }
 
@@ -681,6 +687,11 @@ void snr_boxcar_3d_max(std::span<const float> folds,
                        ScoreMode score_mode,
                        float double_c2,
                        Exec exec) {
+    if (is_wlse_score_mode(score_mode)) {
+        throw std::invalid_argument(
+            "snr_boxcar_3d_max: WLSE score modes require stage-indexed "
+            "EP/DTS pruning and are not supported for single-stage scoring");
+    }
     error_check::check(utils::is_finite(double_c2) && double_c2 >= 0.0F,
                        "snr_boxcar_3d_max: double_c2 must be finite and >= 0");
     if (exec.backend == Backend::kCPU) {

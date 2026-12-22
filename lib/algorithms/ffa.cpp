@@ -78,6 +78,7 @@ template <SupportedFoldType FoldType> class FFA<FoldType>::Impl {
 public:
     Impl(const search::FFASearchConfig& cfg, bool show_progress, Exec exec)
         : m_exec(exec),
+          m_score_mode(cfg.get_score_mode()),
           m_engine(make_ffa_engine<FoldType>(cfg, show_progress, exec)) {}
 
     Impl(memory::FFAWorkspace<FoldType>& workspace,
@@ -86,6 +87,7 @@ public:
          bool show_progress,
          Exec exec)
         : m_exec(exec),
+          m_score_mode(cfg.get_score_mode()),
           m_engine(make_ffa_engine<FoldType>(
               workspace, fft_manager, cfg, show_progress, exec)) {}
 
@@ -115,6 +117,11 @@ public:
                         float threshold,
                         std::span<const SizeType> widths,
                         std::vector<detection::SnrHit>& hits) {
+        if (detection::is_wlse_score_mode(m_score_mode)) {
+            throw std::invalid_argument(
+                "FFA::execute_scored: WLSE score modes are EP-only and not "
+                "supported for standalone FFA scoring");
+        }
         m_engine->execute_scored(ts_e, ts_v, threshold, widths, hits);
     }
     void execute(std::span<const float> ts_e,
@@ -148,6 +155,7 @@ public:
 
 private:
     Exec m_exec;
+    detection::ScoreMode m_score_mode{detection::ScoreMode::kBoxcarGlrt};
     std::unique_ptr<detail::FFAEngine<FoldType>> m_engine;
 
     void check_device(const Device& view, std::string_view what) const {
@@ -293,6 +301,11 @@ compute_ffa_scores(std::span<const float> ts_e,
                    bool quiet,
                    bool show_progress,
                    Exec exec) {
+    if (detection::is_wlse_score_mode(cfg.get_score_mode())) {
+        throw std::invalid_argument(
+            "compute_ffa_scores: WLSE score modes are EP-only and not "
+            "supported for standalone FFA searches");
+    }
     const timing::QuietScope quiet_scope(quiet);
     if (exec.backend == Backend::kCPU) {
         auto [fold, ffa_plan] =

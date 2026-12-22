@@ -29,10 +29,16 @@ void bind_scores(py::module_& m) {
         m_scores, "ScoreMode",
         "Scoring statistic used by FFA, EP, DTS, and refold.")
         .value("BoxcarGlrt", detection::ScoreMode::kBoxcarGlrt)
-        .value("DoubleBoxcarGlrt", detection::ScoreMode::kDoubleBoxcarGlrt);
+        .value("DoubleBoxcarGlrt", detection::ScoreMode::kDoubleBoxcarGlrt)
+        .value("BoxcarWlseOup4", detection::ScoreMode::kBoxcarWlseOup4)
+        .value("BoxcarWlseUsh6", detection::ScoreMode::kBoxcarWlseUsh6);
     m_scores.def(
         "parse_score_mode", &detection::parse_score_mode, py::arg("name"),
-        "Parse a score mode name: 'boxcar_glrt' or 'double_boxcar_glrt'.");
+        "Parse a score mode name: 'boxcar_glrt', 'double_boxcar_glrt', "
+        "'boxcar_wlse_oup4', or 'boxcar_wlse_ush6'.");
+    m_scores.def("is_wlse_score_mode", &detection::is_wlse_score_mode,
+                 py::arg("mode"),
+                 "Return True if mode is a WLSE EP pruning statistic.");
     m_scores.def(
         "score_mode_to_string",
         [](detection::ScoreMode mode) {

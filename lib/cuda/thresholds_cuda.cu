@@ -118,13 +118,20 @@ __global__ void simulate_folds_init_kernel(float* __restrict__ folds_sim,
 
 static_assert(kBoxNeedPos == kCanonNeedPos && kBoxNeedNeg == kCanonNeedNeg);
 
-std::vector<BoxWidth> make_box_widths(std::span<const SizeType> widths,
-                                      SizeType nbins,
-                                      SizeType& max_k) {
+std::vector<BoxWidth>
+make_box_widths(std::span<const SizeType> widths,
+                SizeType nbins,
+                SizeType& max_k,
+                std::span<const float> logical_priors = {},
+                std::vector<float2>* canon_priors_out = nullptr) {
     const auto plan = detail::build_canonical_widths(widths, nbins);
     max_k           = plan.max_k;
     std::vector<BoxWidth> out;
     out.reserve(plan.entries.size());
+    if (canon_priors_out != nullptr) {
+        canon_priors_out->clear();
+        canon_priors_out->reserve(plan.entries.size());
+    }
     const auto n = static_cast<float>(nbins);
     for (const auto& entry : plan.entries) {
         const auto k  = static_cast<float>(entry.k);
@@ -132,6 +139,17 @@ std::vector<BoxWidth> make_box_widths(std::span<const SizeType> widths,
         const float b = k * h / (n - k);
         out.push_back(
             BoxWidth{entry.k, h + b, b, static_cast<uint32_t>(entry.flags)});
+        if (canon_priors_out != nullptr && !logical_priors.empty()) {
+            const float pi_pos =
+                ((entry.flags & kCanonNeedPos) != 0U && entry.pos_iw >= 0)
+                    ? logical_priors[static_cast<SizeType>(entry.pos_iw)]
+                    : 0.0F;
+            const float pi_neg =
+                ((entry.flags & kCanonNeedNeg) != 0U && entry.neg_iw >= 0)
+                    ? logical_priors[static_cast<SizeType>(entry.neg_iw)]
+                    : 0.0F;
+            canon_priors_out->push_back(make_float2(pi_pos, pi_neg));
+        }
     }
     return out;
 }
@@ -920,7 +938,9 @@ public:
         float beam_sigma,
         float reach_sigma,
         ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
-        std::optional<DoubleProfileSpec> double_profile = std::nullopt)
+        std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+        float wlse_tau_scale                            = 1.0F,
+        std::span<const float> wlse_priors              = {})
         : m_branching_pattern(branching_pattern.begin(),
                               branching_pattern.end()),
           m_ref_ducy(ref_ducy),
@@ -932,12 +952,15 @@ public:
           m_trials_start(trials_start),
           m_mode(dynamic_threshold_mode_from_string(mode)),
           m_score_mode(score_mode),
+          m_wlse_tau_scale(wlse_tau_scale),
           m_batch_size(batch_size),
           m_device_id(device_id),
           m_seed(seed.value_or(std::random_device{}())),
           m_nbins(nbins),
           m_guess(guess),
           m_simulate(simulate) {
+        detail::validate_wlse_mode_compat(
+            m_score_mode, static_cast<double>(wlse_tau_scale), wlse_priors);
         const auto beam_guess = detail::beam_guess_from_string(guess);
         const bool shared     = is_shared_family(m_mode);
         if (m_simulate) {
@@ -1027,6 +1050,10 @@ public:
                 m_box_score_widths, snr_final, m_double_c2);
             m_bias_snr = amp / static_cast<float>(std::sqrt(m_nstages + 1));
         } else {
+            if (is_wlse_score_mode(m_score_mode)) {
+                m_wlse_priors = detail::compute_wlse_priors(
+                    m_nbins, m_box_score_widths, m_score_mode, wlse_priors);
+            }
             m_bias_snr = compute_bias_snr(snr_final, m_profile_s0, m_nstages);
         }
         m_nh1      = std::min<SizeType>(kSharedH1PerTrial * m_ntrials,
@@ -1037,9 +1064,14 @@ public:
         // is finalized below; pilot H1 scores do not depend on m_thresholds_d).
         m_profile_d = m_profile;
         m_probs_d   = m_probs;
-        const auto boxes =
-            make_box_widths(m_box_score_widths, m_nbins, m_max_canon_width);
+        std::vector<float2> wlse_priors_canon;
+        const auto boxes = make_box_widths(
+            m_box_score_widths, m_nbins, m_max_canon_width, m_wlse_priors,
+            is_wlse_score_mode(m_score_mode) ? &wlse_priors_canon : nullptr);
         m_box_score_widths_d = boxes;
+        if (is_wlse_score_mode(m_score_mode)) {
+            m_wlse_priors_d = wlse_priors_canon;
+        }
         std::vector<BoxWidth> by_len(m_nbins + 1, BoxWidth{0, 0.0F, 0.0F, 0U});
         for (const auto& box : boxes) {
             by_len[box.w] = box;
@@ -1374,7 +1406,13 @@ public:
         return plans;
     }
 
-    TrialSimParams trial_sim_params(float var_in, float var_add) const {
+    TrialSimParams
+    trial_sim_params(float var_in, float var_add, SizeType stage) const {
+        const float wlse_tau =
+            is_wlse_score_mode(m_score_mode)
+                ? detail::wlse_stage_tau(m_snr_final, stage, m_nstages,
+                                         m_wlse_tau_scale)
+                : 0.0F;
         return TrialSimParams{
             .profile    = thrust::raw_pointer_cast(m_profile_d.data()),
             .widths     = thrust::raw_pointer_cast(m_box_score_widths_d.data()),
@@ -1387,12 +1425,19 @@ public:
             .var_add      = var_add,
             .seed         = m_seed,
             .double_c2    = m_double_c2,
-            .use_double   = m_use_double};
+            .use_double   = m_use_double,
+            .wlse_priors =
+                m_wlse_priors_d.empty()
+                    ? nullptr
+                    : thrust::raw_pointer_cast(m_wlse_priors_d.data()),
+            .wlse_tau     = wlse_tau,
+            .wlse_nwidths = static_cast<uint32_t>(m_box_score_widths.size())};
     }
 
     template <typename F> void with_scorer(F&& f) const {
         dispatch_scorer(m_nbins, m_nbins_padded, m_max_canon_width,
                         /*allow_reg=*/m_score_mode == ScoreMode::kBoxcarGlrt,
+                        /*use_wlse=*/is_wlse_score_mode(m_score_mode),
                         std::forward<F>(f));
     }
 
@@ -1589,8 +1634,9 @@ public:
                         thrust::raw_pointer_cast(n_parents_d.data()),
                         thrust::raw_pointer_cast(rng_state_d.data()), sim[prev],
                         ntrials_desc[prev], src_desc[prev], idx_desc[prev],
-                        sim[cur], scores, trial_sim_params(var_in, var_add),
-                        ntrials, nprobs, nbranch);
+                        sim[cur], scores,
+                        trial_sim_params(var_in, var_add, istage), ntrials,
+                        nprobs, nbranch);
                 });
                 cuda_utils::check_last_cuda_error(
                     "simulate_score_parents_kernel");
@@ -1654,6 +1700,10 @@ public:
         file.createAttribute("score_mode",
                              std::string(detection::to_string(m_score_mode)));
         file.createAttribute("double_c2", m_double_c2);
+        if (is_wlse_score_mode(m_score_mode)) {
+            file.createAttribute("wlse_tau_scale", m_wlse_tau_scale);
+            file.createDataSet("wlse_priors", m_wlse_priors);
+        }
         file.createAttribute("guess", m_guess);
         file.createAttribute("seed", m_seed);
         file.createAttribute("batch_size", m_batch_size);
@@ -1832,7 +1882,7 @@ public:
         const dim3 grid((nthreads + kBlock - 1) / kBlock);
         cuda_utils::check_kernel_launch_params(grid, dim3(kBlock));
         for (SizeType istage = 0; istage < m_nstages; ++istage) {
-            TrialSimParams params = trial_sim_params(var_in, kVarAdd);
+            TrialSimParams params = trial_sim_params(var_in, kVarAdd, istage);
             params.seed           = eval_seed;
             uint32_t* n_in =
                 thrust::raw_pointer_cast(counts.data()) + (2 * istage);
@@ -1950,7 +2000,7 @@ public:
         float* cur_in           = thrust::raw_pointer_cast(buf_a.data());
         float* cur_out          = thrust::raw_pointer_cast(buf_b.data());
         for (SizeType istage = 0; istage < m_nstages; ++istage) {
-            TrialSimParams params = trial_sim_params(var_in, kVarAdd);
+            TrialSimParams params = trial_sim_params(var_in, kVarAdd, istage);
             params.seed           = seed;
             uint32_t* n_in =
                 thrust::raw_pointer_cast(counts.data()) + (2 * istage);
@@ -2097,7 +2147,7 @@ public:
         uint32_t* root_in_ptr   = thrust::raw_pointer_cast(root_in.data());
 
         for (SizeType istage = 0; istage < m_nstages; ++istage) {
-            TrialSimParams params = trial_sim_params(var_in, kVarAdd);
+            TrialSimParams params = trial_sim_params(var_in, kVarAdd, istage);
             params.seed           = seed;
             const auto stage_u    = static_cast<uint32_t>(istage);
             with_scorer([&]<typename Scorer>() {
@@ -2336,7 +2386,8 @@ public:
 
             for (SizeType istage = 0; istage < m_nstages && n_active > 0U;
                  ++istage) {
-                TrialSimParams params    = trial_sim_params(var_in, kVarAdd);
+                TrialSimParams params =
+                    trial_sim_params(var_in, kVarAdd, istage);
                 params.seed              = seed;
                 const uint32_t* slot_ptr = use_slot_map ? slot_out : nullptr;
                 with_scorer([&]<typename Scorer>() {
@@ -2484,8 +2535,9 @@ public:
             float* cur_in           = thrust::raw_pointer_cast(folds[0].data());
             float* cur_out          = thrust::raw_pointer_cast(folds[1].data());
             for (SizeType istage = 0; istage < m_nstages; ++istage) {
-                TrialSimParams params = trial_sim_params(var_in, kVarAdd);
-                params.seed           = seed;
+                TrialSimParams params =
+                    trial_sim_params(var_in, kVarAdd, istage);
+                params.seed = seed;
                 const dim3 grid((live_u + kBlock - 1U) / kBlock);
                 cuda_utils::check_kernel_launch_params(grid, dim3(kBlock));
                 float* scores = thrust::raw_pointer_cast(matrix.data()) +
@@ -2521,6 +2573,8 @@ private:
     ScoreMode m_score_mode{ScoreMode::kBoxcarGlrt};
     float m_double_c2{0.0F};
     uint32_t m_use_double{0U};
+    float m_wlse_tau_scale{1.0F};
+    std::vector<float> m_wlse_priors;
     SizeType m_batch_size;
     int m_device_id;
     uint64_t m_seed;
@@ -2575,6 +2629,7 @@ private:
     thrust::device_vector<BoxWidth> m_box_score_widths_d;
     // Box widths indexed by length (w == 0: not a width), size nbins + 1.
     thrust::device_vector<BoxWidth> m_box_by_len_d;
+    thrust::device_vector<float2> m_wlse_priors_d;
 
     // State grid [nstages x nthresholds x nprobs] and the per-cell winner
     // keys of the stage being processed (kEmptyKey between stages).
@@ -2704,7 +2759,9 @@ public:
         float beam_sigma,
         float reach_sigma,
         ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
-        std::optional<DoubleProfileSpec> double_profile = std::nullopt)
+        std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+        float wlse_tau_scale                            = 1.0F,
+        std::span<const float> wlse_priors              = {})
         : m_impl(branching_pattern,
                  ref_ducy,
                  nbins,
@@ -2728,7 +2785,9 @@ public:
                  beam_sigma,
                  reach_sigma,
                  score_mode,
-                 double_profile) {}
+                 double_profile,
+                 wlse_tau_scale,
+                 wlse_priors) {}
 
     std::vector<SizeType>
     get_current_thresholds_idx(SizeType istage) const override {
@@ -2844,12 +2903,15 @@ make_thresholds_gpu(std::span<const float> branching_pattern,
                     float beam_sigma,
                     float reach_sigma,
                     ScoreMode score_mode,
-                    std::optional<DoubleProfileSpec> double_profile) {
+                    std::optional<DoubleProfileSpec> double_profile,
+                    float wlse_tau_scale,
+                    std::span<const float> wlse_priors) {
     return std::make_unique<ThresholdsCudaEngine>(
         branching_pattern, ref_ducy, nbins, ntrials, nprobs, prob_min,
         snr_final, nthresholds, ducy_max, wtsp, beam_width, trials_start, mode,
         batch_size, device_id, seed, simulate, guess, min_pd, w_terminal,
-        beam_sigma, reach_sigma, score_mode, double_profile);
+        beam_sigma, reach_sigma, score_mode, double_profile, wlse_tau_scale,
+        wlse_priors);
 }
 } // namespace detail
 

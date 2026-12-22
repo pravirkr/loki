@@ -32,6 +32,7 @@
 #include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/double_boxcar.hpp"
 #include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
@@ -140,7 +141,9 @@ public:
         float beam_sigma,
         float reach_sigma,
         ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
-        std::optional<DoubleProfileSpec> double_profile = std::nullopt)
+        std::optional<DoubleProfileSpec> double_profile = std::nullopt,
+        float wlse_tau_scale                            = 1.0F,
+        std::span<const float> wlse_priors              = {})
         : m_branching_pattern(branching_pattern.begin(),
                               branching_pattern.end()),
           m_ref_ducy(ref_ducy),
@@ -157,8 +160,11 @@ public:
           m_guess(guess),
           m_mode(mode),
           m_score_mode(score_mode),
+          m_wlse_tau_scale(wlse_tau_scale),
           m_guide_width(beam_sigma),
           m_guide_reach(reach_sigma) {
+        detail::validate_wlse_mode_compat(
+            m_score_mode, static_cast<double>(wlse_tau_scale), wlse_priors);
         if (!is_shared_family(mode)) {
             throw std::invalid_argument(
                 "ThresholdsSharedCpuEngine: mode 'shared' only");
@@ -210,7 +216,8 @@ public:
             branching_pattern, ref_ducy, nbins, ntrials, 2, 0.5F, snr_final,
             nthresholds, ducy_max, wtsp, beam_width, trials_start, "improved",
             m_nthreads, m_seed, /*simulate=*/false, "analytic", 0.1F, 0.0F,
-            3.0F, 1.0F, m_score_mode, double_profile);
+            3.0F, 1.0F, m_score_mode, double_profile, wlse_tau_scale,
+            wlse_priors);
         m_profile.assign(nbins, 0.0F);
         if (double_profile.has_value()) {
             detail::generate_double_folded_profile(m_profile, nbins,
@@ -237,6 +244,11 @@ public:
                                                    /*multi_stage=*/true);
             m_double_scorer = detail::DtsDoubleScorer(
                 m_nbins, m_box_score_widths, m_double_c2);
+        } else if (is_wlse_score_mode(m_score_mode)) {
+            m_wlse_priors = detail::compute_wlse_priors(
+                m_nbins, m_box_score_widths, m_score_mode, wlse_priors);
+            m_wlse_scorer = detail::DtsWlseScorer(m_nbins, m_box_score_widths,
+                                                  m_wlse_priors);
         }
         m_nh1      = std::min<SizeType>(kSharedH1PerTrial * m_ntrials,
                                         SizeType{1} << 20U);
@@ -455,6 +467,10 @@ public:
         file.createAttribute("score_mode",
                              std::string(detection::to_string(m_score_mode)));
         file.createAttribute("double_c2", m_double_c2);
+        if (is_wlse_score_mode(m_score_mode)) {
+            file.createAttribute("wlse_tau_scale", m_wlse_tau_scale);
+            file.createDataSet("wlse_priors", m_wlse_priors);
+        }
         file.createAttribute("guess", m_guess);
         file.createAttribute("seed", m_seed);
         file.createAttribute("nthreads", m_nthreads);
@@ -623,11 +639,15 @@ private:
         std::vector<float> noise(m_ntrials * m_nbins);
         std::vector<detection::BoxcarWidthsCache> caches(
             static_cast<SizeType>(m_nthreads), *m_box_cache);
-        std::vector<std::vector<float>> double_pcs;
+        std::vector<std::vector<float>> scratch_pcs;
         if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
-            double_pcs.assign(
+            scratch_pcs.assign(
                 static_cast<SizeType>(m_nthreads),
                 std::vector<float>(m_nbins + m_double_scorer.max_k + 1));
+        } else if (is_wlse_score_mode(m_score_mode)) {
+            scratch_pcs.assign(
+                static_cast<SizeType>(m_nthreads),
+                std::vector<float>(m_nbins + m_wlse_scorer.max_k + 1));
         }
 
         progress::ProgressTracker bar("Computing scheme (shared)", m_nstages,
@@ -706,9 +726,14 @@ private:
 
             // Every parent's population, one stage on, and its scores.
             const float stdnoise = std::sqrt(var_in + 1.0F);
-            const auto n_sim     = static_cast<std::int64_t>(parents.size()) *
-                                   static_cast<std::int64_t>(ntrials);
-            const auto istage_u  = static_cast<uint32_t>(istage);
+            const float wlse_tau =
+                is_wlse_score_mode(m_score_mode)
+                    ? detail::wlse_stage_tau(m_snr_final, istage, m_nstages,
+                                             m_wlse_tau_scale)
+                    : 0.0F;
+            const auto n_sim    = static_cast<std::int64_t>(parents.size()) *
+                                  static_cast<std::int64_t>(ntrials);
+            const auto istage_u = static_cast<uint32_t>(istage);
             // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
             for (std::int64_t item = 0; item < n_sim; ++item) {
@@ -759,7 +784,11 @@ private:
                 if (m_score_mode == ScoreMode::kDoubleBoxcarGlrt) {
                     m_scores[out_row] = m_double_scorer.score_one(
                         std::span<const float>(out, m_nbins), stdnoise,
-                        double_pcs[tid]);
+                        scratch_pcs[tid]);
+                } else if (is_wlse_score_mode(m_score_mode)) {
+                    m_scores[out_row] = m_wlse_scorer.score_one(
+                        std::span<const float>(out, m_nbins), stdnoise,
+                        wlse_tau, scratch_pcs[tid]);
                 } else {
                     m_scores[out_row] = detection::snr_boxcar_max_with_cache(
                         std::span<const float>(out, m_nbins), m_nbins,
@@ -932,6 +961,9 @@ private:
     ScoreMode m_score_mode{ScoreMode::kBoxcarGlrt};
     float m_double_c2{0.0F};
     detail::DtsDoubleScorer m_double_scorer;
+    float m_wlse_tau_scale{1.0F};
+    std::vector<float> m_wlse_priors;
+    detail::DtsWlseScorer m_wlse_scorer;
     float m_guide_width;
     float m_guide_reach;
 
@@ -994,12 +1026,15 @@ make_thresholds_shared_cpu(std::span<const float> branching_pattern,
                            float beam_sigma,
                            float reach_sigma,
                            ScoreMode score_mode,
-                           std::optional<DoubleProfileSpec> double_profile) {
+                           std::optional<DoubleProfileSpec> double_profile,
+                           float wlse_tau_scale,
+                           std::span<const float> wlse_priors) {
     return std::make_unique<ThresholdsSharedCpuEngine>(
         branching_pattern, ref_ducy, nbins, ntrials, nprobs, snr_final,
         nthresholds, ducy_max, wtsp, beam_width, trials_start, nthreads, seed,
         guess, dynamic_threshold_mode_from_string(mode), min_pd, w_terminal,
-        beam_sigma, reach_sigma, score_mode, double_profile);
+        beam_sigma, reach_sigma, score_mode, double_profile, wlse_tau_scale,
+        wlse_priors);
 }
 
 } // namespace detail

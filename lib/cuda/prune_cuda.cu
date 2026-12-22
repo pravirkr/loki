@@ -43,6 +43,7 @@
 #include "lib/detail/psr_utils.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
@@ -707,6 +708,7 @@ private:
     thrust::device_vector<double> m_harvest_leaves_d;
     thrust::device_vector<float> m_harvest_scores_d;
     thrust::device_vector<FoldTypeCUDA> m_harvest_folds_d;
+    thrust::device_vector<float> m_branched_report_scores_d;
     const InjectionTruth* m_truth{nullptr};
     thrust::device_vector<DeviceTraceBlock> m_trace_blocks_d;
     search::detail::LateArchive<HostFoldT> m_late_archive;
@@ -856,6 +858,7 @@ private:
         SizeType start{0};
         SizeType capacity{0};
         SizeType n{0};
+        bool scores_linear{false}; ///< true: scores indexed linearly at [0..n)
     };
 
     /**
@@ -884,8 +887,11 @@ private:
         cuda_utils::check_cuda_call(
             cudaMemsetAsync(count_d, 0, sizeof(unsigned long long), m_stream),
             "EP harvest count reset failed");
+        const SizeType score_start =
+            src.scores_linear ? SizeType{0} : src.start;
+        const SizeType score_cap = src.scores_linear ? src.n : src.capacity;
         kernel_list_harvest<<<rfi_grid(src.n), kRfiBlock, 0, m_stream>>>(
-            src.scores, src.flags, src.start, src.capacity, src.n, threshold,
+            src.scores, src.flags, score_start, score_cap, src.n, threshold,
             list_d, count_d);
         cuda_utils::check_last_cuda_error("EP harvest list kernel failed");
         unsigned long long n_cand = 0;
@@ -916,7 +922,7 @@ private:
                 src.leaves, leaves_stride, src.start, src.capacity, list_d, k,
                 thrust::raw_pointer_cast(m_harvest_leaves_d.data()));
         kernel_gather_rows<float><<<rfi_grid(k), kRfiBlock, 0, m_stream>>>(
-            src.scores, 1, src.start, src.capacity, list_d, k,
+            src.scores, 1, score_start, score_cap, list_d, k,
             thrust::raw_pointer_cast(m_harvest_scores_d.data()));
         cuda_utils::check_last_cuda_error("EP harvest gather failed");
         // Physical parameters at t_ref = coord_cur, as CPU harvest_candidate.
@@ -2243,6 +2249,15 @@ private:
                     cuda_utils::check_last_cuda_error(
                         "late archive kernel_mask_resolved failed");
                 }
+                const bool is_wlse_la =
+                    detection::is_wlse_score_mode(m_cfg.get_score_mode());
+                const float lvl_wlse_tau =
+                    (is_wlse_la && !m_threshold_scheme.empty())
+                        ? detection::detail::wlse_stage_tau(
+                              m_cfg.get_target_snr(), lvl - 1,
+                              m_threshold_scheme.size(),
+                              m_cfg.get_wlse_tau_scale())
+                        : 0.0F;
                 (void)m_prune_funcs->shift_add_score(
                     cuda_utils::as_span(batch_folds_d),
                     cuda_utils::as_span(prune_ws.branched_indices_d),
@@ -2252,7 +2267,8 @@ private:
                     cuda::std::span<FoldTypeCUDA>{},
                     cuda_utils::as_span(prune_ws.branched_scores_d),
                     cuda_utils::as_span(prune_ws.filtered_mask_d), -1e30F,
-                    n_branch, 0, n_in, scratch_ws, stream, nullptr);
+                    n_branch, 0, n_in, scratch_ws, stream, nullptr, nullptr,
+                    nullptr, lvl_wlse_tau);
 
                 origins_h.resize(n_branch);
                 scores_h.resize(n_branch);
@@ -2477,10 +2493,34 @@ private:
         const float final_thresh = m_threshold_scheme.empty()
                                        ? static_cast<float>(m_cfg.get_snr_min())
                                        : m_threshold_scheme.back();
+        const bool is_wlse_final =
+            detection::is_wlse_score_mode(m_cfg.get_score_mode()) &&
+            !m_threshold_scheme.empty();
+        std::vector<float> front_wlse;
+        if (is_wlse_final) {
+            thrust::device_vector<float> asc_wlse_d(front_count, 0.0F);
+            const float final_tau = detection::detail::wlse_stage_tau(
+                m_cfg.get_target_snr(), m_threshold_scheme.size() - 1,
+                m_threshold_scheme.size(), m_cfg.get_wlse_tau_scale());
+            m_prune_funcs->score_folds_wlse(
+                cuda_utils::as_span(asc_folds_d), front_count,
+                cuda_utils::as_span(asc_wlse_d), final_tau, stream);
+            front_wlse.resize(front_count);
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(front_wlse.data(),
+                                thrust::raw_pointer_cast(asc_wlse_d.data()),
+                                front_count * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream),
+                "late archive ascend wlse D2H failed");
+            cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                        "late archive ascend wlse sync failed");
+        }
         std::vector<SizeType> kept;
         kept.reserve(front_count);
         for (SizeType i = 0; i < front_count; ++i) {
-            if (front_scores[i] >= final_thresh) {
+            const float gate_score =
+                is_wlse_final ? front_wlse[i] : front_scores[i];
+            if (gate_score >= final_thresh) {
                 kept.push_back(i);
             }
         }
@@ -2674,6 +2714,19 @@ private:
         const auto harvest_threshold = get_harvest_threshold(m_prune_level);
         const bool harvest_active    = is_harvest_enabled(harvest_threshold);
 
+        const bool is_wlse =
+            detection::is_wlse_score_mode(m_cfg.get_score_mode());
+        const float wlse_tau =
+            is_wlse ? detection::detail::wlse_stage_tau(
+                          m_cfg.get_target_snr(), m_prune_level - 1,
+                          m_threshold_scheme.size(), m_cfg.get_wlse_tau_scale())
+                    : 0.0F;
+        const bool track_report_scores = is_wlse && harvest_active;
+        if (track_report_scores &&
+            m_branched_report_scores_d.size() < prune_ws.max_branched_leaves) {
+            m_branched_report_scores_d.resize(prune_ws.max_branched_leaves);
+        }
+
         MinMaxFloat batch_minmax{};
         auto accumulate_min_max = [&stats](const MinMaxFloat& minmax) {
             stats.score_min = std::min(stats.score_min, minmax.min);
@@ -2687,13 +2740,17 @@ private:
             if (!direct_pending) {
                 return;
             }
-            SizeType n_valid = 0;
-            auto n_passing =
-                m_prune_funcs->collect_shift_add_score(batch_minmax, &n_valid);
+            SizeType n_valid       = 0;
+            float batch_report_max = std::numeric_limits<float>::lowest();
+            auto n_passing         = m_prune_funcs->collect_shift_add_score(
+                batch_minmax, &n_valid,
+                track_report_scores ? &batch_report_max : nullptr);
             stats.n_leaves_phy += n_valid;
             accumulate_min_max(batch_minmax);
+            const float harvest_gate_max =
+                track_report_scores ? batch_report_max : batch_minmax.max;
             if (harvest_active && n_passing > 0 &&
-                batch_minmax.max >= harvest_threshold) {
+                harvest_gate_max >= harvest_threshold) {
                 // The survivors sit in the tree's uncommitted region, not yet
                 // transformed. Note collect_direct() runs after branch() for
                 // the next batch, so keep branched_leaves_d, branched_indices_d
@@ -2709,13 +2766,18 @@ private:
                     "EP harvest direct keep reset failed");
                 SizeType n_listed = 0;
                 const auto n_h    = harvest_entries(
-                    HarvestSource{.leaves      = dw.leaves,
-                                  .scores      = dw.scores,
-                                  .folds       = dw.folds,
-                                  .clear_valid = keep_d,
-                                  .start       = direct_write_head,
-                                  .capacity    = capacity,
-                                  .n           = n_passing},
+                    HarvestSource{
+                        .leaves        = dw.leaves,
+                        .scores        = track_report_scores
+                                             ? thrust::raw_pointer_cast(
+                                                   m_branched_report_scores_d.data())
+                                             : dw.scores,
+                        .folds         = dw.folds,
+                        .clear_valid   = keep_d,
+                        .start         = direct_write_head,
+                        .capacity      = capacity,
+                        .n             = n_passing,
+                        .scores_linear = track_report_scores},
                     harvest_threshold, coord_cur, seg_idx_cur,
                     [](SizeType, FoldTypeCUDA*) {}, &n_listed);
                 stats.n_harvested += n_h;
@@ -2864,6 +2926,11 @@ private:
                     .scores        = dw.scores,
                     .write_head    = dw.write_head,
                 };
+                const cuda::std::span<float> report_span =
+                    track_report_scores
+                        ? cuda_utils::as_span(m_branched_report_scores_d)
+                              .first(n_leaves_batch)
+                        : cuda::std::span<float>{};
                 m_prune_funcs->shift_add_score(
                     world_tree.get_folds_span(),
                     cuda_utils::as_span(prune_ws.branched_indices_d),
@@ -2876,7 +2943,8 @@ private:
                     cuda_utils::as_span(prune_ws.filtered_mask_d),
                     current_threshold, n_leaves_batch,
                     world_tree.get_physical_start_idx(),
-                    world_tree.get_capacity(), scratch_ws, stream, &target);
+                    world_tree.get_capacity(), scratch_ws, stream, &target,
+                    nullptr, nullptr, wlse_tau, report_span);
                 direct_pending = true;
                 world_tree.consume_read(current_batch_size);
                 continue;
@@ -2895,7 +2963,13 @@ private:
             // Shift-add and score (one fused kernel for Fourier folds).
             // branched_indices_d are logical indices, converted to physical
             // indices in the kernel.
-            SizeType n_valid      = 0;
+            SizeType n_valid       = 0;
+            float batch_report_max = std::numeric_limits<float>::lowest();
+            const cuda::std::span<float> report_span =
+                track_report_scores
+                    ? cuda_utils::as_span(m_branched_report_scores_d)
+                          .first(n_leaves_batch)
+                    : cuda::std::span<float>{};
             auto n_leaves_passing = m_prune_funcs->shift_add_score(
                 world_tree.get_folds_span(),
                 cuda_utils::as_span(prune_ws.branched_indices_d),
@@ -2908,27 +2982,33 @@ private:
                 cuda_utils::as_span(prune_ws.filtered_mask_d),
                 current_threshold, n_leaves_batch,
                 world_tree.get_physical_start_idx(), world_tree.get_capacity(),
-                scratch_ws, stream, nullptr, &batch_minmax, &n_valid);
+                scratch_ws, stream, nullptr, &batch_minmax, &n_valid, wlse_tau,
+                report_span, track_report_scores ? &batch_report_max : nullptr);
             stats.n_leaves_phy += n_valid;
 
             accumulate_min_max(batch_minmax);
 
+            const float harvest_gate_max =
+                track_report_scores ? batch_report_max : batch_minmax.max;
             if (harvest_active && n_leaves_passing > 0 &&
-                batch_minmax.max >= harvest_threshold) {
+                harvest_gate_max >= harvest_threshold) {
                 SizeType n_listed         = 0;
                 const auto physical_start = world_tree.get_physical_start_idx();
                 const auto tree_capacity  = world_tree.get_capacity();
                 const auto n_h            = harvest_entries(
-                    HarvestSource{.leaves = thrust::raw_pointer_cast(
-                                      prune_ws.branched_leaves_d.data()),
-                                  .scores = thrust::raw_pointer_cast(
-                                      prune_ws.branched_scores_d.data()),
-                                  .flags = thrust::raw_pointer_cast(
-                                      prune_ws.filtered_mask_d.data()),
-                                  .clear_valid = thrust::raw_pointer_cast(
-                                      prune_ws.validation_mask_d.data()),
-                                  .capacity = n_leaves_batch,
-                                  .n        = n_leaves_batch},
+                    HarvestSource{
+                        .leaves = thrust::raw_pointer_cast(
+                            prune_ws.branched_leaves_d.data()),
+                        .scores = thrust::raw_pointer_cast(
+                            (track_report_scores ? m_branched_report_scores_d
+                                                 : prune_ws.branched_scores_d)
+                                .data()),
+                        .flags = thrust::raw_pointer_cast(
+                            prune_ws.filtered_mask_d.data()),
+                        .clear_valid = thrust::raw_pointer_cast(
+                            prune_ws.validation_mask_d.data()),
+                        .capacity = n_leaves_batch,
+                        .n        = n_leaves_batch},
                     harvest_threshold, coord_cur, seg_idx_cur,
                     [&](SizeType j, FoldTypeCUDA* dst) {
                         // The fused kernel kept no folds: recompute entry j.
