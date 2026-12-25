@@ -31,6 +31,15 @@ struct CanonicalWidth {
     int32_t neg_iw{-1}; // original index where widths[neg_iw] == nbins - k (if
                         // != k), or -1
     uint8_t flags{0};   // bitmask of kCanonNeedPos | kCanonNeedNeg
+
+    /// The WLSE priors of width k and of its complement, from one prior per
+    /// original width (0: not a width).
+    [[nodiscard]] float prior_pos(std::span<const float> priors) const {
+        return pos_iw >= 0 ? priors[static_cast<SizeType>(pos_iw)] : 0.0F;
+    }
+    [[nodiscard]] float prior_neg(std::span<const float> priors) const {
+        return neg_iw >= 0 ? priors[static_cast<SizeType>(neg_iw)] : 0.0F;
+    }
 };
 
 struct CanonicalWidthPlan {

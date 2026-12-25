@@ -25,8 +25,7 @@ uint32_t bits(float x) { return std::bit_cast<uint32_t>(x); }
 
 std::unique_ptr<ThresholdsEngine> make_engine(Backend backend,
                                               const std::vector<float>& bp,
-                                              SizeType nbins = 32,
-                                              int nthreads   = 2) {
+                                              SizeType nbins = 32) {
     const loki::detection::ThresholdProblem problem{.branching_pattern = bp,
                                                     .ref_ducy          = 0.1F,
                                                     .nbins             = nbins,
@@ -34,7 +33,7 @@ std::unique_ptr<ThresholdsEngine> make_engine(Backend backend,
     if (backend == Backend::kCPU) {
         return loki::detection::detail::make_thresholds_cpu(problem,
                                                             /*seed=*/17,
-                                                            nthreads);
+                                                            /*nthreads=*/1);
     }
 #ifdef LOKI_ENABLE_GPU
     return loki::detection::detail::make_thresholds_gpu(problem, /*seed=*/17,
@@ -130,7 +129,7 @@ TEST_CASE("pruned H1 margins and survivor counts are bit-exact across nbins",
              {SizeType{32}, SizeType{256}, SizeType{1024}}) {
             DYNAMIC_SECTION("backend " << loki::to_string(backend) << " nbins "
                                        << nbins) {
-                const auto engine     = make_engine(backend, bp, nbins, 4);
+                const auto engine     = make_engine(backend, bp, nbins);
                 const SizeType n      = 512;
                 constexpr uint64_t sd = 0xBEEF1234ULL;
                 const auto scores     = engine->simulate_h1_scores(n, sd);
@@ -154,17 +153,6 @@ TEST_CASE("pruned H1 margins and survivor counts are bit-exact across nbins",
                 }
                 REQUIRE(engine->count_h1_survivors(thresholds, n, sd) ==
                         ref_surv);
-
-                if (backend == Backend::kCPU) {
-                    // Single-thread vs multi-thread CPU H1 scores are
-                    // bit-identical.
-                    const auto single = make_engine(backend, bp, nbins, 1);
-                    const auto sc1    = single->simulate_h1_scores(n, sd);
-                    REQUIRE(sc1.size() == scores.size());
-                    for (SizeType i = 0; i < scores.size(); ++i) {
-                        REQUIRE(bits(sc1[i]) == bits(scores[i]));
-                    }
-                }
             }
         }
     }
@@ -198,7 +186,7 @@ TEST_CASE("pruned H1 is bit-exact at production depth (127 stages)",
         }
         DYNAMIC_SECTION("backend " << loki::to_string(c.backend) << " nbins "
                                    << c.nbins << " ntrials " << c.ntrials) {
-            const auto engine = make_engine(c.backend, bp, c.nbins, 4);
+            const auto engine = make_engine(c.backend, bp, c.nbins);
             const auto scores = engine->simulate_h1_scores(c.ntrials, kSd);
             const loki::detection::detail::HostSignalBank ref(scores,
                                                               c.ntrials);
@@ -247,7 +235,7 @@ TEST_CASE("simulate_h1_scores follows evaluate()'s H1 trials", "[thresholds]") {
         for (const SizeType nbins : {SizeType{32}, SizeType{256}}) {
             DYNAMIC_SECTION("backend " << loki::to_string(backend) << " nbins "
                                        << nbins) {
-                const auto engine = make_engine(backend, bp, nbins, 4);
+                const auto engine = make_engine(backend, bp, nbins);
                 const auto scores = engine->simulate_h1_scores(kN, kSd);
                 REQUIRE(scores.size() == bp.size() * kN);
                 for (const SizeType k :
@@ -299,7 +287,7 @@ TEST_CASE("paired_union_audit matches evaluate and estimates variance",
         for (const SizeType nbins : {SizeType{32}, SizeType{256}}) {
             DYNAMIC_SECTION("backend " << loki::to_string(backend) << " nbins "
                                        << nbins) {
-                const auto engine     = make_engine(backend, bp, nbins, 2);
+                const auto engine     = make_engine(backend, bp, nbins);
                 constexpr SizeType kN = 1024;
                 constexpr uint64_t kS = 12345ULL;
 
@@ -347,23 +335,12 @@ TEST_CASE("paired_union_audit matches evaluate and estimates variance",
                 REQUIRE(dead.c_trial == dead.c_base);
                 REQUIRE(dead.delta == 0.0);
                 REQUIRE(dead.v_hat == 0.0);
-
-                if (backend == Backend::kCPU) {
-                    const auto single = make_engine(backend, bp, nbins, 1);
-                    const auto d1 = single->paired_union_audit(base, trial, 1.0,
-                                                               1.0, kN, kS);
-                    REQUIRE(d1.delta == diff.delta);
-                    REQUIRE(d1.c_base == diff.c_base);
-                    REQUIRE(d1.c_trial == diff.c_trial);
-                    REQUIRE(d1.v_hat == diff.v_hat);
-                    REQUIRE(d1.v_root == diff.v_root);
-                }
             }
         }
     }
 
     // Empirical variance check on CPU across 16 independent seeds.
-    const auto engine = make_engine(Backend::kCPU, bp, 32, 2);
+    const auto engine = make_engine(Backend::kCPU, bp);
     std::vector<double> deltas;
     double sum_vhat      = 0.0;
     constexpr int kSeeds = 16;

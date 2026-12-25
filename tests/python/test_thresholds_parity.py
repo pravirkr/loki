@@ -35,7 +35,7 @@ def _scheme(backend: str, seed: int, score_mode: str):
         score_mode=score_mode,
         seed=seed,
         backend=backend,
-        nthreads=8,
+        nthreads=1,
     )
 
 

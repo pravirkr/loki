@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,10 @@
 #include <vector>
 
 #include <omp.h>
+
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
 
 #include "loki/common/types.hpp"
 
@@ -23,6 +28,90 @@ namespace {
 // Floor of a stage's signal score deviation (about 1 for every score), so that
 // a z-score stays finite and means the same on another pattern.
 constexpr double kMinScoreSd = 0.05;
+
+// NoiseBank goes through a stage in tiles: the table lookups of the parents'
+// bits fill a small buffer, and the loops over it vectorize.
+constexpr SizeType kTile = 256;
+using TileBits           = std::array<uint8_t, kTile>;
+
+/// The bits that slots [i0, i0 + m) inherit from their parents.
+void inherit_bits(const uint8_t* parent_bits,
+                  const uint32_t* parent,
+                  SizeType i0,
+                  SizeType m,
+                  TileBits& bits) {
+    for (SizeType j = 0; j < m; ++j) {
+        bits[j] = parent_bits[parent[i0 + j]];
+    }
+}
+
+/// One stage of NoiseBank::evaluate().
+struct StageMarks {
+    const float* __restrict__ score;
+    float threshold;
+    float low;
+    uint8_t* __restrict__ pre;
+    uint8_t* __restrict__ alive;
+    uint32_t* __restrict__ list;
+    SizeType listed{0};
+    SizeType count{0}; ///< slots above the threshold with their ancestry
+
+    /// Slots [i0, i0 + m), which inherit @p bits.
+    void add(const TileBits& bits, SizeType i0, SizeType m) {
+        SizeType j = 0;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+        const __m128i one  = _mm_set1_epi8(1);
+        const __m128i two  = _mm_set1_epi8(2);
+        const __m512i iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                                               11, 12, 13, 14, 15);
+        for (; j + 16 <= m; j += 16) {
+            const SizeType i = i0 + j;
+            const __m128i p  = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(bits.data() + j));
+            const __mmask16 p0 = _mm_test_epi8_mask(p, one);
+            const __mmask16 p1 = _mm_test_epi8_mask(p, two);
+            const __m512 v     = _mm512_loadu_ps(score + i);
+            const __mmask16 above =
+                _mm512_cmp_ps_mask(v, _mm512_set1_ps(threshold), _CMP_GT_OQ);
+            const __mmask16 above_low =
+                _mm512_cmp_ps_mask(v, _mm512_set1_ps(low), _CMP_GT_OQ);
+            const __m128i marks =
+                _mm_or_si128(_mm_maskz_mov_epi8(p0 & above, one),
+                             _mm_maskz_mov_epi8(p1 & above_low, two));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(pre + i),
+                             _mm_maskz_mov_epi8(p0, one));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(alive + i), marks);
+            count += std::popcount(static_cast<uint32_t>(p0 & above));
+            // Compress in the register: to memory it is slow on some CPUs.
+            const uint32_t hits = p1 & above;
+            const int nhits     = std::popcount(hits);
+            const __m512i slots = _mm512_add_epi32(
+                iota, _mm512_set1_epi32(static_cast<int32_t>(i)));
+            _mm512_mask_storeu_epi32(list + listed,
+                                     static_cast<__mmask16>((1U << nhits) - 1U),
+                                     _mm512_maskz_compress_epi32(
+                                         static_cast<__mmask16>(hits), slots));
+            listed += static_cast<SizeType>(nhits);
+        }
+#endif
+        TileBits hit;
+        uint32_t n = 0;
+        for (SizeType k = j; k < m; ++k) {
+            const uint8_t p     = bits[k];
+            const uint8_t above = score[i0 + k] > threshold ? 1U : 0U;
+            const uint8_t r     = score[i0 + k] > low ? 2U : 0U;
+            pre[i0 + k]         = p & 1U;
+            alive[i0 + k]       = (p & above) | (p & r);
+            hit[k]              = (p >> 1U) & above;
+            n += p & above;
+        }
+        count += n;
+        for (SizeType k = j; k < m; ++k) {
+            list[listed] = static_cast<uint32_t>(i0 + k);
+            listed += hit[k];
+        }
+    }
+};
 
 } // namespace
 
@@ -346,39 +435,24 @@ double NoiseBank::evaluate(std::span<const float> g, float d) {
     std::swap(m_cur, m_spare);
     double c = 1.0 + m_bp[0];
     for (SizeType s = 0; s < m_nstages; ++s) {
-        const float threshold = g[s];
-        const float low       = threshold - d;
-        const float* score    = m_g.scores.data() + (s * m_n);
-        uint8_t* pre          = m_cur.pre.data() + (s * m_n);
-        // Bit 0: the ancestry passes g, bit 1: it passes g - d.
-        uint8_t* alive = m_cur.alive.data() + (s * m_n);
-        uint32_t* list = m_cur.list.data() + (s * m_n);
-        SizeType count = 0;
-        SizeType k     = 0;
-        const auto add = [&](SizeType i, uint8_t p) {
-            const auto above = static_cast<uint8_t>(score[i] > threshold);
-            const auto a     = static_cast<uint8_t>(p & above);
-            const auto r     = static_cast<uint8_t>(
-                (p & 2U) & (static_cast<uint8_t>(score[i] > low) << 1U));
-            pre[i]   = p & 1U;
-            alive[i] = a | r;
-            count += a;
-            list[k] = static_cast<uint32_t>(i);
-            k += (p >> 1U) & above;
-        };
-        if (s == 0) {
-            for (SizeType i = 0; i < m_n; ++i) {
-                add(i, 3U);
+        StageMarks marks{.score     = m_g.scores.data() + (s * m_n),
+                         .threshold = g[s],
+                         .low       = g[s] - d,
+                         .pre       = m_cur.pre.data() + (s * m_n),
+                         // Bit 0: the ancestry passes g, bit 1: g - d.
+                         .alive = m_cur.alive.data() + (s * m_n),
+                         .list  = m_cur.list.data() + (s * m_n)};
+        TileBits bits;
+        bits.fill(3U); // before the first stage
+        for (SizeType i0 = 0; i0 < m_n; i0 += kTile) {
+            const SizeType m = std::min(kTile, m_n - i0);
+            if (s > 0) {
+                inherit_bits(marks.alive - m_n, parents_of(s), i0, m, bits);
             }
-        } else {
-            const uint8_t* prev    = alive - m_n;
-            const uint32_t* parent = parents_of(s);
-            for (SizeType i = 0; i < m_n; ++i) {
-                add(i, prev[parent[i]]);
-            }
+            marks.add(bits, i0, m);
         }
-        m_cur.list_size[s] = k;
-        const double pop   = m_unit[s] * static_cast<double>(count);
+        m_cur.list_size[s] = marks.listed;
+        const double pop   = m_unit[s] * static_cast<double>(marks.count);
         c += s + 1 < m_nstages ? m_bp[s + 1] * pop : m_w * pop;
     }
     return c;
@@ -412,7 +486,6 @@ void NoiseBank::block_deltas(std::span<const Block> blocks,
     dn.assign(blocks.size(), 0.0);
     // Bit 0: the prepared schedule, bit 1: block + d, bit 2: block - d.
     // The blocks are disjoint, and each writes m_cur.alive at its own stages.
-    const float* score = m_g.scores.data();
     const auto nblocks = static_cast<std::int64_t>(blocks.size());
     // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
 #pragma omp parallel for if (nthreads > 1 && nblocks > 1)                      \
@@ -420,58 +493,63 @@ void NoiseBank::block_deltas(std::span<const Block> blocks,
     for (std::int64_t kb = 0; kb < nblocks; ++kb) {
         const auto k    = static_cast<SizeType>(kb);
         const Block blk = blocks[k];
-        double c[3]     = {0.0, 0.0, 0.0};
+        std::array<double, 3> c{};
+        TileBits bits;
         for (SizeType s = blk.a; s < blk.b; ++s) {
-            const SizeType lo = s * m_n;
-            const SizeType hi = (s + 1) * m_n;
-            const float g0    = m_schedule[s];
-            const float gu    = g0 + d;
-            const float gd    = g0 - down[s];
-            const bool first  = s == blk.a;
-            const uint8_t* prv =
-                m_cur.alive.data() + (first ? 0 : ((s - 1) * m_n));
-            const uint32_t* parent = first ? nullptr : parents_of(s);
-            if (s + 1 == blk.b) {
-                double e0 = 0.0;
-                double e1 = 0.0;
-                double e2 = 0.0;
-                for (SizeType i = lo; i < hi; ++i) {
-                    const uint8_t p =
-                        first ? (m_cur.pre[i] != 0 ? uint8_t{7} : uint8_t{0})
-                              : prv[parent[i - lo]];
-                    const float v  = score[i];
-                    const double x = m_subtree[i];
-                    e0 +=
-                        static_cast<double>((p & 1U) & (v > g0 ? 1U : 0U)) * x;
-                    e1 += static_cast<double>(((p >> 1U) & 1U) &
-                                              (v > gu ? 1U : 0U)) *
-                          x;
-                    e2 += static_cast<double>(((p >> 2U) & 1U) &
-                                              (v > gd ? 1U : 0U)) *
-                          x;
+            const float g0        = m_schedule[s];
+            const float gu        = g0 + d;
+            const float gd        = g0 - down[s];
+            const bool last       = s + 1 == blk.b;
+            const float* v        = m_g.scores.data() + (s * m_n);
+            const double* subtree = m_subtree.data() + (s * m_n);
+            const uint8_t* pre    = m_cur.pre.data() + (s * m_n);
+            uint8_t* alive        = m_cur.alive.data() + (s * m_n);
+            std::array<SizeType, 3> count{};
+            for (SizeType i0 = 0; i0 < m_n; i0 += kTile) {
+                const SizeType m = std::min(kTile, m_n - i0);
+                if (s == blk.a) {
+                    for (SizeType j = 0; j < m; ++j) {
+                        bits[j] = pre[i0 + j] != 0 ? 7U : 0U;
+                    }
+                } else {
+                    inherit_bits(alive - m_n, parents_of(s), i0, m, bits);
                 }
-                c[0] += e0;
-                c[1] += e1;
-                c[2] += e2;
-                break;
+                for (SizeType j = 0; j < m; ++j) {
+                    bits[j] &= (v[i0 + j] > g0 ? 1U : 0U) |
+                               (v[i0 + j] > gu ? 2U : 0U) |
+                               (v[i0 + j] > gd ? 4U : 0U);
+                }
+                if (last) {
+                    double e0 = 0.0;
+                    double e1 = 0.0;
+                    double e2 = 0.0;
+                    for (SizeType j = 0; j < m; ++j) {
+                        const double x = subtree[i0 + j];
+                        e0 += (bits[j] & 1U) != 0 ? x : 0.0;
+                        e1 += (bits[j] & 2U) != 0 ? x : 0.0;
+                        e2 += (bits[j] & 4U) != 0 ? x : 0.0;
+                    }
+                    c[0] += e0;
+                    c[1] += e1;
+                    c[2] += e2;
+                } else {
+                    std::array<uint32_t, 3> n{};
+                    for (SizeType j = 0; j < m; ++j) {
+                        alive[i0 + j] = bits[j];
+                        n[0] += bits[j] & 1U;
+                        n[1] += (bits[j] >> 1U) & 1U;
+                        n[2] += (bits[j] >> 2U) & 1U;
+                    }
+                    for (SizeType q = 0; q < 3; ++q) {
+                        count[q] += n[q];
+                    }
+                }
             }
-            SizeType count[3] = {0, 0, 0};
-            for (SizeType i = lo; i < hi; ++i) {
-                const uint8_t p =
-                    first ? (m_cur.pre[i] != 0 ? uint8_t{7} : uint8_t{0})
-                          : prv[parent[i - lo]];
-                const float v   = score[i];
-                const auto bits = static_cast<uint8_t>(
-                    p & ((v > g0 ? 1U : 0U) | (v > gu ? 2U : 0U) |
-                         (v > gd ? 4U : 0U)));
-                m_cur.alive[i] = bits;
-                count[0] += bits & 1U;
-                count[1] += (bits >> 1U) & 1U;
-                count[2] += (bits >> 2U) & 1U;
-            }
-            const double scored = m_bp[s + 1] * m_unit[s];
-            for (int j = 0; j < 3; ++j) {
-                c[j] += scored * static_cast<double>(count[j]);
+            if (!last) {
+                const double scored = m_bp[s + 1] * m_unit[s];
+                for (SizeType q = 0; q < 3; ++q) {
+                    c[q] += scored * static_cast<double>(count[q]);
+                }
             }
         }
         up[k] = c[1] - c[0];

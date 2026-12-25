@@ -196,17 +196,12 @@ using StatTables = StatLookupTables<float>;
  */
 class NormalSampler {
 public:
-    /// Fills `out` with samples of N(mean, stddev^2) drawn from `rng`.
+    /// Fills `out` with samples of N(mean, stddev^2) drawn from `rng`: one
+    /// normal_from_lut() per output word, with the same bits on every CPU.
     static void generate(PCG32& rng,
                          std::span<float> out,
                          float mean,
-                         float stddev) noexcept {
-        const float* __restrict__ lut_ptr = lut().data();
-        float* __restrict__ out_ptr       = out.data();
-        for (SizeType i = 0; i < out.size(); ++i) {
-            out_ptr[i] = normal_from_lut(rng(), lut_ptr, mean, stddev);
-        }
-    }
+                         float stddev) noexcept;
 
     /// The half-normal table (kNormalLutSize entries), for device code that
     /// draws with normal_from_lut().

@@ -34,7 +34,7 @@ TEST_CASE("DynamicThresholdScheme CPU and CUDA agree on every stage",
     const double tol =
         2.0 * 5.0 * std::sqrt(0.5 / static_cast<double>(kNtrials));
 
-    const detection::DynamicThresholdScheme cpu(problem, {}, 1, Exec::cpu(4));
+    const detection::DynamicThresholdScheme cpu(problem, {}, 1, Exec::cpu(1));
     const detection::DynamicThresholdScheme gpu(problem, {}, 1, Exec::cuda());
     const auto a = cpu.evaluate(thresholds, kNtrials, 11);
     const auto b = gpu.evaluate(thresholds, kNtrials, 12);

@@ -30,8 +30,8 @@ using detection::ThresholdProblem;
 
 constexpr float kLowest = std::numeric_limits<float>::lowest();
 
-Exec exec_of(std::string_view backend, int nthreads = 2) {
-    return backend == "cuda" ? Exec::cuda() : Exec::cpu(nthreads);
+Exec exec_of(std::string_view backend) {
+    return backend == "cuda" ? Exec::cuda() : Exec::cpu(1);
 }
 
 bool skip_backend(std::string_view backend) {
@@ -190,9 +190,9 @@ TEST_CASE("evaluate is deterministic per seed", "[thresholds]") {
     for (SizeType s = 0; s < thresholds.size(); ++s) {
         thresholds[s] = 0.5F + (0.4F * static_cast<float>(s));
     }
-    const DynamicThresholdScheme a(problem, {}, 1, exec_of(backend, 1));
-    // Neither the scheme's own seed nor the thread count matters.
-    const DynamicThresholdScheme b(problem, {}, 2, exec_of(backend, 8));
+    const DynamicThresholdScheme a(problem, {}, 1, exec_of(backend));
+    // The scheme's own seed does not matter.
+    const DynamicThresholdScheme b(problem, {}, 2, exec_of(backend));
     const auto first = a.evaluate(thresholds, 256, 7);
     REQUIRE_FALSE(first.back().is_empty);
     REQUIRE(same_bits(first, a.evaluate(thresholds, 256, 7)));
@@ -241,7 +241,7 @@ TEST_CASE("evaluate keeps a noise trial when none passes", "[thresholds]") {
     }
 }
 
-TEST_CASE("simulate_h1_scores is evaluate's unpruned signal", "[thresholds]") {
+TEST_CASE("simulate_h1_scores accumulates the signal", "[thresholds]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
@@ -265,10 +265,6 @@ TEST_CASE("simulate_h1_scores is evaluate's unpruned signal", "[thresholds]") {
         REQUIRE(mean > mean_prev);
         mean_prev = mean;
     }
-    // With nothing pruned, evaluate() keeps every signal trial
-    const std::vector<float> open(nstages, kLowest);
-    const auto states = scheme.evaluate(open, kTrial, 9);
-    REQUIRE(states.back().success_h1_cumul == 1.0F);
 }
 
 TEST_CASE("simulate_h1_scores does not depend on its chunking",

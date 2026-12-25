@@ -26,7 +26,8 @@ namespace loki::detection::detail {
 
 /// Decimated partner start-bin stride at high nbins (>= 256):
 /// s_p = max(1, min(w / 4, nbins / 64)).
-constexpr uint32_t double_partner_stride(uint32_t nbins, uint32_t w) noexcept {
+LOKI_HD constexpr uint32_t double_partner_stride(uint32_t nbins,
+                                                 uint32_t w) noexcept {
     if (nbins < 256U) {
         return 1U;
     }
@@ -39,12 +40,13 @@ constexpr uint32_t double_partner_stride(uint32_t nbins, uint32_t w) noexcept {
 /// Partner offsets of one width: 0, sp, 2 sp, ... and always the terminal
 /// offset arc - 1 (arc = nbins - 2 w + 1 partner starts), so a decimated scan
 /// never skips the last partner start. Number of offsets (arc >= 1).
-constexpr uint32_t double_partner_count(uint32_t arc, uint32_t sp) noexcept {
+LOKI_HD constexpr uint32_t double_partner_count(uint32_t arc,
+                                                uint32_t sp) noexcept {
     return ((arc - 1U + sp - 1U) / sp) + 1U;
 }
 
 /// The t-th partner offset, t < double_partner_count(arc, sp).
-constexpr uint32_t
+LOKI_HD constexpr uint32_t
 double_partner_offset(uint32_t t, uint32_t sp, uint32_t arc) noexcept {
     const uint32_t o = t * sp;
     return (o < arc - 1U) ? o : (arc - 1U);

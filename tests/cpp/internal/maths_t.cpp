@@ -119,6 +119,36 @@ TEST_CASE("PCG32", "[math]") {
     }
 }
 
+TEST_CASE("NormalSampler::generate draws one table normal per word", "[math]") {
+    // Every length around the vector widths, and one long enough for the
+    // table's tail cells (one word in 2^15).
+    const float* lut            = loki::math::NormalSampler::lut().data();
+    std::vector<SizeType> sizes = {SizeType{1} << 18U};
+    for (SizeType n = 0; n <= 70; ++n) {
+        sizes.push_back(n);
+    }
+    for (const SizeType n : sizes) {
+        CAPTURE(n);
+        auto rng = loki::math::make_keyed_pcg32(7, 1, 2, 3, 0, n);
+        auto ref = rng;
+        std::vector<float> got(n);
+        loki::math::NormalSampler::generate(rng, got, 0.5F, 1.25F);
+        SizeType ntail = 0;
+        SizeType nbad  = 0;
+        for (const float x : got) {
+            const float z =
+                loki::math::normal_from_lut(ref(), lut, 0.5F, 1.25F);
+            ntail += std::abs(z - 0.5F) > 4.17F * 1.25F ? 1 : 0;
+            nbad += std::bit_cast<uint32_t>(x) == std::bit_cast<uint32_t>(z)
+                        ? 0
+                        : 1;
+        }
+        REQUIRE(nbad == 0);
+        REQUIRE(rng.state() == ref.state());
+        REQUIRE((n < 1000 || ntail > 0));
+    }
+}
+
 TEST_CASE("NormalSampler", "[math]") {
     SECTION("Produces finite samples with fixed seed") {
         loki::math::PCG32 rng(12345U);

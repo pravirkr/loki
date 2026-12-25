@@ -45,8 +45,6 @@ using namespace detail; // NOLINT(google-build-using-namespace)
 
 namespace {
 
-static_assert(kBoxNeedPos == kCanonNeedPos && kBoxNeedNeg == kCanonNeedNeg);
-
 /// The canonical boxes of @p widths, and in @p canon_priors their WLSE priors
 /// (left empty without @p logical_priors).
 std::vector<BoxWidth> make_box_widths(std::span<const SizeType> widths,
@@ -66,15 +64,9 @@ std::vector<BoxWidth> make_box_widths(std::span<const SizeType> widths,
         out.push_back(
             BoxWidth{entry.k, h + b, b, static_cast<uint32_t>(entry.flags)});
         if (!logical_priors.empty()) {
-            const float pi_pos =
-                ((entry.flags & kCanonNeedPos) != 0U && entry.pos_iw >= 0)
-                    ? logical_priors[static_cast<SizeType>(entry.pos_iw)]
-                    : 0.0F;
-            const float pi_neg =
-                ((entry.flags & kCanonNeedNeg) != 0U && entry.neg_iw >= 0)
-                    ? logical_priors[static_cast<SizeType>(entry.neg_iw)]
-                    : 0.0F;
-            canon_priors.push_back(make_float2(pi_pos, pi_neg));
+            canon_priors.push_back(
+                make_float2(entry.prior_pos(logical_priors),
+                            entry.prior_neg(logical_priors)));
         }
     }
     return out;
@@ -271,7 +263,7 @@ __global__ void union_audit_init_kernel(uint8_t* __restrict__ alive_in,
 
 // Updates 2-bit survival (bit 0: base, bit 1: trial) and root ancestor for
 // every slot using the exact same keep-one + refill-iid parent draw as
-// evaluate_stage_kernel() / evaluate_stage_warp_kernel().
+// evaluate_stage_kernel().
 __global__ void union_audit_mark_kernel(const float* __restrict__ scores,
                                         const uint8_t* __restrict__ alive_in,
                                         const uint32_t* __restrict__ root_in,
@@ -375,26 +367,25 @@ dim3 grid_of(uint32_t n) {
     return grid;
 }
 
-/// Ordered device-wide selection of the indices in [0, n) that satisfy a
-/// predicate. Must outlive the work it enqueued.
+/// Ordered device-wide selection of the indices in [0, n), n <= max_n, that
+/// satisfy a predicate. Must outlive the work it enqueued.
 template <typename Pred> class IndexSelector {
 public:
-    IndexSelector(uint32_t n, cudaStream_t stream) : m_n(n), m_stream(stream) {
-        select(Pred{}, nullptr, nullptr); // only sizes the scratch space
+    IndexSelector(uint32_t max_n, cudaStream_t stream) : m_stream(stream) {
+        select(max_n, Pred{}, nullptr, nullptr); // only sizes the scratch
         m_temp.resize(m_temp_bytes);
     }
 
-    void select(Pred pred, uint32_t* idx, uint32_t* n_sel) {
+    void select(uint32_t n, Pred pred, uint32_t* idx, uint32_t* n_sel) {
         void* temp = m_temp.empty() ? nullptr : raw(m_temp);
         cuda_utils::check_cuda_call(
             cub::DeviceSelect::If(temp, m_temp_bytes,
                                   thrust::counting_iterator<uint32_t>(0), idx,
-                                  n_sel, m_n, pred, m_stream),
+                                  n_sel, n, pred, m_stream),
             "cub::DeviceSelect::If failed");
     }
 
 private:
-    uint32_t m_n;
     cudaStream_t m_stream;
     size_t m_temp_bytes{0};
     thrust::device_vector<uint8_t> m_temp;
@@ -539,7 +530,8 @@ public:
             score_stage(trials, istage, seed, raw(folds), n_in, raw(next),
                         raw(scores), stream);
             for (uint32_t b = 0; b < nbr; ++b) {
-                selector.select(AboveThreshold{raw(scores) + (b * ntrials),
+                selector.select(ntrials_u,
+                                AboveThreshold{raw(scores) + (b * ntrials),
                                                thresholds[istage]},
                                 raw(idx) + (b * ntrials), raw(n_sel) + b);
             }
@@ -598,7 +590,8 @@ public:
             float* stage_scores = raw(scores) + (istage * ntrials);
             score_stage(trials, istage, seed, raw(folds), n_in, raw(next),
                         stage_scores, stream);
-            selector.select(AboveThreshold{stage_scores, thresholds[istage]},
+            selector.select(ntrials_u,
+                            AboveThreshold{stage_scores, thresholds[istage]},
                             raw(idx), raw(n_sel));
             if (istage + 1 < nstages) {
                 genealogy_parent_kernel<<<grid_of(ntrials_u), kBlock, 0,
@@ -686,7 +679,8 @@ public:
             if (istage + 1 == nstages) {
                 break;
             }
-            selector.select(NonZeroByte{stage_alive}, raw(idx), raw(n_sel));
+            selector.select(ntrials_u, NonZeroByte{stage_alive}, raw(idx),
+                            raw(n_sel));
             gather_survivors(trials, raw(next), raw(idx), raw(n_sel),
                              raw(folds), stream);
             union_audit_compact_meta_kernel<<<grid, kBlock, 0, stream>>>(
@@ -934,16 +928,8 @@ private:
         thrust::fill(thrust::cuda::par.on(stream), margins.begin(),
                      margins.end(), std::numeric_limits<float>::max());
 
-        size_t temp_bytes          = 0;
-        const auto select_the_kept = [&](void* temp, uint32_t n) {
-            cuda_utils::check_cuda_call(
-                cub::DeviceSelect::Flagged(
-                    temp, temp_bytes, thrust::counting_iterator<uint32_t>(0),
-                    raw(keep), raw(next_slot), raw(n_sel), n, stream),
-                "cub::DeviceSelect::Flagged failed");
-        };
-        select_the_kept(nullptr, static_cast<uint32_t>(chunk)); // size query
-        thrust::device_vector<uint8_t> temp(temp_bytes);
+        IndexSelector<NonZeroByte> selector(static_cast<uint32_t>(chunk),
+                                            stream);
 
         constexpr SizeType kCompactPeriod = 8;
         for (SizeType offset = 0; offset < ntrials; offset += chunk) {
@@ -979,7 +965,8 @@ private:
                 slots = nullptr;
                 if ((istage + 1) % kCompactPeriod == 0 &&
                     istage + 1 < nstages) {
-                    select_the_kept(raw(temp), n_active);
+                    selector.select(n_active, NonZeroByte{raw(keep)},
+                                    raw(next_slot), raw(n_sel));
                     gather_u32_kernel<<<grid_of(n_active), kBlock, 0, stream>>>(
                         trial_in, raw(next_slot), raw(n_sel), trial_out,
                         n_active);

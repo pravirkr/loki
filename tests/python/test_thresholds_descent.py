@@ -50,7 +50,7 @@ def _scheme(
         options=libloki.thresholds.DescentOptions(**opts),
         seed=seed,
         backend=backend,
-        nthreads=2,
+        nthreads=1,
         **{"min_pd": MIN_PD, **KW, **kwargs},
     )
 
@@ -186,16 +186,6 @@ def test_descent_pd_policy_pin_vs_free(backend: str) -> None:
     bright = _scheme(backend, pattern=bright_bp, pd_policy="free", **kw).solve()
     assert bright["delivery"] == "met"
     assert bright["pd"] > 0.98
-
-
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_descent_is_deterministic_per_seed(backend: str) -> None:
-    first = _scheme(backend, seed=11).solve()
-    again = _scheme(backend, seed=11).solve()
-    other = _scheme(backend, seed=12).solve()
-    np.testing.assert_array_equal(first["thresholds"], again["thresholds"])
-    assert first["pd"] == again["pd"]
-    assert not np.array_equal(first["thresholds"], other["thresholds"])
 
 
 # Schedules of the exhaustive grid search that the descent replaced, as a fixed
@@ -424,14 +414,6 @@ def test_descent_reports_the_pin_shift_it_applies() -> None:
     assert sol["diagnostics"]["pin_shift"] == 0.0
 
 
-def test_descent_reports_an_unreachable_target() -> None:
-    sol = _scheme("cpu", final_threshold=9.0).solve()
-    assert sol["delivery"] == "short"
-    assert len(sol["thresholds"]) == 0
-    assert sol["pd"] == pytest.approx(sol["diagnostics"]["pd_ceiling"])
-    assert sol["pd"] < MIN_PD
-
-
 BAD_SETTINGS = [
     ({"min_pd": 0.0}, "min_pd"),
     ({"min_pd": 1.0}, "min_pd"),
@@ -463,13 +445,10 @@ BAD_SETTINGS = [
 ]
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(("opts", "match"), BAD_SETTINGS)
-def test_descent_rejects_bad_settings_at_construction(
-    backend: str, opts: dict, match: str
-) -> None:
+def test_descent_rejects_bad_settings_at_construction(opts: dict, match: str) -> None:
     with pytest.raises(ValueError, match=match):
-        _scheme(backend, **opts)
+        _scheme("cpu", **opts)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

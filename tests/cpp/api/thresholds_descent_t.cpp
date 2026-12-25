@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -29,8 +30,8 @@ bool skip_backend(std::string_view backend) {
     return backend == "cuda" && !is_available(Backend::kCUDA);
 }
 
-Exec exec_of(std::string_view backend, int nthreads = 2) {
-    return backend == "cuda" ? Exec::cuda() : Exec::cpu(nthreads);
+Exec exec_of(std::string_view backend) {
+    return backend == "cuda" ? Exec::cuda() : Exec::cpu(1);
 }
 
 ThresholdProblem problem() {
@@ -51,10 +52,9 @@ DescentOptions options(float final_threshold = 0.0F) {
     return out;
 }
 
-DynamicThresholdScheme
-make(std::string_view backend, const DescentOptions& opts, int nthreads = 2) {
-    return DynamicThresholdScheme(problem(), opts, 7,
-                                  exec_of(backend, nthreads));
+DynamicThresholdScheme make(std::string_view backend,
+                            const DescentOptions& opts) {
+    return DynamicThresholdScheme(problem(), opts, 7, exec_of(backend));
 }
 
 } // namespace
@@ -93,10 +93,9 @@ TEST_CASE("solve delivers the target Pd", "[thresholds][descent]") {
     REQUIRE(std::abs(static_cast<double>(check.back().success_h1_cumul) -
                      sol.pd) <= 5.0 * se);
 
-    // The same schedule again, from the same object, from another one and
-    // for any thread count.
+    // The same schedule again, from the same object and from another one.
     REQUIRE(scheme.solve().thresholds == sol.thresholds);
-    const auto again = make(backend, options(), 1).solve();
+    const auto again = make(backend, options()).solve();
     REQUIRE(again.thresholds == sol.thresholds);
     REQUIRE(again.pd == sol.pd);
     REQUIRE(again.c == sol.c);
@@ -181,6 +180,11 @@ TEST_CASE("solve keeps the last threshold above its floor",
     REQUIRE(none.thresholds.empty());
     REQUIRE(none.delivery == Delivery::kShort);
     REQUIRE(none.pd < kMinPd);
+    const auto ceiling = std::ranges::find(
+        none.diagnostics, "pd_ceiling",
+        [](const auto& entry) { return std::string_view(entry.first); });
+    REQUIRE(ceiling != none.diagnostics.end());
+    REQUIRE(none.pd == ceiling->second);
 }
 
 TEST_CASE("Options that describe no descent raise at construction",

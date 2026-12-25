@@ -422,18 +422,12 @@ DtsWlseScorer::DtsWlseScorer(SizeType nbins_in,
     entries.reserve(plan.entries.size());
     const auto n = static_cast<double>(nbins_in);
     for (const auto& e : plan.entries) {
-        const auto k       = static_cast<double>(e.k);
-        const float pi_pos = ((e.flags & kCanonNeedPos) != 0U && e.pos_iw >= 0)
-                                 ? priors[static_cast<SizeType>(e.pos_iw)]
-                                 : 0.0F;
-        const float pi_neg = ((e.flags & kCanonNeedNeg) != 0U && e.neg_iw >= 0)
-                                 ? priors[static_cast<SizeType>(e.neg_iw)]
-                                 : 0.0F;
+        const auto k = static_cast<double>(e.k);
         entries.push_back(Entry{
             .k      = e.k,
             .hb     = static_cast<float>(std::sqrt(n / (k * (n - k)))),
-            .pi_pos = pi_pos,
-            .pi_neg = pi_neg,
+            .pi_pos = e.prior_pos(priors),
+            .pi_neg = e.prior_neg(priors),
             .flags  = e.flags,
         });
     }

@@ -53,6 +53,12 @@ public:
         return (xorshifted >> rot) | (xorshifted << ((~rot + 1U) & 31U));
     }
 
+    /// The LCG behind the outputs, state -> kMult * state + increment, for
+    /// code that steps several outputs at a time.
+    LOKI_HD StateType state() const { return m_state; }
+    LOKI_HD StateType increment() const { return m_inc; }
+    LOKI_HD void set_state(StateType state) { m_state = state; }
+
     LOKI_HD static constexpr ResultType min() {
         return std::numeric_limits<ResultType>::min();
     }
