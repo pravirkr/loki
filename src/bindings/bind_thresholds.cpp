@@ -36,8 +36,8 @@ py::dict solution_to_dict(detection::SchemeSolution sol) {
     out["c"]                 = sol.c;
     out["cost"]              = sol.cost;
     out["eval_states"]       = as_pyarray(std::move(sol.eval_states));
-    out["search_thresholds"] = as_pyarray(std::move(sol.search_thresholds));
     out["zscores"]           = as_pyarray(std::move(sol.zscores));
+    out["search_thresholds"] = as_pyarray(std::move(sol.search_thresholds));
     out["search_pd"]         = sol.search_pd;
     out["search_c"]          = sol.search_c;
     py::dict diag;
@@ -98,218 +98,183 @@ parse_double_profile(const py::object& obj) {
         "ducy2), or a dict");
 }
 
+/// One value per stage. A 2-D array would be read as a longer schedule.
+std::span<const float> stage_span(const PyArrayT<float>& arr,
+                                  const char* name) {
+    if (arr.ndim() != 1) {
+        throw py::value_error(std::string(name) + " must be one-dimensional");
+    }
+    return to_span<const float>(arr);
+}
+
+/// (ntrials, margin, step, max_block, min_block)
+using PassTuple = std::tuple<SizeType, float, float, SizeType, SizeType>;
+
+detection::DescentOptions
+make_descent_options(std::string_view pd_policy,
+                     double fap,
+                     float final_threshold,
+                     const std::vector<PassTuple>& passes,
+                     SizeType nsignal,
+                     std::vector<float> start,
+                     bool start_zscores) {
+    detection::DescentOptions options{
+        .pd_policy       = detection::pd_policy_from_string(pd_policy),
+        .fap             = fap,
+        .final_threshold = final_threshold,
+        .nsignal         = nsignal,
+        .start           = std::move(start),
+        .start_zscores   = start_zscores};
+    options.passes.reserve(passes.size());
+    for (const auto& [n, margin, step, max_block, min_block] : passes) {
+        options.passes.push_back({n, margin, step, max_block, min_block});
+    }
+    return options;
+}
+
 } // namespace
 
 void bind_thresholds(py::module_& m) {
     auto m_thresholds = m.def_submodule("thresholds", "Thresholds submodule");
+    using detection::DescentOptions;
     using detection::DynamicThresholdScheme;
 
     PYBIND11_NUMPY_DTYPE(detection::State, success_h0, success_h1, complexity,
                          complexity_cumul, success_h1_cumul, nbranches,
-                         threshold, cost, threshold_prev, success_h1_cumul_prev,
-                         is_empty);
+                         threshold, cost, is_empty);
+    py::class_<DescentOptions>(
+        m_thresholds, "DescentOptions",
+        "Settings of DynamicThresholdScheme's descent.\n\n"
+        "pd_policy: 'pin' holds Pd at min_pd, 'free' lets it settle above.\n"
+        "fap, final_threshold: floor of the last threshold, as a false-alarm "
+        "probability per final trial or as an S/N (0: none).\n"
+        "passes: (ntrials, margin, step, max_block, min_block) per pass; "
+        "empty for the default plan.\n"
+        "nsignal: trials of the signal sample the moves count Pd on.\n"
+        "start: the schedule to start from, or with start_zscores the "
+        "'zscores' of another solution.")
+        .def(py::init(&make_descent_options), py::kw_only(),
+             py::arg("pd_policy") = "pin", py::arg("fap") = 0.0,
+             py::arg("final_threshold") = 0.0F,
+             py::arg("passes")          = std::vector<PassTuple>{},
+             py::arg("nsignal")         = DescentOptions{}.nsignal,
+             py::arg("start")           = std::vector<float>{},
+             py::arg("start_zscores")   = false)
+        .def_property_readonly("pd_policy",
+                               [](const DescentOptions& self) {
+                                   return detection::pd_policy_to_string(
+                                       self.pd_policy);
+                               })
+        .def_readonly("fap", &DescentOptions::fap)
+        .def_readonly("final_threshold", &DescentOptions::final_threshold)
+        .def_property_readonly("passes",
+                               [](const DescentOptions& self) {
+                                   std::vector<PassTuple> out;
+                                   out.reserve(self.passes.size());
+                                   for (const auto& p : self.passes) {
+                                       out.emplace_back(p.ntrials, p.margin,
+                                                        p.step, p.max_block,
+                                                        p.min_block);
+                                   }
+                                   return out;
+                               })
+        .def_readonly("nsignal", &DescentOptions::nsignal)
+        .def_readonly("start", &DescentOptions::start)
+        .def_readonly("start_zscores", &DescentOptions::start_zscores);
+
     py::class_<DynamicThresholdScheme>(m_thresholds, "DynamicThresholdScheme")
-        .def(py::init(
-                 [](const py::array_t<float>& branching_pattern, float ref_ducy,
-                    SizeType nbins, SizeType ntrials, SizeType nprobs,
-                    float prob_min, float snr_final, SizeType nthresholds,
-                    float ducy_max, float wtsp, float beam_width,
-                    SizeType trials_start, std::string_view mode, int nthreads,
-                    std::optional<uint64_t> seed, std::string_view backend,
-                    int device, SizeType batch_size, std::string_view guess,
-                    float min_pd, float w_terminal, float beam_sigma,
-                    float reach_sigma, double fap, float final_threshold,
-                    const std::vector<
-                        std::tuple<SizeType, float, float, SizeType, SizeType>>&
-                        descent_passes,
-                    SizeType descent_nsignal, std::vector<float> descent_start,
-                    bool descent_start_zscores, std::string_view pd_policy,
-                    const ScoreModeArg& score_mode,
-                    const py::object& double_profile, float wlse_tau_scale,
-                    std::vector<float> wlse_priors) {
-                     std::vector<detection::DescentPass> passes;
-                     passes.reserve(descent_passes.size());
-                     for (const auto& [n, margin, step, hi, lo] :
-                          descent_passes) {
-                         passes.push_back({n, margin, step, hi, lo});
-                     }
-                     const detection::SharedOptions shared{
-                         .min_pd                = min_pd,
-                         .w_terminal            = w_terminal,
-                         .beam_sigma            = beam_sigma,
-                         .reach_sigma           = reach_sigma,
-                         .fap                   = fap,
-                         .final_threshold       = final_threshold,
-                         .descent_passes        = std::move(passes),
-                         .descent_nsignal       = descent_nsignal,
-                         .descent_start         = std::move(descent_start),
-                         .descent_start_zscores = descent_start_zscores,
-                         .pd_policy =
-                             detection::pd_policy_from_string(pd_policy),
-                         .score_mode = resolve_score_mode(score_mode),
-                         .double_profile =
-                             parse_double_profile(double_profile),
-                         .wlse_tau_scale = wlse_tau_scale,
-                         .wlse_priors    = std::move(wlse_priors)};
-                     const std::span<const float> pattern(
-                         branching_pattern.data(), branching_pattern.size());
-                     const auto exec = make_exec(backend, device, nthreads);
-                     // The pilot guess simulates an unpruned search.
-                     return long_call([&] {
-                         return std::make_unique<DynamicThresholdScheme>(
-                             pattern, ref_ducy, nbins, ntrials, nprobs,
-                             prob_min, snr_final, nthresholds, ducy_max, wtsp,
-                             beam_width, trials_start, mode, seed, batch_size,
-                             guess, shared, exec);
-                     });
-                 }),
-             py::arg("branching_pattern"), py::arg("ref_ducy"),
-             py::arg("nbins") = 64, py::arg("ntrials") = 1024,
-             py::arg("nprobs") = 40, py::arg("prob_min") = 0.05F,
-             py::arg("snr_final") = 8.0F, py::arg("nthresholds") = 100,
+        .def(py::init([](const PyArrayT<float>& branching_pattern,
+                         float ref_ducy, SizeType nbins, float snr_final,
+                         float ducy_max, float wtsp, float min_pd,
+                         float w_terminal, const ScoreModeArg& score_mode,
+                         const py::object& double_profile, float wlse_tau_scale,
+                         std::vector<float> wlse_priors,
+                         const DescentOptions& options,
+                         std::optional<uint64_t> seed, std::string_view backend,
+                         int device, int nthreads) {
+                 const auto pattern =
+                     stage_span(branching_pattern, "branching_pattern");
+                 const detection::ThresholdProblem problem{
+                     .branching_pattern = {pattern.begin(), pattern.end()},
+                     .ref_ducy          = ref_ducy,
+                     .nbins             = nbins,
+                     .snr_final         = snr_final,
+                     .ducy_max          = ducy_max,
+                     .wtsp              = wtsp,
+                     .min_pd            = min_pd,
+                     .w_terminal        = w_terminal,
+                     .score_mode        = resolve_score_mode(score_mode),
+                     .double_profile    = parse_double_profile(double_profile),
+                     .wlse_tau_scale    = wlse_tau_scale,
+                     .wlse_priors       = std::move(wlse_priors)};
+                 const auto exec = make_exec(backend, device, nthreads);
+                 return long_call([&] {
+                     return std::make_unique<DynamicThresholdScheme>(
+                         problem, options, seed, exec);
+                 });
+             }),
+             py::arg("branching_pattern"), py::arg("ref_ducy"), py::kw_only(),
+             py::arg("nbins") = 64, py::arg("snr_final") = 8.0F,
              py::arg("ducy_max") = 0.3F, py::arg("wtsp") = 1.0F,
-             py::arg("beam_width") = 0.7F, py::arg("trials_start") = 1,
-             py::arg("mode") = "shared", py::arg("nthreads") = 1,
-             py::arg("seed")    = py::none(), py::kw_only(),
-             py::arg("backend") = "cpu", py::arg("device") = 0,
-             py::arg("batch_size") = 256, py::arg("guess") = "analytic",
              py::arg("min_pd") = 0.1F, py::arg("w_terminal") = 1.0F,
-             py::arg("beam_sigma") = 3.0F, py::arg("reach_sigma") = 1.0F,
-             py::arg("fap") = 0.0, py::arg("final_threshold") = 0.0F,
-             py::arg("descent_passes") = std::vector<
-                 std::tuple<SizeType, float, float, SizeType, SizeType>>{},
-             py::arg("descent_nsignal")       = SizeType{1} << 15U,
-             py::arg("descent_start")         = std::vector<float>{},
-             py::arg("descent_start_zscores") = false,
-             py::arg("pd_policy")             = "pin",
-             py::arg("score_mode") = ScoreModeArg{"boxcar_glrt"},
-             py::arg("double_profile")        = py::none(),
-             py::arg("wlse_tau_scale")        = 1.0F,
-             py::arg("wlse_priors")           = std::vector<float>{},
+             py::arg("score_mode")     = ScoreModeArg{"boxcar_glrt"},
+             py::arg("double_profile") = py::none(),
+             py::arg("wlse_tau_scale") = 1.0F,
+             py::arg("wlse_priors")    = std::vector<float>{},
+             py::arg("options")        = DescentOptions{},
+             py::arg("seed") = py::none(), py::arg("backend") = "cpu",
+             py::arg("device") = 0, py::arg("nthreads") = 1,
              "ref_ducy is the reference pulse's full width at a tenth of "
              "maximum (FWTM), in turns: a Gaussian of rms width ref_ducy / "
              "(2 sqrt(2 ln 10)). A pulse of FWHM duty d needs ref_ducy = "
              "sqrt(ln 10 / ln 2) d ~ 1.82 d.")
-        .def("run", &DynamicThresholdScheme::run, py::arg("thres_neigh") = 10,
-             py::arg("show_progress") = true, py::call_guard<LongCall>(),
-             "Operational search. The path from get_best_path_thresholds is "
-             "used immediately. In-run cost and success_h1_cumul are "
-             "optimistic Monte Carlo estimates. show_progress=False draws no "
-             "progress bar; set_progress_mode() chooses how one is drawn.")
-        .def("save", &DynamicThresholdScheme::save, py::arg("outdir") = "./",
-             "Writes the search (states, grids, beam) as HDF5 in modes "
-             "'improved' and 'shared' (raises in 'descent'); after solve() "
-             "also a group 'solution'.")
         .def(
             "solve",
             [](DynamicThresholdScheme& self) {
                 auto sol = long_call([&] { return self.solve(); });
                 return solution_to_dict(std::move(sol));
             },
-            "Modes 'shared' and 'descent', after run(): the schedule to use "
-            "with the Pd and cost of exactly those thresholds measured on "
-            "fresh samples (tightening and repair use "
-            "other samples than the report). Frees the search's device "
-            "memory.")
+            "Designs the schedule: a dict with its thresholds and the Pd and "
+            "cost of exactly those thresholds, measured on samples that "
+            "influenced no choice.")
         .def(
             "solution",
-            [](const DynamicThresholdScheme& self)
-                -> py::
-                    object {
-                        const auto* sol = self.solution();
-                        if (sol == nullptr) {
-                            return py::none();
-                        }
-                        return solution_to_dict(*sol);
-                    },
+            [](const DynamicThresholdScheme& self) -> py::object {
+                const auto* sol = self.solution();
+                if (sol == nullptr) {
+                    return py::none();
+                }
+                return solution_to_dict(*sol);
+            },
             "The result of the last solve() (same keys), or None.")
         .def_property_readonly("nstages", &DynamicThresholdScheme::get_nstages)
-        .def_property_readonly("nthresholds",
-                               &DynamicThresholdScheme::get_nthresholds)
-        .def_property_readonly("nprobs", &DynamicThresholdScheme::get_nprobs)
         .def_property_readonly("branching_pattern",
-                               [](DynamicThresholdScheme& self) {
+                               [](const DynamicThresholdScheme& self) {
                                    return as_pyarray(
                                        self.get_branching_pattern());
                                })
         .def_property_readonly("profile",
-                               [](DynamicThresholdScheme& self) {
+                               [](const DynamicThresholdScheme& self) {
                                    return as_pyarray(self.get_profile());
                                })
-        .def_property_readonly("thresholds",
-                               [](DynamicThresholdScheme& self) {
-                                   return as_pyarray(self.get_thresholds());
-                               })
-        .def_property_readonly("probs",
-                               [](DynamicThresholdScheme& self) {
-                                   return as_pyarray(self.get_probs());
-                               })
-        .def(
-            "get_current_thresholds_idx",
-            [](DynamicThresholdScheme& self, SizeType istage) {
-                return as_pyarray(self.get_current_thresholds_idx(istage));
+        .def_property_readonly(
+            "box_score_widths",
+            [](const DynamicThresholdScheme& self) {
+                return as_pyarray(self.get_box_score_widths());
             },
-            py::arg("istage"), "Grid indices of the beam of stage istage.")
-        .def("get_states",
-             [](DynamicThresholdScheme& self) {
-                 return as_pyarray(self.get_states());
-             })
-        .def("get_best_path_thresholds",
-             &DynamicThresholdScheme::get_best_path_thresholds,
-             py::arg("min_pd") = 0.1,
-             "Thresholds the live search should use. Not a re-scored path.")
+            "Boxcar widths of the score, in bins.")
         .def(
             "evaluate",
             [](const DynamicThresholdScheme& self,
                const PyArrayT<float>& thresholds, SizeType ntrials,
                std::optional<uint64_t> seed) {
-                const auto span = to_span<const float>(thresholds);
+                const auto span = stage_span(thresholds, "thresholds");
                 return as_pyarray(long_call(
                     [&] { return self.evaluate(span, ntrials, seed); }));
             },
             py::arg("thresholds"), py::arg("ntrials"),
             py::arg("seed") = py::none(),
-            "Reporting only. Does not change the path and is not part of "
-            "the on-the-fly pipeline. Pass a seed different from run().")
-        .def(
-            "calibrate",
-            [](const DynamicThresholdScheme& self, float min_pd,
-               SizeType ncandidates, float candidate_frac, SizeType ntrials_cal,
-               SizeType ntrials_cost, std::optional<uint64_t> seed,
-               float delta_max, bool allow_raise) {
-                const detection::CalibrationOptions opts{
-                    .ncandidates    = ncandidates,
-                    .candidate_frac = candidate_frac,
-                    .ntrials_cal    = ntrials_cal,
-                    .ntrials_cost   = ntrials_cost,
-                    .seed           = seed,
-                    .delta_max      = delta_max,
-                    .allow_raise    = allow_raise,
-                };
-                auto res =
-                    long_call([&] { return self.calibrate(min_pd, opts); });
-                py::dict out;
-                out["thresholds"]       = as_pyarray(std::move(res.thresholds));
-                out["delta"]            = res.delta;
-                out["pd_certified"]     = res.pd_certified;
-                out["pd_sigma"]         = res.pd_sigma;
-                out["pd_check"]         = res.pd_check;
-                out["complexity_cumul"] = res.complexity_cumul;
-                out["cost"]             = res.cost;
-                out["pd_inrun"]         = res.pd_inrun;
-                out["cost_inrun"]       = res.cost_inrun;
-                out["ncandidates"]      = res.ncandidates;
-                out["states"]           = as_pyarray(std::move(res.states));
-                return out;
-            },
-            py::arg("min_pd") = 0.1F, py::kw_only(), py::arg("ncandidates") = 1,
-            py::arg("candidate_frac") = 0.5F,
-            py::arg("ntrials_cal")    = SizeType{1} << 15U,
-            py::arg("ntrials_cost") = 4096, py::arg("seed") = py::none(),
-            py::arg("delta_max") = 1.5F, py::arg("allow_raise") = true,
-            "Certify and calibrate after run(): shift the cheapest candidate "
-            "paths so their Pd on a fresh unpruned signal sample is min_pd, "
-            "and return the cheapest. Does not change the search.")
+            "Stage states of a fresh simulation of any schedule.")
         .def(
             "simulate_h1_scores",
             [](const DynamicThresholdScheme& self, SizeType ntrials,
@@ -332,10 +297,11 @@ void bind_thresholds(py::module_& m) {
            float wtsp, std::optional<uint64_t> seed,
            const ScoreModeArg& score_mode, const py::object& double_profile,
            float wlse_tau_scale, const std::vector<float>& wlse_priors) {
-            const auto thresholds_span = to_span<const float>(thresholds);
-            const auto pattern_span = to_span<const float>(branching_pattern);
-            const auto parsed_mode  = resolve_score_mode(score_mode);
-            const auto parsed_prof  = parse_double_profile(double_profile);
+            const auto thresholds_span = stage_span(thresholds, "thresholds");
+            const auto pattern_span =
+                stage_span(branching_pattern, "branching_pattern");
+            const auto parsed_mode = resolve_score_mode(score_mode);
+            const auto parsed_prof = parse_double_profile(double_profile);
             return as_pyarray(long_call([&] {
                 return detection::evaluate_scheme(
                     thresholds_span, pattern_span, ref_ducy, nbins, ntrials,
@@ -351,24 +317,6 @@ void bind_thresholds(py::module_& m) {
         py::arg("double_profile") = py::none(),
         py::arg("wlse_tau_scale") = 1.0F,
         py::arg("wlse_priors")    = std::vector<float>{});
-    m_thresholds.def(
-        "determine_scheme",
-        [](const PyArrayT<float>& survive_probs,
-           const PyArrayT<float>& branching_pattern, float ref_ducy,
-           SizeType nbins, SizeType ntrials, float snr_final, float ducy_max,
-           float wtsp, std::optional<uint64_t> seed) {
-            const auto probs_span   = to_span<const float>(survive_probs);
-            const auto pattern_span = to_span<const float>(branching_pattern);
-            return as_pyarray(long_call([&] {
-                return detection::determine_scheme(
-                    probs_span, pattern_span, ref_ducy, nbins, ntrials,
-                    snr_final, ducy_max, wtsp, seed);
-            }));
-        },
-        py::arg("survive_probs"), py::arg("branching_pattern"),
-        py::arg("ref_ducy"), py::arg("nbins") = 64, py::arg("ntrials") = 1024,
-        py::arg("snr_final") = 8.0F, py::arg("ducy_max") = 0.3F,
-        py::arg("wtsp") = 1.0F, py::arg("seed") = py::none());
 }
 
 } // namespace loki

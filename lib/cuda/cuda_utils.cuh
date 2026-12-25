@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <curand.h>
 #include <fmt/format.h>
+#include <spdlog/spdlog.h>
 #include <thrust/device_vector.h>
 
 #include "loki/common/types.hpp"
@@ -391,6 +393,19 @@ private:
     int m_prev_device{-1};
     bool m_device_changed{false};
 };
+
+/// Runs @p release (which frees device memory) with @p device_id current, for
+/// destructors: a failure to select the device is not thrown, and the
+/// members' own destructors then free the memory.
+template <typename F> void free_on_device(int device_id, F&& release) noexcept {
+    try {
+        const CudaSetDeviceGuard device_guard(device_id);
+        std::forward<F>(release)();
+    } catch (const std::exception& e) {
+        spdlog::warn("Could not free the memory of CUDA device {}: {}",
+                     device_id, e.what());
+    }
+}
 
 // Standalone utility functions that use cached context
 [[nodiscard]] inline std::string get_device_info() {

@@ -15,6 +15,7 @@
 
 using Catch::Matchers::WithinAbs;
 using Catch::Matchers::WithinRel;
+using Catch::Matchers::WithinULP;
 using loki::SizeType;
 namespace pd = loki::io::detail;
 
@@ -76,7 +77,9 @@ TEST_CASE("rednoise: gate table covers validated K and N domain",
 TEST_CASE("rednoise: validity-weighted octave variances preserve unmasked and "
           "masked white noise",
           "[io][rednoise]") {
-    // Bit-identical to 1 / sqrt(6) on unmasked data.
+    // Unmasked data: the validity weights reduce to 1 / sqrt(6). The two
+    // expressions round differently (fast-math reciprocals, and 1 / median of
+    // chi^2_1 as a factor), by at most 5 ULP over 300 draws.
     {
         const SizeType n = SizeType{1} << 16U;
         std::mt19937_64 rng(17);
@@ -102,7 +105,7 @@ TEST_CASE("rednoise: validity-weighted octave variances preserve unmasked and "
         const double lo = *std::max_element(
             d2.begin(), d2.begin() + static_cast<std::ptrdiff_t>(h));
         const double direct_var = 0.5 * (lo + hi) / 0.454936423119572;
-        CHECK(o.var[0] == direct_var);
+        CHECK_THAT(o.var[0], WithinULP(direct_var, 8));
     }
 
     // 3% scattered single-sample masking keeps coarse octaves flat and below

@@ -11,9 +11,8 @@ configs = libloki.configs
 scores = libloki.scores
 thresholds = libloki.thresholds
 
-# Exact T78 (column C from EP_joint_pruning.zip tables/weights.csv) for
-# N=64, SNR=10.0, ducy_max=0.3, wtsp=1.5
-T78_64 = [
+# One prior weight per boxcar width at nbins=64, ducy_max=0.3, wtsp=1.5.
+TUNED_PRIORS = [
     0.20722397,
     0.16279410,
     0.05134252,
@@ -61,11 +60,11 @@ def test_wlse_config_hooks_and_guards() -> None:
         nsegments=8,
         score_mode="boxcar_wlse_oup4",
         wlse_tau_scale=0.78,
-        wlse_priors=T78_64,
+        wlse_priors=TUNED_PRIORS,
     )
     assert cfg.score_mode == scores.ScoreMode.BoxcarWlseOup4
     assert cfg.wlse_tau_scale == pytest.approx(0.78)
-    np.testing.assert_allclose(cfg.wlse_priors, T78_64, rtol=1e-6)
+    np.testing.assert_allclose(cfg.wlse_priors, TUNED_PRIORS, rtol=1e-6)
 
     cfg_reset = cfg.with_wlse_priors([]).with_wlse_tau_scale(1.0)
     assert len(cfg_reset.wlse_priors) == 0
@@ -82,7 +81,7 @@ def test_wlse_config_hooks_and_guards() -> None:
     with pytest.raises(ValueError):
         cfg_glrt.with_wlse_tau_scale(0.78)
     with pytest.raises(ValueError):
-        cfg_glrt.with_wlse_priors(T78_64)
+        cfg_glrt.with_wlse_priors(TUNED_PRIORS)
 
     # FFA TOML and single-stage snr_boxcar_3d_max reject WLSE cleanly.
     toml_cfg = configs.FFATomlConfig()
@@ -105,9 +104,9 @@ def test_wlse_config_hooks_and_guards() -> None:
 @pytest.mark.parametrize(
     "label,mode,tau_scale,priors",
     [
-        ("O", "boxcar_wlse_oup4", 1.0, []),
-        ("O_cool", "boxcar_wlse_oup4", 0.78, []),
-        ("T78", "boxcar_wlse_oup4", 0.78, T78_64),
+        ("oup4", "boxcar_wlse_oup4", 1.0, []),
+        ("oup4-0.78", "boxcar_wlse_oup4", 0.78, []),
+        ("tuned-0.78", "boxcar_wlse_oup4", 0.78, TUNED_PRIORS),
         ("ush6", "boxcar_wlse_ush6", 1.0, []),
     ],
 )
@@ -126,24 +125,19 @@ def test_wlse_dts_variants(
         bp,
         ref_ducy=0.1,
         nbins=64,
-        ntrials=256,
-        nprobs=10,
-        prob_min=0.1,
         snr_final=8.0,
-        nthresholds=40,
         ducy_max=0.3,
         wtsp=1.5,
-        mode="descent",
-        nthreads=1,
-        seed=42,
-        backend=backend,
-        batch_size=64,
         min_pd=0.2,
-        descent_nsignal=2048,
-        descent_passes=[(1024, 0.3, 0.1, 15, 1)],
         score_mode=mode,
         wlse_tau_scale=tau_scale,
         wlse_priors=priors,
+        options=thresholds.DescentOptions(
+            passes=[(1024, 0.3, 0.1, 15, 1)], nsignal=2048
+        ),
+        seed=42,
+        backend=backend,
+        nthreads=1,
     )
     sol = dts.solve()
     assert len(sol["thresholds"]) == len(bp), label

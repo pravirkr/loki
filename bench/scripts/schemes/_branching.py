@@ -1,4 +1,4 @@
-"""Shared production branching pattern and scheme keyword defaults."""
+"""Shared branching patterns."""
 
 from __future__ import annotations
 
@@ -145,37 +145,11 @@ BRANCHING_PROD = np.array(
     dtype=np.float32,
 )
 
-PROD_KW = {
-    "ref_ducy": 0.1,
-    "nbins": 64,
-    "ntrials": 1024,
-    "nprobs": 30,
-    "prob_min": 0.05,
-    "snr_final": 10.0,
-    "nthresholds": 100,
-    "ducy_max": 0.3,
-    "beam_width": 2.5,
-    "wtsp": 1.2,
-}
-
-SMALL_KW = {
-    "ref_ducy": 0.1,
-    "nbins": 64,
-    "ntrials": 256,
-    "nprobs": 12,
-    "prob_min": 0.05,
-    "snr_final": 8.0,
-    "nthresholds": 60,
-    "ducy_max": 0.3,
-    "beam_width": 1.5,
-    "wtsp": 1.2,
-}
-
-# Issue #15 Taylor patterns: FFAPlanTime(cfg).get_branching_pattern("taylor")
+# Short Taylor patterns: FFAPlanTime(cfg).get_branching_pattern("taylor")
 # with FFASearchConfig(nsamps=2**23, tsamp=8.192e-5, nbins=32, eta=1.0,
 # param_limits=[[-10, 10], [133.333, 200]], nsegments=nseg).
 # Rounded to 3 decimals; keyed by the number of segments nseg.
-BRANCHING_ISSUE15 = {
+BRANCHING_SHORT = {
     4: np.array([3.143, 4.818, 2.217], dtype=np.float32),
     8: np.array([1.0, 3.0, 3.143, 1.0, 1.606, 5.604, 1.0], dtype=np.float32),
     16: np.array(
@@ -189,18 +163,4 @@ BRANCHING_ISSUE15 = {
         + [1.47, 1.307, 1.207, 1.152, 1.118, 1.004, 1.0, 1.0, 1.0, 1.0],
         dtype=np.float32,
     ),
-}
-
-# Issue #15 scheme settings (nbins 32); snr_final is varied (6, 8.1, 10).
-ISSUE15_KW = {
-    "ref_ducy": 0.1,
-    "nbins": 32,
-    "ntrials": 1024,
-    "nprobs": 10,
-    "prob_min": 0.05,
-    "snr_final": 8.1,
-    "nthresholds": 100,
-    "ducy_max": 0.2,
-    "beam_width": 0.7,
-    "wtsp": 1.5,
 }

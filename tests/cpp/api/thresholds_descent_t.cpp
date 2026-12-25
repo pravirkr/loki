@@ -1,5 +1,6 @@
-#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -11,14 +12,16 @@
 #include "loki/common/types.hpp"
 #include "loki/detection/thresholds.hpp"
 
-// DynamicThresholdScheme mode "descent": solve() designs the schedule by
-// moving thresholds on fixed samples, with Pd held at the target.
+// DynamicThresholdScheme::solve() designs the schedule by moving thresholds on
+// fixed samples, with Pd held at the target.
 
 namespace loki {
 namespace {
 
+using detection::Delivery;
+using detection::DescentOptions;
 using detection::DynamicThresholdScheme;
-using detection::SharedOptions;
+using detection::ThresholdProblem;
 
 constexpr float kMinPd = 0.3F;
 
@@ -26,157 +29,179 @@ bool skip_backend(std::string_view backend) {
     return backend == "cuda" && !is_available(Backend::kCUDA);
 }
 
-SharedOptions options(float final_threshold = 0.0F) {
-    SharedOptions shared;
-    shared.min_pd          = kMinPd;
-    shared.final_threshold = final_threshold;
+Exec exec_of(std::string_view backend, int nthreads = 2) {
+    return backend == "cuda" ? Exec::cuda() : Exec::cpu(nthreads);
+}
+
+ThresholdProblem problem() {
+    return {.branching_pattern = {2, 3, 1, 2, 1, 1, 2, 1, 3, 1, 1, 2},
+            .ref_ducy          = 0.1F,
+            .nbins             = 32,
+            .wtsp              = 1.5F,
+            .min_pd            = kMinPd};
+}
+
+DescentOptions options(float final_threshold = 0.0F) {
+    DescentOptions out;
+    out.final_threshold = final_threshold;
     // Small samples keep the test fast; the defaults are larger.
-    shared.descent_passes = {
+    out.passes = {
         {1024, 0.4F, 0.2F}, {2048, 0.3F, 0.1F}, {2048, 0.2F, 0.05F, 4, 1}};
-    shared.descent_nsignal = 8192;
-    return shared;
+    out.nsignal = 8192;
+    return out;
 }
 
 DynamicThresholdScheme
-make(std::string_view backend, uint64_t seed, const SharedOptions& shared) {
-    const std::vector<float> branching = {2, 3, 1, 2, 1, 1, 2, 1, 3, 1, 1, 2};
-    return {branching,
-            /*ref_ducy=*/0.1F,
-            /*nbins=*/32,
-            /*ntrials=*/512,
-            /*nprobs=*/20,
-            /*prob_min=*/0.05F,
-            /*snr_final=*/8.0F,
-            /*nthresholds=*/40,
-            /*ducy_max=*/0.3F,
-            /*wtsp=*/1.5F,
-            /*beam_width=*/1.5F,
-            /*trials_start=*/1,
-            "descent",
-            seed,
-            /*batch_size=*/256,
-            "window",
-            shared,
-            backend == "cuda" ? Exec::cuda() : Exec::cpu(2)};
+make(std::string_view backend, const DescentOptions& opts, int nthreads = 2) {
+    return DynamicThresholdScheme(problem(), opts, 7,
+                                  exec_of(backend, nthreads));
 }
 
-TEST_CASE("descent: solve() delivers the target Pd", "[thresholds][descent]") {
-    const auto backend =
-        GENERATE(std::string_view{"cpu"}, std::string_view{"cuda"});
+} // namespace
+
+TEST_CASE("solve delivers the target Pd", "[thresholds][descent]") {
+    const auto* backend = GENERATE("cpu", "cuda");
+    CAPTURE(backend);
     if (skip_backend(backend)) {
-        SKIP("backend not built");
+        SKIP("needs a CUDA build");
     }
-    auto scheme = make(backend, 7, options());
-    scheme.run(); // nothing to search in this mode
+    auto scheme = make(backend, options());
+    REQUIRE(scheme.solution() == nullptr);
     const auto sol = scheme.solve();
+    REQUIRE(scheme.solution() != nullptr);
     REQUIRE(sol.thresholds.size() == scheme.get_nstages());
-    REQUIRE(sol.delivery != detection::Delivery::kShort);
-    REQUIRE(sol.delivery != detection::Delivery::kNoPath);
+    REQUIRE(sol.delivery != Delivery::kShort);
+    REQUIRE(sol.min_pd == kMinPd);
+    REQUIRE(sol.w_terminal == 1.0F);
     REQUIRE(sol.pd >= 0.97 * kMinPd);
     REQUIRE(sol.pd <= 1.05 * kMinPd);
+    REQUIRE(sol.pd_se > 0.0);
     REQUIRE(sol.pd_trials == (SizeType{1} << 17U));
     REQUIRE(sol.eval_states.size() == scheme.get_nstages());
-    REQUIRE(sol.c > 1.0);
-    REQUIRE(scheme.solution() != nullptr);
+    REQUIRE_FALSE(sol.search_thresholds.empty());
+    // C includes the final survivors (w = 1): more than the scored nodes
+    REQUIRE(sol.c == detection::total_cost(sol.eval_states.back(), 1.0));
+    REQUIRE(std::abs(sol.cost - (sol.c / sol.pd)) <= 1e-9 * sol.cost);
 
-    // Deterministic per seed (and independent of host thread count on CPU)
-    auto again = make(backend, 7, options());
-    REQUIRE(again.solve().thresholds == sol.thresholds);
-    if (backend == "cpu") {
-        const std::vector<float> bp = {2, 3, 1, 2, 1, 1, 2, 1, 3, 1, 1, 2};
-        DynamicThresholdScheme one_thread(
-            bp, 0.1F, 32, 512, 20, 0.05F, 8.0F, 40, 0.3F, 1.5F, 1.5F, 1,
-            "descent", 7, 256, "window", options(), Exec::cpu(1));
-        REQUIRE(one_thread.solve().thresholds == sol.thresholds);
-    }
+    // An independent evaluation agrees on the Pd within the Monte Carlo
+    // errors of the two samples
+    constexpr SizeType kNcheck = 65536;
+    const auto check = scheme.evaluate(sol.thresholds, kNcheck, 123456);
+    const double se  = std::sqrt(sol.pd * (1.0 - sol.pd) *
+                                 ((1.0 / static_cast<double>(sol.pd_trials)) +
+                                  (1.0 / static_cast<double>(kNcheck))));
+    REQUIRE(std::abs(static_cast<double>(check.back().success_h1_cumul) -
+                     sol.pd) <= 5.0 * se);
 
-    // PdPolicy::kFree minimises L = C / Pd on short low-cost trees and may
-    // settle at an interior Pd > min_pd with lower L than kPin.
-    auto free_opts      = options();
-    free_opts.pd_policy = detection::PdPolicy::kFree;
-    const auto free_sol = make(backend, 7, free_opts).solve();
-    REQUIRE(free_sol.pd >= 0.97 * kMinPd);
-    REQUIRE(free_sol.pd <= 1.0);
-    REQUIRE(free_sol.cost <= 1.05 * sol.cost);
-    // A warm start at the free optimum is an interior point, not pinned back
-    // to min_pd: it gives a schedule no worse than the cold solve.
-    auto warm_opts          = free_opts;
-    warm_opts.descent_start = free_sol.thresholds;
-    const auto warm_sol     = make(backend, 7, warm_opts).solve();
-    REQUIRE(warm_sol.pd >= 0.97 * kMinPd);
-    REQUIRE(warm_sol.cost <= 1.01 * free_sol.cost);
-
-    // Steep branching pattern (24 stages of 3): kPin holds Pd at the target
-    // there too.
-    const std::vector<float> steep(24, 3.0F);
-    DynamicThresholdScheme steep_scheme(
-        steep, 0.1F, 32, 512, 20, 0.05F, 9.0F, 40, 0.3F, 1.5F, 1.5F, 1,
-        "descent", 7, 256, "window", options(),
-        backend == "cuda" ? Exec::cuda() : Exec::cpu(2));
-    const auto steep_sol = steep_scheme.solve();
-    REQUIRE(steep_sol.delivery != detection::Delivery::kShort);
-    REQUIRE(steep_sol.pd >= 0.97 * kMinPd);
-    REQUIRE(steep_sol.pd <= 1.05 * kMinPd);
+    // The same schedule again, from the same object, from another one and
+    // for any thread count.
+    REQUIRE(scheme.solve().thresholds == sol.thresholds);
+    const auto again = make(backend, options(), 1).solve();
+    REQUIRE(again.thresholds == sol.thresholds);
+    REQUIRE(again.pd == sol.pd);
+    REQUIRE(again.c == sol.c);
 }
 
-TEST_CASE("descent: the last threshold has a floor", "[thresholds][descent]") {
-    const auto backend =
-        GENERATE(std::string_view{"cpu"}, std::string_view{"cuda"});
+TEST_CASE("solve with PdPolicy::kFree minimises C / Pd",
+          "[thresholds][descent]") {
+    const auto* backend = GENERATE("cpu", "cuda");
+    CAPTURE(backend);
     if (skip_backend(backend)) {
-        SKIP("backend not built");
+        SKIP("needs a CUDA build");
     }
-    const auto free_sol = make(backend, 7, options()).solve();
+    // It may settle at an interior Pd > min_pd with a lower C / Pd than kPin.
+    const auto pinned   = make(backend, options()).solve();
+    auto free_opts      = options();
+    free_opts.pd_policy = detection::PdPolicy::kFree;
+    const auto free_sol = make(backend, free_opts).solve();
+    REQUIRE(free_sol.pd >= 0.97 * kMinPd);
+    REQUIRE(free_sol.pd <= 1.0);
+    REQUIRE(free_sol.cost <= 1.05 * pinned.cost);
+    // A warm start at the free optimum is an interior point, not pinned back
+    // to min_pd: it gives a schedule no worse than the cold solve.
+    auto warm_opts      = free_opts;
+    warm_opts.start     = free_sol.thresholds;
+    const auto warm_sol = make(backend, warm_opts).solve();
+    REQUIRE(warm_sol.pd >= 0.97 * kMinPd);
+    REQUIRE(warm_sol.cost <= 1.01 * free_sol.cost);
+}
+
+TEST_CASE("solve pins Pd on steep and irregular trees",
+          "[thresholds][descent]") {
+    const auto* backend = GENERATE("cpu", "cuda");
+    CAPTURE(backend);
+    if (skip_backend(backend)) {
+        SKIP("needs a CUDA build");
+    }
+    // 24 stages of 3, and accelerated-search trees of 7 and 15 segments
+    // whose branching jumps.
+    const std::vector<std::vector<float>> patterns = {
+        std::vector<float>(24, 3.0F),
+        {1.0F, 3.0F, 3.143F, 1.0F, 1.606F, 5.604F, 1.0F},
+        {1.0F, 3.0F, 1.0F, 1.0F, 1.0F, 6.075F, 1.482F, 1.0F, 1.0F, 1.0F, 1.921F,
+         1.391F, 1.123F, 1.0F, 1.0F},
+    };
+    for (SizeType i = 0; i < patterns.size(); ++i) {
+        for (const float min_pd : {0.1F, 0.9F}) {
+            CAPTURE(i, min_pd);
+            auto prob              = problem();
+            prob.branching_pattern = patterns[i];
+            prob.min_pd            = min_pd;
+            const auto sol =
+                DynamicThresholdScheme(prob, options(), 7, exec_of(backend))
+                    .solve();
+            REQUIRE(sol.delivery != Delivery::kShort);
+            REQUIRE(sol.pd >= 0.97 * min_pd);
+            REQUIRE(sol.pd <= 1.05 * min_pd);
+        }
+    }
+}
+
+TEST_CASE("solve keeps the last threshold above its floor",
+          "[thresholds][descent]") {
+    const auto* backend = GENERATE("cpu", "cuda");
+    CAPTURE(backend);
+    if (skip_backend(backend)) {
+        SKIP("needs a CUDA build");
+    }
+    const auto free_sol = make(backend, options()).solve();
     // An active floor above the free last threshold holds it at the floor.
     const float active_floor = free_sol.thresholds.back() + 0.4F;
-    auto fixed               = make(backend, 7, options(active_floor));
-    const auto sol           = fixed.solve();
+    const auto sol           = make(backend, options(active_floor)).solve();
     REQUIRE(sol.thresholds.back() >= active_floor - 1e-5F);
     REQUIRE(sol.pd >= 0.95 * kMinPd);
     REQUIRE(sol.pd <= 1.05 * kMinPd);
 
     // A floor below the free last threshold changes nothing.
-    auto low_floor = make(backend, 7, options(1.0F));
-    REQUIRE(low_floor.solve().thresholds == free_sol.thresholds);
+    REQUIRE(make(backend, options(1.0F)).solve().thresholds ==
+            free_sol.thresholds);
 
     // A cut above what min_pd allows: no schedule, the ceiling is reported.
-    auto unreachable = make(backend, 7, options(9.0F));
-    const auto none  = unreachable.solve();
+    const auto none = make(backend, options(9.0F)).solve();
     REQUIRE(none.thresholds.empty());
-    REQUIRE(none.delivery == detection::Delivery::kShort);
+    REQUIRE(none.delivery == Delivery::kShort);
     REQUIRE(none.pd < kMinPd);
 }
 
-TEST_CASE("descent: settings that describe no descent raise at construction",
+TEST_CASE("Options that describe no descent raise at construction",
           "[thresholds][descent]") {
-    const auto bad = [](auto mutate) {
-        auto shared = options();
-        mutate(shared);
-        return shared;
+    using Edit                    = std::function<void(DescentOptions&)>;
+    const std::vector<Edit> edits = {
+        [](auto& o) { o.passes = {{0, 0.3F, 0.1F}}; },
+        [](auto& o) { o.passes = {{1024, 0.1F, 0.3F}}; },
+        [](auto& o) { o.passes = {{1024, 0.3F, 0.1F, 1, 8}}; },
+        [](auto& o) { o.passes = {{1024, 0.025F, 0.0125F}}; },
+        [](auto& o) { o.nsignal = 0; },
+        [](auto& o) { o.start = {1.0F, 2.0F}; },
+        [](auto& o) { o.fap = -1.0; },
+        [](auto& o) { o.final_threshold = -1.0F; },
     };
-    const std::vector<SharedOptions> cases = {
-        bad([](SharedOptions& s) { s.descent_passes = {{0, 0.3F, 0.1F}}; }),
-        bad([](SharedOptions& s) { s.descent_passes = {{1024, 0.1F, 0.3F}}; }),
-        bad([](SharedOptions& s) {
-            s.descent_passes = {{1024, 0.3F, 0.1F, 1, 8}};
-        }),
-        bad([](SharedOptions& s) { s.descent_nsignal = 0; }),
-        bad([](SharedOptions& s) { s.descent_start = {1.0F, 2.0F}; }),
-        bad([](SharedOptions& s) { s.fap = -1.0; }),
-        bad([](SharedOptions& s) { s.final_threshold = -1.0F; }),
-        bad([](SharedOptions& s) { s.min_pd = 1.0F; }),
-        bad([](SharedOptions& s) {
-            s.descent_passes = {{1024, 0.025F, 0.0125F}};
-        }),
-        bad([](SharedOptions& s) {
-            // A NaN from its bits: quiet_NaN() folds under -ffast-math.
-            s.w_terminal = std::bit_cast<float>(0x7FC00000U);
-        }),
-        bad([](SharedOptions& s) { s.w_terminal = -1.0F; }),
-    };
-    for (const auto& shared : cases) {
-        REQUIRE_THROWS_AS(make("cpu", 7, shared), std::invalid_argument);
+    for (SizeType i = 0; i < edits.size(); ++i) {
+        CAPTURE(i);
+        auto opts = options();
+        edits[i](opts);
+        REQUIRE_THROWS_AS(make("cpu", opts), std::invalid_argument);
     }
 }
 
-} // namespace
 } // namespace loki

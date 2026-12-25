@@ -152,66 +152,12 @@ TEST_CASE("find_nearest_sorted_idx_scan", "[utils]") {
     }
 }
 
-TEST_CASE("find_neighbouring_indices", "[utils][find_neighbouring_indices]") {
-    const std::vector<loki::SizeType> indices = {0, 2, 4, 6, 8, 10};
-
-    SECTION("Target in the middle") {
-        REQUIRE(loki::utils::find_neighbouring_indices(indices, 4, 3) ==
-                std::vector<loki::SizeType>{2, 4, 6});
-    }
-
-    SECTION("Target at the beginning") {
-        REQUIRE(loki::utils::find_neighbouring_indices(indices, 0, 3) ==
-                std::vector<loki::SizeType>{0, 2, 4});
-    }
-
-    SECTION("Target at the end") {
-        REQUIRE(loki::utils::find_neighbouring_indices(indices, 10, 3) ==
-                std::vector<loki::SizeType>{6, 8, 10});
-    }
-
-    SECTION("Target not in indices") {
-        REQUIRE(loki::utils::find_neighbouring_indices(indices, 5, 3) ==
-                std::vector<loki::SizeType>{4, 6, 8});
-    }
-
-    SECTION("Num larger than indices size returns all") {
-        REQUIRE(loki::utils::find_neighbouring_indices(indices, 4, 10) ==
-                indices);
-    }
-
-    SECTION("Empty indices throws") {
-        REQUIRE_THROWS_AS(loki::utils::find_neighbouring_indices({}, 0, 1),
-                          std::invalid_argument);
-    }
-
-    SECTION("Num is zero throws") {
-        REQUIRE_THROWS_AS(loki::utils::find_neighbouring_indices(indices, 4, 0),
-                          std::invalid_argument);
-    }
-
-    SECTION("Single element indices") {
-        const std::vector<loki::SizeType> single = {5};
-        REQUIRE(loki::utils::find_neighbouring_indices(single, 5, 3) == single);
-    }
-}
-
 TEST_CASE("find_nearest_index", "[utils]") {
     const std::vector<float> values = {1.0F, 4.0F, 7.0F, 10.0F};
 
     REQUIRE(loki::utils::find_nearest_index(values, 4.1F) == 1);
     REQUIRE(loki::utils::find_nearest_index(values, 5.5F) == 1);
     REQUIRE(loki::utils::find_nearest_index(values, 1.0F) == 0);
-}
-
-TEST_CASE("find_lower_bin_index", "[utils]") {
-    const std::vector<float> edges = {0.0F, 2.0F, 4.0F, 8.0F};
-
-    REQUIRE(loki::utils::find_lower_bin_index(edges, -1.0F) == -1);
-    REQUIRE(loki::utils::find_lower_bin_index(edges, 0.0F) == 0);
-    REQUIRE(loki::utils::find_lower_bin_index(edges, 3.0F) == 1);
-    REQUIRE(loki::utils::find_lower_bin_index(edges, 8.0F) ==
-            static_cast<loki::IndexType>(edges.size() - 1));
 }
 
 TEST_CASE("linspace", "[utils]") {

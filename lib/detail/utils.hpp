@@ -225,21 +225,6 @@ find_nearest_sorted_idx_scan(std::span<const double> arr_sorted,
                              double atol = 1e-8);
 
 /**
- * @brief  Return @p num indices centred (as much as possible) around
- *         @p target_idx.
- *
- *
- * @param   indices      Sorted list of indices.
- * @param   target_idx   Index around which to centre the window.
- * @param   num          Number of neighbours to return (must be > 0).
- * @return  `std::vector` containing the selected neighbours.
- *
- * @throws  std::invalid_argument on empty @p indices or zero @p num.
- */
-std::vector<SizeType> find_neighbouring_indices(
-    std::span<const SizeType> indices, SizeType target_idx, SizeType num);
-
-/**
  * @brief Find the index of the element closest to a given value.
  *
  * Computes the index i such that |range[i] - value| is minimized.
@@ -250,20 +235,6 @@ std::vector<SizeType> find_neighbouring_indices(
  *
  */
 SizeType find_nearest_index(std::span<const float> range, float value) noexcept;
-
-/**
- * @brief Find the lower-bin index for a value in a sorted range.
- *
- *
- * @param range Sorted (ascending) span of values.
- * @param value Query value.
- * @return Index of the lower bin (i such that range[i] <= value < range[i+1])
- * @note Returns -1 if value < range[0] (intentional sentinel for underflow)
- * @note Returns range.size() - 1 if value >= range.back()
- *
- */
-IndexType find_lower_bin_index(std::span<const float> range,
-                               float value) noexcept;
 
 /**
  * @brief  Generate `num_samples` evenly spaced points in [`start`, `stop`].

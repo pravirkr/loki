@@ -7,7 +7,6 @@
  */
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -18,6 +17,8 @@
 
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
+
+#include "lib/detail/utils.hpp"
 
 namespace loki::detection::detail {
 
@@ -130,19 +131,9 @@ build_canonical_widths(std::span<const SizeType> widths, SizeType nbins) {
 /// temperature law with 0.5 floor, and score semantics).
 inline constexpr uint32_t kWlseVersion = 1U;
 
-[[nodiscard]] inline bool is_finite_f32_bits(float x) noexcept {
-    const auto bits = std::bit_cast<uint32_t>(x);
-    return (bits & 0x7F800000U) != 0x7F800000U;
-}
-
-[[nodiscard]] inline bool is_finite_f64_bits(double x) noexcept {
-    const auto bits = std::bit_cast<uint64_t>(x);
-    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
-}
-
 /// Validate WLSE temperature scale multiplier (> 0 and finite).
 inline void validate_wlse_tau_scale(double tau_scale) {
-    if (!is_finite_f64_bits(tau_scale) || !(tau_scale > 0.0)) {
+    if (!utils::is_finite(tau_scale) || !(tau_scale > 0.0)) {
         throw std::invalid_argument(
             "wlse_tau_scale must be finite and positive");
     }
@@ -151,7 +142,7 @@ inline void validate_wlse_tau_scale(double tau_scale) {
 /// Validate optional WLSE prior values (every entry finite and strictly > 0).
 inline void validate_wlse_prior_values(std::span<const float> custom_priors) {
     for (const float p : custom_priors) {
-        if (!is_finite_f32_bits(p) || !(p > 0.0F)) {
+        if (!utils::is_finite(p) || !(p > 0.0F)) {
             throw std::invalid_argument(
                 "wlse_priors entries must be finite and strictly positive");
         }
@@ -180,7 +171,7 @@ inline void validate_wlse_mode_compat(ScoreMode mode,
                                           SizeType stage,
                                           SizeType nstages,
                                           double tau_scale = 1.0) {
-    if (!is_finite_f64_bits(snr_ref) || !(snr_ref > 0.0)) {
+    if (!utils::is_finite(snr_ref) || !(snr_ref > 0.0)) {
         throw std::invalid_argument(
             "wlse_stage_tau: snr_ref must be finite and positive");
     }
@@ -193,7 +184,7 @@ inline void validate_wlse_mode_compat(ScoreMode mode,
         static_cast<double>(stage + 2) / static_cast<double>(nstages + 1);
     const double tau = std::max(0.5, tau_scale * snr_ref * std::sqrt(frac));
     const auto tau_f = static_cast<float>(tau);
-    if (!is_finite_f32_bits(tau_f) || !(tau_f >= 0.5F)) {
+    if (!utils::is_finite(tau_f) || !(tau_f >= 0.5F)) {
         throw std::invalid_argument("wlse_stage_tau: computed tau is invalid");
     }
     return tau_f;
@@ -223,7 +214,7 @@ compute_wlse_priors(SizeType nbins,
         for (const double v : u) {
             sum += v;
         }
-        if (!is_finite_f64_bits(sum) || !(sum > 0.0)) {
+        if (!utils::is_finite(sum) || !(sum > 0.0)) {
             throw std::invalid_argument(
                 "compute_wlse_priors: prior sum must be finite and positive");
         }
@@ -231,7 +222,7 @@ compute_wlse_priors(SizeType nbins,
         constexpr float kMinNormal = std::numeric_limits<float>::min();
         for (SizeType i = 0; i < k; ++i) {
             const auto pf = static_cast<float>(u[i] / sum);
-            if (!is_finite_f32_bits(pf) || !(pf >= kMinNormal)) {
+            if (!utils::is_finite(pf) || !(pf >= kMinNormal)) {
                 throw std::invalid_argument(
                     "compute_wlse_priors: normalized prior underflows normal "
                     "FP32 range");
@@ -327,7 +318,7 @@ struct WlseAccumulator {
     float lse_acc{0.0F};
 
     void update(float snr, float prior, float tau) noexcept {
-        if (!is_finite_f32_bits(snr)) {
+        if (!utils::is_finite(snr)) {
             snr = 0.0F;
         }
         all_zero = all_zero && (snr == 0.0F);

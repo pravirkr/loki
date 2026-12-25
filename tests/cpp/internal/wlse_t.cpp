@@ -37,16 +37,16 @@ using Catch::Matchers::WithinAbs;
 namespace loki {
 namespace {
 
+using detection::DescentOptions;
 using detection::DynamicThresholdScheme;
 using detection::ScoreMode;
-using detection::SharedOptions;
 using detection::detail::BoxcarScorer3D;
 using detection::detail::compute_wlse_priors;
 using detection::detail::DtsWlseScorer;
 using detection::detail::wlse_stage_tau;
 using detection::detail::WlseAccumulator;
 
-// Reference FP64 WLSE prior computation matching verify_wlse_isolated.py.
+// Reference FP64 WLSE prior computation.
 std::pair<std::vector<double>, std::vector<double>>
 reference_wlse_priors_f64(SizeType nbins, const std::vector<SizeType>& widths) {
     const SizeType k = widths.size();
@@ -147,10 +147,8 @@ search::PulsarSearchConfig make_ep_cfg(ScoreMode mode,
     return cfg;
 }
 
-TEST_CASE("WLSE priors match verify_wlse_isolated.py and weights.csv",
-          "[score][wlse]") {
-    // Golden table from EP_joint_pruning.zip tables/weights.csv (N=64, O
-    // column).
+TEST_CASE("WLSE priors match the closed forms in FP64", "[score][wlse]") {
+    // Stored oup4 priors at 64 bins.
     {
         const auto ws = detection::generate_box_width_trials(64, 0.3, 1.5);
         REQUIRE(ws == std::vector<SizeType>{1, 2, 3, 4, 5, 7, 9, 12, 16, 19});
@@ -168,7 +166,7 @@ TEST_CASE("WLSE priors match verify_wlse_isolated.py and weights.csv",
         CHECK_THAT(sum, WithinAbs(1.0, 1e-6));
     }
 
-    // Cross-check all four verify_wlse_isolated.py configurations against FP64.
+    // Four width banks against FP64.
     const std::array<std::tuple<SizeType, double, double>, 4> cases = {{
         {64, 0.3, 1.5},
         {256, 0.3, 1.5},
@@ -211,14 +209,13 @@ TEST_CASE("WLSE priors match verify_wlse_isolated.py and weights.csv",
         REQUIRE(p_u6 == std::vector<float>{1.0F});
     }
 
-    // Custom T78 (column C from weights.csv, N=64, SNR=10.0) normalization.
+    // Custom weights are normalized.
     {
         const auto ws = detection::generate_box_width_trials(64, 0.3, 1.5);
-        const std::vector<float> t78_64 = {
+        const std::vector<float> tuned_64 = {
             0.20722397F, 0.16279410F, 0.05134252F, 0.11784199F, 0.07282970F,
             0.03912630F, 0.06293716F, 0.09859448F, 0.06023920F, 0.12707058F};
-        // Passing 2x-scaled custom weights must normalize back to the same pi.
-        std::vector<float> scaled = t78_64;
+        std::vector<float> scaled = tuned_64;
         for (float& x : scaled) {
             x *= 2.5F;
         }
@@ -227,7 +224,7 @@ TEST_CASE("WLSE priors match verify_wlse_isolated.py and weights.csv",
         double sum = 0.0;
         for (SizeType i = 0; i < pi.size(); ++i) {
             CHECK_THAT(static_cast<double>(pi[i]),
-                       WithinAbs(static_cast<double>(t78_64[i]), 1e-6));
+                       WithinAbs(static_cast<double>(tuned_64[i]), 1e-6));
             sum += static_cast<double>(pi[i]);
         }
         CHECK_THAT(sum, WithinAbs(1.0, 1e-6));
@@ -264,7 +261,7 @@ TEST_CASE("WLSE priors match verify_wlse_isolated.py and weights.csv",
     }
 }
 
-TEST_CASE("WLSE Golden ASTRA P2 check matches verify_wlse_isolated.py",
+TEST_CASE("WLSE score of an impulse matches the stored values",
           "[score][wlse]") {
     constexpr SizeType kNb = 256;
     const auto ws    = detection::generate_box_width_trials(kNb, 0.3, 1.5);
@@ -483,33 +480,32 @@ TEST_CASE("CPU DTS supports WLSE modes with descent and custom priors",
           "[dts][wlse]") {
     const std::vector<float> bp(15, 1.8F);
     const auto ws = detection::generate_box_width_trials(64, 0.3, 1.5);
-    const std::vector<float> t78_64 = {
+    const std::vector<float> tuned_64 = {
         0.20722397F, 0.16279410F, 0.05134252F, 0.11784199F, 0.07282970F,
         0.03912630F, 0.06293716F, 0.09859448F, 0.06023920F, 0.12707058F};
-    REQUIRE(t78_64.size() == ws.size());
+    REQUIRE(tuned_64.size() == ws.size());
 
     for (const auto& [mode, scale, priors] :
          std::vector<std::tuple<ScoreMode, float, std::vector<float>>>{
              {ScoreMode::kBoxcarWlseOup4, 1.0F, {}},
              {ScoreMode::kBoxcarWlseOup4, 0.78F, {}},
-             {ScoreMode::kBoxcarWlseOup4, 0.78F, t78_64},
+             {ScoreMode::kBoxcarWlseOup4, 0.78F, tuned_64},
              {ScoreMode::kBoxcarWlseUsh6, 1.0F, {}},
          }) {
-        SharedOptions opts;
-        opts.min_pd          = 0.2F;
-        opts.score_mode      = mode;
-        opts.wlse_tau_scale  = scale;
-        opts.wlse_priors     = priors;
-        opts.descent_nsignal = 2048;
-        opts.descent_passes  = {{1024, 0.3F, 0.1F, 15, 1}};
-        DynamicThresholdScheme dts(bp, /*ref_ducy=*/0.1F, /*nbins=*/64,
-                                   /*ntrials=*/256, /*nprobs=*/10,
-                                   /*prob_min=*/0.1F, /*snr_final=*/8.0F,
-                                   /*nthresholds=*/40, /*ducy_max=*/0.3F,
-                                   /*wtsp=*/1.5F, /*beam_width=*/0.7F,
-                                   /*trials_start=*/1, "descent",
-                                   /*seed=*/42ULL, /*batch_size=*/64,
-                                   "analytic", opts, Exec::cpu(1));
+        DescentOptions opts;
+        opts.nsignal = 2048;
+        opts.passes  = {{1024, 0.3F, 0.1F, 15, 1}};
+        DynamicThresholdScheme dts({.branching_pattern = bp,
+                                    .ref_ducy          = 0.1F,
+                                    .nbins             = 64,
+                                    .snr_final         = 8.0F,
+                                    .ducy_max          = 0.3F,
+                                    .wtsp              = 1.5F,
+                                    .min_pd            = 0.2F,
+                                    .score_mode        = mode,
+                                    .wlse_tau_scale    = scale,
+                                    .wlse_priors       = priors},
+                                   opts, /*seed=*/42ULL, Exec::cpu(1));
         const auto sol = dts.solve();
         REQUIRE(sol.thresholds.size() == bp.size());
         CHECK(sol.pd > 0.05);
@@ -553,9 +549,9 @@ TEST_CASE("EPRegionPlanner WLSE plan cache validates mode, tau_scale, priors",
                     std::invalid_argument);
 
     // Mismatched wlse_tau_scale rejected.
-    const auto cfg_cool = make_ep_cfg(ScoreMode::kBoxcarWlseOup4, 0.78);
-    CHECK_THROWS_AS(algorithms::EPRegionPlanner<float>(cfg_cool, 0.1F, "taylor",
-                                                       0.1F, cache_file),
+    const auto cfg_scaled = make_ep_cfg(ScoreMode::kBoxcarWlseOup4, 0.78);
+    CHECK_THROWS_AS(algorithms::EPRegionPlanner<float>(
+                        cfg_scaled, 0.1F, "taylor", 0.1F, cache_file),
                     std::invalid_argument);
 
     // Custom priors vs analytic priors rejected.

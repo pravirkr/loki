@@ -4,13 +4,11 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <random>
-#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -332,27 +330,23 @@ TEMPLATE_TEST_CASE("CUDA EP shared group seeds only each chunk's coordinates",
     CHECK(thrust::raw_pointer_cast(ffa.bf_phase_map_d.data()) == map_ptr);
 }
 
-TEST_CASE("CUDA threshold pools are allocated by run() only",
+TEST_CASE("CUDA threshold engines hold no simulation buffers between calls",
           "[ep_memory][thresholds][cuda]") {
     if (!loki::is_available(Backend::kCUDA)) {
         SKIP("needs a CUDA build");
     }
-    const std::string mode =
-        GENERATE(std::string{"improved"}, std::string{"shared"});
-    const std::vector<float> bp{2.0F, 2.0F, 1.5F, 2.0F};
-    const std::vector<float> thresholds(bp.size(), 1.5F);
+    const loki::detection::ThresholdProblem problem{
+        .branching_pattern = {2.0F, 2.0F, 1.5F, 2.0F},
+        .ref_ducy          = 0.1F,
+        .nbins             = 1024,
+        .snr_final         = 10.0F};
+    const std::vector<float> thresholds(problem.branching_pattern.size(), 1.5F);
     const auto make = [&] {
-        return loki::detection::detail::make_thresholds_gpu(
-            bp, 0.1F, 1024, 32, 4, 0.05F, 10.0F, 60, 0.3F, 1.2F, 1.5F, 1, mode,
-            16, 0, 11);
+        return loki::detection::detail::make_thresholds_gpu(problem, 11, 0);
     };
     // The first launches load the kernels and reserve their local memory,
     // which the driver keeps. Measure after them.
-    {
-        auto warm_up = make();
-        warm_up->run(6, /*show_progress=*/false);
-        (void)warm_up->evaluate(thresholds, 64, 21, false);
-    }
+    (void)make()->evaluate(thresholds, 64, 21, false);
     const auto used_bytes =
         [free_start = loki::cuda_utils::get_cuda_memory_usage().first] {
             return (free_start -
@@ -360,47 +354,13 @@ TEST_CASE("CUDA threshold pools are allocated by run() only",
                    loki::utils::kBytesPerGB;
         };
     constexpr double kConstantsBytes = 2U << 20U;
-    const auto same_states           = [](const auto& a, const auto& b) {
-        REQUIRE(a.size() == b.size());
-        for (SizeType i = 0; i < a.size(); ++i) {
-            const auto& x = a[i];
-            const auto& y = b[i];
-            const std::array<float, 10> fx{
-                x.success_h0,       x.success_h1,
-                x.complexity,       x.complexity_cumul,
-                x.success_h1_cumul, x.nbranches,
-                x.threshold,        x.cost,
-                x.threshold_prev,   x.success_h1_cumul_prev};
-            const std::array<float, 10> fy{
-                y.success_h0,       y.success_h1,
-                y.complexity,       y.complexity_cumul,
-                y.success_h1_cumul, y.nbranches,
-                y.threshold,        y.cost,
-                y.threshold_prev,   y.success_h1_cumul_prev};
-            for (SizeType j = 0; j < fx.size(); ++j) {
-                CHECK(std::bit_cast<uint32_t>(fx[j]) ==
-                      std::bit_cast<uint32_t>(fy[j]));
-            }
-            CHECK(x.is_empty == y.is_empty);
-        }
-    };
 
-    auto engine          = make();
-    const auto run_bytes = static_cast<double>(engine->run_memory_bytes());
-    REQUIRE(run_bytes > 8 * kConstantsBytes);
-    // Construction and evaluation hold no simulation pools.
-    const auto evaluated = engine->evaluate(thresholds, 64, 21, false);
-    CHECK(evaluated.size() == bp.size());
+    auto engine = make();
+    CHECK(engine->evaluate(thresholds, 4096, 21, false).size() ==
+          thresholds.size());
+    CHECK(engine->simulate_h1_scores(4096, 22).size() ==
+          thresholds.size() * 4096);
     CHECK(used_bytes() <= kConstantsBytes);
-
-    engine->run(6, /*show_progress=*/false);
-    CHECK(used_bytes() >= run_bytes);
-    const auto first = engine->get_states();
-    // A second run reuses the pools and repeats the first exactly.
-    engine->run(6, /*show_progress=*/false);
-    same_states(first, engine->get_states());
-    same_states(evaluated, engine->evaluate(thresholds, 64, 21, false));
-
     engine.reset();
     CHECK(used_bytes() <= kConstantsBytes);
 }

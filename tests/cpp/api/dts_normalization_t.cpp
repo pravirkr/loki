@@ -2,17 +2,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <numbers>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <highfive/H5File.hpp>
 
@@ -119,10 +116,14 @@ TEST_CASE("DTS erf profile s0 is smooth and monotonic across nb = 16, 32, 64",
         for (const SizeType nbins :
              {SizeType{16}, SizeType{32}, SizeType{64}}) {
             CAPTURE(nbins);
-            const DynamicThresholdScheme scheme(
-                branching, kRefDucy, nbins, /*ntrials=*/64, /*nprobs=*/4, 0.05F,
-                10.0F, /*nthresholds=*/20, kDucyMax, kWtsp, 0.7F, 1, "descent",
-                /*seed=*/7, /*batch_size=*/64, exec_of(backend));
+            const DynamicThresholdScheme scheme({.branching_pattern = branching,
+                                                 .ref_ducy          = kRefDucy,
+                                                 .nbins             = nbins,
+                                                 .snr_final         = 10.0F,
+                                                 .ducy_max          = kDucyMax,
+                                                 .wtsp              = kWtsp},
+                                                {}, /*seed=*/7,
+                                                exec_of(backend));
             const auto got      = scheme.get_profile();
             const auto expected = make_erf_dts_profile(nbins, kRefDucy);
             REQUIRE(got.size() == expected.size());
@@ -181,10 +182,14 @@ TEST_CASE("DTS noise-free injection achieves exact target boxcar S/N across "
                 continue;
             }
             CAPTURE(backend);
-            const DynamicThresholdScheme scheme(
-                branching, kRefDucy, nbins, /*ntrials=*/64, /*nprobs=*/4, 0.05F,
-                kHighSnr, /*nthresholds=*/20, kDucyMax, kWtsp, 0.7F, 1,
-                "descent", /*seed=*/7, /*batch_size=*/64, exec_of(backend));
+            const DynamicThresholdScheme scheme({.branching_pattern = branching,
+                                                 .ref_ducy          = kRefDucy,
+                                                 .nbins             = nbins,
+                                                 .snr_final         = kHighSnr,
+                                                 .ducy_max          = kDucyMax,
+                                                 .wtsp              = kWtsp},
+                                                {}, /*seed=*/7,
+                                                exec_of(backend));
             constexpr SizeType kTrials = 64;
             const auto scores          = scheme.simulate_h1_scores(kTrials, 11);
             std::vector<float> last_stage(
@@ -195,66 +200,6 @@ TEST_CASE("DTS noise-free injection achieves exact target boxcar S/N across "
             const float median = last_stage[kTrials / 2];
             REQUIRE_THAT(median, WithinAbs(kHighSnr, 5.0));
         }
-    }
-}
-
-TEST_CASE("shared and improved threshold grids do not saturate at snr_final = "
-          "10.0 and save records snr_final and profile_boxcar_s0",
-          "[thresholds][dts_s0]") {
-    const auto* backend = GENERATE("cpu", "cuda");
-    CAPTURE(backend);
-    if (skip_backend(backend)) {
-        SKIP("needs a CUDA build");
-    }
-
-    const std::vector<float> branching = {2.0F, 3.0F, 2.0F, 2.5F, 2.0F, 2.0F};
-    constexpr float kRefDucy           = 0.1F;
-    constexpr SizeType kNbins          = 32;
-    constexpr float kDucyMax           = 0.3F;
-    constexpr float kWtsp              = 1.5F;
-    constexpr float kSnrFinal          = 10.0F;
-    constexpr SizeType kNthresholds    = 40;
-    const float expected_s0 =
-        compute_erf_profile_s0(kNbins, kRefDucy, kDucyMax, kWtsp);
-    const test::TempDir tmp("loki-dts-s0-save");
-
-    for (const std::string_view mode : {"shared", "improved"}) {
-        CAPTURE(mode);
-        const std::string_view guess =
-            mode == "improved" ? "window" : "analytic";
-        DynamicThresholdScheme scheme(
-            branching, kRefDucy, kNbins, /*ntrials=*/128, /*nprobs=*/8, 0.05F,
-            kSnrFinal, kNthresholds, kDucyMax, kWtsp, 1.0F, 1, mode,
-            /*seed=*/123, /*batch_size=*/128, guess, exec_of(backend));
-        const auto grid = scheme.get_thresholds();
-        REQUIRE(grid.size() == kNthresholds);
-        REQUIRE(grid.back() >= kSnrFinal + 5.0F - 1e-5F);
-
-        scheme.run(6, /*show_progress=*/false);
-
-        const auto best_path = scheme.get_best_path_thresholds(0.1F);
-        REQUIRE(best_path.size() == branching.size());
-        for (const float t : best_path) {
-            REQUIRE(t < grid.back() - 1e-5F);
-        }
-
-        if (mode == "shared") {
-            const auto sol = scheme.solve();
-            REQUIRE(sol.search_thresholds.size() == branching.size());
-            for (const float t : sol.search_thresholds) {
-                REQUIRE(t < grid.back() - 1e-5F);
-            }
-        }
-
-        const auto saved_path = scheme.save((tmp / mode).string());
-        REQUIRE(std::filesystem::exists(saved_path));
-        const HighFive::File file(saved_path, HighFive::File::ReadOnly);
-        float saved_snr_final{};
-        float saved_s0{};
-        file.getAttribute("snr_final").read(saved_snr_final);
-        file.getAttribute("profile_boxcar_s0").read(saved_s0);
-        REQUIRE_THAT(saved_snr_final, WithinAbs(kSnrFinal, 1e-5));
-        REQUIRE_THAT(saved_s0, WithinAbs(expected_s0, 1e-5));
     }
 }
 

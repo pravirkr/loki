@@ -1,7 +1,7 @@
-"""Reduced acceptance suite for DynamicThresholdScheme.solve() (modes "shared", "descent").
+"""Reduced acceptance suite for DynamicThresholdScheme.solve().
 
 A smaller version of the research workspace's quick tier: the production
-pattern and the issue #15 patterns at several S/N, targets and solver seeds.
+pattern and four short patterns at several S/N, targets and solver seeds.
 Every returned schedule is judged on samples the solver never saw: Pd by a
 direct count of fresh unpruned signal trials (2^18, Wilson-free: the binomial
 error is reported), cost C by an evaluation on fresh noise (2^19 trials).
@@ -12,9 +12,9 @@ Gates per case (the workspace's):
   - every seed's reported Pd within 10 % of the judged one.
 The judged cost C, its scatter over seeds and the cost per detection
 L = C / Pd are printed per case (geometric means over seeds); compare
-backends or modes with --mode and --backend.
+backends with --backend.
 
-    PYTHONPATH=src python solve_suite.py --backend cuda --mode descent
+    PYTHONPATH=src python solve_suite.py --backend cuda
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import time
 
 import click
 import numpy as np
-from _branching import BRANCHING_ISSUE15, BRANCHING_PROD
+from _branching import BRANCHING_SHORT, BRANCHING_PROD
 
 from loki import libloki
 
@@ -37,7 +37,7 @@ FAMILIES = {
     "prod": (BRANCHING_PROD[:127], {"ref_ducy": 0.1, "ducy_max": 0.3, "wtsp": 1.2}),
     **{
         f"seg{n}": (
-            BRANCHING_ISSUE15[n],
+            BRANCHING_SHORT[n],
             {"ref_ducy": 0.1, "ducy_max": 0.2, "wtsp": 1.5},
         )
         for n in (4, 8, 16, 32)
@@ -61,32 +61,27 @@ def judge_seed(case: tuple[str, float, float], what: str) -> int:
     return int.from_bytes(hashlib.sha256(key).digest()[:8], "little") >> 1
 
 
-def make(case, seed, backend, mode, nthreads, nbins=64, pd_policy="pin"):
+def make(case, seed, backend, nthreads, pd_policy="pin"):
     fam, snr, pd_min = case
     bp, kw = FAMILIES[fam]
     return lt.DynamicThresholdScheme(
         np.asarray(bp, dtype=np.float32),
         kw["ref_ducy"],
-        nbins=nbins,
-        ntrials=1024,
-        nprobs=40,
+        nbins=64,
         snr_final=snr,
-        nthresholds=100,
         ducy_max=kw["ducy_max"],
         wtsp=kw["wtsp"],
-        mode=mode,
+        min_pd=pd_min,
+        options=lt.DescentOptions(pd_policy=pd_policy),
         seed=seed,
         backend=backend,
         nthreads=nthreads,
-        min_pd=pd_min,
-        w_terminal=1.0,
-        pd_policy=pd_policy,
     )
 
 
 def judge(case, thresholds, backend, nthreads):
     """Pd and cost of a schedule on fresh samples (a scheme only to simulate)."""
-    probe = make(case, 1, backend, "shared", nthreads)
+    probe = make(case, 1, backend, nthreads)
     scores = probe.simulate_h1_scores(JUDGE_H1, judge_seed(case, "h1"))
     alive = np.all(scores > np.asarray(thresholds, dtype=np.float32)[:, None], axis=0)
     pd = float(alive.mean())
@@ -99,15 +94,10 @@ def judge(case, thresholds, backend, nthreads):
 @click.command()
 @click.option("--backend", default="cuda")
 @click.option(
-    "--mode",
-    default="descent",
-    type=click.Choice(["shared", "descent"]),
-)
-@click.option(
     "--pd-policy",
     default="pin",
     type=click.Choice(["pin", "free"]),
-    help="Pd policy for mode 'descent': 'pin' (Pd = min_pd) or 'free' (L = C / Pd).",
+    help="'pin' (Pd = min_pd) or 'free' (L = C / Pd).",
 )
 @click.option("--seeds", default=8)
 @click.option("--nthreads", default=16)
@@ -117,7 +107,7 @@ def judge(case, thresholds, backend, nthreads):
     help="'all' or comma-separated indices of QUICK",
 )
 @click.option("--out", type=click.Path(path_type=pathlib.Path), default=None)
-def main(backend, mode, pd_policy, seeds, nthreads, cases, out):
+def main(backend, pd_policy, seeds, nthreads, cases, out):
     sel = QUICK if cases == "all" else [QUICK[int(i)] for i in cases.split(",")]
     rows, failures = [], 0
     for case in sel:
@@ -126,8 +116,7 @@ def main(backend, mode, pd_policy, seeds, nthreads, cases, out):
         ok = True
         for seed in range(1, seeds + 1):
             t0 = time.perf_counter()
-            scheme = make(case, seed, backend, mode, nthreads, pd_policy=pd_policy)
-            scheme.run(10)
+            scheme = make(case, seed, backend, nthreads, pd_policy)
             sol = scheme.solve()
             times.append(time.perf_counter() - t0)
             if len(sol["thresholds"]) == 0:
@@ -149,7 +138,7 @@ def main(backend, mode, pd_policy, seeds, nthreads, cases, out):
             "snr": snr,
             "pd_min": pd_min,
             "backend": backend,
-            "mode": mode,
+            "pd_policy": pd_policy,
             "pass": ok,
             "pd_min_judged": min(pds) if pds else None,
             "pd_median_judged": statistics.median(pds) if pds else None,

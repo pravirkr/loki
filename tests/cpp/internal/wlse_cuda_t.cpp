@@ -40,9 +40,9 @@ using Catch::Matchers::WithinAbs;
 namespace loki {
 namespace {
 
+using detection::DescentOptions;
 using detection::DynamicThresholdScheme;
 using detection::ScoreMode;
-using detection::SharedOptions;
 using detection::detail::compute_wlse_priors;
 using detection::detail::wlse_stage_tau;
 
@@ -468,19 +468,21 @@ TEST_CASE("CUDA DTS WLSE matches CPU DTS across thread and warp scorers",
     const std::vector<float> bp(15, 1.8F);
     constexpr SizeType kNTrials = 2048;
 
-    SharedOptions opts;
-    opts.min_pd          = 0.2F;
-    opts.score_mode      = ScoreMode::kBoxcarWlseOup4;
-    opts.wlse_tau_scale  = 0.78F;
-    opts.descent_nsignal = 4096;
-    opts.descent_passes  = {{2048, 0.3F, 0.1F, 15, 1}};
-
-    DynamicThresholdScheme cpu_dts(
-        bp, 0.1F, nbins, 256, 10, 0.1F, 9.0F, 40, static_cast<float>(ducy_max),
-        1.5F, 0.7F, 1, "descent", 42ULL, 64, "analytic", opts, Exec::cpu(1));
-    DynamicThresholdScheme gpu_dts(
-        bp, 0.1F, nbins, 256, 10, 0.1F, 9.0F, 40, static_cast<float>(ducy_max),
-        1.5F, 0.7F, 1, "descent", 42ULL, 64, "analytic", opts, Exec::cuda(0));
+    const detection::ThresholdProblem problem{
+        .branching_pattern = bp,
+        .ref_ducy          = 0.1F,
+        .nbins             = nbins,
+        .snr_final         = 9.0F,
+        .ducy_max          = static_cast<float>(ducy_max),
+        .wtsp              = 1.5F,
+        .min_pd            = 0.2F,
+        .score_mode        = ScoreMode::kBoxcarWlseOup4,
+        .wlse_tau_scale    = 0.78F};
+    DescentOptions opts;
+    opts.nsignal = 4096;
+    opts.passes  = {{2048, 0.3F, 0.1F, 15, 1}};
+    const DynamicThresholdScheme cpu_dts(problem, opts, 42ULL, Exec::cpu(1));
+    DynamicThresholdScheme gpu_dts(problem, opts, 42ULL, Exec::cuda(0));
 
     // Compare H1 mean & std per stage (statistical parity between CPU PCG32
     // and GPU Philox).

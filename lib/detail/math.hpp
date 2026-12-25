@@ -191,9 +191,8 @@ using StatTables = StatLookupTables<float>;
  * calls. Give every independent piece of work its own stream (e.g. keyed on
  * seed, stage and work item) to stay reproducible under any scheduling.
  *
- * Normals use an inverse-CDF lookup table (2^17 + 1 quantiles of N(0, 1))
- * with linear interpolation: ~1e-5 relative error, several times faster than
- * std::normal_distribution.
+ * Normals use one uniform word each: the inverse CDF from a half-normal
+ * lookup table, evaluated exactly beyond 4.17 sigma (normal_from_lut()).
  */
 class NormalSampler {
 public:
@@ -209,8 +208,8 @@ public:
         }
     }
 
-    /// The inverse-CDF table (kNormalLutSize quantiles of N(0, 1)), for
-    /// device code that draws with normal_from_lut().
+    /// The half-normal table (kNormalLutSize entries), for device code that
+    /// draws with normal_from_lut().
     [[nodiscard]] static std::span<const float> lut() {
         std::call_once(s_lut_init_flag, &NormalSampler::init_lut);
         return s_lut;
@@ -239,18 +238,18 @@ private:
     static inline std::vector<float> s_lut;
     static inline std::once_flag s_lut_init_flag;
 
-    // 2^17 + 1 for high resolution for the lookup table
-    static constexpr SizeType kTableSize = kNormalLutSize - 1;
-
-    /// Quantiles of N(0, 1) at linearly spaced probabilities in [0, 1].
+    /// Entry i is the z with P(X > z) = i 2^-18. Entry 0 (z infinite) is not
+    /// read; it repeats entry 1.
     static void init_lut() {
-        s_lut.resize(kTableSize + 1);
+        s_lut.resize(kNormalLutSize);
         const boost::math::normal_distribution<double> n01;
-        for (SizeType i = 0; i <= kTableSize; ++i) {
-            double p = static_cast<double>(i) / static_cast<double>(kTableSize);
-            p        = std::clamp(p, 1e-9, 1.0 - 1e-9);
-            s_lut[i] = static_cast<float>(boost::math::quantile(n01, p));
+        for (SizeType i = 1; i < kNormalLutSize; ++i) {
+            const double p = static_cast<double>(i) /
+                             static_cast<double>(2 * (kNormalLutSize - 1));
+            s_lut[i]       = static_cast<float>(
+                boost::math::quantile(boost::math::complement(n01, p)));
         }
+        s_lut[0] = s_lut[1];
     }
 };
 
