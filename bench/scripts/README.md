@@ -65,10 +65,10 @@ expected bit-identical between builds that keep the arithmetic.
 
 | Script | Purpose |
 |---|---|
-| `golden_evaluate.py` | Bit-exact CUDA golden of `evaluate()` (normal, H0-floor and H1-extinction schedules, several nbins and trial counts): `make`, `check`. Goldens live in the ignored `bench/scripts/schemes/golden/`. |
+| `golden_evaluate.py` | Bit-exact CUDA golden of `evaluate()` (normal, H0-floor and H1-extinction schedules, several nbins and trial counts): `make`, `check`. Goldens live in the ignored `bench/scripts/golden/`. |
 | `golden_solve.py` | Bit-exact CUDA regression golden of `solve()` on the `solve_suite.py` cases: `record`, `check`. Writes `golden/solve_golden.json` (ignored); valid for the recording toolchain only. |
 | `solve_suite.py` | Reduced version of the workspace suite: `solve()` on the production and four short patterns, judged by a direct count of fresh signal trials and an independent noise evaluation (gates: delivered Pd, reported against judged Pd). Any backend; `--pd-policy pin|free` (default `pin`, as in the planner). |
-| `nbins_proxy_study.py` | The planner designs thresholds at a small simulation nbins: rescores proxy and native schedules at the true nbins (Pd, cost per detection). |
+| `nbins_proxy_study.py` | What a design at a small nbins costs: rescores proxy and native schedules at the true nbins (Pd, cost per detection). The planner designs at the true nbins. |
 
 ## Scoring (`score/`)
 

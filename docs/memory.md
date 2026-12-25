@@ -50,16 +50,16 @@ Chunking is automatic. The sweep first forms regions for the required bin
 counts (never merged), then subdivides each region in frequency until every
 chunk and its shared workspace group fit the effective memory budget. Each
 region's thresholds are designed once, over its whole band, by
-`DynamicThresholdScheme` in mode `descent` on both backends, at the region's
-true `nbins`: the cost (leaves evaluated, the survivors of the last stage
-weighted in) is minimised at Pd = `min_pd`, and the schedule is pinned and
-reported on fresh samples (see [dts.md](dts.md)). Every chunk of the region
-runs that schedule. The chunk's `pd` and `pd_se` are the design's measurement:
-the branching only multiplies the leaves of each stage (`State::gen_next`), so
-neither a schedule's Pd nor its pass rates depend on it. A design below 0.9
-`min_pd` is kept with a warning. Chunks below the top of a region run a
-schedule designed for the region's larger branching, which is valid (same Pd)
-but not the cheapest for them.
+`DynamicThresholdScheme` on the plan's backend, at the region's true `nbins`:
+the cost (leaves evaluated, the survivors of the last stage weighted in) is
+minimised at Pd = `min_pd`, and the schedule is pinned and reported on fresh
+samples (see [dts.md](dts.md)). Every chunk of the region runs that schedule.
+The chunk's `pd` and `pd_se` are the design's measurement: the branching only
+multiplies the leaves of each stage (`State::gen_next`), so neither a
+schedule's Pd nor its pass rates depend on it. A design below 0.9 `min_pd` is
+kept with a warning. Chunks below the top of a region run a schedule designed
+for the region's larger branching, which is valid (same Pd) but not the
+cheapest for them.
 
 The regions are designed upfront in strict region order, and every design after
 the first starts from the previous region's schedule, expressed in signal
@@ -76,8 +76,8 @@ invalidation.
 
 On three production configurations (2, 3 and 5 parameters, 127 stages, 16 to
 1024 bins, target 0.1) every region's thresholds, counted on 2^17 independent
-signal trials, held Pd 0.0995-0.1048 (the previous design, `shared` with a
-re-fit above 128 bins: 0.0997-0.166), and cost 19-28 % fewer evaluated leaves
+signal trials, held Pd 0.0995-0.1048 (the previous design, a grid search with
+a re-fit above 128 bins: 0.0997-0.166), and cost 19-28 % fewer evaluated leaves
 per plan (geometric mean: 0.721, 0.810 and 0.790; every single region from 46 %
 fewer to 3 % fewer). The peak chunk population `max_sugg` rose by 4.4 %, 34.2 %
 and 0.6 % (2, 3 and 5 parameters; peak chunk memory 1.43 to 1.44, 5.48 to 5.58
@@ -210,12 +210,12 @@ Differences from the CPU policy:
 - A workspace group is allocated once and its shape must equal every chunk's
   (`validate` uses `check_equal`), so the engine builds the workspace from the
   group maxima and checks each chunk fits within it.
-- The threshold scheme is `DynamicThresholdScheme` in mode `descent` on both
-  backends. The CUDA and CPU engines differ statistically. A cache can be
-  reused on the other backend, like FFT wisdom: its batch is adapted and its
-  capacity and peak are rechecked under that run's own memory limit, worker
-  count and threads (which are part of the key only for a plan from the same
-  backend). Plan once on the GPU, then run on the CPU with the same cache.
+- The CPU and CUDA threshold designs agree statistically, not bit for bit
+  ([dts.md](dts.md#reproducibility)). A plan cache can be reused on the other
+  backend, like FFT wisdom: its batch is adapted and its capacity and peak are
+  rechecked under that run's own memory limit, worker count and threads (which
+  are part of the key only for a plan from the same backend). Plan once on the
+  GPU, then run on the CPU with the same cache.
 - The Bluestein tables (under 64 KiB per size), CUB temporaries and the few
   small FFA arrays (counts, offsets, limits) are not in the exact model.
   `kDeviceReserveGB` (1 GB) is what the GPU planners leave for the CUDA
@@ -461,7 +461,7 @@ plans, FFT tables, logging), and the interpreter or application around the
 library. It is a fixed amount rather than a fraction of the limit, so large
 limits stay usable and small limits stay feasible.
 
-`bench/scripts/measure_ep_peak_rss.py` runs sweeps in fresh subprocesses and
+`bench/scripts/ep/measure_ep_peak_rss.py` runs sweeps in fresh subprocesses and
 compares the peak RSS with the model. `ru_maxrss` is bytes on macOS and KiB
 on Linux; the script converts both. On macOS (Apple silicon), for 1 to 8
 threads, 32 bins, time and Fourier folds and `nsamps` from 2^16 to 2^18, the

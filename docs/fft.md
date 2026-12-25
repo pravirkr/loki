@@ -323,16 +323,10 @@ final S/N in the result file) come from the same kernel in rows mode
 (`ep_score_rows_fourier_cuda`): each row is inverted and scored as it is,
 with no FFA term, mask or statistics.
 
-**When it applies** (`ep_cuda_fused_batch`, `ep_cuda_fused_rows`,
-`ep_memory.hpp`, shared by the functors and the memory model):
-
-- batches: the boxcar or the Kadane scorer, with Fourier nbins up to 1024
-  and time-domain nbins up to 5119;
-- seeds and ascend: Fourier nbins up to 1024 (always the boxcar).
-
-Only then do the prune functors skip the irfft scratch
-(`ep_cuda_needs_irfft_scratch`). EP rejects Fourier nbins above 1024
-(`ep_support.hpp`), so the CUDA pruning never needs it.
+**When it applies.** Always: the CUDA EP search scores every batch, the seeds
+and the ascend with these kernels, for time and Fourier folds up to 1024 bins
+(`kEPCudaFusedMaxNbins{Time,Fourier}` in `ep_memory.hpp`), the largest bin
+count EP accepts. The CUDA pruning therefore has no irfft scratch.
 
 **Numerics.** The fused and unfused paths merge identical folds, so the tree
 contents and survivor order do not depend on which one ran. Time-domain

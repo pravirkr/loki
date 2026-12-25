@@ -324,15 +324,17 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   thread count is part of the reproducibility key.
 - Random draws never depend on threads or on scheduling. Give every
   independent work item its own stream keyed on (seed, purpose, item), e.g.
-  `make_pcg` in `thresholds_cpu.cpp` with `math::NormalSampler`, and never
+  `math::make_keyed_pcg32` in `thresholds_cpu.cpp` with `math::NormalSampler`, and never
   keep generator state in `thread_local` or in per-thread slots. A fixed seed
   then gives the same result for any thread count and any run order
-  (`DynamicThresholdScheme::run` and `evaluate` on the CPU are bit-identical
-  across thread counts). On the GPU, `device_rng.cuh` provides stateless,
-  counter-based Philox streams keyed on the seed and the work-item index:
+  (`DynamicThresholdScheme::solve` and `evaluate` on the CPU are bit-identical
+  across thread counts, and `NormalSampler::generate` draws the same normals
+  with and without its vector code). On the GPU, `device_rng.cuh` provides
+  stateless, counter-based Philox streams keyed on the seed and the work-item index:
   cuRANDDx on `sm_70`+, stock cuRAND Philox below that or with
-  `LOKI_FORCE_CURAND_RNG`. The CUDA `DynamicThresholdScheme` numbers its work
-  items per batch, so its results are reproducible per (seed, `batch_size`).
+  `LOKI_FORCE_CURAND_RNG`. The CUDA `DynamicThresholdScheme` keys every trial
+  on its stage, branch and trial index, so its results are reproducible per
+  seed.
 - On the GPU, the CUDA EP search in the Fourier domain is not
   bit-reproducible on real data: two identical
   runs of a 2^26-sample jerk search (2026-11, L40) gave final-leaf S/N that
@@ -515,6 +517,9 @@ can still fail there:
   helper called from the loop.
 - A lambda must not capture a structured binding (Clang 18 with OpenMP
   rejects it). Bind a named variable first.
+- Vector code lives in `lib/cpu/`. The two exceptions run on the host for both
+  backends: the normal draws (`detail/math.cpp`) and the genealogy passes of
+  the threshold descent (`detection/descent_samples.cpp`).
 - Code under `#if defined(__AVX2__)` / `__AVX512F__` is not compiled on
   arm64. Do not add `const` to a variable that such a branch writes, and do
   not trust a local arm64 build for those branches.
