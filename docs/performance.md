@@ -43,7 +43,12 @@ the FFA and EP workloads and the comparison tools).
 - Prefer explicit kernel loops over abstraction unless a gain is measured.
   The CPU Chebyshev transform structs and the fused circular
   resolve-and-transform were reverted for this reason.
-- SIMD intrinsics shared across kernels live in `lib/cpu/simd_utils.hpp`.
+- Try a tiled loop that the compiler can vectorize before writing intrinsics.
+  Intrinsics shared across kernels live in `lib/cpu/simd_utils.hpp`; those with
+  one user stay next to it. Either way there is a feature guard and a portable
+  fallback, and a test against a plain scalar version.
+- When a kernel is refactored, time every scorer path and compare its register
+  count, not only its output bits.
 - GPU runs get one CPU core (`nthreads = 1`). Fix host bottlenecks by doing
   less work or removing synchronisations, not by adding host threads.
 - Measure in `Release` only (`cmake --preset release`, `ctest --preset
@@ -238,7 +243,7 @@ the FFA and EP workloads and the comparison tools).
 | Candidate post-processing (14,685 detections, 197 clusters) | about 50.7 s | 2.21 s |
 | Whole run (`loki search ep`, `ep_production_cuda.toml`) | 51.1 s | 3.2 s |
 
-Measured 2026-11-09 on an EDGAR L40 node (AMD host, `nthreads = 1`), CLI
+Measured 2026-11-09 on an L40 node (AMD host, `nthreads = 1`), CLI
 pair from `bench/scripts/ep/ep_production_cuda.py`'s docstring. The
 candidate stage is the `Candidate postprocessing complete in ... s` log
 line; before the fix it is the wall time less the sweep. Detections,
@@ -294,7 +299,7 @@ candidate stage could write as much as the search. The reduction
 (`docs/candidates.md`, "Keeping the strongest trials per frequency cell")
 keeps the strongest leaves of each frequency cell of each run, absorbs
 leaves a stronger leaf of the run explains, and runs as each run is written.
-Measured 2026-11-12 on an EDGAR L40 node (`--threads 4`, CUDA):
+Measured 2026-11-12 on an L40 node (`--threads 4`, CUDA):
 
 | Search | Final leaves | Before | After |
 |---|---|---|---|
@@ -308,7 +313,7 @@ to the unreduced product, and a search that reduces as it writes gives the
 same product as reducing its full spool at publication (CPU, exact).
 
 `loki publish` runs the same candidate stage as the search. Measured
-2026-11-14 on an EDGAR L40 node (bright pulsar, acceleration, 2^23 samples,
+2026-11-14 on an L40 node (bright pulsar, acceleration, 2^23 samples,
 32 runs, CUDA, 0.34 M final leaves, 0.30 M above `snr_min`): publishing the
 full `--no-candidates` file (26 MB, written by a 2.2 s search) took 0.18 s
 with the EP defaults, the 112 candidates of the search that reduced as it
@@ -319,7 +324,7 @@ publishing a spool.
 
 A Taylor search without candidates (`--no-candidates`) now reduces its runs
 as the search with candidates does (`max_per_cell = 0` keeps every leaf).
-Measured 2026-11-25 on an EDGAR L40 node (injected accelerated pulse,
+Measured 2026-11-25 on an L40 node (injected accelerated pulse,
 acceleration, 2^24 samples, 16 runs in 2 chunks, CUDA): 9.77 M final leaves
 became 1,202; the raw result went from 743 MB to 495 kB and the run from
 6.8 to 3.8 s (search 5.7 to 3.2 s, the time spent writing leaves). `loki
@@ -331,7 +336,7 @@ result at the default `memory_gb = 1` failed after 124 s (the transitive
 track index exceeded the host memory budget).
 
 A CPU search reduces one run at a time (its workers take turns), so one
-`memory_gb` covers them all. Measured 2026-11-25 on an EDGAR L40 node (CPU,
+`memory_gb` covers them all. Measured 2026-11-25 on an L40 node (CPU,
 4 threads, 8 runs, bright accelerated pulse, 0.17 M final leaves): 3.22,
 2.84 and 3.25 s against 3.23, 3.24 and 3.26 s without the turn-taking. A
 bound for heavier runs: reducing costs at most 0.63 us per leaf (19.3 M
@@ -475,7 +480,7 @@ pulsar at S/N above 100 still folded to S/N 9.5 after a single pass,
 2.5 % of the series masked. The hard modes therefore repeat the removal
 three times (re-zeroing the gaps in between) when at least 1e-4 of the
 samples are gaps, and take the fill level from the cleaned spectrum.
-Measured 2026-11-12 on an EDGAR node, 4 threads, 1,219 birdie windows
+Measured 2026-11-12 on a cluster node, 4 threads, 1,219 birdie windows
 (2.2 M bins), whole preprocessing:
 
 | Series | No zap | `phase_kept` | `noise` / `zero` |
@@ -1081,231 +1086,94 @@ slice of the 720 Hz search mostly reserve (64 slices at batch 32). Wide
 sliced chunks without the FFA share cap pushed the shared FFA buffers to
 about 23 GB and the 720 Hz search no longer fitted.
 
-### Threshold scheme: Pd pinning and the bank descent (`mode = "descent"`)
+### Dynamic threshold scheme
 
-Measured 2026-11 on an L40 with 4 host threads, on the acceptance suite of
-`bench/scripts/schemes/solve_suite.py` and on 230 branching patterns of a
-production search plan (2, 3 and 5 parameters, 16-1024 bins, mostly 127
-stages, `min_pd` 0.1). Schedules were judged on samples that chose nothing
-(2^17 signal trials, 3 × 2^16 noise trials). See `docs/dts.md` for the
-method.
+The method is described in [dts.md](dts.md); this section holds its
+measurements. The bank descent is the only method. "Production pattern" means
+a 127-stage branching pattern of an EP plan. Schedules are always judged on
+samples that chose nothing. Two things to know when comparing numbers:
 
-Modes `legacy` and `robust` were removed after these measurements
-(`docs/dts.md`, History). The rows below that name `robust` are kept as the
-record of what was measured; the kept modes (`improved` with every guess,
-`shared`, `descent` and `evaluate()`) gave bit-identical states, schedules,
-`solve()` results, saved files and plans before and after the removal.
+- Costs C measured before 2026-12-15 use the old S/N unit (the L2 norm of the
+  profile, not the boxcar S/N), so they are larger than today's for the same
+  `snr_final`. Compare the ratios, not the values.
+- `legacy`, `robust`, `improved` and `shared` are the grid searches the descent
+  replaced ([dts.md](dts.md#history)). They appear only as a yardstick.
 
-What the measurements say about the existing modes:
+#### Cost of one design
 
-- On the long patterns L = C / Pd rises steeply with Pd, so `min_pd` binds
-  and any Pd above it is paid for. `shared` delivered Pd 0.102-0.114 for a
-  target of 0.1 (its repair only lowers thresholds); the planner's refit
-  above 128 bins (a 0.1 S/N upward shift grid ranked by L) delivered
-  0.11-0.17. Shifting those schedules to the target saves 6-41 % of C.
-- A common shift of either sign to `min_pd` + 2 standard errors on a fresh
-  bank (a two-sided pin) brings `shared` to Pd 0.099-0.104. It does not
-  remove the cost scatter between seeds (cv 0.10-0.13).
-- `improved`: the in-run Pd is 4-19 % optimistic on every pattern, and the
-  cost at equal Pd is up to 2× that of `shared`; it is 3-4× faster
-  (24 / 67 / 142 ms at 16 / 64 / 128 bins against 109 / 234 / 434 ms for
-  `shared` and 281 / 573 / 1021 ms for `robust`).
-- Last threshold (issue #42): at `min_pd` 0.1 the free last thresholds were
-  6.0-8.4 with the descent, below a candidate cut of 7 on 51 of 230
-  patterns (35 of the 170 up to 128 bins). On those 35, judged on
-  independent samples at equal Pd: raising the last threshold of the free
-  schedule to 7 and shifting the others costs 3.0 % of C (geometric mean,
-  -3 % to +14 %); a floor of 7 inside the descent 3.4 %, i.e. 1.004 of that
-  baseline (0.97-1.03), with the last threshold at 7.00-7.04 and Pd
-  0.099-0.105. Of the other 135 patterns 131 are bit-identical with and
-  without the floor; 4 whose free last threshold is within 0.1 of it differ
-  by -5 % to 0 % in C. Two earlier versions were worse: holding the last
-  threshold at the given value pulled it down when the free one was higher
-  (`fap` 0.01 is S/N 3.6-4.8), and not letting a block that holds the last
-  stage move down once the last threshold sat on the floor ended 1.1 %
-  above the baseline (29 of 35 patterns worse).
+Constructor and `solve()`, production pattern, S/N 10, `min_pd` 0.1, `pin`,
+cold start (2026-12-25, L40, median of 16 seeds; one seed on the CPU):
 
-Two plans of the descent appear below. The first version ran six passes
-from the flat start (the same signal z-score at every stage): 4096 trials at
-margin 0.4 and step 0.2 twice, then 8192 trials at 0.3/0.1 and at 0.2/0.05
-twice each. The current default chooses its start by a measurement and runs
-three levels, repeating a level while it gains ("Start by measurement,
-levels that repeat" below). The numbers are for the six-pass plan unless
-they are marked as the current default.
+| nbins | 16 | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|---|---|---|
+| CUDA, 1 host thread (s) | 0.13 | 0.15 | 0.20 | 0.30 | 0.33 | 0.49 | 0.89 |
+| CUDA, 4 host threads (s) | 0.15 | 0.16 | 0.20 | 0.30 | 0.32 | 0.49 | 0.89 |
+| of which host moves (s) | 0.06 | 0.06 | 0.07 | 0.05 | 0.05 | 0.05 | 0.06 |
+| of which noise genealogies (s) | 0.03 | 0.03 | 0.03 | 0.05 | 0.05 | 0.07 | 0.13 |
+| CPU, 4 threads (s) | 2.6 | 3.0 | 6.4 | 11.4 | 14.6 | 24.6 | 44.8 |
 
-The bank descent (six-pass plan) against the search modes, same suite, 8
-seeds:
+The rest is the signal samples: 2^15 trials for the moves and 2 × 2^17 for the
+pin and the report. More than one host thread does not help a CUDA design. A
+CUDA design peaks at 0.45 / 0.52 / 0.69 GB of device memory at 64 / 256 / 1024
+bins including the context, and a CPU design grows host memory by 41 / 115 /
+437 MB (2026-11).
 
-| case | mode | Pd (min-max) | C (geomean) | cv of C | time |
+What keeps it fast:
+
+- **Genealogy passes in tiles.** The forward pass (about 30 evaluations of 10^6
+  entries per solve) and the block deltas copy the parents' bits of 256 slots
+  into a buffer, so that the comparisons and sums over them vectorize; the
+  forward pass also has an AVX-512 path. On 8192 trials × 127 stages one
+  forward pass went from 1.85 to 0.46 ms (0.99 ms without AVX-512) and one set
+  of block deltas from 1.8-2.5 to 0.4-0.5 ms. Host moves fell from 0.09-0.15
+  to 0.05-0.07 s per solve and a CUDA solve by 4-35 %, with bit-identical
+  schedules.
+- **Vector normals on the CPU.** `NormalSampler::generate` steps 16 (AVX-512)
+  or 8 (AVX2) words of the PCG32 stream at a time by jumping the generator
+  ahead: 1.3-1.8 ns per draw instead of 4.2-4.5 ns (AVX-512), same bits. The
+  signal samples are 1.7 (64 bins) to 1.9 times (256, 1024 bins) faster. A
+  whole CPU design (one seed, 4 threads) went from 6.8 to 6.1 s at 64 bins and
+  from 18.4 to 14.9 s at 256, and did not gain at 16 (2.5 and 2.6 s).
+- **CPU signal trials in tiles** of 64 per thread (about 3 MB at 1024 bins
+  instead of 3.2 GB of folds).
+- **Warp scorer.** Above 64 bins a warp scores one trial, with the prefix sum in
+  shared memory instead of spilled thread-local memory. It gives the bits of the
+  one-thread path, and both come from one source: merging the boxcar, WLSE and
+  double-boxcar scorers of the two paths left `evaluate()` within 1 %, except
+  WLSE at 32 and 64 bins (1-3 % slower).
+- **Pruned signal samples.** Above 128 bins the pin and report banks drop dead
+  trials (compaction every 8 stages) and need two fold buffers instead of the
+  stage × trial score matrix.
+- **Host bookkeeping.** A 64 × 32 cache-blocked transpose of the signal sample
+  avoids set aliasing at 2^15 trials, `pin_shift` scans only the trials above
+  the pass's reference, and OpenMP is used only for sets of several blocks.
+
+Open: the CPU `evaluate()` is not tiled. For the same `ntrials` it takes 12 /
+7.2 / 7.7 / 3.7 times as long as the tiled signal simulation at 16 / 64 / 256 /
+1024 bins (2^14 trials, 4 threads), although it simulates only twice as many
+trials (noise and signal).
+
+#### Accuracy
+
+The acceptance suite (`solve_suite.py`, 64 bins, 8 seeds, L40, 4 host threads,
+2026-12-25):
+
+| case | policy | Pd (min-max) | C (geomean) | cv of C | time |
 |---|---|---|---|---|---|
-| production, 0.1 | `shared` | 0.102-0.114 | 5.75e4 | 0.099 | 0.23 s |
-| | `robust` | 0.102-0.108 | 5.26e4 | 0.024 | 0.56 s |
-| | `descent` | 0.101-0.103 | 4.69e4 | 0.018 | 0.25 s |
-| production, 0.05 | `shared` | 0.051-0.056 | 1.29e4 | 0.129 | 0.23 s |
-| | `robust` | 0.052-0.052 | 1.14e4 | 0.029 | 0.54 s |
-| | `descent` | 0.051-0.053 | 1.09e4 | 0.036 | 0.26 s |
+| production, target 0.1 | `pin` | 0.101-0.104 | 7.98e3 | 0.024 | 0.18 s |
+| | `free` | 0.101-0.104 | 8.01e3 | 0.024 | 0.26 s |
+| production, target 0.05 | `pin` | 0.051-0.053 | 1.98e3 | 0.027 | 0.18 s |
+| | `free` | 0.051-0.053 | 1.93e3 | 0.033 | 0.24 s |
+| 32 segments, S/N 6.0, target 0.1 | `pin` | 0.099-0.102 | 3.15 | 0.004 | 0.05 s |
+| | `free` | 0.169-0.196 | 5.05 | 0.042 | 0.10 s |
+| 16 segments, S/N 8.1, target 0.1 | `pin` | 0.100-0.102 | 2.00 | 0.000 | 0.03 s |
+| | `free` | 0.583-0.605 | 2.66 | 0.011 | 0.07 s |
+| 8 segments, S/N 8.1, target 0.5 | `pin` | 0.502-0.504 | 2.01 | 0.000 | 0.02 s |
+| | `free` | 0.820-0.863 | 2.20 | 0.014 | 0.04 s |
+| 4 segments, S/N 10, target 0.9 | `pin` | 0.901-0.903 | 4.14 | 0.000 | 0.02 s |
+| | `free` | 0.997-0.999 | 4.15 | 0.001 | 0.03 s |
 
-On the plan's patterns the descent's cost was 0.78-1.01 of `robust` pinned
-to the same Pd (research prototype, 13 patterns). The library mode on all
-230 patterns, one seed each: every solve `met` (215) or `within_tolerance`
-(15), Pd on 2^16 independent trials 0.0985-0.106 for the target 0.1, free
-last thresholds 6.0-8.4.
-
-Seed scatter, 22 patterns (2-5 parameters, 16-128 bins) × 8 seeds, each
-schedule judged on the same independent samples: Pd 0.0991-0.1044 over the
-176 solves (median 0.1014; standard deviation per pattern 0.0005-0.0012,
-which is the binomial error of the 2^17-trial pin); cv of C 0.018 (median)
-and 0.045 (worst pattern, 5 parameters); the reported Pd within 2.8 % of the
-judged one.
-
-Time of one solve on 127 stages (3 parameters), by bin count:
-
-| nbins | 16 | 64 | 128 | 256 | 512 | 1024 |
-|---|---|---|---|---|---|---|
-| solve (s) | 0.22 | 0.24 | 0.28 | 0.73 | 2.1 | 7.7 |
-| genealogy builds (s) | 0.04 | 0.04 | 0.05 | 0.15 | 0.30 | 0.66 |
-| host moves (s) | 0.15 | 0.16 | 0.16 | 0.15 | 0.15 | 0.16 |
-| engine construction (s) | 0.02 | 0.02 | 0.02 | 0.05 | 0.18 | 0.72 |
-
-Up to 128 bins the host passes dominate: the forward pass that re-marks the
-genealogy after an accepted move (70-90 ms in total) and the block deltas on
-the genealogy and on the signal bank. Above 128 bins the rest is the three
-unpruned signal samples (2^15 trials for the descent, 2 × 2^17 for the pin
-and the report). It is slower than `shared` at 16 bins, equal at 64, faster
-at 128, and 0.02-0.08 s on 4-32 segments. The sample sizes are the engine's
-solve budget (2^17 per signal bank), the same at every bin count. Open:
-fewer final trials at large bin counts.
-
-Where the host time goes (16-128 bins, 127 stages, ms per solve): forward
-re-mark 65 (32 candidate evaluations of about 10^6 genealogy entries each,
-2 ns per entry: memory traffic of scores, parents, masks and the survivor
-list), pins on the signal sample 22, backward pass 19, genealogy block
-deltas 15, signal block deltas 13; 25-31 of the 32 candidates are accepted.
-
-Warm starts (`descent_start`): the solutions of similar patterns are close,
-so a solved schedule is a better start than the equal z-score one. C relative
-to the full six-pass solve from the default start, judged on independent
-samples:
-
-| start | passes | C / full (geomean) | worst | time |
-|---|---|---|---|---|
-| default | 6 (full) | 1 | | 0.24 s |
-| default | last 3 | 1.068 | 1.16 | 0.14 s |
-| default | last 2 | 1.20 | 1.61 | 0.11 s |
-| neighbouring pattern (43 pairs, same parameters and bins) | last 3 | 0.980 | 1.04 | 0.14 s |
-| neighbouring pattern | last 2 | 0.986 | 1.02 | 0.11 s |
-| one donor (3 parameters, 64 bins) for 21 patterns of 2-5 parameters, 16-128 bins, thresholds as they are | last 3 | 1.000 | 1.08 | |
-| the same donor, thresholds | last 2 | 1.086 | 1.70 | |
-| the same donor, as signal z-scores per stage | last 3 | 0.996 | 1.12 | |
-| the same donor, as signal z-scores | last 2 | 1.024 | 1.22 | |
-
-Free-Pd warm starts (`pd_policy = "free"`), measured 2026-11-26 (CUDA, the
-six quick suite cases, seed 1, warm starts at the cold free optimum shifted
-by 0, -0.3, -0.6 and +0.3 S/N, judged on fresh samples). Pinning the start
-to `min_pd` first, as before, threw the optimum away: L = C / Pd 6.38
-against 5.67 cold (seg16), 4.27 against 4.20 (seg4). Keeping a start above
-`min_pd`: 5.66-5.67 and 4.196-4.197, the cold optimum, from every shift;
-seg8 3.020 to 3.014; prod within its ±5 % scatter; seg32 0.6-2 % above the
-pinned result (39.6-40.2 against 39.4; cold 39.9). Every schedule judged at
-or above `min_pd`; `"pin"` schedules are bit-identical.
-
-The warm solves below 1 show that the full solve is about 2 % from
-converged. Two passes from a neighbour take 0.10 / 0.12 / 0.16 s at 16 / 64 /
-128 bins, within the time of `shared` (0.11 / 0.23 / 0.43 s). The converged
-schedules share a shape in signal z-scores (mean minus threshold over the
-standard deviation of the unpruned signal score) on the 127-stage patterns:
-0.6-2.6 at the first stage, low a quarter of the way in (-0.3 to 0.8 at
-stage 31), 0.4-1.4 half way and 1.3-1.8 at the last stage.
-
-Chains, as a planner would run its regions in order (each pattern started
-from the previous warm solution, two passes, C relative to that pattern's
-full solve):
-
-| chain | links | C / full (geomean) | first half | second half | worst |
-|---|---|---|---|---|---|
-| thresholds, one bin count and parameter count, 5 chains | 37 | 0.988 | 0.99-1.00 | 0.96-1.01 | 1.085 |
-| z-scores through 16-32-64-128-64-32-16-32-64-128 bins, 2 parameters | 9 | 0.987 | 1.006 | 0.972 | 1.023 |
-| the same, 3 parameters | 9 | 0.982 | 0.988 | 0.978 | 0.997 |
-| the same, 5 parameters | 9 | 0.982 | 0.969 | 0.993 | 1.040 |
-
-No drift: the chains stay below the full solves. Three passes instead of
-two gave 0.975-0.99 on the z-score chains. Used in `EPRegionPlanner` (below).
-
-A shorter plan from the default start (the first two passes, then one each
-at 0.3/0.1 and 0.2/0.05) costs 2.0 % more C (worst case 5.7 %) in 160 ms
-instead of 230 ms; with hat moves it was 5.2 % more. It can be passed as
-`descent_passes` where the time matters more.
-
-Start by measurement, levels that repeat (the current default). Because the
-solutions share a shape, a fixed smooth z-profile (2.0 at the first stage,
-0 after 4 % of the stages, -0.1 after 16 %, 1.7 at the last one) is a
-second candidate start next to the flat one; both are pinned and evaluated
-on the same 4096 noise trials and the cheaper one is taken. On the 127-stage
-patterns the shape costs 1.1-6.8 times less than the flat start and is
-chosen in 25 of 26 cases (targets of 0.05, 0.1 and 0.5; at a target of 0.9
-the flat start is 1.4 times cheaper); on 4-32 segments the flat start is
-cheaper in 4 of 5 cases (the shape, forced there with three passes, ends up
-to 49 % above, at 8 segments). The plan is one pass per level (0.4/0.2 all blocks, 0.3/0.1
-blocks up to 32, 0.2/0.05 blocks up to 8), a level running a second time
-when its first pass lowered the genealogy's cost by more than a fraction r.
-C relative to the six-pass plan, 12 cases (3 short, 9 of 127 stages) × 3
-seeds, judged on independent samples:
-
-| plan | C / six-pass (geomean) | worst case | median time | passes on 127 stages |
-|---|---|---|---|---|
-| six passes, flat start | 1 | | 234 ms | 6 |
-| measured start, r = 0.10 | 0.988 | 1.008 | 189 ms | 4-5.3 |
-| measured start, r = 0.15 | 0.993 | 1.008 | 178 ms | 4-4.7 |
-| measured start, r = 0.25 (default) | 0.996 | 1.022 | 156 ms | 3-4.3 |
-| measured start, never repeat | 0.995 | 1.022 | 144 ms | 3 |
-| flat start only, r = 0.15 | 1.010 | 1.043 | 178 ms | 4-5.3 |
-
-What a pattern outside this family gets is the flat start with the same
-levels. Forced on the 26 cases of 127 stages (one seed each): C 1.023 of the
-six-pass plan (worst 1.16, a 5-parameter pattern at 32 bins; 4.3 passes on
-average), against 0.995 (worst 1.05, the target of 0.9) for the default.
-With r = 0.15 the flat start alone was 1.010 (worst 1.04) in the table
-above: lower r if such patterns matter more than 20 ms.
-
-The current default (`pd_policy = "pin"`) and `"free"` on the checks above:
-
-- Suite, 8 seeds (`solve_suite.py --pd-policy free`, Dinkelbach L = C / Pd):
-  production pattern at 0.1: Pd 0.101-0.104, C 4.66e4 (cv 0.023), L 4.55e5; at
-  0.05: Pd 0.051-0.053, C 1.07e4 (cv 0.018), L 2.05e5 (`"pin"`: C 4.68e4 /
-  1.07e4, cv 0.020 / 0.030). On short patterns (64 bins, target 0.1, 8 seeds;
-  `shared` and `robust` with `ntrials` 1024, `nprobs` 40 and the `window`
-  guess; judged on 2^17 signal and 3 × 2^16 noise trials), `"free"` uses a bracketing + bisection start search over Pd (exiting
-  on the first upward probe when L rises on deep trees), a wider coarse level
-  (margin 0.8, step 0.4) for flat/interior starts, a global-shift block (one
-  block over every stage, at every pass), and
-  scaled one-sided repair (`search_pd > target + max(0.15 min(target, 1 - target), 6 SE)`):
-
-  | Pattern | `descent` (`free`) L (Pd) | `shared` L | `descent / shared` | `descent / robust` | time |
-  |---|---|---|---|---|---|
-  | 4 segments, S/N 10 | 4.20 (0.992-0.994) | 4.21 | 0.998 | 0.998 | 0.027 s |
-  | 8 segments, S/N 8.1 | 3.01 (0.760-0.780) | 3.02 | 0.996 | 0.998 | 0.037 s |
-  | 16 segments, S/N 8.1 | 5.71 (0.490-0.523) | 5.75 | 0.994 | 0.996 | 0.055 s |
-  | 32 segments, S/N 8.1 | 14.05 (0.277-0.324) | 14.28 | 0.984 | 0.995 | 0.084 s |
-  | 32 segments, S/N 6.0 | 39.63 (0.119-0.177) | 40.93 | 0.968 | 0.984 | 0.077 s |
-  | production, first 16 stages | 15.13 (0.432-0.459) | 15.45 | 0.980 | 0.996 | 0.054 s |
-  | production, first 32 stages | 65.80 (0.142-0.152) | 68.13 | 0.966 | 0.987 | 0.078 s |
-  | production, first 64 stages | 1656 (0.099-0.103) | 1832 | 0.904 | 0.911 | 0.100 s |
-
-  On 14 short patterns it was not tuned on (real patterns cut to 6-48 stages
-  at 16-1024 bins, synthetic ones at other S/N, bin counts and targets
-  0.02-0.3; 4 seeds) `"free"` is 0.954-1.000 of `shared`'s L and
-  0.980-1.002 of `robust`'s. Its design time at 1024 bins is 0.59-0.89 s on
-  127 stages and 0.09-0.39 s on 7-64 stages (`"pin"`: 0.55-0.64 s and
-  0.05-0.36 s).
-- The global-shift block of `"free"` was cut into two half-blocks on every
-  second pass (the half-block offset of the other block sizes applied to it
-  too). Kept as one block over every stage, measured against the half-block
-  version on the same seeds: L(new) / L(old), paired by pattern, target and
-  seed, is 1.0003 +/- 0.0006 (geometric mean over 132 cells of 33 patterns x
-  targets 0.01 / 0.1 / 0.5 / 0.9, 6 seeds; cells 0.973-1.020, none worse
-  beyond 3 SE and 1 %); 2-parameter 1024-bin pattern 1.004 (16 seeds); the
-  14 unseen short patterns 0.9995; no solve judged below target - 3 SE. Neutral, and
-  kept because it does what the code describes.
+On short trees `free` settles above the target because C / Pd is lower there.
 
 - Pd jitter across targets, bins and patterns (`pd_policy = "pin"`, 21
   patterns: 2/3/5-parameter 127-stage at 16/64/128/512/1024 bins, 64-stage, and
@@ -1342,50 +1210,218 @@ The current default (`pd_policy = "pin"`) and `"free"` on the checks above:
   solve costs about 1.05 of what one such restart reaches. This is an upper
   bound on the optimum, not a lower one; seed scatter of C is within
   0.95-1.05 (mostly +/-1.5 %).
-- Against the grid modes at equal Pd (same re-pinning and judge; descent 4
-  seeds, `shared` / `robust` 2): on costly patterns the descent is cheaper
-  (`shared` 1.14-1.35 and `robust` 1.11-1.16 of its C on 5 parameters,
-  `shared` 1.01-1.07 on most 3-parameter ones); on cheap and mid-length ones
-  the grid modes win by 2-8.5 % (`robust` 0.939 on a 2-parameter 64-bin
-  pattern and 0.976 on a 3-parameter 256-bin one, `shared` 0.915 / 0.938 on
-  the 64- and 32-stage truncations).
-- Cold time on 127 stages, 3 parameters, constructor + `run()` + `solve()`
-  across 16 to 1024 bins (medians of 3 warmed runs, L40 GPU + EPYC CPU). Above
-  64 bins CUDA uses a warp-collaborative shared-memory scorer
-  (`GenericScorer::run_warp`, 8 warps/block, up to 32 KB shared memory at 1024
-  bins, bit-identical to `GenericScorer::run`), and above 128 bins evaluates the
-  2^17-trial pin/report signal banks with stage-pruned kernels
-  (`h1_margins_above` / `count_h1_survivors`, CUB compaction every 8 stages,
-  two fold buffers instead of the (nstages + 1) × ntrials score matrix). On the host, a 64 × 32 cache-blocked
-  `SignalSample` transpose eliminates power-of-2 L1 set-aliasing at 2^15
-  trials, `pin_shift` runs vectorized on the active trials above `g_ref`
-  (exact fallback otherwise), and OpenMP is limited to multi-block `block_deltas`
-  (bit-identical across 1/2/4/8 threads). CPU tiles H1 trajectories in L2
-  (`kTile = 64` trials/thread: an H1 tile of about 3 MB per thread instead
-  of 3.2 GB of H1 folds at 1024 bins; the whole CPU design grows host RSS by
-  41 / 115 / 437 MB at 64 / 256 / 1024 bins, and a CUDA design peaks at
-  0.45 / 0.52 / 0.69 GB of device memory including the context):
 
-  | nbins | `descent` GPU (4 thr / 1 thr) | `descent` GPU (floor 7) | `shared` GPU | `descent` host moves / noise (passes) | `descent` CPU (4 thr) |
-  |---|---|---|---|---|---|
-  | 16 | 0.130 / 0.131 s | 0.134 s | 0.108 s | 71 / 18 ms (3) | 1.76 s |
-  | 32 | 0.138 / 0.136 s | 0.136 s | 0.144 s | 75 / 19 ms (3) | 1.73 s |
-  | 64 | 0.172 / 0.183 s | 0.158 s | 0.231 s | 83 / 26 ms (4) | 3.16 s |
-  | 128 | 0.198 / 0.206 s | 0.197 s | 0.424 s | 73 / 26 ms (3) | 5.67 s |
-  | 256 | 0.249 / 0.264 s | 0.279 s | - | 92 / 37 ms (4) | 10.3 s |
-  | 512 | 0.363 / 0.380 s | 0.416 s | - | 90 / 57 ms (4) | 20.2 s |
-  | 1024 | 0.593 / 0.608 s | 0.669 s | - | 77 / 76 ms (3) | 36.4 s |
+#### Choices of the method
 
-  `descent` is faster than `shared` from 32 bins upward and within 22 ms at 16
-  bins; at 256 / 512 / 1024 bins it is down from 0.67 / 2.0 / 7.5 s before warp
-  scoring and stage-pruned H1. Its engine skips the pilot simulation of the
-  data-driven beams (constructor 6-10 ms at every bin count instead of 19 ms at
-  16 bins and 720 ms at 1024).
-- Floor of 7 (`final_threshold`), KKT active-floor pinning (holding
-  $\gamma_{M-1} = \gamma_{\text{floor}}$ and shifting `[0, M-1)` whenever
-  $\gamma_{M-1} \le \gamma_{\text{floor}}$): on 170 patterns up to 128 bins, C
-  is 0.999 of the post-hoc floor baseline (against 1.009 before KKT pinning),
-  and bit-identical to the free solve whenever the floor is inactive.
+Unless a row says otherwise, C is relative to a six-pass solve from the flat
+start (4096 trials at margin 0.4 and step 0.2 twice, then 8192 at 0.3/0.1 and
+at 0.2/0.05 twice each), the plan of the first version. Times in this part are
+from before the host speed-ups above; the ratios still hold.
+
+**Start by measurement, levels that repeat (the default plan).** Because the
+solutions share a shape, a fixed smooth z-profile (2.0 at the first stage, 0
+after 4 % of the stages, -0.1 after 16 %, 1.7 at the last one) is a second
+candidate start next to the flat one; both are pinned and evaluated on the same
+4096 noise trials and the cheaper one is taken. On the 127-stage patterns the
+shape costs 1.1-6.8 times less than the flat start and is chosen in 25 of 26
+cases (targets of 0.05, 0.1 and 0.5; at a target of 0.9 the flat start is 1.4
+times cheaper); on 4-32 segments the flat start is cheaper in 4 of 5 cases (the
+shape, forced there with three passes, ends up to 49 % above, at 8 segments).
+The plan is one pass per level (0.4/0.2 all blocks, 0.3/0.1 blocks up to 32,
+0.2/0.05 blocks up to 8), a level running a second time when its first pass
+lowered the genealogy's cost by more than a fraction r. C relative to the
+six-pass plan, 12 cases (3 short, 9 of 127 stages) × 3 seeds, judged on
+independent samples:
+
+| plan | C / six-pass (geomean) | worst case | median time | passes on 127 stages |
+|---|---|---|---|---|
+| six passes, flat start | 1 | | 234 ms | 6 |
+| measured start, r = 0.10 | 0.988 | 1.008 | 189 ms | 4-5.3 |
+| measured start, r = 0.15 | 0.993 | 1.008 | 178 ms | 4-4.7 |
+| measured start, r = 0.25 (default) | 0.996 | 1.022 | 156 ms | 3-4.3 |
+| measured start, never repeat | 0.995 | 1.022 | 144 ms | 3 |
+| flat start only, r = 0.15 | 1.010 | 1.043 | 178 ms | 4-5.3 |
+
+What a pattern outside this family gets is the flat start with the same
+levels. Forced on the 26 cases of 127 stages (one seed each): C 1.023 of the
+six-pass plan (worst 1.16, a 5-parameter pattern at 32 bins; 4.3 passes on
+average), against 0.995 (worst 1.05, the target of 0.9) for the default.
+With r = 0.15 the flat start alone was 1.010 (worst 1.04) in the table
+above: lower r if such patterns matter more than 20 ms. (The wider first level
+and the analytical start below came later.)
+
+**Wide first level from the flat start.** The wider first level of `"free"`
+(4096 trials, margin 0.8, step 0.4, every block size) under `"pin"` too,
+whenever the flat start is chosen. A pass moves a threshold by at most its
+level's margin, and from the flat start the late thresholds have to fall further
+than 0.4 (the margin wall). Measured 2026-12 on the CPU against main `33b9a345`,
+12 seeds per case, 64 bins, target 0.1 unless given. Each schedule is judged at
+equal Pd: a common shift to `min_pd` on 2^18 fresh signal trials, then C on 2^19
+fresh noise trials. C with the level over C without (geometric mean):
+
+| case | flat start | C new / old | seeds cheaper | passes old / new |
+|---|---|---|---|---|
+| production, first 16 stages | 12 / 12 | 0.999 | 11 / 12 | 3.0 / 4.0 |
+| production, first 32 stages | 12 / 12 | 0.971 | 12 / 12 | 3.8 / 5.0 |
+| production, first 36, 40, 44, 48, 52 stages | 12 / 12 each | 0.922-0.934 | 12 / 12 each | 3.8-4.0 / 5.0-5.3 |
+| production, first 56 stages | 9 / 12 | 0.936 | 9 / 12 | 4.0 / 4.9 |
+| production, first 60-112 stages, all 127 (targets 0.1, 0.05) | 0 / 12 each | 1 (bit-identical) | | unchanged |
+| 4 segments, S/N 10, target 0.9 | 12 / 12 | 1.000 | 0 / 12 | 3.0 / 4.0 |
+| 8 segments, S/N 8.1, target 0.5 | 12 / 12 | 0.999 | 12 / 12 | 3.0 / 4.0 |
+| 16 segments, S/N 8.1 | 12 / 12 | 0.998 | 12 / 12 | 3.0 / 4.0 |
+| 32 segments, S/N 6.0 | 12 / 12 | 0.949 | 12 / 12 | 3.0 / 4.3 |
+| 32 segments, S/N 8.1 | 12 / 12 | 0.964 | 12 / 12 | 3.0 / 4.0 |
+
+Over the 153 flat-start solves C is 0.957 of before (worst 1.001); the 99
+smooth-start schedules, and `"free"`, are bit-identical. Where C falls by
+3 % or more, the last quarter of the thresholds ends 0.47-0.84 S/N lower at
+equal Pd. The extra pass adds at most 0.05 s to a solve (1-6 %, 4 CPU
+threads). The level follows the start, not a length: with the scoring of
+main `9b41b25c` the start switched at about 48 stages instead of about 56,
+and the flat-start solves gained about as much (0.964, 121 solves). From
+the smooth start the level does not pay: C 1.003 on 64 stages and 1.031 on
+all 127 (a research copy of the descent, the `9b41b25c` scoring, 6 seeds).
+
+**Analytical start and paired audit.** Branching-aware analytical start
+(`analytical_start`, ~1-2 ms on host) plus a 2-bit union-reference paired audit
+(`paired_union_audit`) with the multi-stage Lee–Whiteley distinct-ancestor
+variance gate (`κ = 1.645`, `eff_roots >= 32`, `max_root_share <= 0.10`)
+guarding a frozen 1-direction / analytical-rollback challenger (`t ∈ {0.25, 0.5,
+1.0}`) on cold solves. Measured 2026-12 on the CPU (2 threads) against `a2c92d6`
+across 22 cases (4-6 widely spaced seeds per case, 2 at 256 bins; judged on
+fresh 2^17 H1 and 2^17 H0 trials, plus equal-Pd shifted C for `"pin"`):
+
+| case | Ceq new / old (`pin`) or L new / old (`free`) | C new / old | passes old / new | audit accepts |
+|---|---|---|---|---|
+| production 127, S/N 10, `min_pd` 0.10 (`pin`) | 1.014 | 1.005 | 3.8 / 4.2 | 0 / 4 |
+| production 127, S/N 10, `min_pd` 0.05 (`pin`) | 1.009 | 0.997 | 3.5 / 3.7 | 0 / 4 |
+| production 127, S/N 7.5, `min_pd` 0.10 (`pin`) | 0.978 | 0.983 | 5.0 / 5.2 | 0 / 3 |
+| production 127 reversed, S/N 10 (`pin`) | 0.992 | 0.998 | 4.0 / 3.0 | 2 / 2 |
+| production 127, `final_threshold` 7.0 (`pin`) | 0.983 | 1.013 | 3.8 / 4.0 | 0 / 3 |
+| production 127, 16 bins (`pin`) | 0.959 | 0.964 | 4.5 / 4.2 | 4 / 4 |
+| production 127, 256 bins (`pin`) | 1.000 | 1.000 | 4.0 / 4.0 | 0 / 0 |
+| production 64 (`pin` / `free`) | 0.985 / 0.995 | 1.000 / 0.994 | 4.0 / 4.2-4.7 | 0 / 1, 0 / 0 |
+| production 48 (`pin`) | 0.996 | 0.997 | 5.2 / 3.8 | 0 / 1 |
+| production 32 (`pin` / `free`) | 0.998 / 0.995 | 0.997 / 1.011 | 5.0 / 3.0, 6.2 / 5.7 | 3 / 6, 2 / 6 |
+| 32 segments, S/N 8.1 (`pin` / `free`) | 0.987 / 0.998 | 0.987 / 0.999 | 4.0 / 3.0, 5.0 / 4.7 | 2 / 6, 0 / 5 |
+| 32 segments, S/N 6.0 (`pin` / `free`) | 0.997 / 0.999 | 0.994 / 1.028 | 4.3 / 3.2, 5.3 / 4.8 | 0 / 3, 0 / 4 |
+| 16 / 8 / 4 segments (`pin` and `free`) | 0.999-1.000 | 0.999-1.000 | 4.0-5.0 / 3.0-4.2 | 0 |
+
+Analytical starts use a 10 % repeat threshold (instead of 25 %) because they
+start closer to the optimum and otherwise stop at 3 passes prematurely on
+mid-length patterns (`prod64_free` was 1.048× at 25 % vs 0.995× at 10 %).
+Zero regressions across all 22 cases; `evaluate()` is untouched. Lee–Whiteley
+variance estimates matched empirical variance over 16 seeds within 3-9 % in SE
+at both S/N 10 and S/N 7.5 with zero negative estimates.
+
+**Sample sizes and moves.**
+
+- Multi-scale block moves. Single-stage moves stall 5-8 % above `robust` at
+  `min_pd` 0.02: consecutive late stages score nearly the same fold and one
+  threshold cannot move alone.
+- 2^15 signal trials for the descent (2^14 costs 2-7 % of C); 4096-8192
+  noise trials per genealogy with the block sizes limited in the late
+  builds: 0.5 % above builds of 2^14-2^15 trials with every block size
+  (geometric mean over 9 cases, within the seed scatter) at 270 ms instead
+  of 720 ms.
+- Restricting the backward subtree pass to the trials above their own
+  threshold whose ancestry passes the lowest threshold a move can reach.
+  Restricting it to the currently alive trials is wrong: a trial a downward
+  move revives loses its subtree.
+- The global-shift block of `"free"` was cut into two half-blocks on every
+  second pass (the half-block offset of the other block sizes applied to it
+  too). Kept as one block over every stage, measured against the half-block
+  version on the same seeds: L(new) / L(old), paired by pattern, target and
+  seed, is 1.0003 +/- 0.0006 (geometric mean over 132 cells of 33 patterns x
+  targets 0.01 / 0.1 / 0.5 / 0.9, 6 seeds; cells 0.973-1.020, none worse
+  beyond 3 SE and 1 %); 2-parameter 1024-bin pattern 1.004 (16 seeds); the
+  14 unseen short patterns 0.9995; no solve judged below target - 3 SE. Neutral, and
+  kept because it does what the code describes.
+
+**The last threshold (issue #42).** At `min_pd` 0.1 the free last thresholds were
+6.0-8.4 with the descent, below a candidate cut of 7 on 51 of 230
+patterns (35 of the 170 up to 128 bins). On those 35, judged on
+independent samples at equal Pd: raising the last threshold of the free
+schedule to 7 and shifting the others costs 3.0 % of C (geometric mean,
+-3 % to +14 %); a floor of 7 inside the descent 3.4 %, i.e. 1.004 of that
+baseline (0.97-1.03), with the last threshold at 7.00-7.04 and Pd
+0.099-0.105. Of the other 135 patterns 131 are bit-identical with and
+without the floor; 4 whose free last threshold is within 0.1 of it differ
+by -5 % to 0 % in C. Two earlier versions were worse: holding the last
+threshold at the given value pulled it down when the free one was higher
+(`fap` 0.01 is S/N 3.6-4.8), and not letting a block that holds the last
+stage move down once the last threshold sat on the floor ended 1.1 %
+above the baseline (29 of 35 patterns worse).
+With the last threshold locked on an active floor and the earlier stages
+shifted instead, C is 0.999 of that post-hoc baseline on the 170 patterns up to
+128 bins (1.009 before), and bit-identical to the free solve whenever the floor
+is inactive.
+
+**Warm starts (`DescentOptions::start`).** The solutions of similar patterns are
+close, so a solved schedule is a better start than the equal z-score one. C
+relative to the full six-pass solve from the default start, judged on
+independent samples:
+
+| start | passes | C / full (geomean) | worst | time |
+|---|---|---|---|---|
+| default | 6 (full) | 1 | | 0.24 s |
+| default | last 3 | 1.068 | 1.16 | 0.14 s |
+| default | last 2 | 1.20 | 1.61 | 0.11 s |
+| neighbouring pattern (43 pairs, same parameters and bins) | last 3 | 0.980 | 1.04 | 0.14 s |
+| neighbouring pattern | last 2 | 0.986 | 1.02 | 0.11 s |
+| one donor (3 parameters, 64 bins) for 21 patterns of 2-5 parameters, 16-128 bins, thresholds as they are | last 3 | 1.000 | 1.08 | |
+| the same donor, thresholds | last 2 | 1.086 | 1.70 | |
+| the same donor, as signal z-scores per stage | last 3 | 0.996 | 1.12 | |
+| the same donor, as signal z-scores | last 2 | 1.024 | 1.22 | |
+
+Free-Pd warm starts (`pd_policy = "free"`), measured 2026-11-26 (CUDA, the
+six quick suite cases, seed 1, warm starts at the cold free optimum shifted
+by 0, -0.3, -0.6 and +0.3 S/N, judged on fresh samples). Pinning the start
+to `min_pd` first, as before, threw the optimum away: L = C / Pd 6.38
+against 5.67 cold (seg16), 4.27 against 4.20 (seg4). Keeping a start above
+`min_pd`: 5.66-5.67 and 4.196-4.197, the cold optimum, from every shift;
+seg8 3.020 to 3.014; prod within its ±5 % scatter; seg32 0.6-2 % above the
+pinned result (39.6-40.2 against 39.4; cold 39.9). Every schedule judged at
+or above `min_pd`; `"pin"` schedules are bit-identical.
+
+The warm solves below 1 show that the full solve is about 2 % from
+converged. The converged
+schedules share a shape in signal z-scores (mean minus threshold over the
+standard deviation of the unpruned signal score) on the 127-stage patterns:
+0.6-2.6 at the first stage, low a quarter of the way in (-0.3 to 0.8 at
+stage 31), 0.4-1.4 half way and 1.3-1.8 at the last stage.
+
+Chains, as a planner would run its regions in order (each pattern started
+from the previous warm solution, two passes, C relative to that pattern's
+full solve):
+
+| chain | links | C / full (geomean) | first half | second half | worst |
+|---|---|---|---|---|---|
+| thresholds, one bin count and parameter count, 5 chains | 37 | 0.988 | 0.99-1.00 | 0.96-1.01 | 1.085 |
+| z-scores through 16-32-64-128-64-32-16-32-64-128 bins, 2 parameters | 9 | 0.987 | 1.006 | 0.972 | 1.023 |
+| the same, 3 parameters | 9 | 0.982 | 0.988 | 0.978 | 0.997 |
+| the same, 5 parameters | 9 | 0.982 | 0.969 | 0.993 | 1.040 |
+
+No drift: the chains stay below the full solves. Three passes instead of two
+gave 0.975-0.99 on the z-score chains. `EPRegionPlanner` chains its regions this
+way.
+
+A shorter plan from the default start (the first two passes, then one each
+at 0.3/0.1 and 0.2/0.05) costs 2.0 % more C (worst case 5.7 %) in 70 % of the
+time; with hat moves it was 5.2 % more. It can be passed as
+`DescentOptions::passes` where the time matters more.
+
+The converged schedules are smooth in z-scores, with no structure following
+the branching of single stages (9 patterns, each solved and then warm
+started twice): a fall from 1.2-2.6 at the first stage to about 0 within 4-8
+stages, a flat minimum of -0.5 to 0.2 up to stage 16-24 (the threshold sits
+at the mean signal score there), then a near-linear rise to 1.6-1.8 at the
+last stage.
+
+#### In the EP planner
+
+Measured 2026-11 to 2026-12, before the host speed-ups above, against the
+previous planner (`shared`, with a re-fit above 128 bins).
 
 The planner on the descent (three production configurations of 2, 3 and 5
 parameters — acceleration, jerk and circular orbit — 127 stages, regions of 16
@@ -1467,7 +1503,7 @@ trials at the true bin count):
     factor 2.0): plan `5.8 -> 1.4 s` (4.1×), search `295.2 -> 181.7 s` (-38 %,
     saving 113 s), total `302.3 -> 185.8 s`; all 3 known pulsars recovered
     (strongest improves by +0.78 S/N, other two identical).
-  - Planning only, on the CPU backend (2026-11-27, EDGAR CPU node,
+  - Planning only, on the CPU backend (2026-11-27, a cluster CPU node,
     `search ep --plan-only`, no plan cache): a 2-parameter acceleration
     search (`5-720 Hz`, `|a| <= 35`, `16-1024` bins, growth factor 2.0, 8
     chunks, 2^24 samples, 32 runs) plans in 100.6 s at 4 threads (448.9 s
@@ -1523,91 +1559,84 @@ trials at the true bin count):
   free last thresholds 5.82-6.89), 1.016 (1.000-1.037; free 6.55-7.07) and
   1.002 (0.983-1.040; free 7.08-7.88, inactive on 8 of 10 regions).
 
-Kept:
+#### Against the removed grid searches
 
-- Multi-scale block moves. Single-stage moves stall 5-8 % above `robust` at
-  `min_pd` 0.02: consecutive late stages score nearly the same fold and one
-  threshold cannot move alone.
-- 2^15 signal trials for the descent (2^14 costs 2-7 % of C); 4096-8192
-  noise trials per genealogy with the block sizes limited in the late
-  builds: 0.5 % above builds of 2^14-2^15 trials with every block size
-  (geometric mean over 9 cases, within the seed scatter) at 270 ms instead
-  of 720 ms.
-- Restricting the backward subtree pass to the trials above their own
-  threshold whose ancestry passes the lowest threshold a move can reach.
-  Restricting it to the currently alive trials is wrong: a trial a downward
-  move revives loses its subtree.
-- The wider first level of `"free"` (4096 trials, margin 0.8, step 0.4,
-  every block size) under `"pin"` too, whenever the flat start is chosen. A
-  pass moves a threshold by at most its level's margin, and from the flat
-  start the late thresholds have to fall further than 0.4 (the margin wall).
-  Measured 2026-12 on the CPU against main `33b9a345`, 12 seeds per case,
-  64 bins, target 0.1 unless given. Each schedule is judged at equal Pd: a
-  common shift to `min_pd` on 2^18 fresh signal trials, then C on 2^19 fresh
-  noise trials. C with the level over C without (geometric mean):
+Measured 2026-11 on an L40 with 4 host threads, on the acceptance suite and on
+230 patterns of a production plan (2, 3 and 5 parameters, 16-1024 bins, mostly
+127 stages, `min_pd` 0.1).
 
-  | case | flat start | C new / old | seeds cheaper | passes old / new |
-  |---|---|---|---|---|
-  | production, first 16 stages | 12 / 12 | 0.999 | 11 / 12 | 3.0 / 4.0 |
-  | production, first 32 stages | 12 / 12 | 0.971 | 12 / 12 | 3.8 / 5.0 |
-  | production, first 36, 40, 44, 48, 52 stages | 12 / 12 each | 0.922-0.934 | 12 / 12 each | 3.8-4.0 / 5.0-5.3 |
-  | production, first 56 stages | 9 / 12 | 0.936 | 9 / 12 | 4.0 / 4.9 |
-  | production, first 60-112 stages, all 127 (targets 0.1, 0.05) | 0 / 12 each | 1 (bit-identical) | | unchanged |
-  | 4 segments, S/N 10, target 0.9 | 12 / 12 | 1.000 | 0 / 12 | 3.0 / 4.0 |
-  | 8 segments, S/N 8.1, target 0.5 | 12 / 12 | 0.999 | 12 / 12 | 3.0 / 4.0 |
-  | 16 segments, S/N 8.1 | 12 / 12 | 0.998 | 12 / 12 | 3.0 / 4.0 |
-  | 32 segments, S/N 6.0 | 12 / 12 | 0.949 | 12 / 12 | 3.0 / 4.3 |
-  | 32 segments, S/N 8.1 | 12 / 12 | 0.964 | 12 / 12 | 3.0 / 4.0 |
+- On the long patterns L = C / Pd rises steeply with Pd, so `min_pd` binds
+  and any Pd above it is paid for. `shared` delivered Pd 0.102-0.114 for a
+  target of 0.1 (its repair only lowers thresholds); the planner's refit
+  above 128 bins (a 0.1 S/N upward shift grid ranked by L) delivered
+  0.11-0.17. Shifting those schedules to the target saves 6-41 % of C.
+- A common shift of either sign to `min_pd` + 2 standard errors on a fresh
+  bank (a two-sided pin) brings `shared` to Pd 0.099-0.104. It does not
+  remove the cost scatter between seeds (cv 0.10-0.13).
+- `improved`: the in-run Pd is 4-19 % optimistic on every pattern, and the
+  cost at equal Pd is up to 2× that of `shared`; it is 3-4× faster
+  (24 / 67 / 142 ms at 16 / 64 / 128 bins against 109 / 234 / 434 ms for
+  `shared` and 281 / 573 / 1021 ms for `robust`).
 
-  Over the 153 flat-start solves C is 0.957 of before (worst 1.001); the 99
-  smooth-start schedules, and `"free"`, are bit-identical. Where C falls by
-  3 % or more, the last quarter of the thresholds ends 0.47-0.84 S/N lower at
-  equal Pd. The extra pass adds at most 0.05 s to a solve (1-6 %, 4 CPU
-  threads). The level follows the start, not a length: with the scoring of
-  main `9b41b25c` the start switched at about 48 stages instead of about 56,
-  and the flat-start solves gained about as much (0.964, 121 solves). From
-  the smooth start the level does not pay: C 1.003 on 64 stages and 1.031 on
-  all 127 (a research copy of the descent, the `9b41b25c` scoring, 6 seeds).
-- Branching-aware analytical start (`analytical_start`, ~1-2 ms on host) plus a
-  2-bit union-reference paired audit (`paired_union_audit`) with the multi-stage
-  Lee–Whiteley distinct-ancestor variance gate (`κ = 1.645`, `eff_roots >= 32`,
-  `max_root_share <= 0.10`) guarding a frozen 1-direction / analytical-rollback
-  challenger (`t ∈ {0.25, 0.5, 1.0}`) on cold solves. Measured 2026-12 on the
-  CPU (2 threads) against `a2c92d6` across 22 cases (4-6 widely spaced seeds per
-  case, 2 at 256 bins; judged on fresh 2^17 H1 and 2^17 H0 trials, plus equal-Pd
-  shifted C for `"pin"`):
+Suite, 64 bins, 8 seeds (six-pass descent):
 
-  | case | Ceq new / old (`pin`) or L new / old (`free`) | C new / old | passes old / new | audit accepts |
-  |---|---|---|---|---|
-  | production 127, S/N 10, `min_pd` 0.10 (`pin`) | 1.014 | 1.005 | 3.8 / 4.2 | 0 / 4 |
-  | production 127, S/N 10, `min_pd` 0.05 (`pin`) | 1.009 | 0.997 | 3.5 / 3.7 | 0 / 4 |
-  | production 127, S/N 7.5, `min_pd` 0.10 (`pin`) | 0.978 | 0.983 | 5.0 / 5.2 | 0 / 3 |
-  | production 127 reversed, S/N 10 (`pin`) | 0.992 | 0.998 | 4.0 / 3.0 | 2 / 2 |
-  | production 127, `final_threshold` 7.0 (`pin`) | 0.983 | 1.013 | 3.8 / 4.0 | 0 / 3 |
-  | production 127, 16 bins (`pin`) | 0.959 | 0.964 | 4.5 / 4.2 | 4 / 4 |
-  | production 127, 256 bins (`pin`) | 1.000 | 1.000 | 4.0 / 4.0 | 0 / 0 |
-  | production 64 (`pin` / `free`) | 0.985 / 0.995 | 1.000 / 0.994 | 4.0 / 4.2-4.7 | 0 / 1, 0 / 0 |
-  | production 48 (`pin`) | 0.996 | 0.997 | 5.2 / 3.8 | 0 / 1 |
-  | production 32 (`pin` / `free`) | 0.998 / 0.995 | 0.997 / 1.011 | 5.0 / 3.0, 6.2 / 5.7 | 3 / 6, 2 / 6 |
-  | 32 segments, S/N 8.1 (`pin` / `free`) | 0.987 / 0.998 | 0.987 / 0.999 | 4.0 / 3.0, 5.0 / 4.7 | 2 / 6, 0 / 5 |
-  | 32 segments, S/N 6.0 (`pin` / `free`) | 0.997 / 0.999 | 0.994 / 1.028 | 4.3 / 3.2, 5.3 / 4.8 | 0 / 3, 0 / 4 |
-  | 16 / 8 / 4 segments (`pin` and `free`) | 0.999-1.000 | 0.999-1.000 | 4.0-5.0 / 3.0-4.2 | 0 |
+| case | mode | Pd (min-max) | C (geomean) | cv of C | time |
+|---|---|---|---|---|---|
+| production, 0.1 | `shared` | 0.102-0.114 | 5.75e4 | 0.099 | 0.23 s |
+| | `robust` | 0.102-0.108 | 5.26e4 | 0.024 | 0.56 s |
+| | `descent` | 0.101-0.103 | 4.69e4 | 0.018 | 0.25 s |
+| production, 0.05 | `shared` | 0.051-0.056 | 1.29e4 | 0.129 | 0.23 s |
+| | `robust` | 0.052-0.052 | 1.14e4 | 0.029 | 0.54 s |
+| | `descent` | 0.051-0.053 | 1.09e4 | 0.036 | 0.26 s |
 
-  Analytical starts use a 10 % repeat threshold (instead of 25 %) because they
-  start closer to the optimum and otherwise stop at 3 passes prematurely on
-  mid-length patterns (`prod64_free` was 1.048× at 25 % vs 0.995× at 10 %).
-  Zero regressions across all 22 cases; `evaluate()` is untouched. Lee–Whiteley
-  variance estimates matched empirical variance over 16 seeds within 3-9 % in SE
-  at both S/N 10 and S/N 7.5 with zero negative estimates.
+On the plan's patterns the descent's cost was 0.78-1.01 of `robust` pinned
+to the same Pd (research prototype, 13 patterns). The library on all
+230 patterns, one seed each: every solve `met` (215) or `within_tolerance`
+(15), Pd on 2^16 independent trials 0.0985-0.106 for the target 0.1, free
+last thresholds 6.0-8.4.
 
-The converged schedules are smooth in z-scores, with no structure following
-the branching of single stages (9 patterns, each solved and then warm
-started twice): a fall from 1.2-2.6 at the first stage to about 0 within 4-8
-stages, a flat minimum of -0.5 to 0.2 up to stage 16-24 (the threshold sits
-at the mean signal score there), then a near-linear rise to 1.6-1.8 at the
-last stage.
+Seed scatter, 22 patterns (2-5 parameters, 16-128 bins) × 8 seeds, each
+schedule judged on the same independent samples: Pd 0.0991-0.1044 over the
+176 solves (median 0.1014; standard deviation per pattern 0.0005-0.0012,
+which is the binomial error of the 2^17-trial pin); cv of C 0.018 (median)
+and 0.045 (worst pattern, 5 parameters); the reported Pd within 2.8 % of the
+judged one.
 
-Do not retry:
+- Against the grid modes at equal Pd (same re-pinning and judge; descent 4
+  seeds, `shared` / `robust` 2): on costly patterns the descent is cheaper
+  (`shared` 1.14-1.35 and `robust` 1.11-1.16 of its C on 5 parameters,
+  `shared` 1.01-1.07 on most 3-parameter ones); on cheap and mid-length ones
+  the grid modes win by 2-8.5 % (`robust` 0.939 on a 2-parameter 64-bin
+  pattern and 0.976 on a 3-parameter 256-bin one, `shared` 0.915 / 0.938 on
+  the 64- and 32-stage truncations).
+
+On short patterns (64 bins, target 0.1, 8 seeds; `shared` and `robust` with
+`ntrials` 1024, `nprobs` 40 and the `window` guess; judged on 2^17 signal and 3
+× 2^16 noise trials), `"free"` uses a bracketing + bisection start search over
+Pd (exiting on the first upward probe when L rises on deep trees), a wider
+coarse level (margin 0.8, step 0.4) for flat/interior starts, a global-shift
+block (one block over every stage, at every pass), and scaled one-sided repair
+(`search_pd > target + max(0.15 min(target, 1 - target), 6 SE)`):
+
+| Pattern | `descent` (`free`) L (Pd) | `shared` L | `descent / shared` | `descent / robust` | time |
+|---|---|---|---|---|---|
+| 4 segments, S/N 10 | 4.20 (0.992-0.994) | 4.21 | 0.998 | 0.998 | 0.027 s |
+| 8 segments, S/N 8.1 | 3.01 (0.760-0.780) | 3.02 | 0.996 | 0.998 | 0.037 s |
+| 16 segments, S/N 8.1 | 5.71 (0.490-0.523) | 5.75 | 0.994 | 0.996 | 0.055 s |
+| 32 segments, S/N 8.1 | 14.05 (0.277-0.324) | 14.28 | 0.984 | 0.995 | 0.084 s |
+| 32 segments, S/N 6.0 | 39.63 (0.119-0.177) | 40.93 | 0.968 | 0.984 | 0.077 s |
+| production, first 16 stages | 15.13 (0.432-0.459) | 15.45 | 0.980 | 0.996 | 0.054 s |
+| production, first 32 stages | 65.80 (0.142-0.152) | 68.13 | 0.966 | 0.987 | 0.078 s |
+| production, first 64 stages | 1656 (0.099-0.103) | 1832 | 0.904 | 0.911 | 0.100 s |
+
+On 14 short patterns it was not tuned on (real patterns cut to 6-48 stages
+at 16-1024 bins, synthetic ones at other S/N, bin counts and targets
+0.02-0.3; 4 seeds) `"free"` is 0.954-1.000 of `shared`'s L and
+0.980-1.002 of `robust`'s. Its design time at 1024 bins is 0.59-0.89 s on
+127 stages and 0.09-0.39 s on 7-64 stages (`"pin"`: 0.55-0.64 s and
+0.05-0.36 s).
+
+#### Do not retry: threshold scheme
 
 | Idea | Why not |
 |---|---|
@@ -1622,6 +1651,10 @@ Do not retry:
 | Smooth-min differentiable genealogy (log-sum-exp survival margin on the noise genealogy and signal sample, optimised with L-BFGS-B and augmented Lagrangian) | C 1.108 of the block coordinate descent on the 127-stage production pattern (6.8 s on CPU against 0.08 s for the host moves): per-element exp/log evaluations and flat gradients on sparse late-stage survivor trees lose both time and cost to exact finite-step block counts. |
 | Strided outer-trial OpenMP transpose and OpenMP `pin_shift` / `prepare_pass` with early break in `SignalSample` | Reading `stage_major[s * n + t]` with `n = 2^15` (128 KB stride) caused L1/TLB set-aliasing (+35-45 ms), the inner `if (m <= -1.0F) break` prevented AVX vectorisation, and short OpenMP regions slowed 16-64 bin solves by 40-50 % (0.21-0.27 s against 0.13-0.17 s with a 64 × 32 cache-blocked serial transpose and vectorised active-trial `pin_shift`). |
 | Unguarded non-local two-group exchange on a wide `margin = 0.8` 8192-trial `NoiseBank` (`exch2`) | Depleted noise paths overfit badly out-of-sample (1.587× cost at `min_pd = 0.05` on 127 stages, CV 0.306). Guarded paired auditing on an independent 2-bit union reference eliminates the overfitting. |
+| Jump-ahead normals in plain C++ loops (16 or 32 lanes) instead of intrinsics | Compilers do not vectorize the 64-bit generator and the table lookups together: 5.0-6.6 ns per draw against 4.2-4.5 ns for the scalar loop. |
+| `__launch_bounds__(256, 1)` on the one-thread scorers | The compiler then doubles their registers (96 to 226 at 64 bins): the timings on an L40 were mixed, and the doubled register use makes the speed depend on the GPU generation. |
+| Passing the noise into the function that loads the fold | The noise is then generated before the loads, whose latency it no longer hides: about 30 % slower on resampled rows. The difference does not show when every trial survives. |
+| A faster prefix sum in the warp scorer | Unrolling it by 8 (kept) gives 6 % at 128 bins, 3 % at 256 and nothing above. Leaving the sum out altogether, which gives wrong scores, saves only 10-20 %. |
 
 ### Circular crackle–jerk validation and greedy late archive
 
@@ -1638,7 +1671,7 @@ The insulated greedy top-K late archive (`late_archive_top_k`, default `64`,
 from `M/2` onwards, merges exact global top-K across seed slices, and greedily
 extends archived leaves once at the end of each run.
 
-Measured 2026-12-07 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+Measured 2026-12-07 on an RTX 6000 Ada (sm_89, driver 550.54, CUDA
 12.4, Release build) against `0ace43c` on 2^26-sample circular crackle searches
 (`nbins = 16`, `eta = 1.5`, `P_orb >= 1 T_obs`, `m_c <= 10`):
 
@@ -1658,7 +1691,7 @@ by `~2x` across the tree's peak (`L = 11–20`), causing pure-noise trims in
 circular searches. Removing the premature `0.5x` makes the forecast conservative
 through the peak and absorbs the early crackle-hole bump as well.
 
-Measured 2026-12-08 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+Measured 2026-12-08 on an RTX 6000 Ada (sm_89, driver 550.54, CUDA
 12.4, Release build) on `2^26`-sample white noise (`eta = 1.5`, 44 GB limit,
 `P_orb >= 1 T_obs`, `m_c <= 10`):
 
@@ -1682,11 +1715,11 @@ Because low-frequency and moderate-acceleration EP chunks have `n_accel_top = 1`
 chunks (splitting a 16 GB `2^25` acceleration plan from 4 to 7 chunks, peak
 5.79 → 15.05 GB; growing `jerk_10_720_2p26` peak 5.78 → 10.81 GB). Capping the
 floor at `0.5` avoids chunk splits (`acc_2p25`: 4 chunks, 9.92 GB;
-`jerk_10_720_2p26`: 11 chunks, 6.56 GB; M79 Band D `circD_2p26`: +0.00 GB)
+`jerk_10_720_2p26`: 11 chunks, 6.56 GB; a circular-orbit `2^26` plan: +0.00 GB)
 while keeping 85–95 % of the S/N gain and beating both uniform and the `0.25`
 floor on cost per detection `L_run = sweep_time / Pd_run`.
 
-Measured 2026-12-11 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
+Measured 2026-12-11 on an RTX 6000 Ada (sm_89, driver 550.54, CUDA
 12.4.131, GCC 12.4, Release build, 16 runs per injection, `min_pd = 0.1`):
 
 | Workload | Uniform (`Pd_run`, sweep, `L_run`, VRAM) | Default `{2^-0.5, 0.5}` (`Pd_run`, sweep, `L_run`, VRAM) | Floor `0.25` (`Pd_run`, sweep, `L_run`, VRAM) |
@@ -1695,7 +1728,7 @@ Measured 2026-12-11 on contrapn100 (RTX 6000 Ada, sm_89, driver 550.54, CUDA
 | Accel `2^25`, 64 bins, `eta=1`, `ducy=2/64`, S/N 12 (192 runs) | 0.193, 0.625 s, 3.24 s, 1.06 GB | 0.260, 0.642 s, 2.47 s (-23.8 %), 1.49 GB | 0.255, 0.667 s, 2.61 s (-19.4 %), 2.52 GB |
 | Jerk `2^25`, 64 bins, `eta=1`, `ducy=0.10`, S/N 13.5 (192 runs) | 0.641, 0.850 s, 1.33 s, 1.17 GB | 0.708, 0.873 s, 1.23 s (-7.5 %), 1.53 GB | 0.698, 0.898 s, 1.29 s (-3.0 %), 2.56 GB |
 | Jerk `2^25`, 64 bins, `eta=1`, `ducy=2/64`, S/N 14.5 (192 runs) | 0.333, 0.805 s, 2.42 s, 1.17 GB | 0.380, 0.824 s, 2.17 s (-10.3 %), 1.53 GB | 0.380, 0.848 s, 2.23 s (-7.9 %), 2.56 GB |
-| Circular M79 Band D `2^26`, 16 bins, `eta=1.5`, `ducy=0.10`, S/N 32 (160 runs) | 0.094 (4/10 src), 33.27 s, 354.9 s, 14.89 GB | 0.181 (8/10 src), 33.91 s, 187.1 s (-47.3 %), 14.89 GB | 0.194 (7/10 src), 33.90 s, 175.0 s (-50.7 %), 14.89 GB |
+| Circular `2^26`, 16 bins, `eta=1.5`, `ducy=0.10`, S/N 32 (160 runs) | 0.094 (4/10 src), 33.27 s, 354.9 s, 14.89 GB | 0.181 (8/10 src), 33.91 s, 187.1 s (-47.3 %), 14.89 GB | 0.194 (7/10 src), 33.90 s, 175.0 s (-50.7 %), 14.89 GB |
 
 Across `2^24` sweeps (`nbins = 16, 64, 128`, `eta = 1.0–1.5`, narrow `2/nbins`
 pulses, 320 run trials/point, CUDA FFA share 5–10 %), the `{2^-0.5, 0.5}`
@@ -1735,11 +1768,11 @@ Do not retry:
 - **Odd counts on symmetric zero-centred ranges (`range_param_count` / `range_param`):**
   When a derivative range is symmetric around zero (`vmin < 0 < vmax`, `|vmin + vmax| <= 1e-12 * (vmax - vmin)`) and `ceil((vmax - vmin) / dv)` is even, the count is incremented by 1 so `0.0` always lands on an exact cell centre rather than a cell boundary. For example, on a `2^26`-sample (`60.235 us`), `16`-bin, `eta = 1.0`, `128`-segment search over `804–1013 Hz` with `|a| <= 1835 m/s^2`, `n_accel_init` moves from even `12` (`a = 0` off by `+/-153 m/s^2`) to odd `13` (`min |a_center| = 0.0`). Frequency ranges (`vmin > 0`) and asymmetric boxes are unchanged.
 - **Uniform EP branching across chunk widths (`kBranchShiftRelTol = 5e-2`, `kEPMemoryModelVersion` 20 → 21):**
-  Initial FFA frequency grids tile each chunk span via `N_f = ceil(span / d_init)`, making the actual seed width `d_act = span / N_f` slightly narrower than `d_init` by a remainder that depends on arbitrary chunk bounds. With the previous `shift >= eta - 1e-6` trigger, frequency splitting bifurcated between `2^7 = 128` (when `d_act / d_init >= 1 - 1e-6`) and `3^4 = 81` (`1.58x` coarser) on adjacent chunks. Switching all CPU/CUDA EP branching kernels and `generate_bp_*` / DTS forecast simulators to a one-sided signed shift `(d_cur - d_new)` (preventing spurious triggers when `d_cur << d_new`) with threshold `eta * (1 - 5e-2)` (`ratio >= 1.95`) produces a consistent dyadic `2^7 = 128` frequency split product across all tested chunk widths (`676–818`, `804–1013`, `804–1013.123`, and `895.3–905.3 Hz`, `circ_prod` `1.037e15` identical across `804–1013` and `804–1013.123 Hz`, measured 2026-12-12 on contrapn100, RTX 6000 Ada, CUDA 12.4.131, GCC 12.4).
+  Initial FFA frequency grids tile each chunk span via `N_f = ceil(span / d_init)`, making the actual seed width `d_act = span / N_f` slightly narrower than `d_init` by a remainder that depends on arbitrary chunk bounds. With the previous `shift >= eta - 1e-6` trigger, frequency splitting bifurcated between `2^7 = 128` (when `d_act / d_init >= 1 - 1e-6`) and `3^4 = 81` (`1.58x` coarser) on adjacent chunks. Switching all CPU/CUDA EP branching kernels and `generate_bp_*` / DTS forecast simulators to a one-sided signed shift `(d_cur - d_new)` (preventing spurious triggers when `d_cur << d_new`) with threshold `eta * (1 - 5e-2)` (`ratio >= 1.95`) produces a consistent dyadic `2^7 = 128` frequency split product across all tested chunk widths (`676–818`, `804–1013`, `804–1013.123`, and `895.3–905.3 Hz`, `circ_prod` `1.037e15` identical across `804–1013` and `804–1013.123 Hz`, measured 2026-12-12 on an RTX 6000 Ada, CUDA 12.4.131, GCC 12.4).
 
 ### Unified GLRT scoring, mirrored widths, DTS calibration, and opt-in double-boxcar
 
-Measured on contrapn100 (NVIDIA RTX 6000 Ada 48 GB, `sm_89`, driver `550.54.14`,
+Measured on an NVIDIA RTX 6000 Ada (48 GB, `sm_89`, driver `550.54.14`,
 CUDA `12.4.131`, GCC `12.2.0`, Release build, `nthreads = 1` on CUDA and `8` on
 CPU) against `main` (`9b41b25`):
 
@@ -1850,19 +1883,80 @@ Do not retry:
 | Unpenalized `c2 = 0` in multi-stage EP `double_boxcar_glrt` | Inflates DTS complexity by `+53 %` and real-survey final leaves by `+21–65 %` (vs `+11 %` for the `FAP = 1e-1` EP `c2` table). |
 
 - **Opt-in width-marginalised log-sum-exp EP pruning (`boxcar_wlse_oup4`, `boxcar_wlse_ush6`, pluggable `wlse_tau_scale` + `wlse_priors`; `boxcar_glrt` remains default):**
-  Measured 2026-12-20 on `contrapn100` (1× RTX 6000 Ada, driver `550.54.14`, CUDA `12.4.131`, GCC `12.4`, `Release` preset) comparing `G` (`boxcar_glrt`), `O` (`oup4 @ 1.0τ`), `O_cool` (`oup4 @ 0.78τ`), `T78` (custom non-built-in `wlse_priors` with `wlse_tau_scale = 0.78`), and `ush6` (`@ 1.0τ`):
-  - **Custom `T78` weight vectors (`ducy_max = 0.3, wtsp = 1.5`, passed via `wlse_priors` with `wlse_tau_scale = 0.78`; not a built-in `ScoreMode`):**
+  Measured 2026-12-20 on an RTX 6000 Ada node (CUDA 12.4, GCC 12.4, `Release` preset) comparing `boxcar_glrt`, `oup4` and `ush6` (`wlse_tau_scale = 1`), `oup4-0.78` (`oup4` with `wlse_tau_scale = 0.78`) and `tuned-0.78` (custom `wlse_priors`, also at 0.78):
+  - **`tuned-0.78` weight vectors (`ducy_max = 0.3, wtsp = 1.5`, passed via `wlse_priors` with `wlse_tau_scale = 0.78`; not a built-in `ScoreMode`):**
     - `N = 64, SNR = 10.0` (`K = 10`, widths `[1,2,3,4,5,7,9,12,16,19]`): `[0.20722397, 0.16279410, 0.05134252, 0.11784199, 0.07282970, 0.03912630, 0.06293716, 0.09859448, 0.06023920, 0.12707058]` (`SNR = 7.5`: `[0.19693291, 0.16263248, 0.05125625, 0.11764396, 0.07270732, 0.03906055, 0.06490825, 0.10168229, 0.06212579, 0.13105021]`).
     - `N = 256, SNR = 10.0` (`K = 14`, widths `[1,2,3,4,5,7,10,14,20,28,39,54,73,76]`): `[0.16834986, 0.09122813, 0.08733074, 0.08789008, 0.03606770, 0.02335560, 0.05246634, 0.09598389, 0.08179692, 0.02178684, 0.06979469, 0.07137387, 0.03292960, 0.07964574]` (`SNR = 7.5`: `[0.16503392, 0.08917669, 0.08536694, 0.08591371, 0.03525665, 0.02406708, 0.05406462, 0.09890784, 0.08428869, 0.02245053, 0.07027039, 0.07186033, 0.03315404, 0.08018858]`).
   - **PTXAS & correctness:** `0 B` local/stack spills on all CUDA Fourier (`64..1024`), Time, and warp DTS WLSE kernels (`boxcar_glrt` register counts unchanged); `749/749` `ctest` pass; `compute-sanitizer` `memcheck`/`synccheck`/`racecheck` clean; pruning score (`S_wlse`) is strictly separated from reported `M_max` S/N, `harvest_min_snr`, `winning_widths`, and `impulsive_veto`.
-  - **8-seed CUDA DTS + 7-morphology guarded audit (`BRANCHING_PROD[:127]`, `wtsp = 1.5`, `min_pd = 0.10`):**
-    `T78` achieves `C/C0 = 0.805` (`Call7 = 0.843`) at `N = 64, SNR = 10` (`0.767` / `0.808` at `SNR = 7.5`), and `0.726` (`Call7 = 0.835`) at `N = 256, SNR = 10` (`0.692` / `0.803` at `SNR = 7.5`), plus OOD `ref_ducy = 0.02` `0.859` (`N = 64`) / `0.787` (`N = 256`), and neutral `0.995–1.000` on short `BRANCHING_ISSUE15` trees. `O_cool` (`Call7 = 1.055` at `N = 64`) and `ush6` (`Call7 = 1.119–1.145`) regress on narrow/impulse shapes.
+  - **Threshold designs, 8 seeds, seven pulse shapes (CUDA):** the 127-stage
+    production pattern, `min_pd = 0.10`, `ref_ducy = 0.10`, `ducy_max = 0.3`,
+    `wtsp = 1.5`. Every rule's schedule is designed by `solve()` for the same
+    problem and seeds, then judged on trials that chose nothing (2^19 noise,
+    2^18 signal). `C/C0` is the cost relative to `boxcar_glrt`, both at
+    Pd = `min_pd` on the reference pulse only. `Call7` is the cost relative to
+    `boxcar_glrt` after the schedule is lowered (by one common offset in units
+    of the signal score's standard deviation) until it detects each of the
+    seven shapes at least as often as `boxcar_glrt` does; the worst shape sets
+    it. It is not a mean over shapes, and the shapes are not held at `min_pd`.
+
+    | bins, S/N | `oup4` `C/C0` / `Call7` | `oup4-0.78` | `tuned-0.78` | `ush6` |
+    |---|---|---|---|---|
+    | 64, 10 | 0.887 / 0.992 | 0.863 / 1.055 | 0.805 / 0.843 | 0.798 / 1.119 |
+    | 64, 7.5 | 0.864 / 0.980 | 0.820 / 1.030 | 0.767 / 0.808 | 0.769 / 1.018 |
+    | 256, 10 | 0.762 / 0.939 | 0.700 / 0.991 | 0.726 / 0.835 | 0.713 / 1.145 |
+    | 256, 7.5 | 0.745 / 0.942 | 0.682 / 0.955 | 0.692 / 0.803 | 0.699 / 1.123 |
+
+    The tuned rule costs least once every shape is protected; `oup4-0.78` at
+    64 bins and `ush6` give up narrow and impulse-like pulses. Short trees
+    (8, 16 and 32 segments) are neutral (0.995-1.000).
+  - **The seven shapes**, each scaled to the same noise-free boxcar S/N:
+    `ref10`, `nar02`, `wid28`, `wid45` (single Gaussians of FWTM 0.10, 0.02,
+    0.28, 0.45), `del1` (one bin), `dblS` (two equal peaks of FWTM 0.08 half a
+    turn apart) and `dblA` (FWTM 0.06 and 0.10, a quarter turn apart, amplitude
+    ratio 0.7).
+  - **Pd per shape** (2026-12, CPU backend, S/N 10, one design seed, no common
+    offset applied, 2^16 signal trials: binomial error at most 0.0017; the
+    8-seed audit above did not record these). Equal boxcar S/N does not mean
+    equal Pd: under `boxcar_glrt` itself it runs from 0.023 to 0.237.
+
+    | bins | rule | `ref10` | `nar02` | `del1` | `wid28` | `wid45` | `dblS` | `dblA` |
+    |---|---|---|---|---|---|---|---|---|
+    | 64 | `boxcar_glrt` | 0.1028 | 0.0491 | 0.0435 | 0.1493 | 0.1548 | 0.2373 | 0.1339 |
+    | 64 | `oup4` | 0.1022 | 0.0457 | 0.0435 | 0.1578 | 0.1658 | 0.2440 | 0.1425 |
+    | 64 | `oup4-0.78` | 0.1029 | 0.0448 | 0.0427 | 0.1611 | 0.1672 | 0.2428 | 0.1433 |
+    | 64 | `tuned-0.78` | 0.1026 | 0.0488 | 0.0433 | 0.1480 | 0.1526 | 0.2479 | 0.1463 |
+    | 64 | `ush6` | 0.1032 | 0.0431 | 0.0379 | 0.1540 | 0.1558 | 0.2406 | 0.1362 |
+    | 256 | `boxcar_glrt` | 0.1016 | 0.0552 | 0.0225 | 0.1266 | 0.1195 | 0.2084 | 0.1274 |
+    | 256 | `oup4` | 0.1013 | 0.0493 | 0.0208 | 0.1329 | 0.1254 | 0.2120 | 0.1300 |
+    | 256 | `oup4-0.78` | 0.1018 | 0.0473 | 0.0187 | 0.1356 | 0.1276 | 0.2100 | 0.1312 |
+    | 256 | `tuned-0.78` | 0.1007 | 0.0521 | 0.0205 | 0.1256 | 0.1160 | 0.2118 | 0.1273 |
+    | 256 | `ush6` | 0.1012 | 0.0493 | 0.0169 | 0.1297 | 0.1193 | 0.2118 | 0.1318 |
+
+    At 256 bins every WLSE rule loses some narrow and impulse detections
+    before the offset: `tuned-0.78` 6 and 9 %, `ush6` 11 and 25 % of
+    `boxcar_glrt`'s Pd on `nar02` and `del1`. On the wide shapes `oup4` gains
+    5-7 % at both bin counts and `tuned-0.78` loses 1-3 %; the double shapes
+    gain up to 9 % or stay level.
+  - **Narrow reference pulse:** designed for `ref_ducy = 0.02` instead of 0.10
+    (every rule redesigned for it, the tuned weights unchanged), `C/C0` at 64 /
+    256 bins is 0.993 / 0.931 (`oup4`), 1.055 / 0.927 (`oup4-0.78`), 0.859 /
+    0.787 (`tuned-0.78`) and 1.019 / 0.854 (`ush6`).
+  - **How the tuned weights were found:** on the same seven shapes, bin counts,
+    S/N and `wtsp = 1.5` bank as the table above, separately for each bin count
+    and S/N. The widths form four groups (lower edges 1, 2, 3, 8 bins at 64 and
+    1, 2, 6, 29 at 256); three multiplicative updates of the group weights, on
+    8,192 new signal trials per shape each, move weight to the group whose
+    shapes need the largest offset. The audit used independent trials but not
+    independent shapes or settings: only other width banks, reference widths
+    and tree lengths are out of sample. For the other banks the weights are
+    interpolated in log-odds duty cycle (`C/C0` at 64 / 256 bins: `ducy_max`
+    0.2, 0.844 / 0.744; `ducy_max` 0.8, 0.793 / 0.716).
   - **Live GPU EP sweeps (synthetic `2^25`, `wtsp = 1.2`, `n_runs = 16`, uncontended):**
-    - `N = 64` (`140–145 Hz`): leaves `−12.2 %` (`O`) to `−16.8 %` (`T78`), `sweep_s` `−2.7 %` to `−4.3 %` (`0.879 -> 0.841–0.855 s`; `39.9 %` GPU busy, `score_ns/leaf` `8.61 -> 9.89–10.28 ns`).
-    - `N = 256` (`35–38 Hz`): leaves `−14.2 %` (`O`) to `−21.2 %` (`ush6`), `sweep_s` `−10.8 %` (`O`), `−12.4 %` (`T78`), `−12.9 %` (`O_cool`), `−15.1 %` (`ush6`) (`2.259 -> 1.918–2.014 s`; `score_ns/leaf` `18.81 -> 19.59–19.73 ns`, `+4.2–4.9 %`).
-    - Morphology recovery (`n_runs = 8`): identical `M_max` on all single-peak pulses; `T78` recovered `10/14` injected cases vs `9/14` (`G`, `O`) and `8/14` (`O_cool`, `ush6`). Specifically, `O` (as well as `O_cool` and `ush6`) missed an `N = 256` double-pulse case (`dblS_snr10`) that `G` (`7.85`) and `T78` (`7.62`) recovered, while `O` and `T78` recovered an `N = 64` double-pulse case (`dblS_snr12`, `8.07`) that `G` missed.
+    - `N = 64` (`140–145 Hz`): leaves `−12.2 %` (`oup4`) to `−16.8 %` (`tuned-0.78`), `sweep_s` `−2.7 %` to `−4.3 %` (`0.879 -> 0.841–0.855 s`; `39.9 %` GPU busy, `score_ns/leaf` `8.61 -> 9.89–10.28 ns`).
+    - `N = 256` (`35–38 Hz`): leaves `−14.2 %` (`oup4`) to `−21.2 %` (`ush6`), `sweep_s` `−10.8 %` (`oup4`), `−12.4 %` (`tuned-0.78`), `−12.9 %` (`oup4-0.78`), `−15.1 %` (`ush6`) (`2.259 -> 1.918–2.014 s`; `score_ns/leaf` `18.81 -> 19.59–19.73 ns`, `+4.2–4.9 %`).
+    - Injected-pulse recovery (`n_runs = 8`): 14 cases, FWTM 0.02, 0.10 and 0.28 and the double pulse `dblS`, each at 64 and 256 bins and S/N 10 and 12, without FWTM 0.10 at S/N 12 (the sweep above): identical `M_max` on all single-peak pulses; `tuned-0.78` recovered `10/14` injected cases vs `9/14` (`boxcar_glrt`, `oup4`) and `8/14` (`oup4-0.78`, `ush6`). Specifically, `oup4` (as well as `oup4-0.78` and `ush6`) missed an `N = 256` double-pulse case (`dblS`, S/N 10) that `boxcar_glrt` (`7.85`) and `tuned-0.78` (`7.62`) recovered, while `oup4` and `tuned-0.78` recovered an `N = 64` double-pulse case (`dblS`, S/N 12, `8.07`) that `boxcar_glrt` missed.
   - **Real survey EP sweeps (`wtsp = 1.5`, `n_runs = 16`, robust preprocessing, `zap_periodic = false`):**
-    - **MeerKAT UHF M79 (`35–42 Hz`, `N = 256`, clean, `0` overloads, `488M` leaves):** empirical leaf reduction matches DTS forecast (`−23.6 %` `O`, `−23.7 %` `T78`, `−26.1 %` `ush6`, `−27.5 %` `O_cool`), `nsys score_kernel_s` drops **`−21.0 %`** (`T78`: `6.374 -> 5.034 s`, `13.05 -> 13.51 ns/leaf`, `+3.5 %`), and `sweep_s` drops **`−9.6 %` (`O`), `−11.6 %` (`T78`), `−12.9 %` (`ush6`), `−17.5 %` (`O_cool`)** (`10.99 -> 9.07–9.94 s`). Top blind candidate S/N drops slightly from `9.90` (`G`) to `9.79` under all WLSE rules.
-    - **FAST M71E (`218–232 Hz`, `N = 64`, clean, `0` overloads, `1.67B` leaves):** M71E stays rank 1 at identical `M_max = 9.72` across all 5 rules (`52 -> 25` clusters for `O`/`T78`); leaves drop `−7.7 %` (`O`), `−10.4 %` (`T78`), `−15.2 %` (`ush6`), but exact `expf()` adds `+0.434 ns/leaf` (`3.877 -> 4.311 ns/leaf`, **`+11.2 %`** at `85.4 %` GPU busy), cancelling the `N = 64` leaf cut (`sweep_s` `9.04 -> 9.14 s` `O`, `8.89 s` `T78` `−1.6 %`, `8.49 s` `ush6` `−6.1 %`).
-    - **Overloaded bright-source / unzapped-birdie bands (FAST M5G `N = 32` with 71–89σ birdie, `222–285` overloads; MeerKAT M79 `N = 64` with 21.7σ PSR J0524-2431B, `61–81` overloads):** early-stage noise leaves drop `20–30 %`, but once bright-source sidelobes hit the world-tree cap (`rate = 1.0` at late stages), total leaves are cap-dominated (`T78`: `+1.4 %` on M79 `N = 64`, `+12.6 %` on M5G raw+RFI; on cleaned M5G, `O_cool` increases leaves `+10.5 %` / sweep `+11.8 %` and `ush6` `+13.7 %` / `+16.8 %`, while `T78` is `−0.2 %` / `+3.1 %`).
+    - **Survey sweep 1 (`35–42 Hz`, `N = 256`, clean, `0` overloads, `488M` leaves):** empirical leaf reduction matches DTS forecast (`−23.6 %` `oup4`, `−23.7 %` `tuned-0.78`, `−26.1 %` `ush6`, `−27.5 %` `oup4-0.78`), `nsys score_kernel_s` drops **`−21.0 %`** (`tuned-0.78`: `6.374 -> 5.034 s`, `13.05 -> 13.51 ns/leaf`, `+3.5 %`), and `sweep_s` drops **`−9.6 %` (`oup4`), `−11.6 %` (`tuned-0.78`), `−12.9 %` (`ush6`), `−17.5 %` (`oup4-0.78`)** (`10.99 -> 9.07–9.94 s`). Top blind candidate S/N drops slightly from `9.90` (`boxcar_glrt`) to `9.79` under all WLSE rules.
+    - **Survey sweep 2 (`218–232 Hz`, `N = 64`, clean, `0` overloads, `1.67B` leaves):** the known pulsar stays rank 1 at identical `M_max = 9.72` across all 5 rules (`52 -> 25` clusters for `oup4`/`tuned-0.78`); leaves drop `−7.7 %` (`oup4`), `−10.4 %` (`tuned-0.78`), `−15.2 %` (`ush6`), but exact `expf()` adds `+0.434 ns/leaf` (`3.877 -> 4.311 ns/leaf`, **`+11.2 %`** at `85.4 %` GPU busy), cancelling the `N = 64` leaf cut (`sweep_s` `9.04 -> 9.14 s` `oup4`, `8.89 s` `tuned-0.78` `−1.6 %`, `8.49 s` `ush6` `−6.1 %`).
+    - **Overloaded bright-source / unzapped-birdie bands (survey sweep 3, `N = 32`, with a 71–89σ birdie, `222–285` overloads; survey sweep 4, `N = 64`, with a 21.7σ pulsar, `61–81` overloads):** early-stage noise leaves drop `20–30 %`, but once bright-source sidelobes hit the world-tree cap (`rate = 1.0` at late stages), total leaves are cap-dominated (`tuned-0.78`: `+1.4 %` on sweep 4, `+12.6 %` on raw sweep 3; on cleaned sweep 3, `oup4-0.78` increases leaves `+10.5 %` / sweep `+11.8 %` and `ush6` `+13.7 %` / `+16.8 %`, while `tuned-0.78` is `−0.2 %` / `+3.1 %`).
   - **Verdict:** Keep **opt-in only** (not default); beneficial on clean/whitened `nbins >= 256` searches (`−12–18 %` GPU `sweep_s`), neutral at `nbins <= 64` due to exact `expf()` ALU overhead (`~0.44 ns/leaf`). Future `N = 64` speedup requires testing hardware SFU `__expf` against DTS calibration.

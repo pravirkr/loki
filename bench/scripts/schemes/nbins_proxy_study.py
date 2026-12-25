@@ -1,11 +1,11 @@
 """Does a threshold schedule found at a small nbins hold at the true nbins?
 
-The EP planner searches the schedule at ``nbins_sim = min(nbins, max(64,
-4 / ref_ducy))`` (the memory of the search grows with nbins) and evaluates
-chunk populations at the true nbins. The score is a maximum over boxcar
+The time of a design grows with nbins, so it could be made at a proxy
+``nbins_sim = min(nbins, max(64, 4 / ref_ducy))``. The EP planner does not do
+that: it designs at the true nbins. The score is a maximum over boxcar
 templates, so the noise tail depends on nbins and wtsp, the signal much less.
-This study measures what that costs: for each (pattern, ref_ducy, wtsp, true
-nbins) it solves
+This study measures what the proxy costs: for each (pattern, ref_ducy, wtsp,
+true nbins) it solves
 
   native: at the true nbins, and
   proxy:  at nbins_sim,
@@ -27,7 +27,7 @@ import pathlib
 
 import click
 import numpy as np
-from _branching import BRANCHING_ISSUE15, BRANCHING_PROD
+from _branching import BRANCHING_SHORT, BRANCHING_PROD
 
 from loki import libloki
 
@@ -43,36 +43,24 @@ def nbins_sim(nbins: int, ref_ducy: float) -> int:
     return min(nbins, sim)
 
 
-def make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, mode, seed):
+def make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, seed):
     return lt.DynamicThresholdScheme(
         np.asarray(bp, dtype=np.float32),
         ref_ducy,
         nbins=nbins,
-        ntrials=1024,
-        nprobs=40,
         snr_final=snr,
-        nthresholds=100,
         ducy_max=ducy_max,
         wtsp=wtsp,
-        mode=mode,
+        min_pd=pd_min,
         seed=seed,
         backend=backend,
         nthreads=16,
-        guess="window",
-        min_pd=pd_min,
-        w_terminal=1.0,
     )
-
-
-def solve(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, mode, seed):
-    s = make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, mode, seed)
-    s.run(10)
-    return s.solve()
 
 
 def rescore(bp, thresholds, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend):
     """Pd and L of a schedule at the true nbins, on fresh samples."""
-    s = make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, "improved", 1)
+    s = make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, 1)
     pd_states = s.evaluate(thresholds, 1 << 18, 0xA11CE)
     pd = float(pd_states[-1]["success_h1_cumul"])
     cs = s.evaluate(thresholds, 1 << 17, 0xB0B)
@@ -83,14 +71,13 @@ def rescore(bp, thresholds, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backen
 
 PATTERNS = {
     "prod": (BRANCHING_PROD[:127], [64, 128, 256]),
-    "seg8": (BRANCHING_ISSUE15[8], [64, 128, 256, 512, 1024]),
-    "seg32": (BRANCHING_ISSUE15[32], [64, 128, 256, 512, 1024]),
+    "seg8": (BRANCHING_SHORT[8], [64, 128, 256, 512, 1024]),
+    "seg32": (BRANCHING_SHORT[32], [64, 128, 256, 512, 1024]),
 }
 
 
 @click.command()
 @click.option("--backend", default="cuda")
-@click.option("--mode", default="shared")
 @click.option("--patterns", default="seg8,seg32,prod")
 @click.option("--ref-ducy", "ref_ducys", default="0.05,0.1,0.2")
 @click.option("--wtsp", "wtsps", default="1.0,1.2")
@@ -98,7 +85,7 @@ PATTERNS = {
 @click.option("--snr", default=8.0)
 @click.option("--seed", default=1)
 @click.option("--out", type=click.Path(path_type=pathlib.Path), default=None)
-def main(backend, mode, patterns, ref_ducys, wtsps, pd_mins, snr, seed, out):
+def main(backend, patterns, ref_ducys, wtsps, pd_mins, snr, seed, out):
     rows = []
     for name in patterns.split(","):
         bp, nbins_list = PATTERNS[name]
@@ -108,58 +95,13 @@ def main(backend, mode, patterns, ref_ducys, wtsps, pd_mins, snr, seed, out):
                     for nbins in nbins_list:
                         sim = nbins_sim(nbins, ref_ducy)
                         if sim == nbins:
-                            continue  # the proxy is the native search
+                            continue  # the proxy is the native design
                         ducy_max = 0.2
-                        try:
-                            nat = solve(
-                                bp,
-                                nbins,
-                                ref_ducy,
-                                ducy_max,
-                                wtsp,
-                                snr,
-                                pd_min,
-                                backend,
-                                mode,
-                                seed,
-                            )
-                            prx = solve(
-                                bp,
-                                sim,
-                                ref_ducy,
-                                ducy_max,
-                                wtsp,
-                                snr,
-                                pd_min,
-                                backend,
-                                mode,
-                                seed,
-                            )
-                            pd_n, c_n, l_n = rescore(
-                                bp,
-                                nat["thresholds"],
-                                nbins,
-                                ref_ducy,
-                                ducy_max,
-                                wtsp,
-                                snr,
-                                pd_min,
-                                backend,
-                            )
-                            pd_p, c_p, l_p = rescore(
-                                bp,
-                                prx["thresholds"],
-                                nbins,
-                                ref_ducy,
-                                ducy_max,
-                                wtsp,
-                                snr,
-                                pd_min,
-                                backend,
-                            )
-                        except Exception as exc:
-                            click.echo(f"SKIP {name} nbins={nbins}: {exc}")
-                            continue
+                        design = (ref_ducy, ducy_max, wtsp, snr, pd_min, backend)
+                        nat = make(bp, nbins, *design, seed).solve()
+                        prx = make(bp, sim, *design, seed).solve()
+                        pd_n, c_n, l_n = rescore(bp, nat["thresholds"], nbins, *design)
+                        pd_p, c_p, l_p = rescore(bp, prx["thresholds"], nbins, *design)
                         row = {
                             "pattern": name,
                             "ref_ducy": ref_ducy,

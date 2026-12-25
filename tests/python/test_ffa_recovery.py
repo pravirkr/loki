@@ -70,13 +70,18 @@ def _search_config(
 
 
 def _best_recovered_snr(result_h5: Path, *, expect_accel: bool) -> float:
+    """Best S/N among the trials above threshold near the injected parameters.
+
+    Reads `/detections` (every trial), not the root arrays: those hold one row
+    per cluster, its brightest trial, whose frequency scatters with the noise
+    by a few steps at this S/N.
+    """
     if not result_h5.is_file():
         return 0.0
     with h5py.File(result_h5, "r") as handle:
-        if "snr" not in handle or "param_sets" not in handle:
-            return 0.0
-        snrs = np.asarray(handle["snr"][:], dtype=np.float64)
-        params = np.asarray(handle["param_sets"][:], dtype=np.float64)
+        detections = handle["detections"]
+        snrs = np.asarray(detections["snr"][:], dtype=np.float64)
+        params = np.asarray(detections["param_sets"][:], dtype=np.float64)
         names = [
             name.decode() if isinstance(name, bytes) else str(name)
             for name in handle.attrs.get("param_names", [])

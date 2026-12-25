@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -180,6 +181,14 @@ TEST_CASE("Complement dual-extrema scan matches direct boxcar on wide ducy_max",
         REQUIRE_THAT(
             loki::detection::snr_boxcar_max_with_cache(p0, nbins, cache),
             WithinAbs(ref_max, 1e-4));
+        // The threshold test passes just below the maximum, not at it
+        const float snr_max =
+            loki::detection::snr_boxcar_max_with_cache(p0, nbins, cache);
+        REQUIRE_FALSE(loki::detection::snr_boxcar_threshold_with_cache(
+            p0, nbins, cache, snr_max));
+        REQUIRE(loki::detection::snr_boxcar_threshold_with_cache(
+            p0, nbins, cache,
+            std::nextafter(snr_max, std::numeric_limits<float>::lowest())));
 
         // 2D & 3D CPU
         std::vector<float> s2d_cpu(np * nw);

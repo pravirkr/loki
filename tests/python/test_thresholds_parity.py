@@ -1,8 +1,6 @@
-"""Stage-0 CPU vs CUDA survival parity (statistical, not bit-identical).
+"""CPU vs CUDA parity of the threshold schemes (statistical, not bit-identical).
 
-Stage 0 has a single parent cell, so this isolates noise injection, profile
-scaling, and boxcar scoring without deeper DP mixing. CPU and CUDA use
-different RNGs; expect agreement within binomial sampling noise.
+CPU and CUDA use different RNGs; expect agreement within sampling noise.
 """
 
 from __future__ import annotations
@@ -24,67 +22,39 @@ BP = np.array(
     [4.0, 9.0, 1.0, 2.25575101, 3.98980204, 3.0, 2.80514208, 3.20839363],
     dtype=np.float32,
 )
-NTHR = 60
-NPROBS = 12
-NTRIALS = 1024
-THRES_NEIGH = 6
 N_SEEDS = 3
-TOL = 3.0 / np.sqrt(NTRIALS)
-
-KW = {
-    "ref_ducy": 0.1,
-    "nbins": 64,
-    "ntrials": NTRIALS,
-    "nprobs": NPROBS,
-    "prob_min": 0.05,
-    "snr_final": 8.0,
-    "nthresholds": NTHR,
-    "ducy_max": 0.3,
-    "beam_width": 1.5,
-    "wtsp": 1.2,
-}
+MIN_PD = 0.2
 
 
-def _stage0_survival_by_threshold(
-    states: np.ndarray, nstages: int
-) -> dict[int, tuple[float, float]]:
-    grid = states.reshape(nstages, NTHR, NPROBS)[0]
-    out: dict[int, tuple[float, float]] = {}
-    for ithr, iprob in np.argwhere(~grid["is_empty"]):
-        out[int(ithr)] = (
-            float(grid["success_h0"][ithr, iprob]),
-            float(grid["success_h1"][ithr, iprob]),
-        )
-    return out
+def _scheme(backend: str, seed: int, score_mode: str):
+    return libloki.thresholds.DynamicThresholdScheme(
+        BP,
+        ref_ducy=0.1,
+        wtsp=1.2,
+        min_pd=MIN_PD,
+        score_mode=score_mode,
+        seed=seed,
+        backend=backend,
+        nthreads=1,
+    )
 
 
-@pytest.mark.parametrize("mode", ["improved"])
-def test_cpu_cuda_stage0_survival_parity(mode: str) -> None:
-    cpu_by_seed: list[dict[int, tuple[float, float]]] = []
-    cuda_by_seed: list[dict[int, tuple[float, float]]] = []
-    for seed in range(N_SEEDS):
-        cpu = libloki.thresholds.DynamicThresholdScheme(
-            BP, mode=mode, seed=seed, nthreads=8, **KW
-        )
-        gpu = libloki.thresholds.DynamicThresholdScheme(
-            BP, mode=mode, seed=seed, backend="cuda", **KW
-        )
-        cpu.run(thres_neigh=THRES_NEIGH)
-        gpu.run(thres_neigh=THRES_NEIGH)
-        cpu_by_seed.append(_stage0_survival_by_threshold(cpu.get_states(), len(BP)))
-        cuda_by_seed.append(_stage0_survival_by_threshold(gpu.get_states(), len(BP)))
-
-    common = sorted(set.intersection(*[set(d) for d in cpu_by_seed + cuda_by_seed]))
-    assert common, "no common nonempty stage-0 cells between CPU and CUDA"
-
-    for ithr in common:
-        cpu_h0 = np.mean([d[ithr][0] for d in cpu_by_seed])
-        cpu_h1 = np.mean([d[ithr][1] for d in cpu_by_seed])
-        cuda_h0 = np.mean([d[ithr][0] for d in cuda_by_seed])
-        cuda_h1 = np.mean([d[ithr][1] for d in cuda_by_seed])
-        assert abs(cpu_h0 - cuda_h0) <= TOL, (
-            f"mode={mode} thr idx {ithr} H0 cpu={cpu_h0:.4f} cuda={cuda_h0:.4f}"
-        )
-        assert abs(cpu_h1 - cuda_h1) <= TOL, (
-            f"mode={mode} thr idx {ithr} H1 cpu={cpu_h1:.4f} cuda={cuda_h1:.4f}"
-        )
+@pytest.mark.parametrize("score_mode", ["boxcar_glrt", "double_boxcar_glrt"])
+def test_cpu_cuda_designs_agree(score_mode: str) -> None:
+    """Each backend's schedule has the target Pd and, judged by one CPU
+    engine on fresh samples, the same cost as the other's."""
+    judge = _scheme("cpu", 991, score_mode)
+    signal = judge.simulate_h1_scores(1 << 17, 992)
+    cost: dict[str, list[float]] = {"cpu": [], "cuda": []}
+    for backend in cost:
+        for seed in range(N_SEEDS):
+            sol = _scheme(backend, seed, score_mode).solve()
+            thresholds = sol["thresholds"]
+            pd = float(np.mean(np.all(signal > thresholds[:, None], axis=0)))
+            assert pd == pytest.approx(sol["pd"], rel=0.05)
+            assert pd >= 0.93 * MIN_PD
+            last = judge.evaluate(thresholds, 1 << 15, 993)[-1]
+            cost[backend].append(
+                (float(last["complexity_cumul"]) + float(last["complexity"])) / pd
+            )
+    assert np.mean(cost["cuda"]) == pytest.approx(np.mean(cost["cpu"]), rel=0.1)

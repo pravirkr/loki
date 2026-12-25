@@ -245,19 +245,19 @@ struct EPCudaHostMemory {
  * Subdivides a frequency search range into memory-bounded chunks.
  * generate_ffa_regions() gives the regions (nbins, eta), which are never
  * merged. Each region's thresholds are designed once with
- * DynamicThresholdScheme (mode "descent" on both backends) over its whole
- * band, and every chunk of the region runs them. The region is split from its
- * top frequency down. A candidate chunk's noise population is the design's on
- * the chunk's own branching pattern (exact: a schedule's pass rates do not
- * depend on the branching); the world tree (max_sugg) is sized from it with
- * a margin for its Monte Carlo error, and the chunk is accepted only if the
- * exact memory of the sweep with it fits. The chunk's Pd is the design's.
+ * DynamicThresholdScheme over its whole band, and every chunk of the region
+ * runs them. The region is split from its top frequency down. A candidate
+ * chunk's noise population is the design's on the chunk's own branching pattern
+ * (exact: a schedule's pass rates do not depend on the branching); the world
+ * tree (max_sugg) is sized from it with a margin for its Monte Carlo error, and
+ * the chunk is accepted only if the exact memory of the sweep with it fits. The
+ * chunk's Pd is the design's.
  *
  * Memory model (mirrors EPFreqSweep, see docs/memory.md): per-worker buffers
- * (EP workspace, irfft scratch and, when harvesting is enabled, the harvest
- * store) are sized from the maxima of each contiguous run of chunks with the
- * same nbins, while the FFA workspace, the fold buffer and the input series
- * are held for the whole sweep. The peak must stay within
+ * (EP workspace and, when harvesting is enabled, the harvest store) are sized
+ * from the maxima of each contiguous run of chunks with the same nbins, while
+ * the FFA workspace, the fold buffer and the input series are held for the
+ * whole sweep. The peak must stay within
  * max_process_memory_gb minus a fixed reserve for unmodelled memory. If the
  * shared size grows after an earlier run was planned, the plan is recomputed
  * with the shared size fixed (searching a smaller fixed size if needed), so
@@ -267,10 +267,10 @@ struct EPCudaHostMemory {
  * files with strict validation of all search parameters.
  *
  * Frequency-only EP is unsupported. EP bin counts cannot exceed 1024.
- * @param min_pd Requested simulation cutoff. If no path qualifies, accept the
- * best available simulated path with a warning; independent evaluation below
- * the cutoff also warns. The configuration is never changed. No complete
- * simulated terminal path remains an error.
+ * @param min_pd Target detection probability of every region's thresholds, in
+ * (0, 1]; 1 cannot be met, so the design then aims just below it and warns. A
+ * design whose Pd, counted on fresh samples, is below 0.9 min_pd is kept with
+ * a warning. Throws std::runtime_error if a region has no schedule.
  * @param rfi_config RFI configuration of the sweep: when harvesting is
  * enabled, each worker's harvest store is budgeted at max_harvests records.
  * @param n_workers Workers pruning at the same time (EPFreqSweep uses

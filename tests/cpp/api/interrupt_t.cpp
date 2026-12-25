@@ -1,16 +1,13 @@
 #include "loki/common/interrupt.hpp"
 
 #include <csignal>
-#include <optional>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
 #include <signal.h> // NOLINT(modernize-deprecated-headers): POSIX sigaction
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "loki/common/backend.hpp"
 #include "loki/detection/thresholds.hpp"
 
 namespace {
@@ -86,18 +83,20 @@ TEST_CASE("a second SIGINT with a default handler kills the process",
     REQUIRE(WTERMSIG(status) == SIGINT);
 }
 
-TEST_CASE("a pending request stops DynamicThresholdScheme::run",
+TEST_CASE("a pending request stops DynamicThresholdScheme::solve",
           "[interrupt][thresholds]") {
-    const auto* mode = GENERATE("improved", "shared");
-    CAPTURE(mode);
-    const std::vector<float> branching_pattern(4, 2.0F);
+    loki::detection::DescentOptions options;
+    options.passes  = {{.ntrials = 256}};
+    options.nsignal = 1024;
     loki::detection::DynamicThresholdScheme scheme(
-        branching_pattern, 0.1F, 32, 128, 8, 0.1F, 6.0F, 20, 0.3F, 1.0F, 1.5F,
-        0, mode, /*seed=*/7, /*batch_size=*/256, loki::Exec::cpu(1));
+        {.branching_pattern = std::vector<float>(4, 2.0F),
+         .ref_ducy          = 0.1F,
+         .nbins             = 32},
+        options, /*seed=*/7);
     loki::request_interrupt();
-    REQUIRE_THROWS_AS(scheme.run(10, /*show_progress=*/false),
-                      loki::Interrupted);
+    REQUIRE_THROWS_AS(scheme.solve(), loki::Interrupted);
+    REQUIRE(scheme.solution() == nullptr);
     loki::clear_interrupt();
     // Usable again once the request is cleared.
-    REQUIRE_NOTHROW(scheme.run(10, /*show_progress=*/false));
+    REQUIRE_NOTHROW(scheme.solve());
 }

@@ -148,35 +148,6 @@ SizeType find_nearest_sorted_idx_scan(std::span<const double> arr_sorted,
     return idx;
 }
 
-std::vector<SizeType> find_neighbouring_indices(
-    std::span<const SizeType> indices, SizeType target_idx, SizeType num) {
-
-    if (indices.empty()) {
-        throw std::invalid_argument("find_neighbouring_indices: indices empty");
-    }
-    if (num == 0) {
-        throw std::invalid_argument("find_neighbouring_indices: num == 0");
-    }
-
-    // Find the index of target_idx in indices
-    const auto it  = std::ranges::lower_bound(indices, target_idx);
-    const auto pos = static_cast<SizeType>(std::distance(indices.begin(), it));
-
-    // Calculate the window around the target
-    const auto half  = num / 2;
-    auto left        = (pos > half) ? pos - half : 0;
-    const auto right = std::min(indices.size(), left + num);
-    if (right - left < num && right == indices.size()) {
-        left = right > num ? right - num : 0; // adjust when at right edge
-    }
-
-    std::vector<SizeType> result;
-    result.reserve(right - left);
-    result.assign(indices.begin() + static_cast<IndexType>(left),
-                  indices.begin() + static_cast<IndexType>(right));
-    return result;
-}
-
 SizeType find_nearest_index(std::span<const float> range,
                             float value) noexcept {
     SizeType best_idx = 0;
@@ -189,12 +160,6 @@ SizeType find_nearest_index(std::span<const float> range,
         }
     }
     return best_idx;
-}
-
-IndexType find_lower_bin_index(std::span<const float> range,
-                               float value) noexcept {
-    const auto it = std::ranges::upper_bound(range, value);
-    return std::distance(range.begin(), it) - 1;
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape) -- noexcept; OOM is not recovered.

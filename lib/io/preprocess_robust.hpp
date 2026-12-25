@@ -202,7 +202,7 @@ private:
     double m_total{0.0};
 };
 
-/// NormalSampler's inverse-CDF table, for a device noise fill
+/// NormalSampler's half-normal table, for a device noise fill
 /// (math::normal_from_lut).
 [[nodiscard]] std::span<const float> zap_noise_lut();
 

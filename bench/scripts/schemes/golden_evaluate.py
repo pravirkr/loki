@@ -6,11 +6,9 @@ Commands:
 
 Cases cover nbins 32/48/64/128, ntrials that are not a multiple of the block
 size, and four schedules: mid (prunes some noise), low (prunes nothing),
-floor (no H0 survivor after mid-pattern: the PR #14 floor), extinct (no H1
+floor (no H0 survivor after mid-pattern), extinct (no H1
 survivor: later stages stay empty). States are compared field-wise on raw
 bytes (State has padding). Run with PYTHONPATH=src, never ``python -I``.
-The golden was made with the one-block evaluator that the device-wide
-compaction replaced.
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ import sys
 
 import click
 import numpy as np
-from _branching import BRANCHING_PROD, SMALL_KW
+from _branching import BRANCHING_PROD
 
 from loki import libloki
 
@@ -29,14 +27,14 @@ lt = libloki.thresholds
 GOLDEN = pathlib.Path(__file__).resolve().parent.parent / "golden" / "evaluate_cuda.npz"
 
 
-def make_scheme(bp, nbins, ntrials):
-    kw = {**SMALL_KW, "nbins": nbins, "ntrials": ntrials}
+def make_scheme(bp, nbins):
     return lt.DynamicThresholdScheme(
         np.asarray(bp, dtype=np.float32),
-        mode="improved",
+        ref_ducy=0.1,
+        nbins=nbins,
+        wtsp=1.2,
         seed=7,
         backend="cuda",
-        **kw,
     )
 
 
@@ -55,7 +53,7 @@ def collect() -> dict[str, np.ndarray]:
     out = {}
     bp24 = BRANCHING_PROD[:24]
     for nbins in (32, 48, 64, 128):
-        scheme = make_scheme(bp24, nbins, 256)
+        scheme = make_scheme(bp24, nbins)
         for ntrials in (1024, 5000, 32768):
             for kind in ("mid", "low", "floor", "extinct"):
                 out[f"bp24_nb{nbins}_n{ntrials}_{kind}"] = scheme.evaluate(
@@ -63,7 +61,7 @@ def collect() -> dict[str, np.ndarray]:
                     ntrials,
                     12345,
                 )
-    scheme = make_scheme(BRANCHING_PROD, 64, 256)
+    scheme = make_scheme(BRANCHING_PROD, 64)
     for ntrials in (1024, 32768, 262144):
         for kind in ("mid", "floor"):
             out[f"prod_n{ntrials}_{kind}"] = scheme.evaluate(

@@ -53,6 +53,12 @@ public:
         return (xorshifted >> rot) | (xorshifted << ((~rot + 1U) & 31U));
     }
 
+    /// The LCG behind the outputs, state -> kMult * state + increment, for
+    /// code that steps several outputs at a time.
+    LOKI_HD StateType state() const { return m_state; }
+    LOKI_HD StateType increment() const { return m_inc; }
+    LOKI_HD void set_state(StateType state) { m_state = state; }
+
     LOKI_HD static constexpr ResultType min() {
         return std::numeric_limits<ResultType>::min();
     }
@@ -115,36 +121,124 @@ private:
     return PCG32(mixed, splitmix64(mixed ^ 0xda3e39cb94b95bdbULL));
 }
 
-/// Quantiles in NormalSampler's lookup table: 2^17 + 1 of N(0, 1).
-inline constexpr SizeType kNormalLutSize = (SizeType{1} << 17U) + 1;
+/// Probability cells of NormalSampler's lookup table over the upper half of
+/// N(0, 1), and the bits of a uniform word that interpolate inside a cell.
+inline constexpr uint32_t kNormalCellBits = 17U;
+inline constexpr uint32_t kNormalFracBits = 31U - kNormalCellBits;
+/// Entries of the table: entry i is the z with P(X > z) = i 2^-18.
+inline constexpr SizeType kNormalLutSize = (SizeType{1} << kNormalCellBits) + 1;
+/// Outermost cells (P(X > |z|) < 2^-16, |z| > 4.17) that are evaluated
+/// instead of interpolated: the quantile is too curved there.
+inline constexpr uint32_t kNormalTailCells = 4U;
+
+/// `(a * b) + c` in double with one rounding on every backend.
+[[nodiscard]] LOKI_HD inline double
+fused_mul_add(double a, double b, double c) noexcept {
+#if defined(__CUDA_ARCH__)
+    return __fma_rn(a, b, c);
+#else
+    return std::fma(a, b, c);
+#endif
+}
+
+/// `a / b` in double with one rounding on every backend.
+[[nodiscard]] LOKI_HD inline double rounded_div(double a, double b) noexcept {
+#if defined(__CUDA_ARCH__)
+    return __ddiv_rn(a, b);
+#else
+    return a / b;
+#endif
+}
+
+/// `sqrt(a)` in double with one rounding on every backend.
+[[nodiscard]] LOKI_HD inline double rounded_sqrt(double a) noexcept {
+#if defined(__CUDA_ARCH__)
+    return __dsqrt_rn(a);
+#else
+    return std::sqrt(a);
+#endif
+}
+
+/**
+ * @brief The z with P(X > z) = (2 q + 1) 2^-33 for X ~ N(0, 1), for the
+ * outermost cells of the table (z in 4.17..6.34).
+ *
+ * The far-tail rational approximation of algorithm AS 241 (PPND7, Wichura
+ * 1988), relative error below 2e-7. The logarithm is written out, and every
+ * step is one IEEE rounding or one explicit fused multiply-add, so the CPU
+ * and the GPU give the same bits; std::log and CUDA's log do not.
+ */
+[[nodiscard]] LOKI_HD inline float normal_tail_quantile(uint32_t q) noexcept {
+    constexpr double kLn2 = 0.693147180559945309417;
+    // 2 q + 1 = f 2^e with f in [1/sqrt(2), sqrt(2)).
+    auto f = static_cast<double>((2U * q) + 1U);
+    int e  = 0;
+    while (f >= 1.4142135623730951) {
+        f *= 0.5;
+        ++e;
+    }
+    // log(f) = 2 atanh(t)
+    const double t  = rounded_div(f - 1.0, f + 1.0);
+    const double t2 = fused_mul_add(t, t, 0.0);
+    double series   = 1.0 / 13.0;
+    series          = fused_mul_add(series, t2, 1.0 / 11.0);
+    series          = fused_mul_add(series, t2, 1.0 / 9.0);
+    series          = fused_mul_add(series, t2, 1.0 / 7.0);
+    series          = fused_mul_add(series, t2, 1.0 / 5.0);
+    series          = fused_mul_add(series, t2, 1.0 / 3.0);
+    series          = fused_mul_add(series, t2, 1.0);
+    // r = sqrt(-log P) - 1.6
+    const double e_ln2 = fused_mul_add(static_cast<double>(33 - e), kLn2, 0.0);
+    const double r = rounded_sqrt(fused_mul_add(-2.0 * t, series, e_ln2)) - 1.6;
+    double num     = 1.7023821103e-1;
+    num            = fused_mul_add(num, r, 1.3067284816);
+    num            = fused_mul_add(num, r, 2.7568153900);
+    num            = fused_mul_add(num, r, 1.4234372777);
+    double den     = 1.2021132975e-1;
+    den            = fused_mul_add(den, r, 7.3700164250e-1);
+    den            = fused_mul_add(den, r, 1.0);
+    return static_cast<float>(rounded_div(num, den));
+}
 
 /**
  * @brief One N(mean, stddev^2) draw from the uniform word @p r and the
- * inverse-CDF table @p lut (kNormalLutSize quantiles, linear
- * interpolation). NormalSampler::generate on the host; the same operations
- * on the device.
+ * half-normal table @p lut (kNormalLutSize entries).
+ *
+ * The inverse CDF at (r + 1/2) 2^-32: the top bit is the sign, the other 31
+ * bits (complemented for a positive draw) give the tail probability, which is
+ * interpolated linearly in the table or, in the outermost cells, evaluated by
+ * normal_tail_quantile(). So r and ~r give exactly opposite deviates and the
+ * tails follow N(0, 1) out to 6.3 sigma. NormalSampler::generate on the host;
+ * the same operations on the device.
  */
 [[nodiscard]] LOKI_HD inline float normal_from_lut(uint32_t r,
                                                    const float* lut,
                                                    float mean,
                                                    float stddev) noexcept {
-    constexpr float kInvU32 =
-        1.0F / static_cast<float>(std::numeric_limits<uint32_t>::max());
-    constexpr auto kMaxIdx = static_cast<float>(kNormalLutSize - 2);
+    constexpr uint32_t kSignBit  = 1U << 31U;
+    constexpr uint32_t kFracMask = (1U << kNormalFracBits) - 1U;
+    constexpr float kFracScale =
+        1.0F / static_cast<float>(2U << kNormalFracBits);
+    const bool positive = (r & kSignBit) != 0U;
+    const uint32_t q    = positive ? ~r : r;
+    const uint32_t cell = q >> kNormalFracBits;
+    float z             = 0.0F;
+    if (cell < kNormalTailCells) {
+        z = normal_tail_quantile(q);
+    } else {
+        // Centre of the word's interval; exact in float.
+        const float frac =
+            static_cast<float>((2U * (q & kFracMask)) + 1U) * kFracScale;
 #if defined(__CUDA_ARCH__)
-    const float u_scaled =
-        __fmul_rn(__fmul_rn(__uint2float_rn(r), kInvU32), kMaxIdx);
-    const auto idx   = static_cast<SizeType>(u_scaled);
-    const float frac = __fsub_rn(u_scaled, static_cast<float>(idx));
-    const float z =
-        __fmaf_rn(frac, __fsub_rn(lut[idx + 1], lut[idx]), lut[idx]);
+        z = __fmaf_rn(frac, __fsub_rn(lut[cell + 1], lut[cell]), lut[cell]);
+#else
+        z = std::fma(frac, lut[cell + 1] - lut[cell], lut[cell]);
+#endif
+    }
+    z = positive ? z : -z;
+#if defined(__CUDA_ARCH__)
     return __fmaf_rn(z, stddev, mean);
 #else
-    // Uniform in [0, max_idx], split into index and fraction
-    const float u_scaled = static_cast<float>(r) * kInvU32 * kMaxIdx;
-    const auto idx       = static_cast<SizeType>(u_scaled);
-    const float frac     = u_scaled - static_cast<float>(idx);
-    const float z        = std::fma(frac, lut[idx + 1] - lut[idx], lut[idx]);
     return std::fma(z, stddev, mean);
 #endif
 }

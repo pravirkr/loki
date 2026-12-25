@@ -26,9 +26,9 @@ using Catch::Matchers::WithinAbs;
 namespace loki {
 namespace {
 
+using detection::DescentOptions;
 using detection::DynamicThresholdScheme;
 using detection::ScoreMode;
-using detection::SharedOptions;
 using detection::detail::BoxcarScorer3D;
 using detection::detail::compute_dts_double_amplitude;
 using detection::detail::double_boxcar_glrt_anchored_f64;
@@ -220,25 +220,25 @@ TEST_CASE("Double-boxcar DTS #38 penalized inversion and CPU/CUDA execution",
 
     // Run a quick 8-stage DTS descent in double_boxcar_glrt mode on CPU/CUDA.
     const std::vector<float> bf(8, 2.0F);
-    SharedOptions opts;
-    opts.min_pd          = 0.8F;
-    opts.descent_nsignal = 4096;
-    opts.descent_passes  = {
+    DescentOptions opts;
+    opts.nsignal = 4096;
+    opts.passes  = {
         {.ntrials   = 256,
          .margin    = 0.2F,
          .step      = 0.05F,
          .max_block = 2,
          .min_block = 1},
     };
-    opts.score_mode     = ScoreMode::kDoubleBoxcarGlrt;
-    opts.double_profile = dspec;
-    DynamicThresholdScheme dts(
-        bf, /*ref_ducy=*/0.1F, kBins, /*ntrials=*/512, /*nprobs=*/8,
-        /*prob_min=*/0.05F, /*snr_final=*/9.0F, /*nthresholds=*/32,
-        /*ducy_max=*/0.2F, /*wtsp=*/1.5F, /*beam_width=*/0.1F,
-        /*trials_start=*/1, /*mode=*/"descent", /*seed=*/12345ULL,
-        /*batch_size=*/512, /*guess=*/"pilot", opts, exec);
-    dts.run();
+    DynamicThresholdScheme dts({.branching_pattern = bf,
+                                .ref_ducy          = 0.1F,
+                                .nbins             = kBins,
+                                .snr_final         = 9.0F,
+                                .ducy_max          = 0.2F,
+                                .wtsp              = 1.5F,
+                                .min_pd            = 0.8F,
+                                .score_mode     = ScoreMode::kDoubleBoxcarGlrt,
+                                .double_profile = dspec},
+                               opts, /*seed=*/12345ULL, exec);
     const auto res = dts.solve();
     REQUIRE(res.thresholds.size() == bf.size());
     CHECK(res.pd > 0.65F);

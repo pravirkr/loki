@@ -65,23 +65,14 @@ namespace {
 
 constexpr std::string_view kCacheVersion = "1.25.0";
 
-/// Threshold design of the planner: mode "descent" of DynamicThresholdScheme
+/// Threshold design of the planner: DynamicThresholdScheme's descent
 /// (docs/dts.md) at the true nbins of every region. The seed is fixed: the
 /// scheme sets the chunking, so plans of one configuration must not change
-/// from run to run. The CUDA batch size sets the random streams of a grid
-/// search only, which the descent never runs; it stays in the cache key so
-/// existing caches keep matching.
+/// from run to run.
+constexpr uint64_t kDtsSeed = 0x10C1;
+// Constant attributes of the plan file, which existing caches are matched on.
 constexpr std::string_view kDtsMode = "descent";
-constexpr uint64_t kDtsSeed         = 0x10C1;
 constexpr SizeType kDtsBatchSize    = 256;
-// The descent searches no grid: these only fill the engine's signature.
-constexpr SizeType kDtsNTrials       = 1024;
-constexpr SizeType kDtsNProbs        = 40;
-constexpr float kDtsProbMin          = 0.05F;
-constexpr SizeType kDtsNThresholds   = 100;
-constexpr float kDtsBeamWidth        = 0.7F;
-constexpr SizeType kDtsTrialsStart   = 1;
-constexpr std::string_view kDtsGuess = "analytic";
 // A schedule whose measured Pd is below this fraction of min_pd is warned
 // about.
 constexpr float kDtsPdTolerance = 0.9F;
@@ -1259,36 +1250,24 @@ private:
         return m_min_pd >= 1.0F ? kDtsMaxTarget : m_min_pd;
     }
 
-    /// The engine of a design: it only simulates samples (the descent
-    /// searches no grid), so it is evaluation-only on either backend: no
-    /// search pools or states, and any pattern the descent accepts.
-    std::unique_ptr<detection::detail::ThresholdsEngine>
-    make_threshold_engine(std::span<const float> branching_pattern,
-                          SizeType nbins,
-                          uint64_t seed) const {
-        const auto snr      = static_cast<float>(m_base_cfg.get_target_snr());
-        const auto ducy_max = static_cast<float>(m_base_cfg.get_ducy_max());
-        const auto wtsp     = static_cast<float>(m_base_cfg.get_wtsp());
-        detection::SharedOptions shared;
-        shared.score_mode = m_base_cfg.get_score_mode();
-        shared.wlse_tau_scale =
-            static_cast<float>(m_base_cfg.get_wlse_tau_scale());
+    /// The threshold problem of a branching pattern at @p nbins.
+    detection::ThresholdProblem
+    threshold_problem(std::span<const float> branching_pattern,
+                      SizeType nbins) const {
         const auto priors = m_base_cfg.get_wlse_priors();
-        shared.wlse_priors.assign(priors.begin(), priors.end());
-        if (m_exec.backend == Backend::kCPU) {
-            Exec cpu_exec     = m_exec;
-            cpu_exec.nthreads = m_base_cfg.get_nthreads();
-            return detection::detail::make_thresholds_engine(
-                branching_pattern, m_ref_ducy, nbins, kDtsNTrials, kDtsNProbs,
-                kDtsProbMin, snr, kDtsNThresholds, ducy_max, wtsp,
-                kDtsBeamWidth, kDtsTrialsStart, "improved", seed, kDtsBatchSize,
-                kDtsGuess, /*simulate=*/false, shared, cpu_exec);
-        }
-        return detection::detail::make_thresholds_engine(
-            branching_pattern, m_ref_ducy, nbins, kDtsNTrials, kDtsNProbs,
-            kDtsProbMin, snr, kDtsNThresholds, ducy_max, wtsp, kDtsBeamWidth,
-            kDtsTrialsStart, "improved", seed, kDtsBatchSize, kDtsGuess,
-            /*simulate=*/false, shared, m_exec);
+        return {.branching_pattern = {branching_pattern.begin(),
+                                      branching_pattern.end()},
+                .ref_ducy          = m_ref_ducy,
+                .nbins             = nbins,
+                .snr_final  = static_cast<float>(m_base_cfg.get_target_snr()),
+                .ducy_max   = static_cast<float>(m_base_cfg.get_ducy_max()),
+                .wtsp       = static_cast<float>(m_base_cfg.get_wtsp()),
+                .min_pd     = scheme_target(),
+                .w_terminal = kDtsWTerminal,
+                .score_mode = m_base_cfg.get_score_mode(),
+                .wlse_tau_scale =
+                    static_cast<float>(m_base_cfg.get_wlse_tau_scale()),
+                .wlse_priors = {priors.begin(), priors.end()}};
     }
 
     /// Samples of a design, sized to the memory budget: the host or device
@@ -1327,15 +1306,11 @@ private:
                       std::span<const float> prior_zscores,
                       std::vector<float>* out_zscores = nullptr) const {
         const auto t_design = std::chrono::steady_clock::now();
-        const auto engine   = make_threshold_engine(bp, nbins, kDtsSeed);
+        const auto problem  = threshold_problem(bp, nbins);
         const auto budget   = sample_budget(nbins, memory_limit_gb);
-        detection::detail::DescentOptions options;
-        options.nsignal   = std::min(options.nsignal, budget.nbank);
-        options.nbank     = budget.nbank;
-        options.nnoise    = budget.nnoise;
+        detection::DescentOptions options;
         options.pd_policy = kDtsPdPolicy;
-        options.nthreads =
-            std::clamp(m_base_cfg.get_nthreads(), 1, kDtsMaxThreads);
+        options.nsignal   = std::min(options.nsignal, budget.nbank);
         options.start =
             detection::detail::resample_zscores(prior_zscores, bp.size());
         const bool warm = !options.start.empty();
@@ -1343,8 +1318,15 @@ private:
             options.start_zscores = true;
             options.passes.assign(kDtsWarmPasses.begin(), kDtsWarmPasses.end());
         }
-        auto sol = detection::detail::descend_scheme(*engine, scheme_target(),
-                                                     kDtsWTerminal, options);
+        Exec exec = m_exec;
+        if (exec.backend == Backend::kCPU) {
+            exec.nthreads = m_base_cfg.get_nthreads();
+        }
+        const auto engine =
+            detection::detail::make_thresholds_engine(problem, kDtsSeed, exec);
+        auto sol = detection::detail::descend_scheme(
+            *engine, problem, options, budget,
+            std::clamp(m_base_cfg.get_nthreads(), 1, kDtsMaxThreads));
         if (sol.thresholds.empty()) {
             throw std::runtime_error(fmt::format(
                 "EPRegionPlanner: the threshold design has no schedule in "

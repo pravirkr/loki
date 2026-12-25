@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -118,6 +119,36 @@ TEST_CASE("PCG32", "[math]") {
     }
 }
 
+TEST_CASE("NormalSampler::generate draws one table normal per word", "[math]") {
+    // Every length around the vector widths, and one long enough for the
+    // table's tail cells (one word in 2^15).
+    const float* lut            = loki::math::NormalSampler::lut().data();
+    std::vector<SizeType> sizes = {SizeType{1} << 18U};
+    for (SizeType n = 0; n <= 70; ++n) {
+        sizes.push_back(n);
+    }
+    for (const SizeType n : sizes) {
+        CAPTURE(n);
+        auto rng = loki::math::make_keyed_pcg32(7, 1, 2, 3, 0, n);
+        auto ref = rng;
+        std::vector<float> got(n);
+        loki::math::NormalSampler::generate(rng, got, 0.5F, 1.25F);
+        SizeType ntail = 0;
+        SizeType nbad  = 0;
+        for (const float x : got) {
+            const float z =
+                loki::math::normal_from_lut(ref(), lut, 0.5F, 1.25F);
+            ntail += std::abs(z - 0.5F) > 4.17F * 1.25F ? 1 : 0;
+            nbad += std::bit_cast<uint32_t>(x) == std::bit_cast<uint32_t>(z)
+                        ? 0
+                        : 1;
+        }
+        REQUIRE(nbad == 0);
+        REQUIRE(rng.state() == ref.state());
+        REQUIRE((n < 1000 || ntail > 0));
+    }
+}
+
 TEST_CASE("NormalSampler", "[math]") {
     SECTION("Produces finite samples with fixed seed") {
         loki::math::PCG32 rng(12345U);
@@ -200,6 +231,58 @@ TEST_CASE("NormalSampler", "[math]") {
         const double var = (sum2 / n) - (mu * mu);
         CHECK(std::abs(mu) < 0.005);
         CHECK(std::abs(var - 1.0) < 0.01);
+    }
+
+    SECTION("The tails follow N(0, 1) out to 5.5 sigma, on both sides") {
+        const float* lut = loki::math::NormalSampler::lut().data();
+        const auto draw  = [lut](uint32_t r) {
+            return loki::math::normal_from_lut(r, lut, 0.0F, 1.0F);
+        };
+        // The draw rises with the word, so bisection gives the exact number
+        // of the 2^32 words above x.
+        const auto words_above = [&draw](float x) {
+            uint64_t lo = 0; // draw(lo) <= x
+            uint64_t hi = std::numeric_limits<uint32_t>::max();
+            while (hi - lo > 1) {
+                const uint64_t mid = lo + ((hi - lo) / 2);
+                (draw(static_cast<uint32_t>(mid)) > x ? hi : lo) = mid;
+            }
+            return static_cast<double>((uint64_t{1} << 32U) - hi);
+        };
+        for (const float x : {0.0F, 0.5F, 1.0F, 2.0F, 3.0F, 4.0F, 4.1F, 4.17F,
+                              4.2F, 4.3255F, 4.4F, 4.75F, 5.0F, 5.25F, 5.5F}) {
+            CAPTURE(x);
+            const double expected =
+                0x1p32 * 0.5 *
+                std::erfc(static_cast<double>(x) / std::numbers::sqrt2);
+            const double right = words_above(x);
+            const double left  = 0x1p32 - words_above(-x);
+            CHECK(std::abs(right - expected) < 1.0 + (0.01 * expected));
+            CHECK(std::abs(left - expected) < 1.0 + (0.01 * expected));
+        }
+        CHECK(draw(std::numeric_limits<uint32_t>::max()) > 6.0F);
+    }
+
+    SECTION("Draws of complementary words are exactly opposite") {
+        const float* lut = loki::math::NormalSampler::lut().data();
+        const auto draw  = [lut](uint32_t r) {
+            return loki::math::normal_from_lut(r, lut, 0.0F, 1.0F);
+        };
+        SizeType asymmetric = 0;
+        SizeType decreasing = 0;
+        // Every word of the tail and of the first interpolated cells, then a
+        // stride through the rest of the lower half.
+        float previous = draw(0U);
+        for (uint32_t r = 0; r < (1U << 31U);
+             r += r < (1U << 18U) ? 1U : 4099U) {
+            const float z = draw(r);
+            asymmetric += draw(~r) != -z ? 1U : 0U;
+            decreasing += z < previous ? 1U : 0U;
+            previous = z;
+        }
+        CHECK(asymmetric == 0);
+        CHECK(decreasing == 0);
+        CHECK(previous < 0.0F);
     }
 
     SECTION("uniform_index stays within bounds") {

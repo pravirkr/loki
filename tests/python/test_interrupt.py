@@ -1,4 +1,4 @@
-"""Ctrl-C and the GIL during long calls (DynamicThresholdScheme.run)."""
+"""Ctrl-C and the GIL during long calls (DynamicThresholdScheme.solve)."""
 
 from __future__ import annotations
 
@@ -12,19 +12,6 @@ import numpy as np
 import pytest
 
 from loki import libloki
-
-KW = {
-    "ref_ducy": 0.1,
-    "nbins": 64,
-    "ntrials": 1 << 13,
-    "nprobs": 20,
-    "snr_final": 8.0,
-    "nthresholds": 60,
-    "ducy_max": 0.3,
-    "beam_width": 1.5,
-    "wtsp": 1.0,
-    "guess": "window",
-}
 
 
 @pytest.fixture
@@ -40,18 +27,20 @@ def safe_sigint() -> Iterator[list[int]]:
 
 
 def _long_scheme() -> libloki.thresholds.DynamicThresholdScheme:
-    # About 15 s on 2 threads: far longer than the signal delay below.
+    # Far longer than the signal delay below.
     return libloki.thresholds.DynamicThresholdScheme(
-        np.full(30, 2.0, dtype=np.float32),
-        mode="shared",
+        np.full(60, 2.0, dtype=np.float32),
+        ref_ducy=0.1,
+        nbins=256,
+        options=libloki.thresholds.DescentOptions(
+            passes=[(1 << 17, 0.3, 0.1, 1 << 20, 1)], nsignal=1 << 17
+        ),
         seed=3,
         nthreads=2,
-        min_pd=0.3,
-        **KW,
     )
 
 
-def test_ctrl_c_stops_a_run_and_releases_the_gil(safe_sigint: list[int]) -> None:
+def test_ctrl_c_stops_a_solve_and_releases_the_gil(safe_sigint: list[int]) -> None:
     scheme = _long_scheme()
     ticks = 0
     done = threading.Event()
@@ -69,13 +58,13 @@ def test_ctrl_c_stops_a_run_and_releases_the_gil(safe_sigint: list[int]) -> None
     start = time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
-            scheme.run(10, show_progress=False)
+            scheme.solve()
         elapsed = time.monotonic() - start
     finally:
         done.set()
         timer.cancel()
         spinner.join()
-    assert safe_sigint == []  # the signal reached the run
+    assert safe_sigint == []  # the signal reached the solve
     # Stopped promptly, and Python threads ran while it was computing.
     assert elapsed < 5.0
     assert ticks > 10
@@ -84,17 +73,14 @@ def test_ctrl_c_stops_a_run_and_releases_the_gil(safe_sigint: list[int]) -> None
     assert safe_sigint == [signal.SIGINT]
 
 
-def test_runs_from_a_worker_thread_leave_sigint_alone() -> None:
+def test_solves_from_a_worker_thread_leave_sigint_alone() -> None:
     errors: list[BaseException] = []
 
     def work() -> None:
         try:
             libloki.thresholds.DynamicThresholdScheme(
-                np.full(4, 2.0, dtype=np.float32),
-                mode="shared",
-                seed=3,
-                **KW,
-            ).run(10, show_progress=False)
+                np.full(4, 2.0, dtype=np.float32), ref_ducy=0.1, nbins=32, seed=3
+            ).solve()
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 

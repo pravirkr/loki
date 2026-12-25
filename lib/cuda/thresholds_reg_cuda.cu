@@ -6,10 +6,8 @@
 namespace loki::detection::detail {
 
 template struct ScorerLaunch<RegScorer<32, 16>>;
-template struct ScorerLaunch<RegScorer<32, 32>>;
 template struct ScorerLaunch<RegScorer<64, 16>>;
 template struct ScorerLaunch<RegScorer<64, 32>>;
-template struct ScorerLaunch<RegScorer<64, 64>>;
 template struct ScorerLaunch<RegScorer<128, 16>>;
 template struct ScorerLaunch<RegScorer<128, 32>>;
 template struct ScorerLaunch<RegScorer<128, 64>>;

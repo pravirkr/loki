@@ -45,7 +45,7 @@ __global__ void score_thread_kernel(const float* __restrict__ in,
         return;
     }
     const auto off = static_cast<uint64_t>(row) * p.nbins_padded;
-    scores[row]    = GenericScorer<MAX_BINS>::template run<true>(
+    scores[row]    = GenericScorer<MAX_BINS>::run(
         in + off, out + off, row_scale(row), (2ULL * row) + 1ULL, p);
 }
 
@@ -58,7 +58,7 @@ __global__ void score_warp_kernel(const float* __restrict__ in,
     __shared__ alignas(16) float s_prefix[MAX_BINS]; // float4 stores
     const uint32_t row = blockIdx.x;
     const auto off     = static_cast<uint64_t>(row) * p.nbins_padded;
-    const float score  = GenericScorer<MAX_BINS>::template run_warp<true>(
+    const float score  = GenericScorer<MAX_BINS>::run_warp(
         in + off, out + off, s_prefix, row_scale(row), (2ULL * row) + 1ULL, p);
     if (threadIdx.x == 0U) {
         scores[row] = score;
@@ -79,7 +79,12 @@ std::vector<BoxWidth> box_widths(uint32_t nbins) {
         const auto w  = static_cast<float>(width);
         const float h = std::sqrt((n - w) / (n * w));
         const float b = w * h / (n - w);
-        out.push_back(BoxWidth{width, h + b, b});
+        // Both extrema where the complement width is a trial too.
+        const uint32_t flags = 2U * width <= nbins
+                                   ? (loki::detection::detail::kBoxNeedPos |
+                                      loki::detection::detail::kBoxNeedNeg)
+                                   : loki::detection::detail::kBoxNeedPos;
+        out.push_back(BoxWidth{width, h + b, b, flags});
     }
     return out;
 }
@@ -89,7 +94,8 @@ struct Scored {
     std::vector<float> scores;
 };
 
-template <uint32_t MAX_BINS> void compare_paths(uint32_t nbins) {
+template <uint32_t MAX_BINS>
+void compare_paths(uint32_t nbins, bool use_double = false) {
     constexpr uint32_t kRows = 96;
     const uint32_t padded    = (nbins + 3U) & ~3U;
     REQUIRE(padded <= MAX_BINS);
@@ -126,6 +132,8 @@ template <uint32_t MAX_BINS> void compare_paths(uint32_t nbins) {
         .var_in       = 1.0F,
         .var_add      = 0.25F,
         .seed         = 0x5EED0000ULL + nbins,
+        .double_c2    = use_double ? 2.0F : 0.0F,
+        .use_double   = use_double ? 1U : 0U,
     };
 
     auto run_path = [&](bool warp) {
@@ -152,7 +160,7 @@ template <uint32_t MAX_BINS> void compare_paths(uint32_t nbins) {
     const auto ref  = run_path(false);
     const auto warp = run_path(true);
     for (uint32_t r = 0; r < kRows; ++r) {
-        INFO("nbins " << nbins << " row " << r);
+        INFO("nbins " << nbins << " row " << r << " double " << use_double);
         REQUIRE(loki::utils::is_finite(ref.scores[r]));
         REQUIRE(std::bit_cast<uint32_t>(warp.scores[r]) ==
                 std::bit_cast<uint32_t>(ref.scores[r]));
@@ -180,5 +188,19 @@ TEST_CASE("CUDA scorer: the warp path gives the same bits as the thread path",
     compare_paths<1024>(1000);
     compare_paths<1024>(1021); // padded to 1024
     compare_paths<1024>(1024);
+}
+
+TEST_CASE("CUDA scorer: the double boxcar has the same bits on both paths",
+          "[thresholds][cuda][double_boxcar]") {
+    if (!cuda_device_available()) {
+        SKIP("no CUDA device");
+    }
+    compare_paths<128>(100, true);
+    compare_paths<128>(128, true);
+    compare_paths<256>(130, true);
+    compare_paths<256>(256, true); // from here partners are strided
+    compare_paths<512>(509, true);
+    compare_paths<1024>(1000, true);
+    compare_paths<1024>(1024, true);
 }
 #endif
