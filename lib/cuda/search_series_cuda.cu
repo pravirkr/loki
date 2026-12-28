@@ -2,10 +2,9 @@
 
 #include <memory>
 #include <span>
+#include <utility>
 
 #include <cuda_runtime.h>
-
-#include "loki/common/types.hpp"
 
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/io/search_series_impl.hpp"

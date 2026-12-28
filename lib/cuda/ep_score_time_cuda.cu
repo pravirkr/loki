@@ -201,6 +201,9 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
                             acc.update(iw, snr, __ldg(priors + iw), tau);
                         },
                         eta_floor);
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + tid] = a.widths[acc.best_iw];
+                    }
                     detail::ep_block_record(
                         b, a, tid, p0, acc.prune_score(a.wlse_tau, a.nwidths),
                         acc.report_score(), npass);
@@ -230,6 +233,9 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
                     },
                     lane_id, eta_floor);
                 if (lane_id == 0) {
+                    if (a.winning_widths != nullptr) {
+                        a.winning_widths[p0 + p] = a.widths[acc.best_iw];
+                    }
                     detail::ep_block_record(
                         b, a, p, p0, acc.prune_score(a.wlse_tau, a.nwidths),
                         acc.report_score(), npass);
@@ -239,15 +245,22 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
     } else if constexpr (kSerial) {
         if (tid < nprof) {
             if (b.valid[tid] != 0) {
-                float best   = cuda::std::numeric_limits<float>::lowest();
-                float* e_row = rows + ((tid * 2) * pitch);
+                float best       = cuda::std::numeric_limits<float>::lowest();
+                uint32_t best_iw = 0;
+                float* e_row     = rows + ((tid * 2) * pitch);
                 detail::score_ev_serial_sink<NW>(
                     e_row, e_row + pitch, 1.0F, static_cast<int>(n), s_wc,
                     a.nwidths,
-                    [&best](uint32_t /*iw*/, float snr) {
+                    [&best, &best_iw](uint32_t iw, float snr) {
+                        if (snr > best || (snr == best && iw < best_iw)) {
+                            best_iw = iw;
+                        }
                         best = fmaxf(best, snr);
                     },
                     eta_floor);
+                if (a.winning_widths != nullptr) {
+                    a.winning_widths[p0 + tid] = a.widths[best_iw];
+                }
                 detail::ep_block_record(b, a, tid, p0, best, npass);
             } else {
                 a.filtered_mask[p0 + tid] = 0;
@@ -264,16 +277,23 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
                 }
                 continue;
             }
-            float best   = cuda::std::numeric_limits<float>::lowest();
-            float* e_row = rows + ((p * 2) * pitch);
+            float best       = cuda::std::numeric_limits<float>::lowest();
+            uint32_t best_iw = 0;
+            float* e_row     = rows + ((p * 2) * pitch);
             detail::score_ev_warp_sink<NW>(
                 e_row, e_row + pitch, 1.0F, static_cast<int>(n), s_wc,
                 a.nwidths,
-                [&best](uint32_t /*iw*/, float snr) {
+                [&best, &best_iw](uint32_t iw, float snr) {
+                    if (snr > best || (snr == best && iw < best_iw)) {
+                        best_iw = iw;
+                    }
                     best = fmaxf(best, snr);
                 },
                 lane_id, eta_floor);
             if (lane_id == 0) {
+                if (a.winning_widths != nullptr) {
+                    a.winning_widths[p0 + p] = a.widths[best_iw];
+                }
                 detail::ep_block_record(b, a, p, p0, best, npass);
             }
         }

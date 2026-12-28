@@ -95,8 +95,21 @@ section "LOKI_ENABLE_* only in dispatch code, lib/cuda and internal tests"
 while IFS= read -r line; do fail "$line"; done < <(
     sources include lib src applications bench tests/cpp |
         grep -vE '^lib/cuda/|^tests/cpp/internal/|^lib/common/(backend\.cpp|dispatch\.hpp)$' |
-        grep -vE '^lib/(algorithms|detection|pipelines|search|utils|io|simulation|common)/[a-z_]+\.cpp$' |
+        grep -vE '^lib/(algorithms|detection|pipelines|search|utils|io|simulation)/[a-z_]+\.cpp$' |
         xargs grep -nE 'LOKI_ENABLE_(GPU|CUDA|HIP)')
+
+# A facade asks for "any GPU backend" and dispatches through dispatch.hpp; it
+# never names one, and reaches the backends only through its engine header.
+section "facades test LOKI_ENABLE_GPU only and include no backend header"
+facades() { sources lib/algorithms lib/detection lib/pipelines lib/search lib/utils lib/io lib/simulation; }
+while IFS= read -r line; do fail "$line"; done < <(
+    facades | xargs grep -nE 'LOKI_ENABLE_(CUDA|HIP)|Backend::kHIP'
+    facades | xargs grep -lE 'LOKI_ENABLE_GPU' |
+        xargs grep -L '#include "lib/common/dispatch.hpp"' |
+        sed 's/$/: tests LOKI_ENABLE_GPU without lib\/common\/dispatch.hpp/'
+    # score.cpp also defines the CPU-only free functions (rule 3).
+    facades | xargs grep -nE '#include "lib/(cpu|cuda)/' |
+        grep -v '^lib/detection/score\.cpp:[0-9]*:#include "lib/cpu/boxcar_kernels\.hpp"')
 
 # 3b. fmt::format, never std::format: libstdc++ < 13 has no <format>
 #     (Portability, "Toolchain floor").

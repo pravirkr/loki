@@ -2,6 +2,7 @@
 #include "lib/cuda/world_tree_cuda.cuh"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <numeric>
 #include <tuple>
@@ -299,5 +300,112 @@ TEMPLATE_TEST_CASE("WorldTreeCUDA overflow keeps at most keep_fraction of the "
     std::iota(expected.begin(), expected.end(),
               static_cast<float>(n_pool - n_kept));
     REQUIRE(kept == expected);
+}
+
+TEST_CASE("WorldTreeCUDA drops a batch when unread parents fill the tree",
+          "[world_tree][cuda]") {
+    const loki::cuda_utils::CudaSetDeviceGuard guard(0);
+    constexpr SizeType kCapacity = 8;
+    constexpr SizeType kBatch    = 6;
+    constexpr float kThreshold   = 5.0F;
+    constexpr double kKeep       = 0.5;
+    const cudaStream_t stream    = nullptr;
+
+    WorldTreeCUDA<float> tree(kCapacity, /*nparams=*/1, /*nbins=*/4, kBatch);
+    const thrust::device_vector<double> leaves(
+        kBatch * tree.get_leaves_stride(), 1.0);
+    const thrust::device_vector<float> folds(kBatch * tree.get_folds_stride(),
+                                             1.0F);
+    const thrust::device_vector<float> scores(kBatch, 50.0F);
+    std::vector<uint32_t> indices_h(kBatch);
+    std::iota(indices_h.begin(), indices_h.end(), 0U);
+    const thrust::device_vector<uint32_t> indices(indices_h);
+
+    tree.set_size(kCapacity);
+    tree.prepare_in_place_update();
+    // No parent is consumed: neither path has a slot to write.
+    REQUIRE(tree.prepare_scored_batch(loki::cuda_utils::as_span(scores),
+                                      loki::cuda_utils::as_span(indices),
+                                      kBatch, kThreshold, kKeep,
+                                      stream) == kThreshold);
+    REQUIRE(tree.add_batch_scattered(loki::cuda_utils::as_span(leaves),
+                                     loki::cuda_utils::as_span(folds),
+                                     loki::cuda_utils::as_span(scores),
+                                     loki::cuda_utils::as_span(indices),
+                                     kThreshold, kBatch, kKeep,
+                                     stream) == kThreshold);
+    REQUIRE(tree.get_size() == 0);
+}
+
+TEST_CASE("WorldTreeCUDA copies rows past 2^32 fold elements",
+          "[world_tree][cuda][bigmem]") {
+    const loki::cuda_utils::CudaSetDeviceGuard guard(0);
+    constexpr SizeType kNBins      = 1024;
+    constexpr SizeType kStride     = 2 * kNBins;
+    constexpr SizeType kFirstBig   = (SizeType{1} << 32U) / kStride;
+    constexpr SizeType kCapacity   = kFirstBig + 8;
+    constexpr SizeType kRows       = 3;
+    constexpr SizeType kStart      = kFirstBig + 2;
+    const auto [free_gb, total_gb] = loki::cuda_utils::get_cuda_memory_usage();
+    if (free_gb < 18.0) {
+        SKIP("needs 18 GB of free device memory");
+    }
+    const cudaStream_t stream = nullptr;
+    loki::cuda_utils::DeviceVectorNoInit<float> all_folds(kCapacity * kStride);
+    WorldTreeCUDA<float> tree(kCapacity, /*nparams=*/1, kNBins, kRows,
+                              loki::cuda_utils::as_span(all_folds));
+    const auto leaves_stride = tree.get_leaves_stride();
+
+    // The rows a 32-bit offset would wrap to.
+    const std::vector<float> untouched(8 * kStride, -1.0F);
+    thrust::copy(untouched.begin(), untouched.end(), all_folds.begin());
+
+    std::vector<double> leaves_h(kRows * leaves_stride);
+    std::vector<float> folds_h(kRows * kStride);
+    std::iota(leaves_h.begin(), leaves_h.end(), 0.0);
+    std::iota(folds_h.begin(), folds_h.end(), 0.0F);
+    const thrust::device_vector<double> leaves(leaves_h);
+    const thrust::device_vector<float> folds(folds_h);
+    const thrust::device_vector<float> scores(
+        std::vector<float>{10.0F, 11.0F, 12.0F});
+    const thrust::device_vector<uint32_t> indices(
+        std::vector<uint32_t>{0, 1, 2});
+    const auto row_of = [&](SizeType slot) {
+        return to_host(tree.get_folds_span().subspan(slot * kStride, kStride),
+                       kStride);
+    };
+    const auto batch_row = [&](SizeType row) {
+        const auto begin =
+            folds_h.begin() + static_cast<std::ptrdiff_t>(row * kStride);
+        return std::vector<float>(begin,
+                                  begin + static_cast<std::ptrdiff_t>(kStride));
+    };
+
+    // Rows scattered to the slots from kStart on.
+    tree.set_size(kStart);
+    tree.prepare_in_place_update();
+    REQUIRE(tree.add_batch_scattered(loki::cuda_utils::as_span(leaves),
+                                     loki::cuda_utils::as_span(folds),
+                                     loki::cuda_utils::as_span(scores),
+                                     loki::cuda_utils::as_span(indices), 0.0F,
+                                     kRows, 0.5, stream) == 0.0F);
+    loki::cuda_utils::check_cuda_call(cudaDeviceSynchronize(), "scatter");
+    for (SizeType i = 0; i < kRows; ++i) {
+        REQUIRE(row_of(kStart + i) == batch_row(i));
+    }
+
+    // Rows moved in place: dropping the first of the three just written
+    // brings the last one into its slot.
+    tree.reset();
+    tree.set_size(kStart);
+    tree.prepare_in_place_update();
+    const thrust::device_vector<uint8_t> keep(std::vector<uint8_t>{0, 1, 1});
+    REQUIRE(tree.commit_direct_write_filtered(
+                kRows, loki::cuda_utils::as_span(keep), stream) == 2);
+    loki::cuda_utils::check_cuda_call(cudaDeviceSynchronize(), "move");
+    REQUIRE(row_of(kStart) == batch_row(2));
+    REQUIRE(row_of(kStart + 1) == batch_row(1));
+
+    REQUIRE(to_host(tree.get_folds_span(), untouched.size()) == untouched);
 }
 #endif // LOKI_ENABLE_CUDA

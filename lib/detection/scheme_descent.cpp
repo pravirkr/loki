@@ -418,10 +418,20 @@ private:
             }
         }
         m_g.back() = std::max(m_g.back(), m_floor);
+        check_start();
         // Under kFree a start above the target is a feasible interior point,
         // often the previous optimum.
         if (!m_free || m_signal.pd(m_g) < m_target) {
             pin(m_g, m_target);
+            check_start();
+        }
+    }
+    /// Finite start values can still overflow when scaled or shifted.
+    void check_start() const {
+        if (!std::ranges::all_of(m_g,
+                                 [](float g) { return utils::is_finite(g); })) {
+            throw std::invalid_argument("DynamicThresholdScheme: start gives "
+                                        "thresholds that are not finite");
         }
     }
 
@@ -664,10 +674,16 @@ private:
             }
             const double r = rank(cost_on(g, kNoiseProp),
                                   m_free ? m_signal.pd(g) : m_target);
+            if (!utils::is_finite(r)) {
+                continue; // the cost overflowed: nothing to compare
+            }
             if (r < best_rank) {
                 best_rank = r;
                 best      = std::move(g);
             }
+        }
+        if (best.empty()) {
+            return {};
         }
         float max_diff = 0.0F;
         for (SizeType s = 0; s < m_nstages; ++s) {

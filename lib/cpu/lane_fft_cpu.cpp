@@ -799,13 +799,16 @@ void for_each_group(SizeType nrows, SizeType n, int nthreads, Fn&& fn) {
     nthreads                 = std::max(nthreads, 1);
     constexpr SizeType kRows = 2 * kLanes;
     const SizeType groups    = (nrows + kRows - 1) / kRows;
-#pragma omp parallel num_threads(nthreads) if (groups > 1)
+    // Built here: an exception must not leave the region.
+    EVTransform::prepare(n);
+#pragma omp parallel num_threads(nthreads) default(none)                       \
+    firstprivate(n, nrows, groups) shared(fn) if (groups > 1)
     {
         EVTransform transform(n);
 #pragma omp for schedule(static)
         for (SizeType g = 0; g < groups; ++g) {
             const SizeType r0 = g * kRows;
-            fn(transform, r0, std::min(kRows, nrows - r0));
+            fn(transform, r0, std::min(SizeType{kRows}, nrows - r0));
         }
     }
 }

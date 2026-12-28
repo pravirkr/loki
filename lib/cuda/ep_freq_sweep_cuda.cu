@@ -47,31 +47,6 @@ namespace loki::pipelines {
 
 namespace {
 
-/// A CUDA stream owned for the lifetime of the engine.
-class OwnedStream {
-public:
-    explicit OwnedStream(int device_id) {
-        cuda_utils::CudaSetDeviceGuard guard(device_id);
-        cuda_utils::check_cuda_call(cudaStreamCreate(&m_stream),
-                                    "EPFreqSweep: cudaStreamCreate failed");
-    }
-    ~OwnedStream() {
-        if (m_stream != nullptr) {
-            cudaStreamSynchronize(m_stream);
-            cudaStreamDestroy(m_stream);
-        }
-    }
-    OwnedStream(const OwnedStream&)            = delete;
-    OwnedStream& operator=(const OwnedStream&) = delete;
-    OwnedStream(OwnedStream&&)                 = delete;
-    OwnedStream& operator=(OwnedStream&&)      = delete;
-
-    [[nodiscard]] cudaStream_t get() const noexcept { return m_stream; }
-
-private:
-    cudaStream_t m_stream{nullptr};
-};
-
 /**
  * @brief EPFreqSweep on one CUDA device.
  *
@@ -131,7 +106,10 @@ public:
                            m_ref_segs,
                            Exec::cuda(device_id)),
           m_fft_manager(device_id),
-          m_stream(device_id) {
+          m_stream(cuda_utils::ScopedStream::create(
+              device_id,
+              cudaStreamDefault,
+              "EPFreqSweep: cudaStreamCreate failed")) {
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         const auto& stats      = m_region_planner.get_stats();
         const auto& chunk_cfgs = m_region_planner.get_chunk_cfgs();
@@ -206,7 +184,12 @@ public:
                       stats.get_max_coord_size(), max_levels);
     }
 
-    ~EPFreqSweepCudaEngine() final                                 = default;
+    ~EPFreqSweepCudaEngine() final {
+        // Drains, so nothing uses the buffers any more.
+        m_stream.reset();
+        cuda_utils::release_on_device(m_device_id, m_fold_d, m_ts_e_d, m_ts_v_d,
+                                      m_ffa_workspace);
+    }
     EPFreqSweepCudaEngine(const EPFreqSweepCudaEngine&)            = delete;
     EPFreqSweepCudaEngine& operator=(const EPFreqSweepCudaEngine&) = delete;
     EPFreqSweepCudaEngine(EPFreqSweepCudaEngine&&)                 = delete;
@@ -378,6 +361,7 @@ public:
                 m_base_cfg.get_nparams(), effective_nbins, group.nsegments,
                 stream,
                 cuda_utils::as_span(shared_folds).first(tree_fold_size));
+            const cuda_utils::DrainOnUnwind drain(stream);
             cuda_utils::check_cuda_call(
                 cudaStreamSynchronize(stream),
                 "EPFreqSweep: workspace allocation failed");
@@ -478,7 +462,7 @@ private:
     memory::FFAWorkspaceCUDA<FoldTypeCUDA> m_ffa_workspace;
     math::GpuFFTManager m_fft_manager;
     // Declared before the device buffers so that it outlives them.
-    OwnedStream m_stream;
+    cuda_utils::ScopedStream m_stream;
     thrust::device_vector<DeviceFoldT> m_fold_d;
     thrust::device_vector<float> m_ts_e_d;
     thrust::device_vector<float> m_ts_v_d;

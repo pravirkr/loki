@@ -280,7 +280,8 @@ template <SupportedFoldType FoldType>
 class FFACpuEngine : public detail::FFAEngine<FoldType> {
 public:
     explicit FFACpuEngine(search::FFASearchConfig cfg, bool show_progress)
-        : m_cfg(std::move(cfg)),
+        : detail::FFAEngine<FoldType>(Backend::kCPU),
+          m_cfg(std::move(cfg)),
           m_show_progress(show_progress),
           m_ffa_plan(m_cfg),
           m_nthreads(m_cfg.get_nthreads()),
@@ -306,7 +307,8 @@ public:
     explicit FFACpuEngine(memory::FFAWorkspaceCPU<FoldType>& workspace,
                           search::FFASearchConfig cfg,
                           bool show_progress)
-        : m_cfg(std::move(cfg)),
+        : detail::FFAEngine<FoldType>(Backend::kCPU),
+          m_cfg(std::move(cfg)),
           m_show_progress(show_progress),
           m_ffa_plan(m_cfg),
           m_nthreads(m_cfg.get_nthreads()),

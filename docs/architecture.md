@@ -470,7 +470,10 @@ The script checks that:
 - repository includes are `"loki/..."` or `"lib/..."` (or same-directory);
 - `"lib/..."` never appears in `include/`, `src/`, `applications/` or
   `tests/cpp/api/`;
-- `LOKI_ENABLE_*` appears only where rule 4 allows it;
+- `LOKI_ENABLE_*` appears only where rule 4 allows it, and a file in
+  `lib/<domain>/` tests `LOKI_ENABLE_GPU` only, with `dispatch.hpp` included;
+- files in `lib/<domain>/` include no `lib/cpu/` or `lib/cuda/` header (but
+  `boxcar_kernels.hpp` in `score.cpp`, for the CPU-only free functions);
 - public headers open only the namespaces rule 7 allows, and no inline,
   nested or anonymous one;
 - `lib/`, `src/` and `include/` gain no use of `isfinite`, `isnan`, `isinf`,

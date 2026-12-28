@@ -33,8 +33,9 @@ namespace {
  */
 __host__ __device__ __forceinline__ uint32_t
 get_phys_idx_device(uint32_t logical, uint32_t start, uint32_t capacity) {
-    uint32_t x = start + logical;
-    return (x < capacity) ? x : x - capacity;
+    // start + logical may not fit in 32 bits.
+    const uint32_t to_end = capacity - start;
+    return (logical < to_end) ? start + logical : logical - to_end;
 }
 
 struct KeepPredicate {
@@ -119,11 +120,17 @@ __global__ void kernel_rowwise(const double* __restrict__ src_leaves,
         const uint32_t dst_idx =
             get_phys_idx_device(row, dst_start_slot, capacity);
         const uint32_t src_idx = src_indices[row];
+        // 64-bit: capacity * folds_stride can exceed 32 bits.
+        const SizeType dst_leaf =
+            static_cast<SizeType>(dst_idx) * leaves_stride;
+        const SizeType src_leaf =
+            static_cast<SizeType>(src_idx) * leaves_stride;
+        const SizeType dst_fold = static_cast<SizeType>(dst_idx) * folds_stride;
+        const SizeType src_fold = static_cast<SizeType>(src_idx) * folds_stride;
 
         if (!kMultiWarp || subwarp == 0) {
             for (uint32_t j = lane; j < leaves_stride; j += kWarpSize) {
-                dst_leaves[dst_idx * leaves_stride + j] =
-                    src_leaves[src_idx * leaves_stride + j];
+                dst_leaves[dst_leaf + j] = src_leaves[src_leaf + j];
             }
             if (lane == 0) {
                 dst_scores[dst_idx] = src_scores[src_idx];
@@ -133,13 +140,11 @@ __global__ void kernel_rowwise(const double* __restrict__ src_leaves,
         if constexpr (kMultiWarp) {
             for (uint32_t j = subwarp * kWarpSize + lane; j < folds_stride;
                  j += WarpsPerRow * kWarpSize) {
-                dst_folds[dst_idx * folds_stride + j] =
-                    src_folds[src_idx * folds_stride + j];
+                dst_folds[dst_fold + j] = src_folds[src_fold + j];
             }
         } else {
             for (uint32_t j = lane; j < folds_stride; j += kWarpSize) {
-                dst_folds[dst_idx * folds_stride + j] =
-                    src_folds[src_idx * folds_stride + j];
+                dst_folds[dst_fold + j] = src_folds[src_fold + j];
             }
         }
     }
@@ -187,11 +192,16 @@ __global__ void kernel_rowwise_inplace(const uint32_t* __restrict__ holes,
             get_phys_idx_device(holes[row], start, capacity);
         const uint32_t src_idx =
             get_phys_idx_device(survivors[row], start, capacity);
+        const SizeType dst_leaf =
+            static_cast<SizeType>(dst_idx) * leaves_stride;
+        const SizeType src_leaf =
+            static_cast<SizeType>(src_idx) * leaves_stride;
+        const SizeType dst_fold = static_cast<SizeType>(dst_idx) * folds_stride;
+        const SizeType src_fold = static_cast<SizeType>(src_idx) * folds_stride;
 
         if (!kMultiWarp || subwarp == 0) {
             for (uint32_t j = lane; j < leaves_stride; j += kWarpSize) {
-                leaves[dst_idx * leaves_stride + j] =
-                    leaves[src_idx * leaves_stride + j];
+                leaves[dst_leaf + j] = leaves[src_leaf + j];
             }
             if (lane == 0) {
                 scores[dst_idx] = scores[src_idx];
@@ -201,13 +211,11 @@ __global__ void kernel_rowwise_inplace(const uint32_t* __restrict__ holes,
         if constexpr (kMultiWarp) {
             for (uint32_t j = subwarp * kWarpSize + lane; j < folds_stride;
                  j += WarpsPerRow * kWarpSize) {
-                folds[dst_idx * folds_stride + j] =
-                    folds[src_idx * folds_stride + j];
+                folds[dst_fold + j] = folds[src_fold + j];
             }
         } else {
             for (uint32_t j = lane; j < folds_stride; j += kWarpSize) {
-                folds[dst_idx * folds_stride + j] =
-                    folds[src_idx * folds_stride + j];
+                folds[dst_fold + j] = folds[src_fold + j];
             }
         }
     }
@@ -403,8 +411,7 @@ WorldTreeCUDA<FoldTypeCUDA>::get_scores_span() const noexcept {
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float WorldTreeCUDA<FoldTypeCUDA>::get_score_max(
-    cudaStream_t stream) const noexcept {
+float WorldTreeCUDA<FoldTypeCUDA>::get_score_max(cudaStream_t stream) const {
     if (m_size == 0) {
         return 0.0F;
     }
@@ -427,8 +434,7 @@ float WorldTreeCUDA<FoldTypeCUDA>::get_score_max(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float WorldTreeCUDA<FoldTypeCUDA>::get_score_min(
-    cudaStream_t stream) const noexcept {
+float WorldTreeCUDA<FoldTypeCUDA>::get_score_min(cudaStream_t stream) const {
     if (m_size == 0) {
         return 0.0F;
     }
@@ -1005,7 +1011,7 @@ void WorldTreeCUDA<FoldTypeCUDA>::copy_from_circular(
     SizeType slots,
     SizeType stride,
     T* __restrict__ dst,
-    cudaStream_t stream) const noexcept {
+    cudaStream_t stream) const {
     const auto first_slots = std::min(slots, m_capacity - src_start_slot);
     const auto first_elems = first_slots * stride;
     const auto src_offset  = src_start_slot * stride;
@@ -1068,6 +1074,11 @@ float WorldTreeCUDA<FoldTypeCUDA>::get_prune_threshold(
     if (total_candidates <= total_capacity) {
         return current_threshold;
     }
+    if (total_capacity == 0) {
+        // The unread parents fill the tree: nothing can be stored, so there
+        // is no score to rank against.
+        return current_threshold;
+    }
     error_check::check_greater_equal(
         m_scratch_scores.size(), total_candidates,
         "get_prune_threshold: Invalid scratch buffer size");
@@ -1105,7 +1116,16 @@ float WorldTreeCUDA<FoldTypeCUDA>::get_prune_threshold(
         std::nextafter(kth, std::numeric_limits<float>::max());
     const float severity_threshold =
         std::nextafter(mid, std::numeric_limits<float>::max());
-    return std::max({current_threshold, topk_threshold, severity_threshold});
+    const float raised =
+        std::max({current_threshold, topk_threshold, severity_threshold});
+    if (m_overload_count == 0) {
+        // The raised threshold holds for the rest of the level.
+        spdlog::debug("WorldTreeCUDA: first trim raises the threshold from "
+                      "{:.3f} to {:.3f} ({} stored, {} new, {} free)",
+                      current_threshold, raised, m_size, slots_to_write,
+                      space_left);
+    }
+    return raised;
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -1206,16 +1226,10 @@ void WorldTreeCUDA<FoldTypeCUDA>::validate_circular_buffer_state() {
 // Explicit instantiation
 template class WorldTreeCUDA<float>;
 template class WorldTreeCUDA<ComplexTypeCUDA>;
-template void
-WorldTreeCUDA<float>::copy_from_circular<float>(const float*,
-                                                SizeType,
-                                                SizeType,
-                                                SizeType,
-                                                float*,
-                                                cudaStream_t) const noexcept;
+template void WorldTreeCUDA<float>::copy_from_circular<float>(
+    const float*, SizeType, SizeType, SizeType, float*, cudaStream_t) const;
 
 template void WorldTreeCUDA<ComplexTypeCUDA>::copy_from_circular<float>(
-    const float*, SizeType, SizeType, SizeType, float*, cudaStream_t)
-    const noexcept;
+    const float*, SizeType, SizeType, SizeType, float*, cudaStream_t) const;
 
 } // namespace loki::memory

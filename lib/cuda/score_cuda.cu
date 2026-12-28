@@ -1081,6 +1081,10 @@ void launch_snr_boxcar(const float* folds,
                        cudaStream_t stream) {
     error_check::check(nwidths > 0,
                        "launch_snr_boxcar: widths must not be empty");
+    error_check::check(nbins > 0, "launch_snr_boxcar: nbins must be > 0");
+    if (nprofiles == 0) {
+        return;
+    }
     constexpr SizeType kWarpSize                = 32;
     constexpr SizeType kThreadsPerBlock         = 256;
     constexpr SizeType kThreadRegimeMaxBins     = 64;
@@ -1129,6 +1133,8 @@ void launch_snr_boxcar(const float* folds,
     const dim3 grid_dim(blocks_per_grid);
     const auto kernel = kernel_snr_boxcar_warp<Is3D, Mode>;
     if (shmem_size > 48U * 1024U) {
+        // Past the default limit: the opt-in limit is checked here.
+        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
         cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
     } else {
         cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
@@ -1154,6 +1160,11 @@ void launch_snr_boxcar_filter(const float* folds,
                               cudaStream_t stream) {
     error_check::check(nwidths > 0,
                        "launch_snr_boxcar_filter: widths must not be empty");
+    error_check::check(nbins > 0,
+                       "launch_snr_boxcar_filter: nbins must be > 0");
+    if (nprofiles == 0) {
+        return;
+    }
     constexpr SizeType kWarpSize                = 32;
     constexpr SizeType kThreadsPerBlock         = 256;
     constexpr SizeType kThreadRegimeMaxBins     = 64;
@@ -1199,6 +1210,8 @@ void launch_snr_boxcar_filter(const float* folds,
     const dim3 grid_dim(blocks_per_grid);
     const auto kernel = kernel_snr_boxcar_filter_warp;
     if (shmem_size > 48U * 1024U) {
+        // Past the default limit: the opt-in limit is checked here.
+        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
         cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
     } else {
         cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
@@ -1929,6 +1942,11 @@ void launch_snr_boxcar_double(const float* folds,
                               cudaStream_t stream) {
     error_check::check(nwidths > 0,
                        "launch_snr_boxcar_double: widths must not be empty");
+    error_check::check(nbins > 0,
+                       "launch_snr_boxcar_double: nbins must be > 0");
+    if (nprofiles == 0) {
+        return;
+    }
     constexpr SizeType kWarpSize = 32;
     const SizeType per_warp      = 2U * nbins * sizeof(float);
     const SizeType nwarps =
@@ -1939,6 +1957,8 @@ void launch_snr_boxcar_double(const float* folds,
     const dim3 grid_dim(blocks_per_grid);
     const auto kernel = kernel_snr_boxcar_double_warp<Mode>;
     if (shmem_size > 48U * 1024U) {
+        // Past the default limit: the opt-in limit is checked here.
+        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
         cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
     } else {
         cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
@@ -1967,6 +1987,11 @@ void launch_snr_boxcar_double_filter(const float* folds,
     error_check::check(
         nwidths > 0,
         "launch_snr_boxcar_double_filter: widths must not be empty");
+    error_check::check(nbins > 0,
+                       "launch_snr_boxcar_double_filter: nbins must be > 0");
+    if (nprofiles == 0) {
+        return;
+    }
     constexpr SizeType kWarpSize = 32;
     const SizeType per_warp      = 2U * nbins * sizeof(float);
     const SizeType nwarps =
@@ -1977,6 +2002,8 @@ void launch_snr_boxcar_double_filter(const float* folds,
     const dim3 grid_dim(blocks_per_grid);
     const auto kernel = kernel_snr_boxcar_double_filter_warp;
     if (shmem_size > 48U * 1024U) {
+        // Past the default limit: the opt-in limit is checked here.
+        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
         cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
     } else {
         cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
@@ -2294,6 +2321,9 @@ score_and_filter_max_cuda_d(cuda::std::span<const float> folds,
                                  widths.size(), scores.data(),
                                  validation_mask.data(), filtered_mask.data(),
                                  threshold, fold_scale, kEtaFloor, stream);
+    }
+    if (nprofiles == 0) {
+        return 0;
     }
     // Count number of passing profiles
 

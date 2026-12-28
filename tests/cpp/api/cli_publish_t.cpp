@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <fmt/format.h>
 #include <highfive/highfive.hpp>
 
+#include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
 #include "loki/simulation/modulate.hpp"
 #include "loki/simulation/pulse.hpp"
@@ -39,10 +41,12 @@ std::pair<int, std::string> run_cli(const std::string& args,
 }
 
 /// Writes a simulated pulse series and a search configuration that reads it.
+/// Preprocessed by default: the series does not have unit variance, and a
+/// search finds nothing in it as it is.
 std::filesystem::path
 write_case(const loki::test::TempDir& dir,
            const std::string& algorithm,
-           const std::string& preprocessing = "preprocess = false\n") {
+           const std::string& preprocessing = "preprocess = true\n") {
     const bool ep           = algorithm == "ep";
     const double freq       = ep ? 141.0 : 100.0;
     const double dt         = ep ? 6.4e-5 : 1e-4;
@@ -109,6 +113,7 @@ Product read_product(const std::filesystem::path& path) {
 
 /// The candidates of @p published equal those of @p searched.
 void check_candidates(const Product& published, const Product& searched) {
+    CHECK(searched.n_candidates > 0);
     CHECK(published.n_candidates == searched.n_candidates);
     CHECK(published.n_detections == searched.n_detections);
     CHECK(published.snr == searched.snr);
@@ -147,6 +152,46 @@ runs_reduced_by_search(const std::filesystem::path& path) {
 }
 
 } // namespace
+
+TEST_CASE("CUDA time-domain EP search publishes its winning widths",
+          "[cli][cuda]") {
+    if (std::string(LOKI_APP_PATH).empty()) {
+        SKIP("loki_app was not built (LOKI_APP_PATH undefined)");
+    }
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("needs CUDA");
+    }
+    const loki::test::TempDir dir("loki-cli-cuda-time");
+    const auto log    = dir / "search.log";
+    const auto config = write_case(dir, "ep");
+    const auto search = [&](const std::string& backend) {
+        const auto [status, text] = run_cli(
+            fmt::format(
+                R"(search ep -c "{}" -o "{}" -p run --time --backend {})",
+                config.string(), (dir / backend).string(), backend),
+            log);
+        INFO(text);
+        REQUIRE(status == 0);
+        const HighFive::File file(
+            (dir / backend / "run_ep_results.h5").string(),
+            HighFive::File::ReadOnly);
+        const auto group = file.getGroup("candidates");
+        // Of the strongest candidate, the injected pulse.
+        const auto snr = group.getDataSet("snr").read<std::vector<float>>();
+        const auto width =
+            group.getDataSet("width").read<std::vector<std::uint32_t>>();
+        REQUIRE_FALSE(snr.empty());
+        REQUIRE(width.size() == snr.size());
+        const auto best = static_cast<std::size_t>(
+            std::max_element(snr.begin(), snr.end()) - snr.begin());
+        return std::pair{snr[best], width[best]};
+    };
+    const auto [snr_cpu, width_cpu]   = search("cpu");
+    const auto [snr_cuda, width_cuda] = search("cuda");
+    CHECK(width_cuda > 0);
+    CHECK(width_cuda == width_cpu);
+    CHECK(std::abs(snr_cuda - snr_cpu) < 1e-3F * snr_cpu);
+}
 
 TEST_CASE("publish CLI publishes a kept spool as the search would", "[cli]") {
     if (std::string(LOKI_APP_PATH).empty()) {

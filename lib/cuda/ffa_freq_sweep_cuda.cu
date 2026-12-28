@@ -54,6 +54,11 @@ public:
               m_region_planner.get_cfgs())),
           m_cands(m_region_planner.get_stats().get_max_candidates()),
           m_fft_manager(device_id) {
+        if (m_base_cfg.get_use_boxcar_kadane()) {
+            throw std::invalid_argument(
+                "use_boxcar_kadane is not supported for FFA frequency sweep");
+        }
+        const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         const auto& planner_stats = m_region_planner.get_stats();
         // Allocate buffers once, sized for the largest chunk
         m_ffa_workspace = memory::FFAWorkspaceCUDA<FoldTypeCUDA>(
@@ -74,7 +79,6 @@ public:
         if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
             // The fused Fourier scorer needs a Bluestein table for most
             // nbins; every chunk's is uploaded here, before the pipeline.
-            cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
             for (const auto& cfg : m_region_planner.get_cfgs()) {
                 const auto nbins = cfg.get_nbins();
                 if (core::ffa_final_score_fourier_supported(nbins) &&
@@ -97,30 +101,20 @@ public:
         m_width_batch.resize(algorithms::kFFAFreqSweepWriteBatchSize);
         m_nbins_batch.resize(algorithms::kFFAFreqSweepWriteBatchSize);
         m_ffa_stats = std::make_unique<search::FFAStatsCollection>();
-        cuda_utils::check_cuda_call(cudaStreamCreate(&m_stream),
-                                    "cudaStreamCreate failed");
-        if (m_base_cfg.get_use_boxcar_kadane()) {
-            throw std::invalid_argument(
-                "use_boxcar_kadane is not supported for FFA frequency sweep");
-        }
+        m_stream    = cuda_utils::ScopedStream::create(m_device_id);
 
         m_fold_time_d.resize(planner_stats.get_max_buffer_size_time());
         // Two score-scratch slots: the GPU fills one while the host copies
         // the other out. Fused chunks drop pairs past the capacity (and are
         // rescored); unfused chunks are planned to fit.
-        cuda_utils::check_cuda_call(
-            cudaStreamCreateWithFlags(&m_copy_stream, cudaStreamNonBlocking),
-            "cudaStreamCreateWithFlags failed");
+        m_copy_stream = cuda_utils::ScopedStream::create(m_device_id,
+                                                         cudaStreamNonBlocking);
         for (auto& slot : m_slots) {
             slot.scores_d.resize(scratch_size);
             slot.indices_d.resize(scratch_size);
             slot.widths_d.resize(algorithms::detail::kGpuFusedMaxWidths);
-            cuda_utils::check_cuda_call(
-                cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming),
-                "cudaEventCreate failed");
-            cuda_utils::check_cuda_call(
-                cudaEventCreateWithFlags(&slot.copied, cudaEventDisableTiming),
-                "cudaEventCreate failed");
+            slot.done   = cuda_utils::create_event();
+            slot.copied = cuda_utils::create_event();
         }
 
         // Device memory the planner budgets for the sweep. "Other" is the
@@ -142,28 +136,17 @@ public:
     }
 
     ~FFAFreqSweepCudaEngine() noexcept final {
-        (void)cudaSetDevice(m_device_id);
-        if (m_copy_stream != nullptr) {
-            (void)cudaStreamSynchronize(m_copy_stream);
-        }
-        if (m_stream != nullptr) {
-            (void)cudaStreamSynchronize(m_stream);
-        }
+        // Both drain, so nothing uses the buffers any more.
+        m_copy_stream.reset();
+        m_stream.reset();
         for (auto& slot : m_slots) {
-            if (slot.done != nullptr) {
-                (void)cudaEventDestroy(slot.done);
-            }
-            if (slot.copied != nullptr) {
-                (void)cudaEventDestroy(slot.copied);
-            }
+            cuda_utils::release_on_device(m_device_id, slot.scores_d,
+                                          slot.indices_d, slot.widths_d,
+                                          slot.done, slot.copied);
         }
-        if (m_copy_stream != nullptr) {
-            (void)cudaStreamDestroy(m_copy_stream);
-        }
-        if (m_stream != nullptr) {
-            (void)cudaStreamDestroy(m_stream);
-        }
-        (void)cudaGetLastError();
+        cuda_utils::release_on_device(m_device_id, m_ts_e_d, m_ts_v_d,
+                                      m_fold_time_d, m_widths_d,
+                                      m_ffa_workspace);
     }
     FFAFreqSweepCudaEngine(const FFAFreqSweepCudaEngine&)            = delete;
     FFAFreqSweepCudaEngine& operator=(const FFAFreqSweepCudaEngine&) = delete;
@@ -175,6 +158,7 @@ public:
                  std::string_view file_prefix,
                  std::string_view config_toml) override {
         const nvtx::Range range("ffa sweep (cuda)");
+        const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         timing::SimpleTimer sweep_timer;
         sweep_timer.start();
         timing::SimpleTimer timer;
@@ -185,6 +169,8 @@ public:
         m_cands.clear();
         m_total_passing_scores = 0;
         m_io_time              = 0.0F;
+        // An earlier call that threw may have left a slot selected.
+        m_ffa_workspace.select_staging_slot(-1);
 
         // Write metadata to result file
         const std::string filebase = fmt::format("{}_ffa", file_prefix);
@@ -198,7 +184,7 @@ public:
 
         // The input on the device: a resident series in place, host input
         // copied once.
-        cudaStream_t stream = m_stream;
+        cudaStream_t stream = m_stream.get();
         if (input.resident()) {
             if (input.device_e.size() != input.device_v.size()) {
                 throw std::invalid_argument(
@@ -249,7 +235,7 @@ public:
                     (void)cudaStreamSynchronize(compute_stream);
                 }
             }
-        } stream_drain_guard{m_copy_stream, m_stream};
+        } stream_drain_guard{m_copy_stream.get(), stream};
         std::vector<SizeType> redo;
         for (SizeType i = 0; i < ffa_regions_cfgs.size(); ++i) {
             loki::interrupt::check(stream);
@@ -336,7 +322,7 @@ private:
     std::vector<double> m_write_param_sets_batch;
     std::vector<std::uint16_t> m_width_batch;
     std::vector<std::uint16_t> m_nbins_batch;
-    cudaStream_t m_stream{nullptr};
+    cuda_utils::ScopedStream m_stream;
 
     std::unique_ptr<search::FFAStatsCollection> m_ffa_stats;
     // Persistent input/output buffers
@@ -351,20 +337,22 @@ private:
     // Host rows buffered before a write while the GPU runs the next chunk.
     static constexpr SizeType kFlushRows = SizeType{1} << 16U;
     struct ScoreSlot {
+        explicit ScoreSlot(int device_id) : counter(device_id) {}
         cuda_utils::DeviceVectorNoInit<float> scores_d;
         cuda_utils::DeviceVectorNoInit<uint32_t> indices_d;
         thrust::device_vector<uint32_t> widths_d;
         memory::DeviceCounter counter;
         core::FFAFinalScoreArgs args;
-        cudaEvent_t done{nullptr};   // chunk scored, count copied
-        cudaEvent_t copied{nullptr}; // candidates copied out
+        cuda_utils::UniqueEvent done;   // chunk scored, count copied
+        cuda_utils::UniqueEvent copied; // candidates copied out
     };
-    std::array<ScoreSlot, 2> m_slots;
+    std::array<ScoreSlot, 2> m_slots{ScoreSlot(m_device_id),
+                                     ScoreSlot(m_device_id)};
     std::vector<std::vector<uint32_t>> m_widths_u32;
-    cudaStream_t m_copy_stream{nullptr};
+    cuda_utils::ScopedStream m_copy_stream;
     float m_io_time{0.0F};
 
-    memory::DeviceCounter m_passing_counter;
+    memory::DeviceCounter m_passing_counter{m_device_id};
 
     // The plan of FFARegionPlanner(Exec::cuda): the memory limit capped by
     // the device's free memory less the reserve (shared with the dry run).
@@ -396,8 +384,9 @@ private:
                                       "FfaFreqSweep: too many boxcar widths");
         // The slot's scratch is free once the host copied its previous
         // chunk out (a no-op before the slot is first used).
-        cuda_utils::check_cuda_call(cudaStreamWaitEvent(stream, slot.copied, 0),
-                                    "FfaFreqSweep: cudaStreamWaitEvent failed");
+        cuda_utils::check_cuda_call(
+            cudaStreamWaitEvent(stream, slot.copied.get(), 0),
+            "FfaFreqSweep: cudaStreamWaitEvent failed");
         // Every upload of this chunk goes through the slot's pinned staging
         // (truly asynchronous; the slot's previous chunk has finished).
         m_ffa_workspace.select_staging_slot(f.slot);
@@ -441,7 +430,7 @@ private:
             cudaMemcpyAsync(slot.counter.h_ptr, slot.counter.d_ptr,
                             sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
             "FfaFreqSweep: counter copy failed");
-        cuda_utils::check_cuda_call(cudaEventRecord(slot.done, stream),
+        cuda_utils::check_cuda_call(cudaEventRecord(slot.done.get(), stream),
                                     "FfaFreqSweep: cudaEventRecord failed");
         m_ffa_workspace.select_staging_slot(-1);
     }
@@ -452,13 +441,14 @@ private:
                           search::FFAResultWriter& writer,
                           std::vector<SizeType>& redo) {
         const nvtx::Range range("ffa sweep: collect candidates");
-        auto& slot = m_slots[static_cast<size_t>(f.slot)];
+        auto& slot                     = m_slots[static_cast<size_t>(f.slot)];
+        const cudaStream_t copy_stream = m_copy_stream.get();
         cuda_utils::check_cuda_call(
-            cudaEventSynchronize(slot.done),
+            cudaEventSynchronize(slot.done.get()),
             "FfaFreqSweep: cudaEventSynchronize failed");
         const SizeType n_passing = *slot.counter.h_ptr;
         cuda_utils::check_cuda_call(
-            cudaStreamWaitEvent(m_copy_stream, slot.done, 0),
+            cudaStreamWaitEvent(copy_stream, slot.done.get(), 0),
             "FfaFreqSweep: cudaStreamWaitEvent failed");
         if (n_passing > slot.args.capacity) {
             // Rescored in ranges after the sweep (the parent level is gone).
@@ -469,17 +459,18 @@ private:
                 cudaMemcpyAsync(m_scores_staging.data(),
                                 thrust::raw_pointer_cast(slot.scores_d.data()),
                                 n_passing * sizeof(float),
-                                cudaMemcpyDeviceToHost, m_copy_stream),
+                                cudaMemcpyDeviceToHost, copy_stream),
                 "FfaFreqSweep: scores copy failed");
             cuda_utils::check_cuda_call(
                 cudaMemcpyAsync(m_indices_staging.data(),
                                 thrust::raw_pointer_cast(slot.indices_d.data()),
                                 n_passing * sizeof(uint32_t),
-                                cudaMemcpyDeviceToHost, m_copy_stream),
+                                cudaMemcpyDeviceToHost, copy_stream),
                 "FfaFreqSweep: indices copy failed");
         }
-        cuda_utils::check_cuda_call(cudaEventRecord(slot.copied, m_copy_stream),
-                                    "FfaFreqSweep: cudaEventRecord failed");
+        cuda_utils::check_cuda_call(
+            cudaEventRecord(slot.copied.get(), copy_stream),
+            "FfaFreqSweep: cudaEventRecord failed");
         if (n_passing > slot.args.capacity) {
             return;
         }
@@ -488,7 +479,7 @@ private:
             // finished before stage_candidates reads m_scores_staging /
             // m_indices_staging.
             cuda_utils::check_cuda_call(
-                cudaStreamSynchronize(m_copy_stream),
+                cudaStreamSynchronize(copy_stream),
                 "FfaFreqSweep: copy stream synchronize failed");
         }
         timing::SimpleTimer timer;

@@ -368,7 +368,9 @@ struct DeviceCounter {
     uint32_t* d_ptr = nullptr;
     uint32_t* h_ptr = nullptr; // pinned
 
+    /// Allocates on the current device.
     DeviceCounter();
+    explicit DeviceCounter(int device_id);
     ~DeviceCounter();
     DeviceCounter(const DeviceCounter&)                      = delete;
     DeviceCounter& operator=(const DeviceCounter&)           = delete;
@@ -379,6 +381,11 @@ struct DeviceCounter {
     [[nodiscard]] uint32_t* data() noexcept { return d_ptr; } // NOLINT
     [[nodiscard]] const uint32_t* data() const noexcept { return d_ptr; }
     [[nodiscard]] uint32_t value_sync(cudaStream_t stream);
+
+private:
+    int m_device_id{0};
+    void allocate();
+    void release() noexcept;
 };
 
 // ---------------------------------------------------------------------------
@@ -388,25 +395,49 @@ struct DeviceCounter {
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 class FFAWorkspaceCudaStorage final : public loki::detail::DeviceStorage {
 public:
+    /// @p device_id: the current device, which the workspace is allocated on.
     template <typename... Args>
-    explicit FFAWorkspaceCudaStorage(Args&&... args)
-        : workspace(std::forward<Args>(args)...) {}
+    explicit FFAWorkspaceCudaStorage(int device_id, Args&&... args)
+        : workspace(std::forward<Args>(args)...),
+          m_device_id(device_id) {}
+    ~FFAWorkspaceCudaStorage() override {
+        cuda_utils::release_on_device(m_device_id, workspace);
+    }
+    FFAWorkspaceCudaStorage(const FFAWorkspaceCudaStorage&)            = delete;
+    FFAWorkspaceCudaStorage& operator=(const FFAWorkspaceCudaStorage&) = delete;
+    FFAWorkspaceCudaStorage(FFAWorkspaceCudaStorage&&)                 = delete;
+    FFAWorkspaceCudaStorage& operator=(FFAWorkspaceCudaStorage&&)      = delete;
 
     FFAWorkspaceCUDA<FoldTypeCUDA> workspace;
+
+private:
+    int m_device_id;
 };
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 class EPWorkspaceCudaStorage final : public loki::detail::DeviceStorage {
 public:
+    /// @p device_id: the current device, which the workspace is allocated on.
     template <typename... Args>
-    explicit EPWorkspaceCudaStorage(Args&&... args)
-        : workspace(std::forward<Args>(args)...) {}
+    explicit EPWorkspaceCudaStorage(int device_id, Args&&... args)
+        : workspace(std::forward<Args>(args)...),
+          m_device_id(device_id) {}
+    ~EPWorkspaceCudaStorage() override {
+        cuda_utils::release_on_device(m_device_id, workspace);
+    }
+    EPWorkspaceCudaStorage(const EPWorkspaceCudaStorage&)            = delete;
+    EPWorkspaceCudaStorage& operator=(const EPWorkspaceCudaStorage&) = delete;
+    EPWorkspaceCudaStorage(EPWorkspaceCudaStorage&&)                 = delete;
+    EPWorkspaceCudaStorage& operator=(EPWorkspaceCudaStorage&&)      = delete;
 
     [[nodiscard]] float get_memory_usage_gib() const noexcept override {
         return workspace.get_memory_usage_gib();
     }
 
     EPWorkspaceCUDA<FoldTypeCUDA> workspace;
+
+private:
+    int m_device_id;
 };
 
 namespace detail {

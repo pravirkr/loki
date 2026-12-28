@@ -292,6 +292,19 @@ TEST_CASE("EPRegionPlanner HDF5 cache round-trip and validation",
         CHECK_THROWS_AS(reloaded.load_cache(bad_val), std::invalid_argument);
     }
 
+    // 4c. Seeds of a chunk other than this plan's
+    {
+        const auto bad = outdir / "cache_bad_ncoords.h5";
+        std::filesystem::copy_file(cache_file, bad);
+        {
+            const HighFive::File f(bad.string(), HighFive::File::ReadWrite);
+            f.getGroup("chunks/chunk_0000")
+                .getAttribute("ncoords")
+                .write(orig_chunks[0].ncoords + 1);
+        }
+        CHECK_THROWS_AS(reloaded.load_cache(bad), std::invalid_argument);
+    }
+
     // 5. Non-existent file
     CHECK_THROWS_AS(reloaded.load_cache(outdir / "does_not_exist_xyz.h5"),
                     std::runtime_error);

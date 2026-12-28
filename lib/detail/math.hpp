@@ -198,10 +198,8 @@ class NormalSampler {
 public:
     /// Fills `out` with samples of N(mean, stddev^2) drawn from `rng`: one
     /// normal_from_lut() per output word, with the same bits on every CPU.
-    static void generate(PCG32& rng,
-                         std::span<float> out,
-                         float mean,
-                         float stddev) noexcept;
+    static void
+    generate(PCG32& rng, std::span<float> out, float mean, float stddev);
 
     /// The half-normal table (kNormalLutSize entries), for device code that
     /// draws with normal_from_lut().

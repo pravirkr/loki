@@ -17,12 +17,12 @@
 #include <stdexcept>
 #include <utility>
 
-#include <cub/cub.cuh>
 #include <cuda/std/limits>
 #include <cuda_runtime.h>
 
 #include "loki/common/types.hpp"
 
+#include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/device_rng.cuh"
 #include "lib/cuda/kernel_utils.cuh"
 #include "lib/detection/canonical_widths.hpp"
@@ -858,10 +858,11 @@ void ScorerLaunch<Scorer>::evaluate_stage(cudaStream_t stream,
                                           uint32_t trial_offset,
                                           uint32_t tid_limit,
                                           uint32_t row_offset) {
-    evaluate_stage_kernel<Scorer>
-        <<<stage_grid<Scorer>(tid_limit - tid_offset), kStageBlock, 0,
-           stream>>>(in_folds, n_in, out_folds, scores, p, ntrials, stage,
-                     tid_offset, trial_offset, tid_limit, row_offset);
+    const dim3 grid = stage_grid<Scorer>(tid_limit - tid_offset);
+    cuda_utils::check_kernel_launch_params(grid, dim3(kStageBlock));
+    evaluate_stage_kernel<Scorer><<<grid, kStageBlock, 0, stream>>>(
+        in_folds, n_in, out_folds, scores, p, ntrials, stage, tid_offset,
+        trial_offset, tid_limit, row_offset);
 }
 
 template <typename Scorer>
@@ -881,10 +882,11 @@ void ScorerLaunch<Scorer>::h1_pruned_stage(cudaStream_t stream,
     if (n_active == 0U) {
         return;
     }
-    h1_pruned_stage_kernel<Scorer>
-        <<<stage_grid<Scorer>(n_active), kStageBlock, 0, stream>>>(
-            in_folds, out_folds, active_slot, active_trial, margins, keep, p,
-            n_active, stage, trial_offset, threshold, min_margin);
+    const dim3 grid = stage_grid<Scorer>(n_active);
+    cuda_utils::check_kernel_launch_params(grid, dim3(kStageBlock));
+    h1_pruned_stage_kernel<Scorer><<<grid, kStageBlock, 0, stream>>>(
+        in_folds, out_folds, active_slot, active_trial, margins, keep, p,
+        n_active, stage, trial_offset, threshold, min_margin);
 }
 
 // Every scorer type dispatch_scorer can select. Instantiated in

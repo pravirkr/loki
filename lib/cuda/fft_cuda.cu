@@ -2,11 +2,9 @@
 
 #include <algorithm>
 #include <bit>
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -170,7 +168,8 @@ __global__ __launch_bounds__(FFT::max_threads_per_block) void kernel_rfft_rows(
         float2 v{0.0F, 0.0F};
         if (active && j < len) {
             if constexpr (kPacked) {
-                v = reinterpret_cast<const float2*>(x)[j];
+                // Two loads: rows may start at an odd float.
+                v = {x[2 * j], x[(2 * j) + 1]};
             } else {
                 v.x = x[j];
             }
@@ -288,8 +287,8 @@ __global__ __launch_bounds__(FFT::max_threads_per_block) void kernel_irfft_rows(
             const uint32_t j = (i * FFT::stride) + threadIdx.x;
             if (j < len) {
                 if constexpr (kPacked) {
-                    reinterpret_cast<float2*>(y)[j] = {a[i].x * scale,
-                                                       a[i].y * scale};
+                    y[2 * j]       = a[i].x * scale;
+                    y[(2 * j) + 1] = a[i].y * scale;
                 } else {
                     y[j] = a[i].x * scale;
                 }
@@ -371,6 +370,11 @@ void check_extent(SizeType batch_size,
 class GpuFFTManager::Impl {
 public:
     explicit Impl(int device_id) : m_device_id(device_id) {}
+    ~Impl() { cuda_utils::release_on_device(m_device_id, m_tables); }
+    Impl(const Impl&)            = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&)                 = delete;
+    Impl& operator=(Impl&&)      = delete;
 
     /// Device Bluestein table of the complex length @p n (nullptr for a
     /// direct one).
@@ -500,6 +504,7 @@ void rfft_batch_cuda(cuda::std::span<const float> real_input,
                      cudaStream_t stream,
                      int device_id) {
     GpuFFTManager manager(device_id);
+    const cuda_utils::DrainOnUnwind drain(stream);
     manager.rfft_batch(real_input, complex_output, batch_size, n_real, stream);
     // The temporary table must outlive the transform.
     cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
@@ -513,6 +518,7 @@ void irfft_batch_cuda(cuda::std::span<const ComplexTypeCUDA> complex_input,
                       cudaStream_t stream,
                       int device_id) {
     GpuFFTManager manager(device_id);
+    const cuda_utils::DrainOnUnwind drain(stream);
     manager.irfft_batch(complex_input, real_output, batch_size, n_real, stream);
     cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
                                 "irfft_batch_cuda: synchronize failed");

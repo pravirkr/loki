@@ -203,6 +203,43 @@ TEST_CASE("GpuFFTManager rows do not depend on the batch",
     }
 }
 
+TEST_CASE("GpuFFTManager takes real rows at any float offset",
+          "[fft][GpuFFTManager][cuda]") {
+    if (!cuda_device_available()) {
+        SKIP("No CUDA device");
+    }
+    // Rows of even length are transformed as pairs of floats; a span that
+    // starts at an odd float is not aligned to a pair.
+    loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
+    const SizeType n          = GENERATE(50, 64);
+    constexpr SizeType kBatch = 9;
+    const SizeType nf         = (n / 2) + 1;
+    auto real_in              = random_rows(kBatch, n, 11);
+    const thrust::device_vector<float> d_real(real_in.begin(), real_in.end());
+    real_in.insert(real_in.begin(), 0.0F);
+    const thrust::device_vector<float> d_odd(real_in.begin(), real_in.end());
+    thrust::device_vector<ComplexTypeCUDA> d_spec(kBatch * nf);
+    thrust::device_vector<ComplexTypeCUDA> d_spec_odd(kBatch * nf);
+    thrust::device_vector<float> d_back(kBatch * n);
+    thrust::device_vector<float> d_back_odd((kBatch * n) + 1);
+
+    GpuFFTManager gpu(0);
+    gpu.rfft_batch(loki::cuda_utils::as_span(d_real),
+                   loki::cuda_utils::as_span(d_spec), kBatch, n);
+    gpu.rfft_batch(loki::cuda_utils::as_span(d_odd).subspan(1),
+                   loki::cuda_utils::as_span(d_spec_odd), kBatch, n);
+    gpu.irfft_batch(loki::cuda_utils::as_span(d_spec),
+                    loki::cuda_utils::as_span(d_back), kBatch, n);
+    gpu.irfft_batch(loki::cuda_utils::as_span(d_spec),
+                    loki::cuda_utils::as_span(d_back_odd).subspan(1), kBatch,
+                    n);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    REQUIRE(to_host(d_spec_odd) == to_host(d_spec));
+    auto back_odd = to_host(d_back_odd);
+    back_odd.erase(back_odd.begin());
+    REQUIRE(back_odd == to_host(d_back));
+}
+
 TEST_CASE("GpuFFTManager limits", "[fft][GpuFFTManager]") {
     if (!cuda_device_available()) {
         SKIP("No CUDA device");

@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <random>
@@ -410,6 +412,53 @@ TEST_CASE("FFA device views on another device are rejected",
                                      {.backend = Backend::kCPU, .id = 0});
     REQUIRE_THROWS_AS(ffa.execute(ts_ok, ts_ok, fold_cpu),
                       std::invalid_argument);
+}
+
+TEST_CASE("EPMultiPass keeps its completed runs when one fails",
+          "[ep][backend]") {
+    const auto cfg       = make_ep_cfg(/*use_fourier=*/false, /*nthreads=*/2);
+    auto in              = make_ep_inputs(cfg);
+    in.ref_segs          = {4, 8, 12};
+    const auto make_pass = [&] {
+        return EPMultiPass<float>(cfg, in.thresholds, std::nullopt, in.ref_segs,
+                                  {}, kEPMaxSugg, kEPBatchSize, "taylor",
+                                  /*show_progress=*/false, {}, Exec::cpu());
+    };
+    const auto runs_of = [](const std::filesystem::path& path) {
+        const HighFive::File file(path.string(), HighFive::File::ReadOnly);
+        return file.getGroup("runs").listObjectNames();
+    };
+    const loki::test::TempDir outdir("loki-ep-partial");
+    auto reference = make_pass();
+    const auto whole =
+        read_ep_datasets(run_ep(reference, cfg, in, outdir / "ref", "run"));
+
+    SECTION("files left by a search that died are not reused") {
+        std::filesystem::create_directories(outdir / "stale");
+        std::ofstream(outdir / "stale" / "tmp_004_01_log.txt") << "stale\n";
+        std::ofstream(outdir / "stale" / "tmp_004_01_results.h5") << "stale\n";
+        auto pass       = make_pass();
+        const auto path = run_ep(pass, cfg, in, outdir / "stale", "run");
+        CHECK(read_ep_datasets(path).size() == whole.size());
+        std::ifstream log(outdir / "stale" / "run_pruning_nstages_16_log.txt");
+        const std::string text((std::istreambuf_iterator<char>(log)),
+                               std::istreambuf_iterator<char>());
+        CHECK(text.find("ref segment: 4") != std::string::npos);
+        CHECK(text.find("stale") == std::string::npos);
+    }
+    SECTION("the other runs are merged before the error") {
+        // A directory in the place of its result file stops the second run.
+        std::filesystem::create_directories(outdir / "fail" /
+                                            "tmp_008_02_results.h5" / "x");
+        auto pass = make_pass();
+        CHECK_THROWS_AS(run_ep(pass, cfg, in, outdir / "fail", "run"),
+                        std::runtime_error);
+        const auto runs =
+            runs_of(outdir / "fail" / "run_pruning_nstages_16_results.h5");
+        CHECK(runs == std::vector<std::string>{"004_01", "012_03"});
+        CHECK_FALSE(
+            std::filesystem::exists(outdir / "fail" / "tmp_004_01_results.h5"));
+    }
 }
 
 TEST_CASE("EPMultiPass on caller-owned workspaces matches an owning one",

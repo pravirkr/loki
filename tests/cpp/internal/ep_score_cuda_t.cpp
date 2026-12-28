@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -247,7 +248,14 @@ Fused<FoldT> run_fused(const Batch<FoldT>& b,
                        SizeType dst_capacity                = 0,
                        bool score_only                      = false,
                        loki::detection::ScoreMode mode      = {},
-                       float double_c2                      = 0.0F) {
+                       float double_c2                      = 0.0F,
+                       std::vector<uint32_t>* winners_out   = nullptr,
+                       std::span<const float> wlse_priors   = {},
+                       float wlse_tau                       = 0.0F) {
+    thrust::device_vector<uint32_t> winners(
+        winners_out != nullptr ? b.n_leaves : 0, 0U);
+    const thrust::device_vector<float> priors(wlse_priors.begin(),
+                                              wlse_priors.end());
     thrust::device_vector<FoldT> folds_out(b.n_leaves * b.stride);
     thrust::device_vector<float> scores(b.n_leaves);
     thrust::device_vector<uint8_t> mask(b.n_leaves);
@@ -296,6 +304,13 @@ Fused<FoldT> run_fused(const Batch<FoldT>& b,
     }
     args.score_mode = mode;
     args.double_c2  = double_c2;
+    if (winners_out != nullptr) {
+        args.winning_widths = thrust::raw_pointer_cast(winners.data());
+    }
+    if (!priors.empty()) {
+        args.wlse_priors = thrust::raw_pointer_cast(priors.data());
+        args.wlse_tau    = wlse_tau;
+    }
     if (direct) {
         // The write region wraps at the tree's capacity, as the reads do.
         REQUIRE(dst_capacity == b.capacity);
@@ -322,6 +337,9 @@ Fused<FoldT> run_fused(const Batch<FoldT>& b,
     f.min = st[1] != 0
                 ? std::bit_cast<float>(loki::core::ep_score_key_bits(~st[2]))
                 : std::numeric_limits<float>::max();
+    if (winners_out != nullptr) {
+        *winners_out = to_host(winners);
+    }
     if (tree_leaves_out != nullptr) {
         *tree_leaves_out = to_host(dst_leaves);
     }
@@ -660,6 +678,94 @@ TEST_CASE("Final CUDA EP width ties select the first configured width",
             REQUIRE(score == 0);
         }
     }
+}
+
+TEST_CASE("Fused EP time-domain scorers report the winning width",
+          "[ep][cuda][score]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs CUDA");
+    }
+    using loki::cuda_utils::as_span;
+    using loki::detection::ScoreMode;
+    const loki::cuda_utils::CudaSetDeviceGuard guard(0);
+    // The warp scorer and, for many short profiles, the thread scorer.
+    constexpr std::array<std::pair<SizeType, SizeType>, 3> kCases{
+        {{64, 301}, {200, 301}, {64, 70001}}};
+    for (const auto& [nbins, n] : kCases) {
+        CAPTURE(nbins, n);
+        const Batch<float> b(nbins, n, 21);
+        const auto ref   = reference(b);
+        const auto valid = to_host(b.valid);
+        const thrust::device_vector<float> folds(ref.folds.begin(),
+                                                 ref.folds.end());
+        thrust::device_vector<float> scores(n);
+        thrust::device_vector<uint32_t> expected_d(n);
+        loki::detection::snr_boxcar_3d_max_cuda_d(
+            as_span(folds), as_span(b.widths), as_span(scores), n, nbins,
+            nullptr, thrust::raw_pointer_cast(expected_d.data()));
+        const auto expected = to_host(expected_d);
+
+        const std::vector<float> priors(
+            b.widths.size(), 1.0F / static_cast<float>(b.widths.size()));
+        for (const auto mode :
+             std::array{ScoreMode::kBoxcarGlrt, ScoreMode::kBoxcarWlseOup4}) {
+            CAPTURE(static_cast<int>(mode));
+            const bool wlse = mode == ScoreMode::kBoxcarWlseOup4;
+            std::vector<uint32_t> winners;
+            (void)run_fused(b, 0.0F, false, 0, nullptr, nullptr, 0, 0, true,
+                            mode, 0.0F, &winners,
+                            wlse ? std::span<const float>(priors)
+                                 : std::span<const float>{},
+                            wlse ? 2.0F : 0.0F);
+            SizeType wrong = 0;
+            for (SizeType i = 0; i < n; ++i) {
+                wrong += static_cast<SizeType>(valid[i] != 0 &&
+                                               winners[i] != expected[i]);
+            }
+            CHECK(wrong == 0);
+        }
+    }
+}
+
+TEST_CASE("CUDA boxcar scorers accept no profiles and reject no bins",
+          "[cuda][score]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs CUDA");
+    }
+    using loki::cuda_utils::as_span;
+    using loki::detection::ScoreMode;
+    const loki::cuda_utils::CudaSetDeviceGuard guard(0);
+    const thrust::device_vector<uint32_t> widths(std::vector<uint32_t>{1, 2});
+    const thrust::device_vector<float> folds(128, 1.0F);
+    const thrust::device_vector<uint8_t> valid(1, uint8_t{1});
+    thrust::device_vector<uint8_t> mask(1);
+    thrust::device_vector<float> scores(2);
+    thrust::device_vector<uint32_t> indices(2);
+    loki::memory::DeviceCounter counter;
+    loki::memory::CUBScratchArena scratch(1, 1, nullptr);
+    for (const auto mode :
+         std::array{ScoreMode::kBoxcarGlrt, ScoreMode::kDoubleBoxcarGlrt}) {
+        const auto per_width = [&](SizeType nprofiles, SizeType nbins) {
+            return loki::detection::score_and_filter_cuda_d(
+                as_span(folds, nprofiles * 2 * nbins), as_span(widths),
+                as_span(scores), as_span(indices), 0.0F, nprofiles, nbins,
+                nullptr, counter, 1.0F, mode, 1.0F);
+        };
+        const auto best_width = [&](SizeType nprofiles, SizeType nbins) {
+            return loki::detection::score_and_filter_max_cuda_d(
+                as_span(folds), as_span(widths), as_span(scores),
+                as_span(valid), as_span(mask), 0.0F, nprofiles, nbins, scratch,
+                nullptr, 1.0F, mode, 1.0F);
+        };
+        CHECK(per_width(0, 64) == 0);
+        CHECK(best_width(0, 64) == 0);
+        CHECK_THROWS(per_width(1, 0));
+        CHECK_THROWS(best_width(1, 0));
+        CHECK_NOTHROW(loki::detection::snr_boxcar_3d_max_cuda_d(
+            as_span(folds), as_span(widths), as_span(scores, 0), 0, 64, nullptr,
+            nullptr, mode, 1.0F));
+    }
+    CHECK(cudaGetLastError() == cudaSuccess);
 }
 
 TEST_CASE("Fused EP time-domain shift-add + score matches bit for bit",

@@ -1,12 +1,7 @@
 #include <algorithm>
 
-#include <cuda/atomic>
-#include <cuda/std/limits>
 #include <cuda/std/span>
-#include <cuda/std/type_traits>
 #include <cuda_runtime.h>
-#include <thrust/execution_policy.h>
-#include <thrust/sequence.h>
 
 #include "loki/common/coord.hpp"
 #include "loki/common/types.hpp"

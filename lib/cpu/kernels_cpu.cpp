@@ -3058,9 +3058,9 @@ void shift_add_linear_batch(const float* __restrict__ folds_tree,
                             SizeType capacity) noexcept {
     const auto total_size = 2 * nbins;
     for (SizeType ileaf = 0; ileaf < n_leaves; ++ileaf) {
-        const uint32_t tree_idx_logical =
+        const SizeType tree_idx_logical =
             indices_tree[ileaf] + physical_start_idx;
-        const uint32_t tree_idx_physical = tree_idx_logical < capacity
+        const SizeType tree_idx_physical = tree_idx_logical < capacity
                                                ? tree_idx_logical
                                                : tree_idx_logical - capacity;
         // Get restrict pointers for current batch item
@@ -3092,9 +3092,9 @@ void shift_add_linear_complex_batch(const ComplexType* __restrict__ folds_tree,
         ep_phase_steps(phase_shift + l0, m, nbins, steps.data());
         for (SizeType i = 0; i < m; ++i) {
             const SizeType ileaf = l0 + i;
-            const uint32_t tree_idx_logical =
+            const SizeType tree_idx_logical =
                 indices_tree[ileaf] + physical_start_idx;
-            const uint32_t tree_idx_physical =
+            const SizeType tree_idx_physical =
                 tree_idx_logical < capacity ? tree_idx_logical
                                             : tree_idx_logical - capacity;
             const ComplexType* __restrict__ data_tree =

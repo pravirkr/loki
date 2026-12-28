@@ -321,24 +321,6 @@ union_audit_compact_meta_kernel(const uint8_t* __restrict__ alive_out,
     }
 }
 
-// Owning wrapper for a CUDA stream.
-class CudaStream {
-public:
-    CudaStream() {
-        cuda_utils::check_cuda_call(cudaStreamCreate(&m_stream),
-                                    "cudaStreamCreate failed");
-    }
-    ~CudaStream() { cudaStreamDestroy(m_stream); }
-    CudaStream(const CudaStream&)            = delete;
-    CudaStream& operator=(const CudaStream&) = delete;
-    CudaStream(CudaStream&&)                 = delete;
-    CudaStream& operator=(CudaStream&&)      = delete;
-    operator cudaStream_t() const noexcept { return m_stream; } // NOLINT
-
-private:
-    cudaStream_t m_stream{nullptr};
-};
-
 template <typename T> T* raw(thrust::device_vector<T>& v) {
     return thrust::raw_pointer_cast(v.data());
 }
@@ -372,22 +354,32 @@ dim3 grid_of(uint32_t n) {
 template <typename Pred> class IndexSelector {
 public:
     IndexSelector(uint32_t max_n, cudaStream_t stream) : m_stream(stream) {
-        select(max_n, Pred{}, nullptr, nullptr); // only sizes the scratch
-        m_temp.resize(m_temp_bytes);
+        size_t bytes = 0;
+        run(nullptr, bytes, max_n, Pred{}, nullptr, nullptr); // sizes it
+        // Never empty: a null pointer would only query the size again.
+        m_temp.resize(std::max<size_t>(bytes, 1));
     }
 
     void select(uint32_t n, Pred pred, uint32_t* idx, uint32_t* n_sel) {
-        void* temp = m_temp.empty() ? nullptr : raw(m_temp);
+        size_t bytes = m_temp.size();
+        run(raw(m_temp), bytes, n, pred, idx, n_sel);
+    }
+
+private:
+    void run(void* temp,
+             size_t& bytes,
+             uint32_t n,
+             Pred pred,
+             uint32_t* idx,
+             uint32_t* n_sel) const {
         cuda_utils::check_cuda_call(
-            cub::DeviceSelect::If(temp, m_temp_bytes,
+            cub::DeviceSelect::If(temp, bytes,
                                   thrust::counting_iterator<uint32_t>(0), idx,
                                   n_sel, n, pred, m_stream),
             "cub::DeviceSelect::If failed");
     }
 
-private:
     cudaStream_t m_stream;
-    size_t m_temp_bytes{0};
     thrust::device_vector<uint8_t> m_temp;
 };
 
@@ -437,8 +429,9 @@ public:
                 "DeviceSignalBank: one threshold per stage");
         }
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        const CudaStream stream;
-        const auto n = static_cast<uint32_t>(m_n);
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
+        const auto n              = static_cast<uint32_t>(m_n);
         m_thresholds_d.assign(thresholds.begin(), thresholds.end());
         m_margins_d.resize(m_n);
         bank_margins_kernel<<<grid_of(n), kBlock, 0, stream>>>(
@@ -513,7 +506,8 @@ public:
         const TrialBlock trials{.ntrials = ntrials_u, .nbranches = nbr};
 
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        const CudaStream stream;
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
         thrust::device_vector<float> folds(trials.rows() * m_nbins_padded);
         thrust::device_vector<float> next(trials.rows() * m_nbins_padded);
         thrust::device_vector<float> scores(trials.rows());
@@ -522,6 +516,7 @@ public:
         // counts[2 * (s + 1) + branch]: survivors after stage s; [0, 1]: start
         thrust::device_vector<uint32_t> counts(2 * (nstages + 1), ntrials_u);
         IndexSelector<AboveThreshold> selector(ntrials_u, stream);
+        const cuda_utils::DrainOnUnwind drain(stream);
 
         init_folds(trials, seed, raw(folds), stream);
         for (SizeType istage = 0; istage < nstages; ++istage) {
@@ -572,7 +567,8 @@ public:
         const TrialBlock trials{.ntrials = ntrials_u};
 
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        const CudaStream stream;
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
         thrust::device_vector<float> folds(ntrials * m_nbins_padded);
         thrust::device_vector<float> next(ntrials * m_nbins_padded);
         thrust::device_vector<float> scores(nstages * ntrials);
@@ -582,6 +578,7 @@ public:
         // counts[s + 1]: survivors after stage s
         thrust::device_vector<uint32_t> counts(nstages + 1, ntrials_u);
         IndexSelector<AboveThreshold> selector(ntrials_u, stream);
+        const cuda_utils::DrainOnUnwind drain(stream);
 
         init_folds(trials, seed, raw(folds), stream);
         for (SizeType istage = 0; istage < nstages; ++istage) {
@@ -647,7 +644,8 @@ public:
         const TrialBlock trials{.ntrials = ntrials_u};
 
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        const CudaStream stream;
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
         thrust::device_vector<float> folds(ntrials * m_nbins_padded);
         thrust::device_vector<float> next(ntrials * m_nbins_padded);
         thrust::device_vector<float> scores(ntrials);
@@ -659,6 +657,7 @@ public:
         thrust::device_vector<uint8_t> alive(nstages * ntrials);
         thrust::device_vector<uint32_t> root(nstages * ntrials);
         IndexSelector<NonZeroByte> selector(ntrials_u, stream);
+        const cuda_utils::DrainOnUnwind drain(stream);
 
         const dim3 grid = grid_of(ntrials_u);
         init_folds(trials, seed, raw(folds), stream);
@@ -709,7 +708,8 @@ public:
                                           uint64_t seed) const override {
         detail::check_ntrials(ntrials, "ThresholdsCuda::simulate_h1_scores");
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        const CudaStream stream;
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
         thrust::device_vector<float> matrix;
         simulate_h1_scores_device(ntrials, seed, stream, matrix);
         std::vector<float> h1_scores(matrix.size());
@@ -725,7 +725,8 @@ public:
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         auto bank =
             std::make_unique<DeviceSignalBank>(m_device_id, model().nstages, n);
-        const CudaStream stream;
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
         simulate_h1_scores_device(n, seed, stream, bank->matrix());
         return bank;
     }
@@ -740,8 +741,10 @@ public:
             return make_signal_bank(ntrials, seed)->margins(thresholds);
         }
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        const CudaStream stream;
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
         thrust::device_vector<float> margins;
+        const cuda_utils::DrainOnUnwind drain(stream);
         simulate_h1_margins_above_device(thresholds, min_margin, ntrials, seed,
                                          stream, margins);
         std::vector<float> out(ntrials);
@@ -762,8 +765,10 @@ public:
                 margins, [](float m) { return m > 0.0F; }));
         }
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        const CudaStream stream;
+        const auto owned_stream = cuda_utils::ScopedStream::create(m_device_id);
+        const cudaStream_t stream = owned_stream.get();
         thrust::device_vector<float> margins;
+        const cuda_utils::DrainOnUnwind drain(stream);
         simulate_h1_margins_above_device(thresholds, 0.0F, ntrials, seed,
                                          stream, margins);
         return static_cast<SizeType>(
@@ -930,6 +935,7 @@ private:
 
         IndexSelector<NonZeroByte> selector(static_cast<uint32_t>(chunk),
                                             stream);
+        const cuda_utils::DrainOnUnwind drain(stream);
 
         constexpr SizeType kCompactPeriod = 8;
         for (SizeType offset = 0; offset < ntrials; offset += chunk) {
@@ -998,6 +1004,7 @@ private:
         // Nothing is pruned: every row survives.
         const thrust::device_vector<uint32_t> n_in(
             2, static_cast<uint32_t>(chunk));
+        const cuda_utils::DrainOnUnwind drain(stream);
         for (SizeType offset = 0; offset < ntrials; offset += chunk) {
             const TrialBlock trials{
                 .ntrials =
@@ -1032,7 +1039,7 @@ make_thresholds_gpu(const ThresholdProblem& problem,
     // built are freed on their own device.
     const cuda_utils::CudaSetDeviceGuard device_guard(device_id);
     return std::make_unique<ThresholdsCudaEngine>(
-        problem, seed.value_or(std::random_device{}()), device_id);
+        problem, seed ? *seed : std::random_device{}(), device_id);
 }
 } // namespace detail
 

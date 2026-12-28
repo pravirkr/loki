@@ -53,7 +53,6 @@ public:
           m_ffa_plan(m_cfg),
           m_device_id(device_id),
           m_is_freq_only(m_cfg.get_nparams() == 1),
-          m_workspace_storage(m_ffa_plan),
           m_workspace_ptr(&m_workspace_storage),
           m_fft_storage(std::in_place, device_id),
           m_fft_ptr(&*m_fft_storage) {
@@ -61,6 +60,8 @@ public:
             math::check_gpu_fourier_nbins(m_cfg.get_nbins(), "FFA (CUDA)");
         }
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
+        m_workspace_storage =
+            memory::FFAWorkspaceCUDA<FoldTypeCUDA>(m_ffa_plan);
         // Validate workspace
         const auto& ws = get_workspace();
         ws.validate(m_ffa_plan);
@@ -118,7 +119,10 @@ public:
         log_info();
     }
 
-    ~Impl()                      = default;
+    ~Impl() {
+        cuda_utils::release_on_device(m_device_id, m_ts_e_d, m_ts_v_d, m_fold_d,
+                                      m_fold_d_time, m_workspace_storage);
+    }
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
     Impl(Impl&&)                 = delete;
@@ -672,7 +676,8 @@ private:
         if (m_fuse_groups_up_to_n == n_keep) {
             return m_fuse_groups_up_to;
         }
-        m_fuse_groups_up_to_n = n_keep;
+        // Valid for n_keep only once the planning below has succeeded.
+        m_fuse_groups_up_to_n = 0;
         m_fuse_groups_up_to.clear();
         if (n_keep < 2) {
             return m_fuse_groups_up_to;
@@ -790,6 +795,9 @@ private:
         const std::vector<int> unfused(levels - 1, 1);
         const auto& groups =
             m_is_freq_only ? get_fuse_groups_up_to(levels, stream) : unfused;
+        error_check::check(!groups.empty(),
+                           "FFACudaCore::execute_unified_device: no merge "
+                           "level to run");
         // Number of internal ping-pong iterations (excluding the final write)
         const SizeType internal_iters = groups.size() - 1;
         // Determine starting configuration to ensure final result lands in the
@@ -1040,6 +1048,7 @@ compute_ffa_cuda_device(std::span<const float> ts_e,
                         int device_id) {
     using HostFoldT   = HostFoldType<FoldTypeCUDA>;
     using DeviceFoldT = DeviceFoldType<FoldTypeCUDA>;
+    const cuda_utils::CudaSetDeviceGuard device_guard(device_id);
     FFACudaCore<FoldTypeCUDA> ffa(cfg, device_id);
     const plans::FFAPlan<HostFoldT>& ffa_plan = ffa.get_plan();
     const auto buffer_size                    = ffa_plan.get_buffer_size();
@@ -1109,14 +1118,16 @@ class FFACudaEngine : public detail::FFAEngine<FoldType> {
 
 public:
     FFACudaEngine(const search::FFASearchConfig& cfg, int device_id)
-        : m_impl(cfg, device_id) {}
+        : detail::FFAEngine<FoldType>(loki::detail::kGPUBackend),
+          m_impl(cfg, device_id) {}
 
     /// Runs on the caller's device workspace and GPU FFT manager.
     FFACudaEngine(memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
                   math::GpuFFTManager& fft_manager,
                   const search::FFASearchConfig& cfg,
                   int device_id)
-        : m_impl(workspace, fft_manager, cfg, device_id) {}
+        : detail::FFAEngine<FoldType>(loki::detail::kGPUBackend),
+          m_impl(workspace, fft_manager, cfg, device_id) {}
 
     const plans::FFAPlan<FoldType>& get_plan() const noexcept override {
         return m_impl.get_plan();
@@ -1223,20 +1234,30 @@ compute_ffa_scores_gpu(std::span<const float> ts_e,
     // The FFA writes the first fold_size elements, the only ones scored.
     cuda_utils::DeviceVectorNoInit<float> fold_d;
     SizeType fold_size = 0;
+    const cuda_utils::DrainOnUnwind drain(stream);
+    // The core's workspace must outlive its queued work.
+    const auto wait_for_ffa = [stream] {
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "compute_ffa_scores: FFA failed");
+    };
     if (cfg.get_use_fourier()) {
         FFACudaCore<ComplexTypeCUDA> ffa(cfg, device_id);
+        const cuda_utils::DrainOnUnwind drain_ffa(stream);
         const auto& plan = ffa.get_plan();
         fold_d.resize(2 * plan.get_buffer_size());
         fold_size = plan.get_fold_size_time();
         ffa.execute(cuda_utils::as_span(ts_e_d), cuda_utils::as_span(ts_v_d),
                     cuda_utils::as_span(fold_d), stream);
+        wait_for_ffa();
     } else {
         FFACudaCore<float> ffa(cfg, device_id);
+        const cuda_utils::DrainOnUnwind drain_ffa(stream);
         const auto& plan = ffa.get_plan();
         fold_d.resize(plan.get_buffer_size());
         fold_size = plan.get_fold_size();
         ffa.execute(cuda_utils::as_span(ts_e_d), cuda_utils::as_span(ts_v_d),
                     cuda_utils::as_span(fold_d), stream);
+        wait_for_ffa();
     }
 
     thrust::device_vector<float> scores_d(ncoords * widths_u32.size());
@@ -1250,6 +1271,7 @@ compute_ffa_scores_gpu(std::span<const float> ts_e,
         cuda_utils::as_span(fold_d, fold_size), cuda_utils::as_span(widths_d),
         cuda_utils::as_span(scores_d), ncoords, cfg.get_nbins(), stream,
         score_mode, double_c2);
+    const cuda_utils::DrainOnUnwind drain_scores(stream);
     // The only device -> host copy: the scores.
     std::vector<float> scores(scores_d.size());
     thrust::copy(scores_d.begin(), scores_d.end(), scores.begin());

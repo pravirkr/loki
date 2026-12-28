@@ -19,9 +19,9 @@
 
 #include "lib/algorithms/ffa_engine.hpp"
 #include "lib/common/dispatch.hpp"
-#include "lib/cpu/boxcar_kernels.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/timing.hpp"
+#include "lib/detection/score_engine.hpp"
 #include "lib/utils/fft_impl.hpp"
 #include "lib/utils/workspace_impl.hpp"
 
@@ -322,16 +322,9 @@ compute_ffa_scores(std::span<const float> ts_e,
         const auto& score_widths = cfg.get_scoring_widths();
         std::vector<float> scores(ncoords * score_widths.size());
         // The CPU thread count comes from the config, as for the fold.
-        if (cfg.get_score_mode() == detection::ScoreMode::kDoubleBoxcarGlrt) {
-            detection::detail::snr_boxcar_3d_cpu_with_mode(
-                fold, score_widths, scores, ncoords, cfg.get_nbins(),
-                cfg.get_nthreads(), cfg.get_score_mode(),
-                /*multi_stage=*/false);
-        } else {
-            detection::snr_boxcar_3d(fold, score_widths, scores, ncoords,
-                                     cfg.get_nbins(),
-                                     Exec::cpu(cfg.get_nthreads()));
-        }
+        detection::detail::snr_boxcar_3d_cpu(
+            fold, score_widths, scores, ncoords, cfg.get_nbins(),
+            cfg.get_nthreads(), cfg.get_score_mode());
         return {std::move(scores), std::move(ffa_plan)};
     }
 #ifdef LOKI_ENABLE_GPU

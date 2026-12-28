@@ -92,11 +92,14 @@ void launch_complex_iter_sweep(const ComplexTypeCUDA* fold_in,
     const SizeType groups = (nsegments + segs_per_thread - 1) / segs_per_thread;
     constexpr SizeType kThreads = 256;
     const SizeType blocks = ((groups * per_group) + kThreads - 1) / kThreads;
+    // The kernel takes 32-bit sizes and forms 2 * nsegments and 2 * nbins_f.
+    error_check::check_less_equal(
+        std::max(
+            {ncoords_cur, ncoords_prev, 2 * nsegments, 2 * nbins_f, blocks}),
+        SizeType{UINT32_MAX},
+        "ffa_complex_iter_sweep_cuda: a size exceeds 32 bits");
     const dim3 grid(static_cast<uint32_t>(blocks));
     cuda_utils::check_kernel_launch_params(grid, dim3(kThreads));
-    error_check::check_less_equal(
-        ncoords_cur, SizeType{UINT32_MAX},
-        "ffa_complex_iter_sweep_cuda: ncoords exceeds 32 bits");
     kernel_ffa_complex_iter_sweep<Parents><<<grid, kThreads, 0, stream>>>(
         fold_in, fold_out, parents, static_cast<uint32_t>(ncoords_cur),
         static_cast<uint32_t>(ncoords_prev), static_cast<uint32_t>(nsegments),

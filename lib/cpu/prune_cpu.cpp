@@ -163,7 +163,13 @@ public:
             log_file.value_or(outdir / fmt::format("tmp_{}_log.txt", run_name));
         std::filesystem::path const actual_result_file = result_file.value_or(
             outdir / fmt::format("tmp_{}_results.h5", run_name));
-        std::ofstream log(actual_log_file, std::ios::app);
+        // A run's own files start empty: an earlier search that died may have
+        // left some of the same name.
+        if (!result_file) {
+            std::filesystem::remove(actual_result_file);
+        }
+        std::ofstream log(actual_log_file,
+                          log_file ? std::ios::app : std::ios::trunc);
         log << fmt::format("Pruning log for ref segment: {}\n", ref_seg);
         log.close();
 
@@ -1006,7 +1012,7 @@ private:
 
         const auto n_branches = world_tree.get_size_old();
         const auto batch_size =
-            std::max(1UL, std::min(m_batch_size, n_branches));
+            std::max<SizeType>(1, std::min(m_batch_size, n_branches));
 
         // RFI-control state for this level
         const auto leaves_stride     = world_tree.get_leaves_stride();
@@ -2078,6 +2084,15 @@ public:
         timer.start();
         std::tie(ts_e, ts_v) = search::detail::ep_input_series(
             m_cfg, ts_e, ts_v, "EPMultiPass::execute");
+        // Before the FFA, which can take long.
+        std::error_code ec;
+        std::filesystem::create_directories(outdir, ec);
+        if (!std::filesystem::exists(outdir)) {
+            throw std::runtime_error(
+                fmt::format("EPMultiPass::execute: Failed to create output "
+                            "directory '{}': {}",
+                            outdir.string(), ec.message()));
+        }
         spdlog::debug("EPMultiPass: Initializing with FFA");
 
         const auto buffer_size = m_ffa_plan.get_buffer_size();
@@ -2103,16 +2118,6 @@ public:
             (outdir / fmt::format("{}_results.h5", filebase))
                 .lexically_normal();
 
-        // Create output directory
-        std::error_code ec;
-        std::filesystem::create_directories(outdir, ec);
-        if (!std::filesystem::exists(outdir)) {
-            throw std::runtime_error(
-                fmt::format("EPMultiPass::execute: Failed to create output "
-                            "directory '{}': {}",
-                            outdir.string(), ec.message()));
-        }
-
         // Determine ref_segs to process
         auto ref_segs_to_process = utils::determine_ref_segs(
             m_ffa_plan.get_nsegments_ref_pool(m_n_runs, m_ref_segs.has_value()),
@@ -2137,8 +2142,7 @@ public:
                                     log_file, result_file);
         } else {
             execute_multi_threaded(ffa_fold, ref_segs_to_process, outdir,
-                                   log_file);
-            search::merge_prune_result_files(outdir, log_file, result_file);
+                                   log_file, result_file);
         }
         const auto ep_time = timer.stop();
         // Write final runtime to result file
@@ -2244,7 +2248,8 @@ private:
     void execute_multi_threaded(std::span<const FoldType> ffa_fold,
                                 const std::vector<SizeType>& ref_segs,
                                 const std::filesystem::path& outdir,
-                                const std::filesystem::path& log_file) {
+                                const std::filesystem::path& log_file,
+                                const std::filesystem::path& result_file) {
         // Only create progress tracker if show_progress is true
         std::unique_ptr<progress::MultiprocessProgressTracker> tracker;
         if (m_show_progress) {
@@ -2307,8 +2312,11 @@ private:
         std::vector<std::pair<SizeType, std::string>> errors;
         bool interrupted = false;
         for (size_t i = 0; i < futures.size(); ++i) {
+            // Set to false once the run is known to be complete.
+            bool failed = true;
             try {
                 futures[i].get();
+                failed = false;
             } catch (const loki::Interrupted&) {
                 interrupted = true;
             } catch (const std::exception& e) {
@@ -2322,37 +2330,48 @@ private:
                                                 "exception",
                                                 ref_segs[i]));
             }
+            if (failed) {
+                // Not merged: a run may stop halfway through its results.
+                std::error_code ec;
+                std::filesystem::remove(
+                    outdir / fmt::format("tmp_{:03d}_{:02d}_results.h5",
+                                         ref_segs[i], task_ids[i]),
+                    ec);
+            }
         }
         if (tracker) {
             tracker->stop();
         }
+        if (!interrupted && errors.empty()) {
+            spdlog::debug("All tasks completed successfully.");
+            search::merge_prune_result_files(outdir, log_file, result_file);
+            return;
+        }
+        // Keep the completed runs, as the single-threaded path does.
+        try {
+            search::merge_prune_result_files(outdir, log_file, result_file);
+        } catch (const std::exception& e) {
+            spdlog::error("Merging the completed runs failed: {}", e.what());
+        }
         if (interrupted) {
             throw loki::Interrupted();
         }
-
-        if (errors.empty()) {
-            spdlog::debug("All tasks completed successfully.");
-        } else {
-            spdlog::warn("Completed with {} errors out of {} tasks.",
-                         errors.size(), ref_segs.size());
-        }
+        spdlog::warn("Completed with {} errors out of {} tasks.", errors.size(),
+                     ref_segs.size());
 
         // Log errors to file
-        if (!errors.empty()) {
-            std::ofstream log(log_file, std::ios::app);
-            for (const auto& [ref_seg, error_msg] : errors) {
-                log << fmt::format("Error processing ref_seg {}: {}\n", ref_seg,
-                                   error_msg);
-            }
-            log.close();
-            spdlog::error("Errors occurred during processing. Last error: {}",
-                          errors.back().second);
-
-            throw std::runtime_error(
-                fmt::format("Multi-threaded execution failed: {} out of {} "
-                            "tasks failed",
-                            errors.size(), ref_segs.size()));
+        std::ofstream log(log_file, std::ios::app);
+        for (const auto& [ref_seg, error_msg] : errors) {
+            log << fmt::format("Error processing ref_seg {}: {}\n", ref_seg,
+                               error_msg);
         }
+        log.close();
+        spdlog::error("Errors occurred during processing. Last error: {}",
+                      errors.back().second);
+        throw std::runtime_error(
+            fmt::format("Multi-threaded execution failed: {} out of {} tasks "
+                        "failed",
+                        errors.size(), ref_segs.size()));
     }
 }; // End EPMultiPassCpuEngine definition
 

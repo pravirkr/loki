@@ -157,8 +157,7 @@ public:
     }
 
     ~Impl() {
-        const cuda_utils::CudaSetDeviceGuard guard(m_device);
-        release();
+        cuda_utils::free_on_device(m_device, [this] { release(); });
     }
 
     Impl(const Impl&)            = delete;

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <numbers>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -233,6 +234,12 @@ TEST_CASE("Lane FFT rejects n < 2", "[fft][lane]") {
     CHECK_FALSE(lane_fft::EVTransform::supports(1));
     CHECK(lane_fft::EVTransform::supports(2));
     CHECK(lane_fft::EVTransform::supports(1021));
+    // Also from the threads of a batch, where a throw would end the process.
+    const std::vector<loki::ComplexType> spectra(256);
+    std::vector<float> samples(256);
+    CHECK_THROWS_AS(
+        lane_fft::inverse_batch(spectra.data(), samples.data(), 256, 1, 2),
+        std::runtime_error);
 }
 
 TEST_CASE("Boxcar scorer on lane input is bit-exact with row input",

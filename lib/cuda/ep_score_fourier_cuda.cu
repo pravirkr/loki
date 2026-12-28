@@ -340,7 +340,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
         if (tid < nprof) {
             if (b.valid[tid] != 0) {
                 float best       = cuda::std::numeric_limits<float>::lowest();
-                uint32_t best_iw = a.nwidths;
+                uint32_t best_iw = 0;
                 const float s    = 1.0F / static_cast<float>(n);
                 float* e_row     = rows + ((tid * 2) * pitch);
                 detail::score_ev_serial_sink<NW>(
@@ -374,7 +374,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
                 continue;
             }
             float best       = cuda::std::numeric_limits<float>::lowest();
-            uint32_t best_iw = a.nwidths;
+            uint32_t best_iw = 0;
             float* e_row     = rows + ((p * 2) * pitch);
             detail::score_ev_warp_sink<NW>(
                 e_row, e_row + pitch, s, static_cast<int>(n), s_wc, a.nwidths,
@@ -548,6 +548,9 @@ void dispatch(const EPFourierScoreArgs& args,
             if constexpr (M <= 1024) {                                         \
                 launch_m<detail::PortableC2C<M>, M, false>(                    \
                     args, stream, profiles_per_block);                         \
+            } else {                                                           \
+                throw std::invalid_argument(                                   \
+                    "ep_shift_add_score_fourier_cuda: unsupported nbins");     \
             }                                                                  \
         } else {                                                               \
             launch_m<detail::PortableC2C<M>, M, true>(args, stream,            \

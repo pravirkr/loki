@@ -189,6 +189,11 @@ SliceScratch::filter_new_leaves(std::span<const double> cand_leaves,
         const SizeType n = std::min(kChunkRows, left);
         in.read(reinterpret_cast<char*>(buf.data()),
                 static_cast<std::streamsize>(n * m_stride * sizeof(double)));
+        if (!in) {
+            throw std::runtime_error(
+                fmt::format("seed-slice scratch: reading {} failed",
+                            column_path(m_stem, 0).string()));
+        }
         for (SizeType i = 0; i < n && remaining > 0; ++i) {
             const double* pe      = buf.data() + (i * m_stride);
             const std::uint64_t h = leaf_bytes_hash(pe, m_stride);

@@ -9,7 +9,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -21,6 +20,7 @@
 #include "loki/utils/fft.hpp"
 #include "loki/utils/workspace.hpp"
 
+#include "lib/common/dispatch.hpp"
 #include "lib/utils/workspace_impl.hpp"
 
 namespace loki::algorithms::detail {
@@ -36,7 +36,7 @@ using HitSink = std::function<void(std::span<const detection::SnrHit>)>;
 
 template <SupportedFoldType FoldType> class FFAEngine {
 protected:
-    FFAEngine() = default;
+    explicit FFAEngine(Backend backend) : m_backend(backend) {}
 
 public:
     virtual ~FFAEngine() = default;
@@ -57,7 +57,7 @@ public:
                                 float /*threshold*/,
                                 std::span<const SizeType> /*widths*/,
                                 std::vector<detection::SnrHit>& /*hits*/) {
-        throw std::logic_error("execute_scored not implemented on this engine");
+        loki::detail::throw_unimplemented("FFA::execute_scored", m_backend);
     }
     /**
      * @brief As above, handing the hits to @p sink batch by batch instead of
@@ -72,7 +72,7 @@ public:
                                 std::span<const SizeType> /*widths*/,
                                 const HitSink& /*sink*/,
                                 std::span<FoldType> /*scratch*/) {
-        throw std::logic_error("execute_scored not implemented on this engine");
+        loki::detail::throw_unimplemented("FFA::execute_scored", m_backend);
     }
 
     virtual void execute(std::span<const float> ts_e,
@@ -84,25 +84,22 @@ public:
                          DeviceSpan<FoldType> fold,
                          Stream stream) = 0;
 
-    virtual void execute_return_to_time(std::span<const float> /*ts_e*/,
-                                        std::span<const float> /*ts_v*/,
-                                        std::span<float> /*fold*/) {
-        throw std::logic_error(
-            "execute_return_to_time not implemented on this engine");
-    }
+    virtual void execute_return_to_time(std::span<const float> ts_e,
+                                        std::span<const float> ts_v,
+                                        std::span<float> fold) = 0;
 
-    virtual void execute_return_to_time(DeviceSpan<const float> /*ts_e*/,
-                                        DeviceSpan<const float> /*ts_v*/,
-                                        DeviceSpan<float> /*fold*/,
-                                        Stream /*stream*/) {
-        throw std::logic_error(
-            "execute_return_to_time not implemented on this engine");
-    }
+    virtual void execute_return_to_time(DeviceSpan<const float> ts_e,
+                                        DeviceSpan<const float> ts_v,
+                                        DeviceSpan<float> fold,
+                                        Stream stream) = 0;
 
     FFAEngine(const FFAEngine&)            = delete;
     FFAEngine& operator=(const FFAEngine&) = delete;
     FFAEngine(FFAEngine&&)                 = delete;
     FFAEngine& operator=(FFAEngine&&)      = delete;
+
+private:
+    Backend m_backend;
 };
 
 template <SupportedFoldType FoldType>

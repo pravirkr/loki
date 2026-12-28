@@ -5,21 +5,16 @@
 #include <cstring>
 #include <limits>
 
-#include <cuda/std/limits>
 #include <cuda/std/span>
-#include <cuda/std/type_traits>
 #include <fmt/format.h>
-#include <thrust/copy.h>
 
 #include "loki/common/types.hpp"
 
-#include "lib/algorithms/ep_memory.hpp"
 #include "lib/cuda/chebyshev_cuda.cuh"
 #include "lib/cuda/circular_cuda.cuh"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ep_score_cuda.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
-#include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/kadane_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/cuda/score_cuda.cuh"
