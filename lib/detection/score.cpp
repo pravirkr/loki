@@ -30,6 +30,25 @@
 namespace loki::detection {
 
 namespace {
+/// Throws unless there is a width and every one is in [1, nbins - 1]. Facades
+/// call it once, outside any parallel region.
+std::span<const SizeType> checked_widths(std::span<const SizeType> widths,
+                                         SizeType nbins) {
+    if (widths.empty()) {
+        throw std::invalid_argument("boxcar widths must not be empty");
+    }
+    detail::validate_box_widths(widths, nbins);
+    return widths;
+}
+
+void check_cache_nbins(const BoxcarWidthsCache& cache, SizeType nbins) {
+    if (nbins != cache.nbins) {
+        throw std::invalid_argument(
+            fmt::format("BoxcarWidthsCache was built for {} bins, not {}",
+                        cache.nbins, nbins));
+    }
+}
+
 void normalise_l2(std::span<float> arr) {
     if (arr.empty()) {
         return;
@@ -313,7 +332,8 @@ void MatchedFilter::compute(std::span<const float> arr, std::span<float> out) {
 // SnrBoxcarCache
 BoxcarWidthsCache::BoxcarWidthsCache(std::span<const SizeType> widths,
                                      SizeType nbins)
-    : widths(widths.begin(), widths.end()),
+    : nbins(nbins),
+      widths(checked_widths(widths, nbins).begin(), widths.end()),
       wmax(*std::ranges::max_element(widths)),
       ntemplates(widths.size()),
       h_vals(widths.size()),
@@ -356,6 +376,7 @@ void snr_boxcar_1d(std::span<const float> arr,
                    float stdnoise) {
     const SizeType nbins      = arr.size();
     const SizeType ntemplates = widths.size();
+    checked_widths(widths, nbins);
     error_check::check_equal(out.size(), ntemplates,
                              "snr_boxcar_1d: out size does not match");
     const auto plan = detail::build_canonical_widths(widths, nbins);
@@ -401,7 +422,8 @@ bool snr_boxcar_threshold_with_cache(std::span<const float> arr,
                                      SizeType nbins,
                                      BoxcarWidthsCache& cache,
                                      float threshold,
-                                     float stdnoise) noexcept {
+                                     float stdnoise) {
+    check_cache_nbins(cache, nbins);
     // Use precomputed values from cache
     const SizeType* __restrict__ widths = cache.widths.data();
     const SizeType wmax                 = cache.wmax;
@@ -460,7 +482,8 @@ bool snr_boxcar_threshold_with_cache(std::span<const float> arr,
 float snr_boxcar_max_with_cache(std::span<const float> arr,
                                 SizeType nbins,
                                 BoxcarWidthsCache& cache,
-                                float stdnoise) noexcept {
+                                float stdnoise) {
+    check_cache_nbins(cache, nbins);
     const SizeType* __restrict__ widths = cache.widths.data();
     const SizeType wmax                 = cache.wmax;
     const SizeType ntemplates           = cache.ntemplates;
@@ -516,6 +539,7 @@ void snr_boxcar_2d(std::span<const float> folds,
                    SizeType nbins,
                    float stdnoise,
                    Exec exec) {
+    checked_widths(widths, nbins);
     if (exec.backend == Backend::kCPU) {
         detail::snr_boxcar_2d_cpu(folds, widths, scores, nprofiles, nbins,
                                   stdnoise, exec.nthreads);
@@ -560,6 +584,7 @@ void snr_boxcar_2d_max(std::span<const float> folds,
                        SizeType nbins,
                        float stdnoise,
                        Exec exec) {
+    checked_widths(widths, nbins);
     if (exec.backend == Backend::kCPU) {
         detail::snr_boxcar_2d_max_cpu(folds, widths, scores, nprofiles, nbins,
                                       stdnoise, exec.nthreads);
@@ -603,6 +628,7 @@ void snr_boxcar_3d(std::span<const float> folds,
                    SizeType nprofiles,
                    SizeType nbins,
                    Exec exec) {
+    checked_widths(widths, nbins);
     if (exec.backend == Backend::kCPU) {
         detail::snr_boxcar_3d_cpu(folds, widths, scores, nprofiles, nbins,
                                   exec.nthreads);
@@ -664,6 +690,7 @@ void snr_boxcar_3d_max(std::span<const float> folds,
                        SizeType nprofiles,
                        SizeType nbins,
                        Exec exec) {
+    checked_widths(widths, nbins);
     if (exec.backend == Backend::kCPU) {
         detail::snr_boxcar_3d_max_cpu(folds, widths, scores, nprofiles, nbins,
                                       exec.nthreads);
@@ -694,6 +721,7 @@ void snr_boxcar_3d_max(std::span<const float> folds,
     }
     error_check::check(utils::is_finite(double_c2) && double_c2 >= 0.0F,
                        "snr_boxcar_3d_max: double_c2 must be finite and >= 0");
+    checked_widths(widths, nbins);
     if (exec.backend == Backend::kCPU) {
         detail::snr_boxcar_3d_max_cpu(folds, widths, scores, nprofiles, nbins,
                                       exec.nthreads, score_mode, double_c2);
@@ -734,6 +762,7 @@ void snr_boxcar_3d_max_with_cache(std::span<const float> folds,
                                   SizeType nprofiles,
                                   SizeType nbins,
                                   BoxcarWidthsCache& cache) {
+    check_cache_nbins(cache, nbins);
     error_check::check_greater_equal(
         scores.size(), nprofiles,
         "snr_boxcar_3d_max_with_cache: scores should be "
@@ -753,6 +782,7 @@ SizeType score_and_filter_max_with_cache(std::span<const float> folds,
                                          SizeType nprofiles,
                                          SizeType nbins,
                                          BoxcarWidthsCache& cache) {
+    check_cache_nbins(cache, nbins);
     error_check::check_greater_equal(
         scores.size(), nprofiles,
         "score_and_filter_max_with_cache: scores should be at least nprofiles");

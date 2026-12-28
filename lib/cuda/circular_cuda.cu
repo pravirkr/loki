@@ -2,13 +2,10 @@
 
 #include <cstdint>
 
-#include <cuda/atomic>
-#include <cuda/std/limits>
+#include <cub/cub.cuh>
 #include <cuda/std/span>
-#include <cuda/std/type_traits>
 #include <cuda_runtime.h>
-#include <thrust/execution_policy.h>
-#include <thrust/sequence.h>
+#include <thrust/iterator/transform_iterator.h>
 
 #include "loki/common/types.hpp"
 #include "loki/search/leaf_basis.hpp"
@@ -93,8 +90,8 @@ kernel_analyze_and_branch_circular(const double* __restrict__ leaves_tree,
         return;
     }
 
-    const uint32_t lo = ileaf * kLeavesStride;
-    const uint32_t fb = ileaf * kParams;
+    const SizeType lo = ileaf * kLeavesStride;
+    const SizeType fb = static_cast<SizeType>(ileaf) * kParams;
 
     const double dt2     = dt * dt;
     const double dt3     = dt2 * dt;
@@ -209,7 +206,7 @@ __global__ void kernel_materialize_branches_circular(
     // Resolve actual leaf index
     const uint32_t tree_ileaf        = base_leaf_idx + local_leaf_idx;
     const uint32_t leaf_start_offset = smem_offsets[local_leaf_idx];
-    const uint32_t flat_base         = tree_ileaf * kParams;
+    const SizeType flat_base = static_cast<SizeType>(tree_ileaf) * kParams;
 
     const uint32_t n_d3 = branch_ws.scratch_counts[flat_base + 2];
     const uint32_t n_d2 = branch_ws.scratch_counts[flat_base + 3];
@@ -225,8 +222,8 @@ __global__ void kernel_materialize_branches_circular(
     rem /= n_d3;            // d3
     const uint32_t b = rem; // d4 (rem < n_d4 by construction)
 
-    const uint32_t bo = branch_ileaf * kLeavesStride;
-    const uint32_t lo = tree_ileaf * kLeavesStride;
+    const SizeType bo = static_cast<SizeType>(branch_ileaf) * kLeavesStride;
+    const SizeType lo = static_cast<SizeType>(tree_ileaf) * kLeavesStride;
 
     // Write d5 as single value (count=1, no branching yet)
     leaves_branch[bo + 0] =
@@ -275,11 +272,11 @@ kernel_expand_crackle_holes(const double* __restrict__ leaves_tree,
         return;
     }
 
-    const uint32_t bo         = i * kLeavesStride;
+    const SizeType bo         = static_cast<SizeType>(i) * kLeavesStride;
     double* __restrict__ leaf = leaves_branch + bo;
     const uint32_t origin     = leaves_origins[i];
-    const uint32_t origin_lo  = origin * kLeavesStride;
-    const uint32_t fb         = origin * kParams;
+    const SizeType origin_lo  = static_cast<SizeType>(origin) * kLeavesStride;
+    const SizeType fb         = static_cast<SizeType>(origin) * kParams;
     const uint32_t n_d5       = branch_ws.scratch_counts[fb + 0];
 
     const bool in_hole =
@@ -325,7 +322,7 @@ kernel_expand_crackle_holes(const double* __restrict__ leaves_tree,
             break;
         }
         double* __restrict__ tout =
-            leaves_branch + static_cast<IndexType>(write_idx * kLeavesStride);
+            leaves_branch + (static_cast<SizeType>(write_idx) * kLeavesStride);
 #pragma unroll
         for (uint32_t k = 0; k < kLeavesStride; ++k) {
             tout[k] = leaf[k];
@@ -352,7 +349,7 @@ kernel_validate_branches_circular(const double* __restrict__ leaves_branch,
         return;
     }
 
-    const uint32_t lo     = tid * kLeavesStride;
+    const SizeType lo     = static_cast<SizeType>(tid) * kLeavesStride;
     const double crackle  = leaves_branch[lo + 0];
     const double dcrackle = leaves_branch[lo + 1];
     const double snap     = leaves_branch[lo + 2];
@@ -478,7 +475,7 @@ kernel_circ_taylor_resolve_batch(const double* __restrict__ leaves_tree,
         return;
     }
 
-    const uint32_t lo     = tid * kLeavesStride;
+    const SizeType lo     = static_cast<SizeType>(tid) * kLeavesStride;
     const double c_t_cur  = leaves_tree[lo + 0];
     const double dc_t_cur = leaves_tree[lo + 1];
     const double s_t_cur  = leaves_tree[lo + 2];
@@ -571,7 +568,7 @@ __global__ void kernel_circ_taylor_ascend_resolve_batch(
     const double twenty_fourth_dt4     = dt2 * dt2 / 24.0;
     const double onehundred_twenty_dt5 = (dt2 * dt2 * dt) / 120.0;
 
-    const uint32_t lo   = tid * kLeavesStride;
+    const SizeType lo   = static_cast<SizeType>(tid) * kLeavesStride;
     const double c_cur  = leaves_tree[lo + 0];
     const double dc_cur = leaves_tree[lo + 1];
     const double s_cur  = leaves_tree[lo + 2];
@@ -621,7 +618,7 @@ __global__ void kernel_circ_taylor_ascend_resolve_batch(
     const uint32_t idx_f = utils::get_nearest_idx_analytical_device(
         f_new, param_limits[4].min, param_limits[4].max, n_freq_init);
 
-    const uint32_t out_idx = (iseg * n_leaves) + tid;
+    const SizeType out_idx = (static_cast<SizeType>(iseg) * n_leaves) + tid;
     param_indices[out_idx] = (idx_a * n_freq_init) + idx_f;
     phase_shift[out_idx] =
         utils::get_phase_idx_device(dt, f0, nbins, delay_rel);
@@ -653,7 +650,7 @@ __global__ void kernel_circ_taylor_transform_batch(
     const double twenty_fourth_dt4     = dt2 * dt2 / 24.0;
     const double onehundred_twenty_dt5 = (dt2 * dt2 * dt) / 120.0;
 
-    const uint32_t lo     = tid * kLeavesStride;
+    const SizeType lo     = static_cast<SizeType>(tid) * kLeavesStride;
     const double d5_val_i = leaves_tree[lo + 0];
     const double d5_err_i = leaves_tree[lo + 1];
     const double d4_val_i = leaves_tree[lo + 2];
@@ -787,6 +784,9 @@ circ_taylor_branch_batch_cuda(cuda::std::span<const double> leaves_tree,
                               memory::CUBScratchArena& scratch_ws,
                               cudaStream_t stream) {
     constexpr SizeType kLeavesStride = 14;
+    if (n_leaves == 0) {
+        return 0;
+    }
 
     // Pack [n_leaves_branched, branch_flags] into the 8-byte d_minmax_out
     // scratch slot (unused during branch) for a single 8-byte D2H copy.
@@ -877,10 +877,13 @@ circ_taylor_branch_batch_cuda(cuda::std::span<const double> leaves_tree,
         return n_leaves_branched;
     }
     // Init out_count = n_leaves_branched
-    cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(scratch_ws.d_reduce_out, &n_leaves_branched,
-                        sizeof(uint32_t), cudaMemcpyHostToDevice, stream),
-        "cudaMemcpyAsync failed");
+    uint32_t* const final_count_h =
+        scratch_ws.h_scalars + memory::CUBScratchArena::kReduceOut;
+    *final_count_h = static_cast<uint32_t>(n_leaves_branched);
+    cuda_utils::check_cuda_call(cudaMemcpyAsync(scratch_ws.d_reduce_out,
+                                                final_count_h, sizeof(uint32_t),
+                                                cudaMemcpyHostToDevice, stream),
+                                "cudaMemcpyAsync failed");
 
     const SizeType blocks_per_grid_3 =
         (n_leaves_branched + kThreadsPerBlock - 1) / kThreadsPerBlock;
@@ -894,8 +897,6 @@ circ_taylor_branch_batch_cuda(cuda::std::span<const double> leaves_tree,
     cuda_utils::check_last_cuda_error("Kernel 3 launch failed");
 
     // Sync + read back final count
-    uint32_t* const final_count_h =
-        scratch_ws.h_scalars + memory::CUBScratchArena::kReduceOut;
     cuda_utils::check_cuda_call(
         cudaMemcpyAsync(final_count_h, scratch_ws.d_reduce_out,
                         sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
@@ -926,6 +927,9 @@ void circ_taylor_validate_async_cuda(
     double validation_significance,
     cudaStream_t stream,
     double propagator_significance) {
+    if (n_leaves == 0) {
+        return;
+    }
     constexpr SizeType kThreadsPerBlock = 256;
     const auto blocks_per_grid =
         (n_leaves + kThreadsPerBlock - 1) / kThreadsPerBlock;
@@ -954,6 +958,9 @@ circ_taylor_validate_batch_cuda(cuda::std::span<const double> leaves_branch,
     circ_taylor_validate_async_cuda(
         leaves_branch, validation_mask, n_leaves, p_orb_min, omega_min_sq,
         x_mass_const, validation_significance, stream, propagator_significance);
+    if (n_leaves == 0) {
+        return 0;
+    }
 
     // Count number of passing profiles
     auto transform_it = thrust::make_transform_iterator(
@@ -994,6 +1001,9 @@ void circ_taylor_resolve_batch_cuda(
     SizeType n_leaves,
     double propagator_significance,
     cudaStream_t stream) {
+    if (n_leaves == 0) {
+        return;
+    }
     constexpr SizeType kThreadsPerBlock = 256;
     const auto blocks_per_grid =
         (n_leaves + kThreadsPerBlock - 1) / kThreadsPerBlock;
@@ -1025,6 +1035,9 @@ void circ_taylor_ascend_resolve_batch_cuda(
     SizeType n_segments,
     double propagator_significance,
     cudaStream_t stream) {
+    if (n_leaves == 0) {
+        return;
+    }
     constexpr SizeType kThreadsPerBlock = 256;
     const auto blocks_per_grid =
         (n_leaves + kThreadsPerBlock - 1) / kThreadsPerBlock;

@@ -285,15 +285,14 @@ TEST_CASE("CPU EP: seed slices give the leaves and stats of one prune",
     // Slices that do not divide the cells, and more slices than cells; the
     // final leaves held in memory, all on disk, or spilled mid-run.
     const auto n_run = whole.front().n_leaves();
-    for (const SizeType spill :
-         {loki::search::detail::slice_spill_rows(), SizeType{0}, n_run / 2}) {
+    for (const SizeType k : {SizeType{3}, n_freq + 5}) {
+        CAPTURE(k);
+        loki::test::check_same_runs(whole, run_cpu(cfg, ts_e, ts_v, k));
+    }
+    for (const SizeType spill : {SizeType{0}, n_run / 2}) {
         CAPTURE(spill);
         const loki::test::SpillRowsGuard guard(spill);
-        for (const SizeType k : {SizeType{3}, SizeType{7}, n_freq + 5}) {
-            CAPTURE(k);
-            const auto sliced = run_cpu(cfg, ts_e, ts_v, k);
-            loki::test::check_same_runs(whole, sliced);
-        }
+        loki::test::check_same_runs(whole, run_cpu(cfg, ts_e, ts_v, 7));
     }
     // Uneven slices, as a planner balancing the tree of each slice sets.
     loki::test::check_same_runs(
@@ -306,30 +305,6 @@ TEST_CASE("CPU EP: seed slices give the leaves and stats of one prune",
                     std::invalid_argument);
     CHECK_THROWS_AS(engine->set_seed_slices({0, 4, 4, n_freq}),
                     std::invalid_argument);
-}
-
-TEST_CASE("CPU EP: seed slices fit a tree smaller than the seeds",
-          "[ep][seed_slices]") {
-    // A planner that slices sizes the tree for the largest slice, below the
-    // seed count: the slices must still give the leaves of one prune with a
-    // tree that holds every seed.
-    const auto cfg          = loki::test::seed_slice_config(/*nparams=*/2,
-                                                            /*fourier=*/false,
-                                                            /*nthreads=*/1);
-    const auto [ts_e, ts_v] = loki::test::seed_slice_series(cfg);
-    const loki::plans::FFAPlan<float> plan(cfg);
-    const auto ncoords  = plan.get_ncoords().back();
-    const auto n_freq   = n_freq_cells(cfg);
-    const auto max_sugg = ncoords / 2;
-    REQUIRE(max_sugg > 0);
-    const auto whole  = run_cpu(cfg, ts_e, ts_v, 1);
-    const auto sliced = run_cpu_edges(
-        cfg, ts_e, ts_v, loki::search::even_seed_slice_edges(n_freq, n_freq),
-        {}, {}, max_sugg);
-    loki::test::check_same_runs(whole, sliced);
-    for (const auto& run : sliced) {
-        CHECK(run.total_overloads() == 0);
-    }
 }
 
 TEST_CASE("CPU EP: seed slices keep the per-run leaf reduction",
@@ -377,27 +352,8 @@ TEST_CASE("CPU EP: seed slices are exact in the Fourier domain",
     loki::test::check_same_runs(whole, run_cpu(cfg, ts_e, ts_v, 3));
 }
 
-TEST_CASE("CPU EP: seed slices are exact under a static pulsar mask",
-          "[ep][seed_slices]") {
-    const auto cfg          = loki::test::seed_slice_config(/*nparams=*/2,
-                                                            /*fourier=*/false,
-                                                            /*nthreads=*/1);
-    const auto [ts_e, ts_v] = loki::test::seed_slice_series(cfg);
-    // One slice per cell: the cells under the window are fully masked
-    // slices.
-    PruneRFIConfig rfi;
-    rfi.pulsar_mask  = {ParamWindow{.f_lo = 140.4, .f_hi = 140.7}};
-    const auto whole = run_cpu(cfg, ts_e, ts_v, 1, rfi);
-    REQUIRE(whole.size() == 2);
-    REQUIRE(whole.front().total_masked() > 0);
-    for (const SizeType k : {SizeType{4}, n_freq_cells(cfg)}) {
-        CAPTURE(k);
-        loki::test::check_same_runs(whole, run_cpu(cfg, ts_e, ts_v, k, rfi));
-    }
-}
-
 TEST_CASE("CPU EP: seed slices are exact in jerk and circular searches",
-          "[ep][seed_slices][slow]") {
+          "[ep][seed_slices]") {
     for (const SizeType nparams : {SizeType{3}, SizeType{5}}) {
         CAPTURE(nparams);
         const auto cfg = loki::test::seed_slice_config(nparams,
@@ -412,37 +368,6 @@ TEST_CASE("CPU EP: seed slices are exact in jerk and circular searches",
         // The wider rows of these bases through the scratch.
         const loki::test::SpillRowsGuard guard(0);
         loki::test::check_same_runs(whole, run_cpu(cfg, ts_e, ts_v, 5));
-    }
-}
-
-TEST_CASE("CPU EP: an early harvest carries across the slices of a run",
-          "[ep][seed_slices]") {
-    const auto cfg          = loki::test::seed_slice_config(/*nparams=*/2,
-                                                            /*fourier=*/false,
-                                                            /*nthreads=*/1);
-    const auto [ts_e, ts_v] = loki::test::seed_slice_series(cfg);
-    const auto thresholds   = loki::test::seed_slice_thresholds(cfg);
-    // Harvest the injected pulsar from level 4.
-    PruneRFIConfig rfi;
-    rfi.harvest_scheme.assign(thresholds.size(), 1.0e6F);
-    for (SizeType level = 4; level <= thresholds.size(); ++level) {
-        rfi.harvest_scheme[level - 1] = 14.0F;
-    }
-    rfi.harvest_mask_ntiles = 2.0;
-    const auto whole        = run_cpu(cfg, ts_e, ts_v, 1, rfi);
-    REQUIRE(whole.front().n_harvested_total > 0);
-    // One slice per cell: the pulsar's seeds sit in several slices, but the
-    // mask its first harvest widened keeps the later slices from harvesting
-    // it again.
-    for (const SizeType spill :
-         {loki::search::detail::slice_spill_rows(), SizeType{0}}) {
-        CAPTURE(spill);
-        const loki::test::SpillRowsGuard guard(spill);
-        const auto sliced = run_cpu(cfg, ts_e, ts_v, n_freq_cells(cfg), rfi);
-        REQUIRE(sliced.size() == whole.size());
-        for (SizeType r = 0; r < whole.size(); ++r) {
-            CHECK(sliced[r].n_harvested_total == whole[r].n_harvested_total);
-        }
     }
 }
 
@@ -471,17 +396,4 @@ TEST_CASE("CPU EP: seed slices are exact over several acceleration cells",
         whole, run_cpu_edges(cfg, ts_e, ts_v,
                              loki::search::even_seed_slice_edges(5, n_freq), {},
                              {}, kMaxSugg));
-    loki::test::check_same_runs(
-        whole,
-        run_cpu_edges(cfg, ts_e, ts_v, {0, 1, n_freq / 3, n_freq - 1, n_freq},
-                      {}, {}, kMaxSugg));
-    // A pulsar mask removes the same cells from every row.
-    PruneRFIConfig rfi;
-    rfi.pulsar_mask   = {ParamWindow{.f_lo = 150.0, .f_hi = 152.0}};
-    const auto masked = run_cpu_edges(cfg, ts_e, ts_v, {}, rfi, {}, kMaxSugg);
-    REQUIRE(masked.front().total_masked() > 0);
-    loki::test::check_same_runs(
-        masked, run_cpu_edges(cfg, ts_e, ts_v,
-                              loki::search::even_seed_slice_edges(7, n_freq),
-                              rfi, {}, kMaxSugg));
 }

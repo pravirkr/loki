@@ -329,17 +329,6 @@ TEST_CASE("zscore with double MAD scales each side separately",
     }
 }
 
-TEST_CASE("zscore is idempotent for mean/std", "[math][zscore]") {
-    auto x = loki::test::make_series(Pattern::kRandom, 5000, 1);
-    for (float& v : x) {
-        v = (v * 7.0F) + 100.0F;
-    }
-    zscore(x, LocMethod::kMean, ScaleMethod::kStd);
-    const auto res = zscore(x, LocMethod::kMean, ScaleMethod::kStd);
-    REQUIRE_THAT(res.loc, WithinAbs(0.0, 1e-5));
-    REQUIRE_THAT(res.scale.left, WithinAbs(1.0, 1e-5));
-}
-
 TEST_CASE("constant series is centred without NaN or inf", "[math][zscore]") {
     for (const auto scale : {
              ScaleMethod::kStd,

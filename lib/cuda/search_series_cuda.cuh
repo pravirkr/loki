@@ -8,8 +8,6 @@
 #include <span>
 #include <utility>
 
-#include "loki/common/types.hpp"
-
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/io/search_series_impl.hpp"
 
@@ -27,11 +25,7 @@ public:
           m_device(device_id) {}
 
     ~CudaSeriesStorage() override {
-        const cuda_utils::CudaSetDeviceGuard guard(m_device);
-        m_e.clear();
-        m_e.shrink_to_fit();
-        m_v.clear();
-        m_v.shrink_to_fit();
+        cuda_utils::release_on_device(m_device, m_e, m_v);
     }
 
     CudaSeriesStorage(const CudaSeriesStorage&)            = delete;

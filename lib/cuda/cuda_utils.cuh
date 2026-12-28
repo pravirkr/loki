@@ -1,17 +1,18 @@
 #pragma once
 
-#include <cstdint>
+#include <cassert>
 #include <exception>
+#include <memory>
+#include <optional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
-#include <variant>
 
 #include <cuda/std/span>
 #include <cuda_runtime.h>
-#include <curand.h>
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
 #include <thrust/device_vector.h>
@@ -24,138 +25,32 @@ namespace loki::cuda_utils {
 
 namespace detail {
 
-// Error code to string conversion
-constexpr std::string_view curand_error_string(curandStatus_t error) noexcept {
-    switch (error) {
-    case CURAND_STATUS_SUCCESS:
-        return "CURAND_STATUS_SUCCESS: No errors.";
-    case CURAND_STATUS_VERSION_MISMATCH:
-        return "CURAND_STATUS_VERSION_MISMATCH: Header file and linked library "
-               "version do not match.";
-    case CURAND_STATUS_NOT_INITIALIZED:
-        return "CURAND_STATUS_NOT_INITIALIZED: Generator not initialized.";
-    case CURAND_STATUS_ALLOCATION_FAILED:
-        return "CURAND_STATUS_ALLOCATION_FAILED: Memory allocation failed.";
-    case CURAND_STATUS_TYPE_ERROR:
-        return "CURAND_STATUS_TYPE_ERROR: Generator is wrong type.";
-    case CURAND_STATUS_OUT_OF_RANGE:
-        return "CURAND_STATUS_OUT_OF_RANGE: Argument out of range.";
-    case CURAND_STATUS_LENGTH_NOT_MULTIPLE:
-        return "CURAND_STATUS_LENGTH_NOT_MULTIPLE: Length requested is not a "
-               "multple of dimension.";
-    case CURAND_STATUS_DOUBLE_PRECISION_REQUIRED:
-        return "CURAND_STATUS_DOUBLE_PRECISION_REQUIRED: GPU does not have "
-               "double precision required by MRG32k3a.";
-    case CURAND_STATUS_LAUNCH_FAILURE:
-        return "CURAND_STATUS_LAUNCH_FAILURE: Kernel launch failure.";
-    case CURAND_STATUS_PREEXISTING_FAILURE:
-        return "CURAND_STATUS_PREEXISTING_FAILURE: Preexisting failure on "
-               "library entry.";
-    case CURAND_STATUS_INITIALIZATION_FAILED:
-        return "CURAND_STATUS_INITIALIZATION_FAILED: Initialization of CUDA "
-               "failed.";
-    case CURAND_STATUS_ARCH_MISMATCH:
-        return "CURAND_STATUS_ARCH_MISMATCH: Architecture mismatch, GPU does "
-               "not support requested feature.";
-    case CURAND_STATUS_INTERNAL_ERROR:
-        return "CURAND_STATUS_INTERNAL_ERROR: Internal library error.";
-    default:
-        return "Unknown cuRAND error";
-    }
-}
-
-/**
- * @brief Unified exception class for all CUDA-related library errors.
- */
+/// A failed CUDA runtime call, with its error string and call site.
 class CudaException : public std::runtime_error {
 public:
-    // Error type identification
-    enum class ErrorType : uint8_t { kCuda, kCurand };
-
-    // Constructor for cudaError_t
     explicit CudaException(
         cudaError_t code,
         std::string_view user_msg       = "",
         const std::source_location& loc = std::source_location::current())
         : std::runtime_error(format_error(code, user_msg, loc)),
-          m_error_code(code),
-          m_error_type(ErrorType::kCuda),
-          m_file(loc.file_name()),
-          m_line(loc.line()),
-          m_func(loc.function_name()),
-          m_user_msg(user_msg) {}
+          m_error_code(code) {}
 
-    // Constructor for curandStatus_t
-    explicit CudaException(
-        curandStatus_t code,
-        std::string_view user_msg       = "",
-        const std::source_location& loc = std::source_location::current())
-        : std::runtime_error(format_error(code, user_msg, loc)),
-          m_error_code(code),
-          m_error_type(ErrorType::kCurand),
-          m_file(loc.file_name()),
-          m_line(loc.line()),
-          m_func(loc.function_name()),
-          m_user_msg(user_msg) {}
-
-    [[nodiscard]] ErrorType error_type() const noexcept { return m_error_type; }
-    [[nodiscard]] const char* file() const noexcept { return m_file; }
-    [[nodiscard]] uint32_t line() const noexcept { return m_line; }
-    [[nodiscard]] const char* function() const noexcept { return m_func; }
-    [[nodiscard]] std::string_view user_message() const noexcept {
-        return m_user_msg;
-    }
-    template <typename T> [[nodiscard]] T code() const {
-        return std::get<T>(m_error_code);
-    }
-    // Get error string for the specific error type
-    [[nodiscard]] std::string error_string() const {
-        return std::visit(
-            [](auto&& error) -> std::string {
-                using T = std::decay_t<decltype(error)>;
-                if constexpr (std::is_same_v<T, cudaError_t>) {
-                    return cudaGetErrorString(error);
-                } else if constexpr (std::is_same_v<T, curandStatus_t>) {
-                    return std::string(curand_error_string(error));
-                }
-            },
-            m_error_code);
-    }
+    [[nodiscard]] cudaError_t code() const noexcept { return m_error_code; }
 
 private:
-    std::variant<cudaError_t, curandStatus_t> m_error_code;
-    ErrorType m_error_type;
-    const char* m_file;
-    uint32_t m_line;
-    const char* m_func;
-    std::string m_user_msg;
+    cudaError_t m_error_code;
 
-    // Generic error formatting using std::visit
-    template <typename ErrorCode>
-    static std::string format_error(ErrorCode code,
+    static std::string format_error(cudaError_t code,
                                     std::string_view user_msg,
                                     const std::source_location& loc) {
-        std::string library_name;
-        std::string error_desc;
-
-        if constexpr (std::is_same_v<ErrorCode, cudaError_t>) {
-            library_name = "CUDA";
-            error_desc   = cudaGetErrorString(code);
-        } else if constexpr (std::is_same_v<ErrorCode, curandStatus_t>) {
-            library_name = "cuRAND";
-            error_desc   = curand_error_string(code);
+        auto message =
+            fmt::format("CUDA Error [{}]: {} in {} ({}:{})",
+                        static_cast<int>(code), cudaGetErrorString(code),
+                        loc.function_name(), loc.file_name(), loc.line());
+        if (!user_msg.empty()) {
+            message += fmt::format(": {}", user_msg);
         }
-
-        auto base_msg = fmt::format("{} Error [{}]: {}", library_name,
-                                    static_cast<int>(code), error_desc);
-
-        return user_msg.empty()
-                   ? fmt::format("{} in {} ({}:{})", base_msg,
-                                 loc.function_name(), loc.file_name(),
-                                 loc.line())
-                   : fmt::format("{} in {} ({}:{}): {}", base_msg,
-                                 loc.function_name(), loc.file_name(),
-                                 loc.line(), user_msg);
+        return message;
     }
 };
 
@@ -169,15 +64,6 @@ check_cuda_call(cudaError_t result,
                 std::string_view msg     = "",
                 std::source_location loc = std::source_location::current()) {
     if (result != cudaSuccess) {
-        throw detail::CudaException(result, msg, loc);
-    }
-}
-
-inline void
-check_curand_call(curandStatus_t result,
-                  std::string_view msg     = "",
-                  std::source_location loc = std::source_location::current()) {
-    if (result != CURAND_STATUS_SUCCESS) {
         throw detail::CudaException(result, msg, loc);
     }
 }
@@ -213,18 +99,6 @@ public:
         return instance;
     }
 
-    // Force refresh (useful after external device changes)
-    static void force_refresh() {
-        thread_local CudaDeviceContext instance;
-        instance.refresh();
-    }
-
-    // Accessors - zero cost, just reads cached values
-    [[nodiscard]] int get_device_id() const noexcept { return m_device_id; }
-    [[nodiscard]] const cudaDeviceProp& get_properties() const noexcept {
-        return m_props;
-    }
-
     [[nodiscard]] SizeType get_max_shared_memory() const noexcept {
         return m_props.sharedMemPerBlock;
     }
@@ -233,25 +107,6 @@ public:
     /// (cudaFuncAttributeMaxDynamicSharedMemorySize).
     [[nodiscard]] SizeType get_max_shared_memory_optin() const noexcept {
         return m_props.sharedMemPerBlockOptin;
-    }
-
-    [[nodiscard]] int get_max_threads_per_block() const noexcept {
-        return m_props.maxThreadsPerBlock;
-    }
-
-    [[nodiscard]] const int* get_max_threads_dim() const noexcept {
-        return m_props.maxThreadsDim;
-    }
-
-    [[nodiscard]] const int* get_max_grid_size() const noexcept {
-        return m_props.maxGridSize;
-    }
-
-    [[nodiscard]] std::string get_device_info() const {
-        return fmt::format(
-            "Device {}: {} (CC {}.{}), Mem: {} MiB, Shared Mem: {} bytes",
-            m_device_id, m_props.name, m_props.major, m_props.minor,
-            m_props.totalGlobalMem >> 20U, m_props.sharedMemPerBlock);
     }
 
     /**
@@ -342,9 +197,8 @@ inline void set_device(int device_id) {
     check_cuda_call(cudaSetDevice(device_id),
                     fmt::format("cudaSetDevice({}) failed", device_id));
 
+    // CudaDeviceContext::get() refreshes itself when this changes.
     current = device_id;
-    // Force context refresh after device switch
-    CudaDeviceContext::force_refresh();
 }
 
 /**
@@ -407,11 +261,146 @@ template <typename F> void free_on_device(int device_id, F&& release) noexcept {
     }
 }
 
-// Standalone utility functions that use cached context
-[[nodiscard]] inline std::string get_device_info() {
-    return CudaDeviceContext::get().get_device_info();
+/// Frees the device memory held by @p members, with @p device_id current: each
+/// is moved from and left empty. For the destructors of their owners, which
+/// must first wait for the work that uses them.
+template <typename... Ts>
+void release_on_device(int device_id, Ts&... members) noexcept {
+    free_on_device(device_id,
+                   [&] { (static_cast<void>(Ts(std::move(members))), ...); });
 }
 
+/**
+ * @brief Waits for a stream while an exception unwinds; on a normal exit the
+ * caller has synchronized. Declare it after the buffers the queued work uses,
+ * so that they outlive that work.
+ */
+class DrainOnUnwind {
+public:
+    explicit DrainOnUnwind(cudaStream_t stream) noexcept
+        : m_stream(stream),
+          m_exceptions(std::uncaught_exceptions()) {}
+    ~DrainOnUnwind() {
+        if (std::uncaught_exceptions() > m_exceptions) {
+            (void)cudaStreamSynchronize(m_stream);
+            (void)cudaGetLastError();
+        }
+    }
+    DrainOnUnwind(const DrainOnUnwind&)            = delete;
+    DrainOnUnwind& operator=(const DrainOnUnwind&) = delete;
+    DrainOnUnwind(DrainOnUnwind&&)                 = delete;
+    DrainOnUnwind& operator=(DrainOnUnwind&&)      = delete;
+
+private:
+    cudaStream_t m_stream;
+    int m_exceptions;
+};
+
+/// Owner of a CUDA event.
+struct EventDestroy {
+    void operator()(cudaEvent_t event) const noexcept {
+        (void)cudaEventDestroy(event);
+    }
+};
+using UniqueEvent =
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventDestroy>;
+
+/// A new event without timing, on the current device.
+[[nodiscard]] inline UniqueEvent
+create_event(std::string_view what    = "cudaEventCreate failed",
+             std::source_location loc = std::source_location::current()) {
+    cudaEvent_t event = nullptr;
+    check_cuda_call(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
+                    what, loc);
+    return UniqueEvent(event);
+}
+
+/**
+ * @brief Move-only holder of a CUDA stream: an owned one (create), or one that
+ * belongs to the caller (borrow). An owned stream is drained and destroyed on
+ * its own device, so work it still runs finishes before buffers declared
+ * earlier are freed.
+ */
+class ScopedStream {
+public:
+    ScopedStream() = default;
+
+    /// A new stream on @p device_id. @p what names the caller in the error.
+    [[nodiscard]] static ScopedStream
+    create(int device_id,
+           unsigned flags           = cudaStreamDefault,
+           std::string_view what    = "cudaStreamCreate failed",
+           std::source_location loc = std::source_location::current()) {
+        const CudaSetDeviceGuard device_guard(device_id);
+        ScopedStream out;
+        check_cuda_call(cudaStreamCreateWithFlags(&out.m_stream, flags), what,
+                        loc);
+        out.m_device_id = device_id;
+        out.m_owned     = true;
+        return out;
+    }
+
+    /// The caller's @p stream, which must not be null and must outlive this.
+    /// @p what is the error of a null one.
+    [[nodiscard]] static ScopedStream borrow(cudaStream_t stream,
+                                             std::string_view what) {
+        if (stream == nullptr) {
+            throw std::invalid_argument(std::string(what));
+        }
+        ScopedStream out;
+        out.m_stream = stream;
+        return out;
+    }
+
+    ~ScopedStream() { reset(); }
+    ScopedStream(const ScopedStream&)            = delete;
+    ScopedStream& operator=(const ScopedStream&) = delete;
+    ScopedStream(ScopedStream&& other) noexcept
+        : m_stream(std::exchange(other.m_stream, nullptr)),
+          m_device_id(other.m_device_id),
+          m_owned(std::exchange(other.m_owned, false)) {}
+    ScopedStream& operator=(ScopedStream&& other) noexcept {
+        if (this != &other) {
+            reset();
+            m_stream    = std::exchange(other.m_stream, nullptr);
+            m_device_id = other.m_device_id;
+            m_owned     = std::exchange(other.m_owned, false);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] cudaStream_t get() const noexcept {
+        assert(m_stream != nullptr && "ScopedStream holds no stream");
+        return m_stream;
+    }
+
+    /// Drains and destroys an owned stream; never throws, since it runs while
+    /// an exception unwinds.
+    void reset() noexcept {
+        if (m_owned && m_stream != nullptr) {
+            std::optional<CudaSetDeviceGuard> device_guard;
+            try {
+                device_guard.emplace(m_device_id);
+            } catch (const std::exception& e) {
+                spdlog::warn("Could not select CUDA device {} to destroy a "
+                             "stream: {}",
+                             m_device_id, e.what());
+            }
+            (void)cudaStreamSynchronize(m_stream);
+            (void)cudaStreamDestroy(m_stream);
+            (void)cudaGetLastError();
+        }
+        m_stream = nullptr;
+        m_owned  = false;
+    }
+
+private:
+    cudaStream_t m_stream{nullptr};
+    int m_device_id{0};
+    bool m_owned{false};
+};
+
+// Standalone utility functions that use cached context
 [[nodiscard]] inline SizeType get_max_shared_memory() {
     return CudaDeviceContext::get().get_max_shared_memory();
 }

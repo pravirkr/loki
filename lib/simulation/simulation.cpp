@@ -34,9 +34,9 @@ void generate_folded_profile(std::span<float> profile,
 
     // Calculate profile using wrapped phases
     std::ranges::transform(phase, output.begin(), [sigma, center](float p) {
-        const float wrapped_phase = std::fmod(p - center + 0.5F, 1.0F) - 0.5F;
-        return std::exp(-(wrapped_phase * wrapped_phase) /
-                        (2.0F * sigma * sigma));
+        float diff = p - center;
+        diff -= std::round(diff);
+        return std::exp(-(diff * diff) / (2.0F * sigma * sigma));
     });
 
     // Normalize by max value

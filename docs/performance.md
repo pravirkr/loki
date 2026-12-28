@@ -15,9 +15,10 @@ the FFA and EP workloads and the comparison tools).
 
 - Freeze golden runs with injected pulses before a cycle. The harness
   (`bench/scripts/golden_runs/`: `run_golden.sh` runs seeded FFA and EP
-  searches on cpu and cuda, `compare_h5.py` compares two output trees file
-  by file) does not overflow the EP world tree, so a change to the trimming
-  path needs its own check.
+  searches on cpu and cuda, `compare_h5.py` compares two output trees object
+  by object) overflows the EP world tree in two cases: a circular search,
+  compared by invariants on CUDA, and a Taylor search with exact score ties at
+  the trimming cutoff, compared bit for bit.
 - A change that keeps the arithmetic (layout, fusion with identical
   operations, host work, memory model) **must stay bit-exact**, proven by a
   unit test.
@@ -224,6 +225,20 @@ the FFA and EP workloads and the comparison tools).
   ms with atomics, 215 ms serial), at 64 frequencies and 256 bins 29.9 ms
   (22.7 ms with atomics).
 
+- The bound that skips final CPU FFA tiles is a true upper bound. With the
+  last two levels fused, a tile is merged and scored only if a bound from its
+  two parents reaches the threshold. The earlier bound took the variance as
+  uniform across a profile and lost pulses in bins of low variance (N = 4:
+  bound 8.66 for a score of 9.84). It now takes each variance factor at the
+  corner of the tile's variance range that is worst for the sign of its sum,
+  and applies to `boxcar_glrt` only. On 2^20 samples of white noise with one
+  pulsar, 80-160 Hz, `|a| <= 400 m/s^2`, 64 bins, one core of an EPYC 9654,
+  the detections are the same and fewer of the 1.43 M final profiles are
+  scored: 0.23 M against 0.39 M in the Fourier domain (0.74 s against 0.80
+  s), 128 against 33,000 in the time domain (0.30 s in both).
+  `std::max({a, b, c})` instead of two pairwise calls in the innermost loop
+  cost 25%.
+
 ## Deferred, with the reason
 
 | Item | Why deferred |
@@ -250,9 +265,8 @@ line; before the fix it is the wall time less the sweep. Detections,
 clusters and candidates are bit-identical between the two builds. The
 candidate stage is still about 70 % of the run; clustering steps that move
 floats (a 2-D index, closed-form roots) are the next option if that
-matters. On the stress fixture (4965 trials of one source,
-`tests/cpp/api/candidates_stress_t.cpp`) the clustering went from 1.40 s to
-0.043 s on an M-series laptop, bit-identical.
+matters. On 4965 trials of one source the clustering went from 1.40 s to 0.043 s on an
+M-series laptop, bit-identical.
 
 `ep_production_cuda.py` reports the split (`sweep_s`, `post_sweep_s`) and
 runs the candidate stage with the CLI's default `[candidates]`. It feeds
@@ -271,9 +285,8 @@ at every recursion level and a 64-step bisection per sign change. The fix
 (bit-exact, see `lib/search/candidates.cpp`): fixed-size stack storage for
 the polynomials, and a lower bound on the span from the endpoint values that
 rejects most pairs before any root is found. The lower bound never changes a
-link decision. `tests/cpp/api/candidates_stress_t.cpp` checks the result
-against references computed in the same process (pairwise closure, anchored
-assignment, phase extents). The bit-identity to the previous implementation
+link decision. `tests/cpp/api/candidates_t.cpp` checks the result against
+the full pairwise graph. The bit-identity to the previous implementation
 was verified by fingerprint when the fix was made; that pattern is platform-
 specific (it differs on a no-FMA clang build), so it is not asserted in CI.
 

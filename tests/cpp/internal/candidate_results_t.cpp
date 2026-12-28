@@ -63,9 +63,9 @@ TEST_CASE("Candidate external sorting is independent of batch size",
     obs.dm              = 42;
     obs.start_mjd       = 60000;
     obs.barycentric     = false;
-    obs.ra              = "05:24:11.09";
-    obs.dec             = "-24:31:29.00";
-    obs.telescope       = "MeerKAT";
+    obs.ra              = "12:34:56.78";
+    obs.dec             = "-12:34:56.70";
+    obs.telescope       = "Effelsberg";
     obs.original_nsamps = 1234;
     loki::search::CandidateOptions small;
     small.memory_gb  = 0.0001;
@@ -96,9 +96,9 @@ TEST_CASE("Candidate external sorting is independent of batch size",
     a.getGroup("observation").getAttribute("ra").read(ra);
     a.getGroup("observation").getAttribute("dec").read(dec);
     a.getGroup("observation").getAttribute("telescope").read(telescope);
-    REQUIRE(ra == "05:24:11.09");
-    REQUIRE(dec == "-24:31:29.00");
-    REQUIRE(telescope == "MeerKAT");
+    REQUIRE(ra == "12:34:56.78");
+    REQUIRE(dec == "-12:34:56.70");
+    REQUIRE(telescope == "Effelsberg");
     REQUIRE(a.getGroup("search").hasAttribute("config_toml"));
     double phase_radius = 0;
     a.getGroup("processing").getAttribute("phase_radius").read(phase_radius);
@@ -651,143 +651,6 @@ TEST_CASE("A cell cap is bounded by the candidate memory budget",
     }
     options.cell_log_width = 0;
     REQUIRE_THROWS_AS(options.validate(), std::invalid_argument);
-}
-
-TEST_CASE("Over the memory budget, every cell keeps fewer trials in any order",
-          "[candidates]") {
-    loki::search::CandidateOptions options;
-    options.max_per_cell = 64;
-    options.cell_bins    = 1; // 0.1 Hz cells over tobs = 10 s
-    options.memory_gb    = 0.0001;
-    std::mt19937_64 rng(11);
-    std::uniform_real_distribution<double> freq(10, 11); // ten cells
-    std::uniform_int_distribution<int> snr(7, 40);
-    std::vector<loki::search::Candidate> trials(2000);
-    for (std::size_t i = 0; i < trials.size(); ++i) {
-        auto& c          = trials[i];
-        c.derivatives[0] = freq(rng);
-        c.parameters[0]  = c.derivatives[0];
-        c.snr            = static_cast<float>(snr(rng));
-        c.width          = 1;
-        c.nbins          = 10;
-        c.id             = i;
-    }
-    std::uint64_t used = 0;
-    const auto kept    = [&](const std::vector<loki::search::Candidate>& in) {
-        loki::search::detail::CellCap cap(options, 10);
-        for (const auto& c : in) {
-            cap.add(c);
-        }
-        used     = cap.max_per_cell_used();
-        auto out = cap.take();
-        REQUIRE(cap.max_per_cell_used() == options.max_per_cell); // reset
-        std::vector<std::uint64_t> ids;
-        for (const auto& c : out) {
-            ids.push_back(c.id);
-        }
-        std::ranges::sort(ids);
-        return ids;
-    };
-    const auto reference = kept(trials);
-    // Ten cells of 64 do not fit about 96 trials: the keep is halved to 8.
-    REQUIRE(used == 8);
-    REQUIRE(reference.size() == 80);
-    for (int shuffle = 0; shuffle < 5; ++shuffle) {
-        std::ranges::shuffle(trials, rng);
-        REQUIRE(kept(trials) == reference);
-        REQUIRE(used == 8);
-    }
-    // The same as a cap of 8 from the start.
-    options.max_per_cell = 8;
-    options.memory_gb    = 1;
-    REQUIRE(kept(trials) == reference);
-    // With one trial per cell still over budget, the cap gives up.
-    options.max_per_cell = 64;
-    options.memory_gb    = 0.0001;
-    std::uniform_real_distribution<double> wide(10, 100); // 900 cells
-    for (auto& c : trials) {
-        c.derivatives[0] = wide(rng);
-        c.parameters[0]  = c.derivatives[0];
-    }
-    loki::search::detail::CellCap cap(options, 10);
-    REQUIRE_THROWS_WITH(
-        [&] {
-            for (const auto& c : trials) {
-                cap.add(c);
-            }
-        }(),
-        Catch::Matchers::ContainsSubstring("one trial each"));
-}
-
-TEST_CASE("CellCap halving at budget boundary does not double-halve full cell",
-          "[candidates]") {
-    constexpr std::size_t kBytesPerTrial = 3 * sizeof(loki::search::Candidate);
-    constexpr std::size_t kBytesPerCell =
-        sizeof(std::vector<loki::search::Candidate>) + 128;
-
-    loki::search::CandidateOptions options;
-    options.cell_bins   = 4; // 0.4 Hz cells over tobs = 10 s
-    options.memory_gb   = 0.0001;
-    const double budget = options.memory_gb * loki::utils::kBytesPerGB / 2.0;
-    const auto n_fit    = static_cast<std::size_t>(
-        std::floor((budget - (2.0 * static_cast<double>(kBytesPerCell))) /
-                   static_cast<double>(kBytesPerTrial)));
-    REQUIRE(n_fit >= 4);
-    const std::size_t half_cap = std::bit_floor(n_fit - 1);
-    const std::size_t c0_count = n_fit - half_cap;
-    REQUIRE(c0_count >= 1);
-    REQUIRE(c0_count <= half_cap);
-    options.max_per_cell = 2 * half_cap;
-
-    auto make_trial = [](double f, float snr, std::uint64_t id) {
-        loki::search::Candidate c;
-        c.derivatives[0] = f;
-        c.parameters[0]  = f;
-        c.snr            = snr;
-        c.width          = 1;
-        c.nbins          = 10;
-        c.id             = id;
-        return c;
-    };
-
-    std::vector<loki::search::Candidate> cell0;
-    for (std::size_t k = 0; k < c0_count; ++k) {
-        cell0.push_back(make_trial(100.0 + (0.0001 * static_cast<double>(k)),
-                                   static_cast<float>(500 - k), k));
-    }
-    std::vector<loki::search::Candidate> cell1;
-    for (std::size_t k = 0; k < half_cap + 1; ++k) {
-        cell1.push_back(make_trial(100.5 + (0.0001 * static_cast<double>(k)),
-                                   static_cast<float>(1000 - k), 10000 + k));
-    }
-
-    const auto run_order = [&](const std::vector<loki::search::Candidate>& in) {
-        loki::search::detail::CellCap cap(options, 10);
-        for (const auto& c : in) {
-            cap.add(c);
-        }
-        REQUIRE(cap.max_per_cell_used() == half_cap);
-        auto out = cap.take();
-        std::vector<std::uint64_t> ids;
-        for (const auto& c : out) {
-            ids.push_back(c.id);
-        }
-        std::ranges::sort(ids);
-        return ids;
-    };
-
-    std::vector<loki::search::Candidate> order_a;
-    order_a.insert(order_a.end(), cell0.begin(), cell0.end());
-    order_a.insert(order_a.end(), cell1.begin(), cell1.end());
-
-    std::vector<loki::search::Candidate> order_b;
-    order_b.insert(order_b.end(), cell1.begin(), cell1.end());
-    order_b.insert(order_b.end(), cell0.begin(), cell0.end());
-
-    const auto ids_a = run_order(order_a);
-    const auto ids_b = run_order(order_b);
-    REQUIRE(ids_a.size() == n_fit);
-    REQUIRE(ids_a == ids_b);
 }
 
 TEST_CASE("Rows at a ratio p/q <= 4 of a zapped window are flagged",

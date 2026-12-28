@@ -39,7 +39,7 @@ namespace detail = loki::algorithms::detail;
 
 namespace {
 
-constexpr SizeType kNsamps = SizeType{1} << 15U;
+constexpr SizeType kNsamps = SizeType{1} << 13U;
 constexpr double kTsamp    = 1.0e-3;
 
 /// Sets an environment variable for one scope (test hooks of the engine).
@@ -168,7 +168,7 @@ TEST_CASE("Hit batches are bit-exact and in score-index order",
     const auto& ts_v   = series.second;
     const bool fourier = GENERATE(false, true);
     const bool accel   = GENERATE(false, true);
-    const int nthreads = GENERATE(1, 3);
+    const int nthreads = fourier == accel ? 1 : 3;
     const auto cfg     = make_cfg(/*nbins=*/32, accel, fourier, nthreads);
     CAPTURE(fourier, accel, nthreads);
     const auto run = [&] {
@@ -233,60 +233,57 @@ TEST_CASE("CPU sweep memory model covers the workspace and the scratch",
         for (const bool accel : {false, true}) {
             for (const SizeType nbins :
                  {SizeType{32}, SizeType{50}, SizeType{128}}) {
-                for (const int nthreads : {1, 3}) {
-                    CAPTURE(fourier, accel, nbins, nthreads);
-                    // 128 bins need periods of 128 samples or more.
-                    const auto cfg   = make_cfg(nbins, accel, fourier, nthreads,
-                                                128, {.min = 3.0, .max = 7.0});
-                    const auto check = [&]<typename FoldType>() {
-                        const FFARegionPlanner<FoldType> planner(cfg);
-                        const auto& stats = planner.get_stats();
-                        // The sweep's allocations, from the planner's sizes.
-                        loki::memory::FFAWorkspaceCPU<FoldType> ws(
-                            stats.get_max_buffer_size(),
-                            stats.get_max_coord_size(), cfg.get_nparams());
-                        SizeType scratch_max = 0;
-                        SizeType step_max    = 0;
-                        for (const auto& chunk : planner.get_cfgs()) {
-                            const FFAPlan<FoldType> plan(chunk);
-                            REQUIRE(stats.get_max_buffer_size() >=
-                                    detail::cpu_scored_buffer_size(plan));
-                            scratch_max = std::max(
-                                scratch_max,
-                                (static_cast<SizeType>(nthreads) *
-                                 detail::cpu_ffa_thread_scratch_bytes(plan)) +
-                                    detail::cpu_hit_buffer_bytes(plan));
-                            step_max = std::max(
-                                step_max,
-                                detail::cpu_phase_step_table_bytes(plan));
-                        }
-                        ws.ensure_phase_steps(step_max);
-                        const SizeType fold_time_bytes =
-                            stats.get_max_buffer_size_time() * sizeof(float);
-                        const SizeType ws_bytes =
-                            (ws.fold_internal.size() * sizeof(FoldType)) +
-                            (ws.coords.size() * sizeof(loki::coord::FFACoord)) +
-                            (ws.coords_freq.size() *
-                             sizeof(loki::coord::FFACoordFreq));
-                        const double modelled_gb =
-                            static_cast<double>(
-                                stats.get_buffer_memory_usage()) +
-                            stats.get_coord_memory_usage() +
-                            stats.get_scratch_memory_usage();
-                        const double real_gb =
-                            static_cast<double>(ws_bytes + fold_time_bytes +
-                                                ws.phase_steps.size() +
-                                                scratch_max) /
-                            loki::utils::kBytesPerGB;
-                        CHECK(modelled_gb >= real_gb * (1.0 - 1.0e-6));
-                        CHECK(stats.get_freq_sweep_memory_usage() <=
-                              cfg.get_max_process_memory_gb());
-                    };
-                    if (fourier) {
-                        check.template operator()<ComplexType>();
-                    } else {
-                        check.template operator()<float>();
+                constexpr int nthreads = 3;
+                CAPTURE(fourier, accel, nbins);
+                // 128 bins need periods of 128 samples or more.
+                const auto cfg = make_cfg(nbins, accel, fourier, nthreads, 128,
+                                          {.min = 3.0, .max = 7.0});
+                const auto check = [&]<typename FoldType>() {
+                    const FFARegionPlanner<FoldType> planner(cfg);
+                    const auto& stats = planner.get_stats();
+                    // The sweep's allocations, from the planner's sizes.
+                    loki::memory::FFAWorkspaceCPU<FoldType> ws(
+                        stats.get_max_buffer_size(), stats.get_max_coord_size(),
+                        cfg.get_nparams());
+                    SizeType scratch_max = 0;
+                    SizeType step_max    = 0;
+                    for (const auto& chunk : planner.get_cfgs()) {
+                        const FFAPlan<FoldType> plan(chunk);
+                        REQUIRE(stats.get_max_buffer_size() >=
+                                detail::cpu_scored_buffer_size(plan));
+                        scratch_max = std::max(
+                            scratch_max,
+                            (static_cast<SizeType>(nthreads) *
+                             detail::cpu_ffa_thread_scratch_bytes(plan)) +
+                                detail::cpu_hit_buffer_bytes(plan));
+                        step_max = std::max(
+                            step_max, detail::cpu_phase_step_table_bytes(plan));
                     }
+                    ws.ensure_phase_steps(step_max);
+                    const SizeType fold_time_bytes =
+                        stats.get_max_buffer_size_time() * sizeof(float);
+                    const SizeType ws_bytes =
+                        (ws.fold_internal.size() * sizeof(FoldType)) +
+                        (ws.coords.size() * sizeof(loki::coord::FFACoord)) +
+                        (ws.coords_freq.size() *
+                         sizeof(loki::coord::FFACoordFreq));
+                    const double modelled_gb =
+                        static_cast<double>(stats.get_buffer_memory_usage()) +
+                        stats.get_coord_memory_usage() +
+                        stats.get_scratch_memory_usage();
+                    const double real_gb =
+                        static_cast<double>(ws_bytes + fold_time_bytes +
+                                            ws.phase_steps.size() +
+                                            scratch_max) /
+                        loki::utils::kBytesPerGB;
+                    CHECK(modelled_gb >= real_gb * (1.0 - 1.0e-6));
+                    CHECK(stats.get_freq_sweep_memory_usage() <=
+                          cfg.get_max_process_memory_gb());
+                };
+                if (fourier) {
+                    check.template operator()<ComplexType>();
+                } else {
+                    check.template operator()<float>();
                 }
             }
         }

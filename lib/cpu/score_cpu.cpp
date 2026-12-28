@@ -50,7 +50,8 @@ void snr_boxcar_3d_cpu(std::span<const float> folds,
                        std::span<float> scores,
                        SizeType nprofiles,
                        SizeType nbins,
-                       int nthreads) {
+                       int nthreads,
+                       ScoreMode score_mode) {
     const auto nwidths = widths.size();
     error_check::check_equal(folds.size(), (nprofiles * 2 * nbins),
                              "snr_boxcar_3d: folds size does not match");
@@ -63,7 +64,7 @@ void snr_boxcar_3d_cpu(std::span<const float> folds,
     float* scores_ptr         = scores.data();
     const SizeType* width_ptr = widths.data();
     if (nthreads == 1) {
-        BoxcarScorer3D scorer(nbins, width_ptr, nwidths);
+        BoxcarScorer3D scorer(nbins, width_ptr, nwidths, score_mode);
         scorer.score(folds_ptr, nprofiles,
                      [scores_ptr, nwidths](SizeType p, SizeType iw, float snr) {
                          scores_ptr[(p * nwidths) + iw] = snr;
@@ -71,14 +72,15 @@ void snr_boxcar_3d_cpu(std::span<const float> folds,
         return;
     }
 #pragma omp parallel num_threads(nthreads) default(none)                       \
-    firstprivate(folds_ptr, scores_ptr, width_ptr, nprofiles, nbins, nwidths)
+    firstprivate(folds_ptr, scores_ptr, width_ptr, nprofiles, nbins, nwidths,  \
+                     score_mode)
     {
         // Contiguous blocks of whole profile groups per thread.
         const auto tid   = static_cast<SizeType>(omp_get_thread_num());
         const auto nthr  = static_cast<SizeType>(omp_get_num_threads());
         const auto begin = (nprofiles * tid) / nthr;
         const auto end   = (nprofiles * (tid + 1)) / nthr;
-        BoxcarScorer3D scorer(nbins, width_ptr, nwidths);
+        BoxcarScorer3D scorer(nbins, width_ptr, nwidths, score_mode);
         float* out = scores_ptr + (begin * nwidths);
         scorer.score(folds_ptr + (begin * 2 * nbins), end - begin,
                      [out, nwidths](SizeType p, SizeType iw, float snr) {

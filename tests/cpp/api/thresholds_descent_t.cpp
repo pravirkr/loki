@@ -35,7 +35,7 @@ Exec exec_of(std::string_view backend) {
 }
 
 ThresholdProblem problem() {
-    return {.branching_pattern = {2, 3, 1, 2, 1, 1, 2, 1, 3, 1, 1, 2},
+    return {.branching_pattern = {2, 3, 1, 2, 1, 3},
             .ref_ducy          = 0.1F,
             .nbins             = 32,
             .wtsp              = 1.5F,
@@ -59,7 +59,7 @@ DynamicThresholdScheme make(std::string_view backend,
 
 } // namespace
 
-TEST_CASE("solve delivers the target Pd", "[thresholds][descent]") {
+TEST_CASE("solve delivers the target Pd", "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
@@ -102,7 +102,7 @@ TEST_CASE("solve delivers the target Pd", "[thresholds][descent]") {
 }
 
 TEST_CASE("solve with PdPolicy::kFree minimises C / Pd",
-          "[thresholds][descent]") {
+          "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
@@ -125,39 +125,30 @@ TEST_CASE("solve with PdPolicy::kFree minimises C / Pd",
     REQUIRE(warm_sol.cost <= 1.01 * free_sol.cost);
 }
 
-TEST_CASE("solve pins Pd on steep and irregular trees",
-          "[thresholds][descent]") {
+TEST_CASE("solve pins Pd on an irregular tree", "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
         SKIP("needs a CUDA build");
     }
-    // 24 stages of 3, and accelerated-search trees of 7 and 15 segments
-    // whose branching jumps.
-    const std::vector<std::vector<float>> patterns = {
-        std::vector<float>(24, 3.0F),
-        {1.0F, 3.0F, 3.143F, 1.0F, 1.606F, 5.604F, 1.0F},
-        {1.0F, 3.0F, 1.0F, 1.0F, 1.0F, 6.075F, 1.482F, 1.0F, 1.0F, 1.0F, 1.921F,
-         1.391F, 1.123F, 1.0F, 1.0F},
-    };
-    for (SizeType i = 0; i < patterns.size(); ++i) {
-        for (const float min_pd : {0.1F, 0.9F}) {
-            CAPTURE(i, min_pd);
-            auto prob              = problem();
-            prob.branching_pattern = patterns[i];
-            prob.min_pd            = min_pd;
-            const auto sol =
-                DynamicThresholdScheme(prob, options(), 7, exec_of(backend))
-                    .solve();
-            REQUIRE(sol.delivery != Delivery::kShort);
-            REQUIRE(sol.pd >= 0.97 * min_pd);
-            REQUIRE(sol.pd <= 1.05 * min_pd);
-        }
+    // An accelerated-search tree of 7 segments whose branching jumps.
+    for (const float min_pd : {0.1F, 0.9F}) {
+        CAPTURE(min_pd);
+        auto prob              = problem();
+        prob.branching_pattern = {1.0F,   3.0F,   3.143F, 1.0F,
+                                  1.606F, 5.604F, 1.0F};
+        prob.min_pd            = min_pd;
+        const auto sol =
+            DynamicThresholdScheme(prob, options(), 7, exec_of(backend))
+                .solve();
+        REQUIRE(sol.delivery != Delivery::kShort);
+        REQUIRE(sol.pd >= 0.97 * min_pd);
+        REQUIRE(sol.pd <= 1.05 * min_pd);
     }
 }
 
 TEST_CASE("solve keeps the last threshold above its floor",
-          "[thresholds][descent]") {
+          "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {

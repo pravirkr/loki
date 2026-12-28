@@ -27,6 +27,7 @@
 #include "loki/algorithms/regions.hpp"
 #include "loki/common/backend.hpp"
 #include "loki/common/coord.hpp"
+#include "loki/common/interrupt.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
@@ -990,9 +991,16 @@ public:
             // forecast is part of the cache key, and a forecast change bumps
             // kEPMemoryModelVersion. Replaying the forecast here cost ~0.4 s
             // per load.
-            SizeType ncoords = plan.get_ncoords().back();
+            const SizeType ncoords = plan.get_ncoords().back();
             if (chunk_grp.hasAttribute("ncoords")) {
-                chunk_grp.getAttribute("ncoords").read(ncoords);
+                SizeType cached_ncoords{};
+                chunk_grp.getAttribute("ncoords").read(cached_ncoords);
+                if (cached_ncoords != ncoords) {
+                    throw std::invalid_argument(fmt::format(
+                        "EPRegionPlanner: cache mismatch for chunk_{:04d} "
+                        "'ncoords' ({} in the file, {} in this plan)",
+                        i, cached_ncoords, ncoords));
+                }
             }
             search::check_seed_slice_edges(
                 seed_slice_edges, plan.get_param_counts().back().back());
@@ -1180,6 +1188,7 @@ private:
         designs.reserve(ffa_regions.size());
         std::vector<float> chain_zscores;
         for (const auto& region : ffa_regions) {
+            loki::check_interrupt();
             if (region.f_end <= region.f_start) {
                 continue;
             }

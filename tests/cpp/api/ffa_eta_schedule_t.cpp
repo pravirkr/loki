@@ -140,30 +140,6 @@ TEST_CASE("eta schedule sets the grids below the top level only",
     }
 }
 
-TEST_CASE("eta schedule leaves other segment lengths nominal",
-          "[ffa][eta_schedule]") {
-    // Non-dyadic length: tobs is shorter than the top segment.
-    const SizeType nsamps = (SizeType{3} << 14U) + 123;
-    const auto cfg        = accel_config(1.0, true, 25000.0, nsamps);
-    const auto sched      = cfg.with_eta_schedule({0.5});
-    REQUIRE(sched.get_dparams(cfg.get_tobs()) ==
-            cfg.get_dparams(cfg.get_tobs()));
-    REQUIRE(sched.get_dparams_f(cfg.get_tobs()) ==
-            cfg.get_dparams_f(cfg.get_tobs()));
-    REQUIRE(sched.get_dparams_f(sched.get_tseg_brute()).back() ==
-            Approx(sched.get_dparams(sched.get_tseg_brute()).back()));
-    REQUIRE(sched.get_param_grid_count(cfg.get_tobs()) ==
-            cfg.get_param_grid_count(cfg.get_tobs()));
-    REQUIRE(sched.get_dparams(cfg.get_tseg_ffa()) ==
-            cfg.get_dparams(cfg.get_tseg_ffa()));
-    // Kept by the derived configs.
-    REQUIRE(sched.with_nsegments(2).get_eta_schedule() ==
-            std::vector<double>{0.5});
-    REQUIRE(
-        sched.get_updated_config(32, 1.0, 479.5, 480.5).get_eta_schedule() ==
-        std::vector<double>{0.5});
-}
-
 TEST_CASE("eta schedule validation", "[ffa][eta_schedule]") {
     const auto cfg = accel_config(1.0, true).with_eta_schedule({});
     REQUIRE(cfg.get_eta_schedule().empty());

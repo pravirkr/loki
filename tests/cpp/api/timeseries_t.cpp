@@ -176,20 +176,20 @@ TEST_CASE("timeseries reads RA, Dec, and telescope from PRESTO .inf", "[io]") {
     {
         std::ofstream inf(inf_path);
         inf << " Data file name without suffix          =  obs\n"
-            << " Telescope used                         =  64\n"
-            << " Object being observed                  =  J0524-2431\n"
-            << " J2000 Right Ascension (hh:mm:ss.ssss)  =  05:24:11.09\n"
-            << " J2000 Declination     (dd:mm:ss.ssss)  =  -24:31:29.00\n"
-            << " Epoch of observation (MJD)             =  61343.125\n"
+            << " Telescope used                         =  8\n"
+            << " Object being observed                  =  SYNTHETIC\n"
+            << " J2000 Right Ascension (hh:mm:ss.ssss)  =  12:34:56.78\n"
+            << " J2000 Declination     (dd:mm:ss.ssss)  =  -12:34:56.70\n"
+            << " Epoch of observation (MJD)             =  60000.25\n"
             << " Barycentered?           (1=yes, 0=no)  =  0\n"
             << " Number of bins in the time series      =  64\n"
             << " Width of each time series bin (sec)    =  0.001\n"
-            << " Dispersion measure (cm-3 pc)           =  62.25\n";
+            << " Dispersion measure (cm-3 pc)           =  25.5\n";
     }
     const auto info = loki::io::TimeSeries::read_info(dat_path);
-    REQUIRE(info.observation.ra == "05:24:11.09");
-    REQUIRE(info.observation.dec == "-24:31:29.00");
-    REQUIRE(info.observation.telescope == "MeerKAT");
+    REQUIRE(info.observation.ra == "12:34:56.78");
+    REQUIRE(info.observation.dec == "-12:34:56.70");
+    REQUIRE(info.observation.telescope == "Effelsberg");
 
     // Synthetic sentinel values ("Fake" and 00:00:00/+00:00:00) stay unknown.
     {

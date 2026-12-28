@@ -8,6 +8,8 @@ namespace loki::detail {
 void initialize_device_gpu(int device) {
     cuda_utils::check_cuda_call(cudaSetDevice(device),
                                 "initialize_device: cudaSetDevice failed");
+    // Later device guards on this thread start from this device.
+    cuda_utils::detail::tls_current_device = device;
     // The first runtime call that needs a context creates it.
     cuda_utils::check_cuda_call(cudaFree(nullptr),
                                 "initialize_device: context creation failed");

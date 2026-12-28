@@ -305,3 +305,22 @@ TEST_CASE("WorldTree overflow threshold uses descending median and keeps "
     REQUIRE(new_thresh == exact_thresh);
     REQUIRE(tree.get_size() == 5);
 }
+
+TEST_CASE("WorldTree drops a batch when unread parents fill the tree",
+          "[world_tree]") {
+    constexpr SizeType kCapacity = 8;
+    constexpr float kThreshold   = 5.0F;
+    WorldTree<float> tree(kCapacity, /*nparams=*/1, /*nbins=*/4, kCapacity);
+    const std::vector<double> leaves(kCapacity * tree.get_leaves_stride(), 1.0);
+    const std::vector<float> folds(kCapacity * tree.get_folds_stride(), 1.0F);
+    const std::vector<float> scores(kCapacity, 50.0F);
+    std::vector<SizeType> indices(kCapacity);
+    std::iota(indices.begin(), indices.end(), SizeType{0});
+
+    tree.add_initial(leaves, folds, scores, kCapacity);
+    tree.prepare_in_place_update();
+    // No parent is consumed: there is no slot to write.
+    REQUIRE(tree.add_batch_scattered(leaves, folds, scores, indices, kThreshold,
+                                     6, 0.5) == kThreshold);
+    REQUIRE(tree.get_size() == 0);
+}

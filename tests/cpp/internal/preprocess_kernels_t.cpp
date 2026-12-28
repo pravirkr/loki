@@ -437,35 +437,6 @@ TEST_CASE("preprocess kernels: a hard zap removes a line through gaps",
     REQUIRE_THAT(bands[0].power_ratio, WithinAbs(1.0, 0.1));
 }
 
-TEST_CASE("preprocess: z-score method reproduces the legacy path",
-          "[preprocess]") {
-    const SizeType n   = 100'003;
-    const double tsamp = 1e-3;
-    auto raw           = normal(n, 6);
-    for (SizeType i = 0; i < n; ++i) {
-        raw[i] +=
-            static_cast<float>(5.0 * std::sin(static_cast<double>(i) * 1e-4));
-    }
-    for (const bool fast : {true, false}) {
-        loki::io::PreprocessOptions o;
-        o.method        = loki::io::PreprocessMethod::kZScore;
-        o.filter_window = 2.5;
-        o.fast_median   = fast;
-        std::vector<float> e(n);
-        std::vector<float> v(n);
-        loki::io::preprocess(raw, tsamp, e, v, o, loki::Exec::cpu(4));
-
-        // Legacy TimeSeries::read preprocessing.
-        auto ref = raw;
-        loki::math::subtract_running_filter(
-            ref, 2500, loki::math::FilterMethod::kMedian, fast, 101, 4);
-        loki::math::zscore(ref, loki::LocMethod::kMean, loki::ScaleMethod::kIqr,
-                           4);
-        REQUIRE(e == ref);
-        REQUIRE(std::ranges::all_of(v, [](float a) { return a == 1.0F; }));
-    }
-}
-
 TEST_CASE("rfft/irfft round trip is exact for long transforms",
           "[preprocess][fft]") {
     // Regression: plans were made with in == out (nullptr) dummies, i.e.

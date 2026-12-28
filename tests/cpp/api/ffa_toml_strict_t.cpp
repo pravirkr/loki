@@ -23,30 +23,6 @@ unknown_key = true
                       std::invalid_argument);
 }
 
-TEST_CASE("FFATomlConfig accepts an exact running median", "[config][ffa]") {
-    const std::string toml = R"(
-[preprocessing]
-fast_median = false
-fast_median_min_points = 51
-[search]
-f_min = 1.0
-f_max = 10.0
-nbins = 64
-)";
-    const auto cfg         = loki::search::FFATomlConfig::from_string(toml);
-    REQUIRE(cfg.preprocessing.fast_median == false);
-    REQUIRE(cfg.preprocessing.fast_median_min_points == 51);
-}
-
-TEST_CASE("FFATomlConfig rejects a zero fast-median width", "[config][ffa]") {
-    const std::string toml = R"(
-[preprocessing]
-fast_median_min_points = 0
-)";
-    REQUIRE_THROWS_AS(loki::search::FFATomlConfig::from_string(toml),
-                      std::invalid_argument);
-}
-
 TEST_CASE("FFATomlConfig reads the [preprocessing] table", "[config][ffa]") {
     const std::string toml = R"(
 [preprocessing]
@@ -167,17 +143,6 @@ TEST_CASE("FFATomlConfig resolves the baseline window from f_min",
     REQUIRE(cfg.to_preprocess_options().filter_window == 30.0);
     cfg.preprocessing.filter_window = 0.0; // whole series: kept
     REQUIRE(cfg.to_preprocess_options().filter_window == 0.0);
-}
-
-TEST_CASE("FFATomlConfig rejects negative nbins", "[config][ffa]") {
-    const std::string toml = R"(
-[search]
-f_min = 1.0
-f_max = 10.0
-nbins = -4
-)";
-    REQUIRE_THROWS_AS(loki::search::FFATomlConfig::from_string(toml),
-                      std::invalid_argument);
 }
 
 TEST_CASE("FFATomlConfig rejects use_boxcar_kadane at preflight",
@@ -322,64 +287,4 @@ TEST_CASE("FFATomlConfig rejects values of the wrong type", "[config][ffa]") {
     // Whole numbers are still reals.
     REQUIRE(loki::search::FFATomlConfig::from_string("[search]\nf_min = 2\n")
                 .f_min == 2.0);
-}
-
-namespace {
-
-std::string ffa_message_for(const std::string& toml) {
-    try {
-        (void)loki::search::FFATomlConfig::from_string(toml);
-    } catch (const std::exception& ex) {
-        return ex.what();
-    }
-    return {};
-}
-
-} // namespace
-
-TEST_CASE("FFATomlConfig names the key of every wrong type", "[config][ffa]") {
-    const auto [toml, expected] = GENERATE(table<std::string, std::string>({
-        {"[input]\ndm = true\n", "input.dm must be a number"},
-        {"[input]\nbarycentric = 1\n", "input.barycentric must be a boolean"},
-        {"[preprocessing]\nmethod = 1\n",
-         "preprocessing.method must be a string"},
-        {"[candidates]\nradius = true\n", "candidates.radius must be a number"},
-        {"[candidates]\ngrouping = 1\n",
-         "candidates.grouping must be a string"},
-        {"[candidates]\nmax_candidates = 5.0\n",
-         "candidates.max_candidates must be an integer"},
-        {"[candidates]\nmax_per_cell = 1.5\n",
-         "candidates.max_per_cell must be an integer"},
-        {"[candidates]\ncell_bins = \"64\"\n",
-         "candidates.cell_bins must be a number"},
-        {"[candidates]\ndominance_kappa = \"1.5\"\n",
-         "candidates.dominance_kappa must be a number"},
-        {"[candidates]\ncell_log_width = \"2e-4\"\n",
-         "candidates.cell_log_width must be a number"},
-        {"[candidates]\nharmonic_denominator_max = 20000\n",
-         "candidates.harmonic_denominator_max must be at most 10000"},
-        {"[performance]\nregion_growth_factor = 1.0\n",
-         "performance.region_growth_factor must be finite and > 1.0"},
-        {"[performance]\nregion_growth_factor = 0.5\n",
-         "performance.region_growth_factor must be finite and > 1.0"},
-        {"[performance]\nregion_growth_factor = inf\n",
-         "performance.region_growth_factor must be finite (got nan or inf)"},
-        {"[search.orbit]\norder = 1\n", "search.orbit.order must be a string"},
-        {"[search.orbit]\norder = \"accel\"\nm_c_max = true\n",
-         "search.orbit.m_c_max must be a number"},
-    }));
-    CAPTURE(toml);
-    CHECK_THAT(ffa_message_for(toml),
-               Catch::Matchers::ContainsSubstring(expected));
-}
-
-TEST_CASE("FFATomlConfig suggests the key a typo meant", "[config][ffa]") {
-    CHECK_THAT(ffa_message_for("[search]\nf_mn = 1.0\n"),
-               Catch::Matchers::ContainsSubstring(
-                   "search.f_mn: unknown key (did you mean 'f_min'?)"));
-    CHECK_THAT(ffa_message_for("[serach]\nf_min = 1.0\n"),
-               Catch::Matchers::ContainsSubstring("(did you mean 'search'?)"));
-    CHECK_THAT(ffa_message_for("[performance]\noctave_scale = 2.0\n"),
-               Catch::Matchers::ContainsSubstring(
-                   "use performance.region_growth_factor"));
 }

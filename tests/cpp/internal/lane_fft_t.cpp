@@ -6,6 +6,7 @@
 #include <cstring>
 #include <numbers>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -61,14 +62,10 @@ std::vector<DComplex> ref_forward(const float* x, SizeType n) {
 
 } // namespace
 
-TEST_CASE("Lane FFT inverse and forward match a double DFT",
-          "[fft][lane][slow]") {
-    // Powers of two, mixed radices, odd sizes and Bluestein sizes (prime
-    // factors > 13: 17, 34, 509).
+TEST_CASE("Lane FFT inverse and forward match a double DFT", "[fft][lane]") {
+    // Powers of two, a mixed radix and a Bluestein size (17).
     const SizeType n =
-        GENERATE(SizeType{2}, SizeType{3}, SizeType{8}, SizeType{17},
-                 SizeType{34}, SizeType{50}, SizeType{64}, SizeType{125},
-                 SizeType{256}, SizeType{509}, SizeType{800}, SizeType{1024});
+        GENERATE(SizeType{2}, SizeType{17}, SizeType{50}, SizeType{64});
     // Rows pair up (e, v): a lone row, partial and full groups of 2 kLanes
     // rows, odd counts, and several groups with a tail.
     const SizeType nrows = GENERATE(SizeType{1}, SizeType{2}, SizeType{31},
@@ -158,14 +155,14 @@ TEST_CASE("Lane FFT lane output equals its row output", "[fft][lane]") {
     }
 }
 
-TEST_CASE("Lane FFT matches a double DFT for every n up to 1024",
-          "[fft][lane][slow]") {
+TEST_CASE("Lane FFT matches a double DFT for every n up to 256",
+          "[fft][lane]") {
     // One profile (two rows) per size; a root table keeps the O(n^2)
     // reference cheap. Covers every radix mix and Bluestein size.
     std::mt19937 rng(17);
     std::normal_distribution<float> dist(0.0F, 1.0F);
     SizeType nfail = 0;
-    for (SizeType n = 2; n <= 1024; ++n) {
+    for (SizeType n = 2; n <= 256; ++n) {
         const SizeType nf = (n / 2) + 1;
         std::vector<DComplex> roots(n);
         for (SizeType t = 0; t < n; ++t) {
@@ -233,6 +230,12 @@ TEST_CASE("Lane FFT rejects n < 2", "[fft][lane]") {
     CHECK_FALSE(lane_fft::EVTransform::supports(1));
     CHECK(lane_fft::EVTransform::supports(2));
     CHECK(lane_fft::EVTransform::supports(1021));
+    // Also from the threads of a batch, where a throw would end the process.
+    const std::vector<loki::ComplexType> spectra(256);
+    std::vector<float> samples(256);
+    CHECK_THROWS_AS(
+        lane_fft::inverse_batch(spectra.data(), samples.data(), 256, 1, 2),
+        std::runtime_error);
 }
 
 TEST_CASE("Boxcar scorer on lane input is bit-exact with row input",

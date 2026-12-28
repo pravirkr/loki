@@ -1,0 +1,12 @@
+# Reviewed uses of names that -ffast-math can break, as "file token count".
+# scripts/check_architecture.sh fails on a use beyond these counts. The
+# bit_cast uses here only hash, compare or build bit patterns; a finiteness
+# test belongs in utils::is_finite (lib/detail/utils.hpp).
+lib/algorithms/ep_regions.cpp bit_cast 4
+lib/cpu/preprocess_cpu.cpp bit_cast 2
+lib/cuda/dynamic_cuda.cu bit_cast 3
+lib/cuda/preprocess_cuda.cu bit_cast 2
+lib/detail/math.cpp bit_cast 4
+lib/io/preprocess_robust.cpp bit_cast 1
+lib/io/preprocess_robust.hpp bit_cast 2
+lib/io/preprocess_robust.hpp isfinite 1

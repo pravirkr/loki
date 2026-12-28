@@ -7,11 +7,12 @@
 
 #include <memory>
 #include <span>
-#include <stdexcept>
 
 #include "loki/common/backend.hpp"
 #include "loki/common/coord.hpp"
 #include "loki/common/types.hpp"
+
+#include "lib/common/dispatch.hpp"
 
 namespace loki::algorithms::detail {
 
@@ -19,7 +20,7 @@ namespace loki::algorithms::detail {
 
 template <SupportedFoldType FoldType> class BruteFoldEngine {
 protected:
-    BruteFoldEngine() = default;
+    explicit BruteFoldEngine(Backend backend) : m_backend(backend) {}
 
 public:
     virtual ~BruteFoldEngine()                     = default;
@@ -38,8 +39,8 @@ public:
         std::span<const coord::FFACoordFreq* const> /*coords_levels*/,
         std::span<const SizeType> /*ncoords*/,
         SizeType /*nlevels*/) {
-        throw std::logic_error(
-            "execute_fused_freq only supported on CPU float engine");
+        loki::detail::throw_unimplemented("BruteFold::execute_fused_freq",
+                                          m_backend);
     }
     virtual std::span<const coord::PhaseRun> runs() const { return {}; }
     virtual std::span<const SizeType> run_offsets() const { return {}; }
@@ -48,6 +49,9 @@ public:
     BruteFoldEngine& operator=(const BruteFoldEngine&) = delete;
     BruteFoldEngine(BruteFoldEngine&&)                 = delete;
     BruteFoldEngine& operator=(BruteFoldEngine&&)      = delete;
+
+private:
+    Backend m_backend;
 };
 
 template <SupportedFoldType FoldType>

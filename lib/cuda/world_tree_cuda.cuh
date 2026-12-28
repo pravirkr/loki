@@ -88,9 +88,9 @@ public:
     /// @brief Get size in log2(size), useful for reporting.
     [[nodiscard]] float get_size_lb() const noexcept;
     /// @brief Get maximum score in current region
-    [[nodiscard]] float get_score_max(cudaStream_t stream) const noexcept;
+    [[nodiscard]] float get_score_max(cudaStream_t stream) const;
     /// @brief Get minimum score in current region
-    [[nodiscard]] float get_score_min(cudaStream_t stream) const noexcept;
+    [[nodiscard]] float get_score_min(cudaStream_t stream) const;
     /// @brief Estimate GPU memory usage in GB, includes both base storage and
     /// estimated peak temporary allocations.
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
@@ -290,7 +290,7 @@ private:
                             SizeType slots,
                             SizeType stride,
                             T* __restrict__ dst,
-                            cudaStream_t stream) const noexcept;
+                            cudaStream_t stream) const;
 
     /**
      * @brief Get the starting index for current region

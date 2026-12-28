@@ -148,9 +148,11 @@ std::vector<double> solve_scalar_backward(std::span<const float> branching,
             double u_sum = 0.0;
             double v_sum = 0.0;
             for (int i = 0; i < kQuad; ++i) {
-                const int j = std::min(
-                    kBins,
-                    static_cast<int>(std::floor((y - t_pts[i] + shift) / dx)));
+                // Clamped before the cast: a cell far off the grid does not
+                // fit an int.
+                const int j = static_cast<int>(
+                    std::clamp(std::floor((y - t_pts[i] + shift) / dx), -1.0,
+                               static_cast<double>(kBins)));
                 if (j >= 0) {
                     u_sum += weight[i] * q_dist[j];
                     v_sum += weight[i] * j_mom[j] * std::exp(t_pts[i] - shift);
@@ -170,10 +172,13 @@ std::vector<double> solve_scalar_backward(std::span<const float> branching,
         std::ranges::fill(q_dist, 0.0);
         const double expm1_dx = std::expm1(dx);
         for (int i = 0; i < kQuad; ++i) {
-            const double u = (t_pts[i] - shift - y) / dx;
-            const int k    = static_cast<int>(std::floor(u));
-            const double f =
-                std::expm1((u - static_cast<double>(k)) * dx) / expm1_dx;
+            const double u    = (t_pts[i] - shift - y) / dx;
+            const double cell = std::floor(u);
+            // Past either bound all the mass is on the edge, whatever k is.
+            const int k = static_cast<int>(
+                std::clamp(cell, -static_cast<double>(kBins + 1),
+                           static_cast<double>(kBins)));
+            const double f   = std::expm1((u - cell) * dx) / expm1_dx;
             const double c   = weight[i] * (1.0 - f);
             const double e   = weight[i] * f;
             const int start  = std::clamp(-k, 0, kBins + 1);

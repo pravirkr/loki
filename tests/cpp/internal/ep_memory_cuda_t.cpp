@@ -173,6 +173,34 @@ TEMPLATE_TEST_CASE("CUDA EP memory model matches FFAWorkspaceCUDA",
           ep_cuda_shared_bytes<TestType>(nparams, kBuffer, kCoords));
 }
 
+TEST_CASE("CUDA EP memory model counts the raw scores of a WLSE harvest",
+          "[ep_memory][cuda]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    const auto bytes = [](bool wlse, bool harvest, SizeType batch) {
+        auto ctx            = make_ctx(2);
+        ctx.rfi_active      = true;
+        ctx.wlse_active     = wlse;
+        ctx.harvest.enabled = harvest;
+        const loki::algorithms::detail::EPChunkGroup group{
+            .nbins      = kNbins,
+            .batch_size = batch,
+            .max_sugg   = SizeType{1} << 16U,
+            .branch_max = kBranchMax,
+            .ncoords    = kNcoords,
+            .nsegments  = kNsegments};
+        return loki::algorithms::detail::ep_group_thread_bytes<float>(ctx,
+                                                                      group);
+    };
+    // One score per leaf of a branched batch, of the group's batch size.
+    for (const SizeType batch : {kBatch, kBatch / 2}) {
+        CHECK(bytes(true, true, batch) - bytes(false, true, batch) ==
+              batch * kBranchMax * sizeof(float));
+        CHECK(bytes(true, false, batch) == bytes(false, false, batch));
+    }
+}
+
 TEST_CASE("CUDA EP memory model: world-tree capacity floor",
           "[ep_memory][cuda]") {
     // The world tree needs a capacity above the largest batch it receives.

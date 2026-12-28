@@ -69,7 +69,7 @@ def _cuda_built() -> bool:
 
 @pytest.mark.skipif(not _cuda_built(), reason="CUDA backend not built")
 def test_ep_region_planner_cuda_fits_the_device_budget(tmp_path: Path) -> None:
-    cfg = _search_config(nthreads=4)
+    cfg = _search_config(nthreads=1)
     planner = libloki.prune.EPRegionPlannerTime(cfg, backend="cuda", device=0)
     assert planner.nchunks >= 1
     stats = planner.stats

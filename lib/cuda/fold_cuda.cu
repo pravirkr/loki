@@ -59,7 +59,8 @@ public:
                         double tsamp,
                         double t_ref,
                         int device_id)
-        : m_freq_arr(freq_arr.begin(), freq_arr.end()),
+        : detail::BruteFoldEngine<FoldType>(loki::detail::kGPUBackend),
+          m_freq_arr(freq_arr.begin(), freq_arr.end()),
           m_segment_len(segment_len),
           m_nbins(nbins),
           m_nsamps(nsamps),
@@ -86,7 +87,10 @@ public:
         }
     }
 
-    ~BruteFoldCudaEngine() override                            = default;
+    ~BruteFoldCudaEngine() override {
+        cuda_utils::release_on_device(m_device_id, m_freq_arr_d, m_ts_e_d,
+                                      m_ts_v_d, m_fold_d, m_phase_map_d);
+    }
     BruteFoldCudaEngine(const BruteFoldCudaEngine&)            = delete;
     BruteFoldCudaEngine& operator=(const BruteFoldCudaEngine&) = delete;
     BruteFoldCudaEngine(BruteFoldCudaEngine&&)                 = delete;

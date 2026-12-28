@@ -113,4 +113,29 @@ TEST_CASE("CUDA circular branching stays within the forecast branch_max",
     check_cuda_bound(false);
     check_cuda_bound(true);
 }
+
+TEST_CASE("CUDA circular kernels accept an empty batch",
+          "[ep_branching][circular][cuda]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
+    thrust::device_vector<double> leaves_d(kCircSlots * kCircStride);
+    thrust::device_vector<uint32_t> origins_d(kCircSlots);
+    thrust::device_vector<uint8_t> mask_d(kCircSlots);
+    loki::memory::BranchingWorkspaceCUDA ws_d(1, kCircSlots, kCircParams);
+    loki::memory::CUBScratchArena scratch(1, kCircSlots, nullptr);
+    CHECK(loki::core::circ_taylor_branch_batch_cuda(
+              loki::cuda_utils::as_span(leaves_d, 0),
+              loki::cuda_utils::as_span(leaves_d),
+              loki::cuda_utils::as_span(origins_d),
+              loki::cuda_utils::as_span(mask_d), {0.0, 1.0}, 64, 1.0,
+              kCircSlots, /*n_leaves=*/0, 10.0, ws_d.get_view(), scratch,
+              nullptr) == 0);
+    CHECK(loki::core::circ_taylor_validate_batch_cuda(
+              loki::cuda_utils::as_span(leaves_d),
+              loki::cuda_utils::as_span(mask_d), /*n_leaves=*/0, 1.0, 1.0, 1.0,
+              10.0, scratch, nullptr, 10.0) == 0);
+    CHECK(cudaGetLastError() == cudaSuccess);
+}
 #endif

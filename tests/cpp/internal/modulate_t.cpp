@@ -8,6 +8,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "loki/simulation/simulation.hpp"
+
 #include "lib/detail/utils.hpp"
 
 using Catch::Matchers::WithinAbs;
@@ -73,4 +75,21 @@ TEST_CASE("circular_t0 divides by c and kepler is rejected", "[simulation]") {
     const loki::simulation::ModulatorParams params;
     REQUIRE_THROWS(loki::simulation::make_modulator("keplerian", params));
     REQUIRE_THROWS(loki::simulation::make_modulator("kepler", params));
+}
+
+TEST_CASE("a folded profile wraps around phase 0", "[simulation]") {
+    constexpr std::size_t kNbins = 64;
+    const auto centred =
+        loki::simulation::generate_folded_profile(kNbins, 0.1F, 0.5F);
+    for (const float center : {0.0F, 0.75F, 1.0F, -0.25F}) {
+        CAPTURE(center);
+        const auto profile =
+            loki::simulation::generate_folded_profile(kNbins, 0.1F, center);
+        const auto shift = static_cast<std::size_t>(
+            std::lround((center + 1.5F) * static_cast<float>(kNbins)));
+        for (std::size_t j = 0; j < kNbins; ++j) {
+            CHECK_THAT(profile[(j + shift) % kNbins],
+                       WithinAbs(centred[j], 1e-5));
+        }
+    }
 }

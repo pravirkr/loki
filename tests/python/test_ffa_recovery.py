@@ -9,18 +9,18 @@ import numpy as np
 
 from loki import libloki
 
-NSAMPS = 2**23
+NSAMPS = 2**20
 PERIOD = 0.01
 DT = 64e-6
 TRUE_FREQ = 100.0
-TRUE_ACCEL = 200.0
+TRUE_ACCEL = 2000.0
 SEARCH_SNR_MIN = 6.0
 # Injected folded S/N is 10. Recovery must stay at or above this floor.
 RECOVER_SNR_MIN = 8.0
-# One frequency step at this length is ~3e-5 Hz.
-# One acceleration step is ~2.5 m/s^2 (~3 steps = 7.5 m/s^2).
-FREQ_TOL = 1.0e-4
-ACCEL_TOL = 7.5
+# One frequency step at this length is ~2.3e-4 Hz (tolerance: ~3 steps).
+# One acceleration step is ~160 m/s^2 (tolerance: 3 steps).
+FREQ_TOL = 8.0e-4
+ACCEL_TOL = 480.0
 SEED = 1
 
 
@@ -51,7 +51,7 @@ def _search_config(
     search_accel: bool,
 ) -> libloki.configs.PulsarSearchConfig:
     if search_accel:
-        param_limits = np.array([[180.0, 220.0], [99.95, 100.05]], dtype=np.float64)
+        param_limits = np.array([[1000.0, 3000.0], [99.95, 100.05]], dtype=np.float64)
     else:
         param_limits = np.array([[99.95, 100.05]], dtype=np.float64)
     return libloki.configs.PulsarSearchConfig(
@@ -63,7 +63,7 @@ def _search_config(
         ducy_max=0.2,
         wtsp=1.5,
         use_fourier=use_fourier,
-        nthreads=4,
+        nthreads=1,
         max_process_memory_gb=4.0,
         snr_min=SEARCH_SNR_MIN,
     )
@@ -151,7 +151,7 @@ def test_ffa_freq_sweep_non_pow2_nsamps(tmp_path: Path) -> None:
     ts_e = np.asarray(series.ts_e, dtype=np.float32) / noise_std
     ts_v = np.ones_like(ts_e, dtype=np.float32)
 
-    param_limits = np.array([[180.0, 220.0], [99.95, 100.05]], dtype=np.float64)
+    param_limits = np.array([[1000.0, 3000.0], [99.95, 100.05]], dtype=np.float64)
     for use_fourier in (False, True):
         cfg = libloki.configs.FFASearchConfig(
             nsamps=non_pow2_nsamps,
@@ -162,7 +162,7 @@ def test_ffa_freq_sweep_non_pow2_nsamps(tmp_path: Path) -> None:
             ducy_max=0.2,
             wtsp=1.5,
             use_fourier=use_fourier,
-            nthreads=4,
+            nthreads=1,
             max_process_memory_gb=4.0,
             snr_min=SEARCH_SNR_MIN,
         )

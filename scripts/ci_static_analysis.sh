@@ -7,7 +7,7 @@
 #   all       — default; run everything sequentially
 #
 # CI_AGGREGATE=1: prebuild/postbuild record failures and only exit non-zero on
-# postbuild or all after printing the combined summary (for parallel lint job).
+# postbuild or all after printing the combined summary (for ci_lint_job.sh).
 #
 # Usage:
 #   LLVM_VERSION=23 BUILD_DIR=build-ci-tidy scripts/ci_static_analysis.sh

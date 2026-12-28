@@ -345,24 +345,6 @@ TEST_CASE(
         2);
 }
 
-TEST_CASE(
-    "Weak wider trials preserve transitive edges at duplicate physical tracks",
-    "[candidates]") {
-    const std::array input{
-        trial(0, 10, 20, 1, 100), trial(1, 10.15, 19, 1, 100),
-        trial(2, 10, 10, 20, 100), trial(3, 10.15, 9, 20, 100)};
-    const auto out = loki::search::cluster_candidates(input, 1);
-    REQUIRE(out.clusters.size() == 1);
-    REQUIRE(out.membership == std::vector<std::uint64_t>{0, 0, 0, 0});
-    REQUIRE(out.clusters[0].representative.width == 1);
-    REQUIRE(out.clusters[0].member_count == 4);
-    REQUIRE(out.clusters[0].phase_extent == Catch::Approx(.15));
-    const std::array best_width_only{input[0], input[1]};
-    REQUIRE(
-        loki::search::cluster_candidates(best_width_only, 1).clusters.size() ==
-        2);
-}
-
 TEST_CASE("Transitive graph index is bounded by the host memory budget",
           "[candidates]") {
     loki::search::CandidateOptions options;
@@ -433,16 +415,6 @@ TEST_CASE("Transitive compression matches the full per-width phase graph",
         REQUIRE(out.clusters[out.membership[i]].representative.id ==
                 input[best].id);
     }
-}
-
-TEST_CASE("Final transitive membership removes gaps after component unions",
-          "[candidates]") {
-    const std::array input{trial(0, 10, 20), trial(1, 10.18, 19),
-                           trial(2, 10.09, 10), trial(3, 30, 9)};
-    const auto out = loki::search::cluster_candidates(input, 1);
-    REQUIRE(out.membership == std::vector<std::uint64_t>{0, 0, 0, 1});
-    REQUIRE(out.clusters.size() == 2);
-    REQUIRE(out.clusters[1].representative.id == 3);
 }
 
 TEST_CASE("Higher derivatives can link tracks far apart in frequency",

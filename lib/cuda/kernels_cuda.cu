@@ -128,9 +128,10 @@ __global__ __launch_bounds__(256, 4) void kernel_shift_add_ascend_linear(
     // each thread owns its (ileaf, ibin) exclusively — no races)
     for (uint32_t iseg = 0; iseg < n_segments; ++iseg) {
         // phase_shift and indices_ffa are laid out [iseg * n_leaves + ileaf]
-        const uint32_t leaf_seg_idx = iseg * n_leaves + ileaf;
-        const uint32_t ffa_idx_seg  = indices_ffa[leaf_seg_idx];
-        const uint32_t segment_idx  = indices_segment[iseg];
+        const SizeType leaf_seg_idx =
+            (static_cast<SizeType>(iseg) * n_leaves) + ileaf;
+        const uint32_t ffa_idx_seg = indices_ffa[leaf_seg_idx];
+        const uint32_t segment_idx = indices_segment[iseg];
 
         // Compute circular shift amount (same rounding as CPU)
         uint32_t shift = __float2uint_rz(phase_shift[leaf_seg_idx] + 0.5F);
@@ -243,9 +244,10 @@ __launch_bounds__(256, 4) void kernel_shift_add_ascend_linear_complex(
     // Accumulate over all segments
     // Each segment contributes: ffa[k] * exp(-2πi * k * phase_shift / nbins)
     for (uint32_t iseg = 0; iseg < n_segments; ++iseg) {
-        const uint32_t leaf_seg_idx = iseg * n_leaves + ileaf;
-        const uint32_t ffa_idx_seg  = indices_ffa[leaf_seg_idx];
-        const uint32_t segment_idx  = indices_segment[iseg];
+        const SizeType leaf_seg_idx =
+            (static_cast<SizeType>(iseg) * n_leaves) + ileaf;
+        const uint32_t ffa_idx_seg = indices_ffa[leaf_seg_idx];
+        const uint32_t segment_idx = indices_segment[iseg];
 
         // exp(-2πi * k * phase_shift / nbins); phase_shift is the fractional
         // bin shift (not an index), matching CPU semantics
@@ -802,7 +804,8 @@ __global__ void kernel_ffa_freq_fuse_check(const uint32_t* __restrict__ idx,
                                            const uint32_t* __restrict__ ncoords,
                                            uint32_t n_levels,
                                            uint32_t* __restrict__ bad) {
-    const size_t total = offsets[n_levels - 1] + ncoords[n_levels - 1];
+    const size_t total =
+        static_cast<size_t>(offsets[n_levels - 1]) + ncoords[n_levels - 1];
     const size_t first = offsets[1];
     const size_t gid =
         first + (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
@@ -838,7 +841,7 @@ void check_u32_threads(SizeType blocks,
                        SizeType threads_per_block,
                        std::string_view kernel) {
     error_check::check_less_equal(
-        blocks * threads_per_block, SizeType{1} << 32U,
+        blocks * threads_per_block, SizeType{UINT32_MAX},
         fmt::format("{}: work exceeds the 32-bit thread index", kernel));
 }
 
@@ -894,6 +897,7 @@ void brute_fold_ts_cuda(const float* __restrict__ ts_e,
     const SizeType nparts  = nsegments * nsplit;
     cuda_utils::DeviceVectorNoInit<float> parts_d(
         nsplit > 1 ? nparts * seg_elems : 0);
+    const cuda_utils::DrainOnUnwind drain(stream);
     float* out = nsplit > 1 ? thrust::raw_pointer_cast(parts_d.data()) : fold;
     if (per_freq <= kSmemBudget) {
         const SizeType freqs_per_pass =
@@ -905,7 +909,8 @@ void brute_fold_ts_cuda(const float* __restrict__ ts_e,
             nparts, kU32Max,
             "kernel_fold_time_segment: grid size exceeds 32-bit limit");
         const dim3 grid(static_cast<uint32_t>(nparts));
-        cuda_utils::check_kernel_launch_params(grid, dim3(threads), smem);
+        cuda_utils::check_kernel_launch_params(
+            grid, dim3(static_cast<uint32_t>(threads)), smem);
         kernel_fold_time_segment<<<grid, static_cast<uint32_t>(threads), smem,
                                    stream>>>(
             ts_e, ts_v, phase_map, out, static_cast<uint32_t>(nfreqs),

@@ -39,7 +39,8 @@ void snr_boxcar_3d_cpu(std::span<const float> folds,
                        std::span<float> scores,
                        SizeType nprofiles,
                        SizeType nbins,
-                       int nthreads);
+                       int nthreads,
+                       ScoreMode score_mode = ScoreMode::kBoxcarGlrt);
 
 void snr_boxcar_3d_max_cpu(std::span<const float> folds,
                            std::span<const SizeType> widths,

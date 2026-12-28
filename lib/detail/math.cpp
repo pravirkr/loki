@@ -192,7 +192,7 @@ struct NormalLanes {
 void NormalSampler::generate(PCG32& rng,
                              std::span<float> out,
                              float mean,
-                             float stddev) noexcept {
+                             float stddev) {
     const float* lut_ptr = lut().data();
     SizeType i           = 0;
 #ifdef LOKI_SIMD_NORMAL

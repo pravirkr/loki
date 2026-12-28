@@ -30,6 +30,7 @@
 #include "lib/cpu/xsimd.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
 
@@ -290,7 +291,7 @@ constexpr SizeType kMergeWidth = MergeBatch::size;
  * load each) and the block step d^W are computed in double from d and rounded
  * to float once; the blocks then advance by one float product each. Built
  * from a float d by float products, d^W carried about W roundings into every
- * block: the phase drifted to ~2e-5 at k = 512, ~1e-6 now (B10). The tables
+ * block: the phase drifted to ~2e-5 at k = 512, ~1e-6 now. The tables
  * are filled for a block of coordinates before their merges, so this work
  * stays off the merges' dependency chains.
  */
@@ -1851,6 +1852,9 @@ std::vector<FinalTile> plan_final_tiles(const Coord* coords,
                                         SizeType row_len_prev,
                                         SizeType tile_cols) {
     std::vector<FinalTile> tiles;
+    if (ncoords_cur == 0) {
+        return tiles;
+    }
     if (row_len == 0 || row_len_prev == 0 || ncoords_cur % row_len != 0) {
         row_len      = ncoords_cur;
         row_len_prev = 0;
@@ -2116,6 +2120,140 @@ void for_each_parent_fit(const coord::FFACoord* coords,
 }
 } // namespace
 
+namespace {
+
+/**
+ * Upper bound on the scores of the final profiles of a tile, from sums of
+ * their two level-(L-1) parents. A tile whose bound is below the threshold is
+ * neither merged nor scored.
+ *
+ * The score of a window W of w bins is Z = a E_W - b E_off, with
+ *   a = sqrt(V_off / (V_W V_tot)),  b = sqrt(V_W / (V_off V_tot)),
+ * where E_W, V_W are the sums in the window and E_off, V_off those outside. A
+ * parent adds at most D(w), its largest window sum, to E_W, and at least
+ * (its sum - D(w)) to E_off. Over the tile, V_W and V_off lie in a box given
+ * by the range of the parents' V and by the variance floor of the scorer; `a`
+ * and `b` are monotonic in both, so each term takes the corner that makes it
+ * largest for its sign.
+ */
+struct ParentSums {
+    ParentSums(SizeType cap, SizeType nwidths)
+        : d_max(cap * nwidths),
+          e_sum(cap),
+          v_sum(cap),
+          v_min(cap),
+          v_max(cap),
+          bound(cap) {}
+
+    std::vector<float> d_max; ///< [cap, nwidths], raised by its rounding error
+    std::vector<float> e_sum;
+    std::vector<float> v_sum;
+    std::vector<float> v_min; ///< at most the smallest V of a bin
+    std::vector<float> v_max; ///< at least the largest V of a bin
+    std::vector<float> bound;
+};
+
+/// Rounding error of a difference of two FP32 prefix sums (accumulated in
+/// FP64), relative to the largest prefix sum.
+constexpr float kPrefixSumError = 0x1p-22F;
+/// Slack of the comparison with the threshold: rounding of the scorer.
+constexpr float kBoundGuard = 1.0e-3F;
+
+/// Factors of the window and off-window sums at the corners of the box.
+struct BoxCorners {
+    float a_hi;
+    float a_lo;
+    float b_hi;
+    float b_lo;
+};
+
+/// Corners for each width over the first @p nt tail and @p nh head parents.
+/// False when the variances allow no bound.
+bool box_corners(const ParentSums& tail,
+                 SizeType nt,
+                 const ParentSums& head,
+                 SizeType nh,
+                 std::span<const SizeType> widths,
+                 SizeType nbins,
+                 std::span<BoxCorners> corners) {
+    const auto lowest = [](const std::vector<float>& x, SizeType n) {
+        return static_cast<double>(*std::min_element(
+            x.begin(), x.begin() + static_cast<std::ptrdiff_t>(n)));
+    };
+    const auto highest = [](const std::vector<float>& x, SizeType n) {
+        return static_cast<double>(*std::max_element(
+            x.begin(), x.begin() + static_cast<std::ptrdiff_t>(n)));
+    };
+    const double vmin = lowest(tail.v_min, nt) + lowest(head.v_min, nh);
+    const double vmax = highest(tail.v_max, nt) + highest(head.v_max, nh);
+    const double t_lo = lowest(tail.v_sum, nt) + lowest(head.v_sum, nh);
+    const double t_hi = highest(tail.v_sum, nt) + highest(head.v_sum, nh);
+    if (!(t_lo > 0.0)) {
+        return false;
+    }
+    // The scorer drops windows with less than this variance per bin; it tests
+    // FP32 sums, hence the margin.
+    constexpr double kFloorMargin = 1.0 - 1.0e-3;
+    const double v_floor =
+        kFloorMargin *
+        static_cast<double>(detection::detail::kGlrtDefaultEtaFloor) * t_lo /
+        static_cast<double>(nbins);
+    const double v_lo = std::max(vmin, v_floor);
+    for (SizeType iw = 0; iw < widths.size(); ++iw) {
+        const auto w      = static_cast<double>(widths[iw]);
+        const auto n_off  = static_cast<double>(nbins - widths[iw]);
+        const double w_lo = w * v_lo;
+        const double w_hi = std::max(w * vmax, w_lo);
+        const double o_lo = n_off * v_lo;
+        const double o_hi = std::max(std::min(n_off * vmax, t_hi - w_lo), o_lo);
+        corners[iw]       = {
+            .a_hi =
+                static_cast<float>(std::sqrt(o_hi / (w_lo * (w_lo + o_hi)))),
+            .a_lo =
+                static_cast<float>(std::sqrt(o_lo / (w_hi * (w_hi + o_lo)))),
+            .b_hi =
+                static_cast<float>(std::sqrt(w_hi / (o_lo * (o_lo + w_hi)))),
+            .b_lo =
+                static_cast<float>(std::sqrt(w_lo / (o_hi * (o_hi + w_lo)))),
+        };
+    }
+    return true;
+}
+
+/// Sets the bounds of the first @p n parents and returns the largest.
+float set_parent_bounds(ParentSums& sums,
+                        SizeType n,
+                        std::span<const BoxCorners> corners) {
+    const SizeType nwidths = corners.size();
+    float highest          = std::numeric_limits<float>::lowest();
+    for (SizeType p = 0; p < n; ++p) {
+        const float* d_max = sums.d_max.data() + (p * nwidths);
+        float bound        = std::numeric_limits<float>::lowest();
+        for (SizeType iw = 0; iw < nwidths; ++iw) {
+            const BoxCorners& c = corners[iw];
+            const float d       = d_max[iw];
+            const float off     = sums.e_sum[p] - d;
+            const float b       = (d > 0.0F ? c.a_hi * d : c.a_lo * d) -
+                                  (off > 0.0F ? c.b_lo * off : c.b_hi * off);
+            bound               = std::max(bound, b);
+        }
+        sums.bound[p] = bound;
+        highest       = std::max(highest, bound);
+    }
+    return highest;
+}
+
+/// The bound holds for windows of 1 to nbins - 1 bins, and only above the
+/// score of a profile without a valid window (0).
+bool can_bound_scores(float threshold,
+                      std::span<const SizeType> widths,
+                      SizeType nbins) {
+    return threshold >= 4.0F && !widths.empty() &&
+           std::ranges::all_of(
+               widths, [nbins](SizeType w) { return w >= 1 && w < nbins; });
+}
+} // namespace
+
 void ffa_final2_scored(const float* __restrict__ fold_in,
                        const coord::FFACoord* __restrict__ coords_prev,
                        const coord::FFACoord* __restrict__ coords,
@@ -2147,50 +2285,27 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
     // half its columns plus the head drift.
     const SizeType cap = tile_coords + 64;
 
-    const bool prune         = (threshold >= 4.0F) && !widths.empty();
-    const float thresh_guard = threshold - 1.0e-3F;
-    const SizeType nwidths   = widths.size();
+    const bool prune         = can_bound_scores(threshold, widths, nbins);
+    const float thresh_guard = threshold - kBoundGuard;
+    const SizeType nwidths   = prune ? widths.size() : 0;
     const SizeType wmax      = prune ? *std::ranges::max_element(widths) : 0;
-    std::vector<float> b_vals(nwidths);
-    std::vector<float> hb_vals(nwidths);
-    float hb_max = 0.0F;
-    if (prune) {
-        for (SizeType iw = 0; iw < nwidths; ++iw) {
-            const auto w  = widths[iw];
-            const float h = std::sqrt(static_cast<float>(nbins - w) /
-                                      static_cast<float>(nbins * w));
-            const float b =
-                static_cast<float>(w) * h / static_cast<float>(nbins - w);
-            b_vals[iw]  = b;
-            hb_vals[iw] = h + b;
-            hb_max      = std::max({hb_max, h, b});
-        }
-    }
 
-#pragma omp parallel num_threads(nthreads) default(none) shared(               \
-        fold_in, coords_prev, coords, nbins, tile_coords, score_fn, score_ctx, \
-            fold_stride, par_stride, seg2, ntiles, tiles, row_len, cap, prune, \
-            thresh_guard, widths, nwidths, wmax, b_vals, hb_vals, hb_max)
+#pragma omp parallel num_threads(nthreads) default(none)                       \
+    shared(fold_in, coords_prev, coords, nbins, tile_coords, score_fn,         \
+               score_ctx, fold_stride, par_stride, seg2, ntiles, tiles,        \
+               row_len, cap, prune, thresh_guard, widths, nwidths, wmax)
     {
         utils::UninitVector<float> scratch(tile_coords * fold_stride);
         utils::UninitVector<float> par_tail(cap * par_stride);
         utils::UninitVector<float> par_head(cap * par_stride);
         utils::UninitVector<float> psum(prune ? (nbins + wmax) : 0);
-        std::vector<float> u_tail(prune ? cap : 0);
-        std::vector<float> n_tail(prune ? cap : 0);
-        std::vector<float> vmin_tail(prune ? cap : 0);
-        std::vector<float> vmax_tail(prune ? cap : 0);
-        std::vector<float> b_tail(prune ? cap : 0);
-        std::vector<float> u_head(prune ? cap : 0);
-        std::vector<float> n_head(prune ? cap : 0);
-        std::vector<float> vmin_head(prune ? cap : 0);
-        std::vector<float> vmax_head(prune ? cap : 0);
-        std::vector<float> b_head(prune ? cap : 0);
+        ParentSums sums_tail(prune ? cap : 0, nwidths);
+        ParentSums sums_head(prune ? cap : 0, nwidths);
+        std::vector<BoxCorners> corners(nwidths);
         // Level L-1 segment `seg` (0 tail, 1 head) rows [lo, hi) from level
         // L-2 (segments 2 seg, 2 seg + 1), the arithmetic of ffa_iter.
         const auto fill = [&](SizeType seg, SizeType lo, SizeType hi,
-                              float* par, float* u_out, float* n_out,
-                              float* vmin_out, float* vmax_out) {
+                              float* par, ParentSums& sums) {
             const float* l2_tail = fold_in + ((2 * seg) * seg2);
             const float* l2_head = fold_in + ((2 * seg + 1) * seg2);
             for (SizeType idx = lo; idx < hi; ++idx) {
@@ -2208,49 +2323,41 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
                 std::memcpy(out + (3 * nbins), out + (2 * nbins),
                             nbins * sizeof(float));
                 if (prune) {
-                    float abs_e  = 0.0F;
-                    float vmin   = std::numeric_limits<float>::max();
-                    float vmax   = 0.0F;
-                    float e_max1 = std::numeric_limits<float>::lowest();
+                    float vmin                      = out[2 * nbins];
+                    float vmax                      = out[2 * nbins];
+                    double vsum                     = 0.0;
                     const float* __restrict__ v_ptr = out + (2 * nbins);
-#pragma omp simd reduction(+ : abs_e) reduction(min : vmin)                    \
-    reduction(max : vmax, e_max1)
+#pragma omp simd reduction(+ : vsum) reduction(min : vmin) reduction(max : vmax)
                     for (SizeType j = 0; j < nbins; ++j) {
-                        const float ej = out[j];
                         const float vj = v_ptr[j];
-                        abs_e += std::abs(ej);
-                        vmin   = std::min(vmin, vj);
-                        vmax   = std::max(vmax, vj);
-                        e_max1 = std::max(e_max1, ej);
+                        vmin           = std::min(vmin, vj);
+                        vmax           = std::max(vmax, vj);
+                        vsum += static_cast<double>(vj);
                     }
-                    float run       = 0.0F;
+                    double run      = 0.0;
+                    float ps_max    = 0.0F;
                     float* ps_ptr   = psum.data();
                     const auto nsum = nbins + wmax;
                     for (SizeType j = 0; j < nsum; ++j) {
-                        run += out[j];
-                        ps_ptr[j] = run;
+                        run += static_cast<double>(out[j]);
+                        ps_ptr[j] = static_cast<float>(run);
+                        ps_max    = std::max(ps_max, std::abs(ps_ptr[j]));
                     }
-                    const float sum_e = ps_ptr[nbins - 1];
-                    float u_max       = std::numeric_limits<float>::lowest();
+                    const float d_error = kPrefixSumError * ps_max;
                     for (SizeType iw = 0; iw < nwidths; ++iw) {
-                        const SizeType w = widths[iw];
-                        float dmax       = e_max1;
-                        if (w > 1) {
-                            dmax = std::numeric_limits<float>::lowest();
-                            const float* __restrict__ p_hi = ps_ptr + w;
-                            const float* __restrict__ p_lo = ps_ptr;
+                        float dmax = std::numeric_limits<float>::lowest();
+                        const float* __restrict__ p_hi = ps_ptr + widths[iw];
+                        const float* __restrict__ p_lo = ps_ptr;
 #pragma omp simd reduction(max : dmax)
-                            for (SizeType j = 0; j < nbins; ++j) {
-                                dmax = std::max(dmax, p_hi[j] - p_lo[j]);
-                            }
+                        for (SizeType j = 0; j < nbins; ++j) {
+                            dmax = std::max(dmax, p_hi[j] - p_lo[j]);
                         }
-                        u_max = std::max(u_max, (hb_vals[iw] * dmax) -
-                                                    (b_vals[iw] * sum_e));
+                        sums.d_max[(p * nwidths) + iw] = dmax + d_error;
                     }
-                    u_out[p]    = u_max;
-                    n_out[p]    = hb_max * abs_e;
-                    vmin_out[p] = vmin;
-                    vmax_out[p] = vmax;
+                    sums.e_sum[p] = ps_ptr[nbins - 1];
+                    sums.v_sum[p] = static_cast<float>(vsum);
+                    sums.v_min[p] = vmin;
+                    sums.v_max[p] = vmax;
                 }
             }
         };
@@ -2259,53 +2366,19 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
             for_each_parent_fit(
                 coords, row_len, tiles[itile], cap, 1,
                 [&](const FinalTile& tile, const ParentSpan& sp) {
-                    fill(0, sp.tail_lo, sp.tail_hi, par_tail.data(),
-                         u_tail.data(), n_tail.data(), vmin_tail.data(),
-                         vmax_tail.data());
-                    fill(1, sp.head_lo, sp.head_hi, par_head.data(),
-                         u_head.data(), n_head.data(), vmin_head.data(),
-                         vmax_head.data());
+                    fill(0, sp.tail_lo, sp.tail_hi, par_tail.data(), sums_tail);
+                    fill(1, sp.head_lo, sp.head_hi, par_head.data(), sums_head);
                     bool tile_prune = false;
                     if (prune) {
                         const SizeType nt = sp.tail_hi - sp.tail_lo;
                         const SizeType nh = sp.head_hi - sp.head_lo;
-                        float t_vmin      = std::numeric_limits<float>::max();
-                        float t_vmax      = 0.0F;
-                        for (SizeType p = 0; p < nt; ++p) {
-                            t_vmin = std::min(t_vmin, vmin_tail[p]);
-                            t_vmax = std::max(t_vmax, vmax_tail[p]);
-                        }
-                        float h_vmin = std::numeric_limits<float>::max();
-                        float h_vmax = 0.0F;
-                        for (SizeType p = 0; p < nh; ++p) {
-                            h_vmin = std::min(h_vmin, vmin_head[p]);
-                            h_vmax = std::max(h_vmax, vmax_head[p]);
-                        }
-                        const float tot_vmin = t_vmin + h_vmin;
-                        const float tot_vmax = t_vmax + h_vmax;
-                        if (tot_vmin > 0.0F && tot_vmax >= tot_vmin) {
-                            tile_prune           = true;
-                            const float inv_vmin = 1.0F / std::sqrt(tot_vmin);
-                            const float inv_vmax = 1.0F / std::sqrt(tot_vmax);
-                            const float mu       = 0.5F * (inv_vmin + inv_vmax);
-                            const float eps      = 0.5F * (inv_vmin - inv_vmax);
-                            float bt_max = std::numeric_limits<float>::lowest();
-                            for (SizeType p = 0; p < nt; ++p) {
-                                const float b =
-                                    (mu * u_tail[p]) + (eps * n_tail[p]);
-                                b_tail[p] = b;
-                                bt_max    = std::max(bt_max, b);
-                            }
-                            float bh_max = std::numeric_limits<float>::lowest();
-                            for (SizeType p = 0; p < nh; ++p) {
-                                const float b =
-                                    (mu * u_head[p]) + (eps * n_head[p]);
-                                b_head[p] = b;
-                                bh_max    = std::max(bh_max, b);
-                            }
-                            if (bt_max + bh_max < thresh_guard) {
-                                return;
-                            }
+                        tile_prune = box_corners(sums_tail, nt, sums_head, nh,
+                                                 widths, nbins, corners);
+                        if (tile_prune &&
+                            set_parent_bounds(sums_tail, nt, corners) +
+                                    set_parent_bounds(sums_head, nh, corners) <
+                                thresh_guard) {
+                            return;
                         }
                     }
                     for (SizeType row = tile.row_begin;
@@ -2346,8 +2419,9 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
                         while (i < tile.ncols) {
                             while (i < tile.ncols) {
                                 const auto& c = coords[begin + i];
-                                if (b_tail[c.i_tail - sp.tail_lo] +
-                                        b_head[c.i_head - sp.head_lo] >=
+                                if (sums_tail.bound[c.i_tail - sp.tail_lo] +
+                                        sums_head
+                                            .bound[c.i_head - sp.head_lo] >=
                                     thresh_guard) {
                                     break;
                                 }
@@ -2361,8 +2435,9 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
                             SizeType gap             = 0;
                             for (++i; i < tile.ncols; ++i) {
                                 const auto& c = coords[begin + i];
-                                if (b_tail[c.i_tail - sp.tail_lo] +
-                                        b_head[c.i_head - sp.head_lo] >=
+                                if (sums_tail.bound[c.i_tail - sp.tail_lo] +
+                                        sums_head
+                                            .bound[c.i_head - sp.head_lo] >=
                                     thresh_guard) {
                                     run_end = i + 1;
                                     gap     = 0;
@@ -2418,13 +2493,12 @@ struct FourierPrunePlan {
     SizeType nbins_f{0};
     SizeType nwidths{0};
     SizeType wmax{0};
-    float hb_max{0.0F};
     std::vector<SizeType> widths;
-    std::vector<float> b_vals;
-    std::vector<float> hb_vals;
+    std::vector<float> spread; ///< sqrt(w (nbins - w) / nbins) of each width
     std::vector<ComplexType> half_phasor;
+    /// Per harmonic: the most a window sum between two half-bin shifts exceeds
+    /// the larger of the two, over the spread of its width.
     std::vector<float> w_secant_e;
-    std::vector<float> w_secant_l1;
     std::vector<float> w_v;
 };
 
@@ -2435,31 +2509,24 @@ FourierPrunePlan make_fourier_prune_plan(SizeType nbins,
     FourierPrunePlan plan;
     plan.nbins   = nbins;
     plan.nbins_f = nbins_f;
-    if (threshold < 4.0F || widths.empty() ||
+    if (!can_bound_scores(threshold, widths, nbins) ||
         !lane_fft::EVTransform::supports(nbins)) {
         return plan;
     }
     lane_fft::EVTransform::prepare(nbins);
     plan.enabled      = true;
-    plan.thresh_guard = threshold - 1.0e-3F;
+    plan.thresh_guard = threshold - kBoundGuard;
     plan.nwidths      = widths.size();
     plan.wmax         = *std::ranges::max_element(widths);
     plan.widths.assign(widths.begin(), widths.end());
-    plan.b_vals.resize(plan.nwidths);
-    plan.hb_vals.resize(plan.nwidths);
+    plan.spread.resize(plan.nwidths);
     for (SizeType iw = 0; iw < plan.nwidths; ++iw) {
-        const auto w  = widths[iw];
-        const float h = std::sqrt(static_cast<float>(nbins - w) /
-                                  static_cast<float>(nbins * w));
-        const float b =
-            static_cast<float>(w) * h / static_cast<float>(nbins - w);
-        plan.b_vals[iw]  = b;
-        plan.hb_vals[iw] = h + b;
-        plan.hb_max      = std::max({plan.hb_max, h, b});
+        const auto w    = static_cast<double>(widths[iw]);
+        const auto n    = static_cast<double>(nbins);
+        plan.spread[iw] = static_cast<float>(std::sqrt(w * (n - w) / n));
     }
     plan.half_phasor.resize(nbins_f, ComplexType{1.0F, 0.0F});
     plan.w_secant_e.resize(nbins_f, 0.0F);
-    plan.w_secant_l1.resize(nbins_f, 0.0F);
     plan.w_v.resize(nbins_f, 0.0F);
     const float inv_nbins = 1.0F / static_cast<float>(nbins);
     for (SizeType k = 1; k < nbins_f; ++k) {
@@ -2479,12 +2546,10 @@ FourierPrunePlan make_fourier_prune_plan(SizeType nbins,
                     ? 1.0F
                     : static_cast<float>(std::abs(
                           std::sin(alpha * static_cast<double>(w)) / sin_den));
-            g_max = std::max(g_max, plan.hb_vals[iw] * ratio);
+            g_max = std::max(g_max, ratio / plan.spread[iw]);
         }
         plan.w_secant_e[k] = w_k * c_k * g_max;
-        plan.w_secant_l1[k] =
-            plan.hb_max * static_cast<float>(nbins) * w_k * c_k;
-        plan.w_v[k] = w_k;
+        plan.w_v[k]        = w_k;
     }
     return plan;
 }
@@ -2542,30 +2607,21 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
             pplan.enabled ? ((nbins + pplan.wmax) * lane_fft::kLanes) : 0);
         utils::UninitVector<float> psumh(
             pplan.enabled ? ((nbins + pplan.wmax) * lane_fft::kLanes) : 0);
-        std::vector<float> u_tail(pplan.enabled ? cap : 0);
-        std::vector<float> n_tail(pplan.enabled ? cap : 0);
-        std::vector<float> vmin_tail(pplan.enabled ? cap : 0);
-        std::vector<float> vmax_tail(pplan.enabled ? cap : 0);
-        std::vector<float> b_tail(pplan.enabled ? cap : 0);
-        std::vector<float> u_head(pplan.enabled ? cap : 0);
-        std::vector<float> n_head(pplan.enabled ? cap : 0);
-        std::vector<float> vmin_head(pplan.enabled ? cap : 0);
-        std::vector<float> vmax_head(pplan.enabled ? cap : 0);
-        std::vector<float> b_head(pplan.enabled ? cap : 0);
+        ParentSums sums_tail(pplan.enabled ? cap : 0, pplan.nwidths);
+        ParentSums sums_head(pplan.enabled ? cap : 0, pplan.nwidths);
+        std::vector<BoxCorners> corners(pplan.nwidths);
 
         const auto summarize_parents = [&](const ComplexType* par_base,
-                                           SizeType np, float* u_out,
-                                           float* n_out, float* vmin_out,
-                                           float* vmax_out) {
+                                           SizeType np, ParentSums& sums) {
             constexpr SizeType kL    = lane_fft::kLanes;
             constexpr float kOctBeta = 0.41421356F; // sqrt(2) - 1
             const float inv_nbins    = 1.0F / static_cast<float>(nbins);
             const ComplexType* __restrict__ h_phasor = pplan.half_phasor.data();
             const float* __restrict__ w_se           = pplan.w_secant_e.data();
-            const float* __restrict__ w_sl1          = pplan.w_secant_l1.data();
             const float* __restrict__ w_v            = pplan.w_v.data();
             for (SizeType p0 = 0; p0 < np; p0 += kL) {
                 const SizeType nb = std::min(kL, np - p0);
+                alignas(64) std::array<float, kL> secant{};
                 for (SizeType lane = 0; lane < nb; ++lane) {
                     const SizeType p      = p0 + lane;
                     const ComplexType* ep = par_base + (p * fold_stride);
@@ -2574,12 +2630,11 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
                         fft_spec.data() + ((2 * lane) * nbins_f);
                     ComplexType* __restrict__ s1 =
                         fft_spec.data() + (((2 * lane) + 1) * nbins_f);
-                    s0[0]      = ep[0];
-                    s1[0]      = ep[0];
-                    float r_e  = 0.0F;
-                    float r_l1 = 0.0F;
-                    float dv   = 0.0F;
-#pragma omp simd reduction(+ : r_e, r_l1, dv)
+                    s0[0]     = ep[0];
+                    s1[0]     = ep[0];
+                    float r_e = 0.0F;
+                    float dv  = 0.0F;
+#pragma omp simd reduction(+ : r_e, dv)
                     for (SizeType k = 1; k < nbins_f; ++k) {
                         const float er    = ep[k].real();
                         const float ei    = ep[k].imag();
@@ -2597,107 +2652,73 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
                         const float mag_v = std::max(avr, avi) +
                                             (kOctBeta * std::min(avr, avi));
                         r_e += w_se[k] * mag_e;
-                        r_l1 += w_sl1[k] * mag_e;
                         dv += w_v[k] * mag_v;
                     }
                     const float v_mean = vp[0].real() * inv_nbins;
-                    u_out[p]           = r_e;
-                    n_out[p]           = r_l1;
-                    vmin_out[p]        = v_mean - dv;
-                    vmax_out[p]        = v_mean + dv;
+                    secant[lane]       = r_e;
+                    sums.e_sum[p]      = ep[0].real();
+                    sums.v_sum[p]      = vp[0].real();
+                    sums.v_min[p]      = v_mean - dv;
+                    sums.v_max[p]      = v_mean + dv;
                 }
+                // Window sums at whole-bin (0) and half-bin (h) shifts.
                 fft->inverse(fft_spec.data(), nb);
                 const float* __restrict__ e0_lanes = fft->e_lanes();
                 const float* __restrict__ eh_lanes = fft->v_lanes();
                 float* __restrict__ ps0            = psum0.data();
                 float* __restrict__ psh            = psumh.data();
-                alignas(64) std::array<float, kL> abs_e0{};
-                alignas(64) std::array<float, kL> abs_eh{};
-                alignas(64) std::array<float, kL> e0_max1{};
-                alignas(64) std::array<float, kL> eh_max1{};
-                alignas(64) std::array<float, kL> run0{};
-                alignas(64) std::array<float, kL> runh{};
-                alignas(64) std::array<float, kL> u_max{};
-                e0_max1.fill(std::numeric_limits<float>::lowest());
-                eh_max1.fill(std::numeric_limits<float>::lowest());
-                u_max.fill(std::numeric_limits<float>::lowest());
-
-                for (SizeType j = 0; j < nbins; ++j) {
-                    const float* __restrict__ r0 = e0_lanes + (j * kL);
-                    const float* __restrict__ rh = eh_lanes + (j * kL);
+                alignas(64) std::array<double, kL> run0{};
+                alignas(64) std::array<double, kL> runh{};
+                alignas(64) std::array<float, kL> abs_e{};
+                alignas(64) std::array<float, kL> ps_max{};
+                for (SizeType j = 0; j < nbins + pplan.wmax; ++j) {
+                    const SizeType bin           = j < nbins ? j : j - nbins;
+                    const float* __restrict__ r0 = e0_lanes + (bin * kL);
+                    const float* __restrict__ rh = eh_lanes + (bin * kL);
                     float* __restrict__ p0_row   = ps0 + (j * kL);
                     float* __restrict__ ph_row   = psh + (j * kL);
 #pragma omp simd
                     for (SizeType l = 0; l < kL; ++l) {
-                        const float v0 = r0[l];
-                        const float vh = rh[l];
-                        abs_e0[l] += std::abs(v0);
-                        abs_eh[l] += std::abs(vh);
-                        e0_max1[l] = std::max(e0_max1[l], v0);
-                        eh_max1[l] = std::max(eh_max1[l], vh);
-                        run0[l] += v0;
-                        runh[l] += vh;
-                        p0_row[l] = run0[l];
-                        ph_row[l] = runh[l];
+                        run0[l] += static_cast<double>(r0[l]);
+                        runh[l] += static_cast<double>(rh[l]);
+                        p0_row[l] = static_cast<float>(run0[l]);
+                        ph_row[l] = static_cast<float>(runh[l]);
+                        abs_e[l] += std::abs(r0[l]);
+                        const float ps =
+                            std::max(std::abs(p0_row[l]), std::abs(ph_row[l]));
+                        ps_max[l] = std::max(ps_max[l], ps);
                     }
                 }
-                for (SizeType j = 0; j < pplan.wmax; ++j) {
-                    const float* __restrict__ r0 = e0_lanes + (j * kL);
-                    const float* __restrict__ rh = eh_lanes + (j * kL);
-                    float* __restrict__ p0_row   = ps0 + ((nbins + j) * kL);
-                    float* __restrict__ ph_row   = psh + ((nbins + j) * kL);
-#pragma omp simd
-                    for (SizeType l = 0; l < kL; ++l) {
-                        run0[l] += r0[l];
-                        runh[l] += rh[l];
-                        p0_row[l] = run0[l];
-                        ph_row[l] = runh[l];
-                    }
+                // Rounding of the transforms and of the prefix sums.
+                constexpr float kTransformError = 0x1p-21F;
+                alignas(64) std::array<float, kL> d_error{};
+                for (SizeType l = 0; l < kL; ++l) {
+                    d_error[l] = (kPrefixSumError * ps_max[l]) +
+                                 (kTransformError * abs_e[l]);
                 }
-                const float* __restrict__ sum0 = ps0 + ((nbins - 1) * kL);
-                const float* __restrict__ sumh = psh + ((nbins - 1) * kL);
                 for (SizeType iw = 0; iw < pplan.nwidths; ++iw) {
                     const SizeType w = pplan.widths[iw];
-                    const float hb   = pplan.hb_vals[iw];
-                    const float b    = pplan.b_vals[iw];
-                    if (w == 1) {
+                    alignas(64) std::array<float, kL> d_max{};
+                    d_max.fill(std::numeric_limits<float>::lowest());
+                    for (SizeType j = 0; j < nbins; ++j) {
+                        const float* __restrict__ p0_hi = ps0 + ((j + w) * kL);
+                        const float* __restrict__ p0_lo = ps0 + (j * kL);
+                        const float* __restrict__ ph_hi = psh + ((j + w) * kL);
+                        const float* __restrict__ ph_lo = psh + (j * kL);
 #pragma omp simd
                         for (SizeType l = 0; l < kL; ++l) {
-                            u_max[l] = std::max(
-                                {u_max[l], (hb * e0_max1[l]) - (b * sum0[l]),
-                                 (hb * eh_max1[l]) - (b * sumh[l])});
-                        }
-                    } else {
-                        alignas(64) std::array<float, kL> d0{};
-                        alignas(64) std::array<float, kL> dh{};
-                        d0.fill(std::numeric_limits<float>::lowest());
-                        dh.fill(std::numeric_limits<float>::lowest());
-                        for (SizeType j = 0; j < nbins; ++j) {
-                            const float* __restrict__ p0_hi =
-                                ps0 + ((j + w) * kL);
-                            const float* __restrict__ p0_lo = ps0 + (j * kL);
-                            const float* __restrict__ ph_hi =
-                                psh + ((j + w) * kL);
-                            const float* __restrict__ ph_lo = psh + (j * kL);
-#pragma omp simd
-                            for (SizeType l = 0; l < kL; ++l) {
-                                d0[l] = std::max(d0[l], p0_hi[l] - p0_lo[l]);
-                                dh[l] = std::max(dh[l], ph_hi[l] - ph_lo[l]);
-                            }
-                        }
-#pragma omp simd
-                        for (SizeType l = 0; l < kL; ++l) {
-                            u_max[l] = std::max({u_max[l],
-                                                 (hb * d0[l]) - (b * sum0[l]),
-                                                 (hb * dh[l]) - (b * sumh[l])});
+                            // Pairwise: std::max({...}) is much slower here.
+                            const float d0 = p0_hi[l] - p0_lo[l];
+                            const float dh = ph_hi[l] - ph_lo[l];
+                            const float d  = std::max(d0, dh);
+                            d_max[l]       = std::max(d_max[l], d);
                         }
                     }
-                }
-                for (SizeType lane = 0; lane < nb; ++lane) {
-                    const SizeType p = p0 + lane;
-                    u_out[p] += u_max[lane];
-                    n_out[p] +=
-                        pplan.hb_max * std::max(abs_e0[lane], abs_eh[lane]);
+                    for (SizeType lane = 0; lane < nb; ++lane) {
+                        sums.d_max[((p0 + lane) * pplan.nwidths) + iw] =
+                            d_max[lane] + (pplan.spread[iw] * secant[lane]) +
+                            d_error[lane];
+                    }
                 }
             }
         };
@@ -2763,50 +2784,18 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
                         summarize_parents(
                             par_tail.data() +
                                 ((sp.tail_lo - tail_lo) * fold_stride),
-                            nt, u_tail.data(), n_tail.data(), vmin_tail.data(),
-                            vmax_tail.data());
+                            nt, sums_tail);
                         summarize_parents(
                             par_head.data() +
                                 ((sp.head_lo - head_lo) * fold_stride),
-                            nh, u_head.data(), n_head.data(), vmin_head.data(),
-                            vmax_head.data());
-                        float t_vmin = std::numeric_limits<float>::max();
-                        float t_vmax = 0.0F;
-                        for (SizeType p = 0; p < nt; ++p) {
-                            t_vmin = std::min(t_vmin, vmin_tail[p]);
-                            t_vmax = std::max(t_vmax, vmax_tail[p]);
-                        }
-                        float h_vmin = std::numeric_limits<float>::max();
-                        float h_vmax = 0.0F;
-                        for (SizeType p = 0; p < nh; ++p) {
-                            h_vmin = std::min(h_vmin, vmin_head[p]);
-                            h_vmax = std::max(h_vmax, vmax_head[p]);
-                        }
-                        const float tot_vmin = t_vmin + h_vmin;
-                        const float tot_vmax = t_vmax + h_vmax;
-                        if (tot_vmin > 0.0F && tot_vmax >= tot_vmin) {
-                            tile_prune           = true;
-                            const float inv_vmin = 1.0F / std::sqrt(tot_vmin);
-                            const float inv_vmax = 1.0F / std::sqrt(tot_vmax);
-                            const float mu       = 0.5F * (inv_vmin + inv_vmax);
-                            const float eps      = 0.5F * (inv_vmin - inv_vmax);
-                            float bt_max = std::numeric_limits<float>::lowest();
-                            for (SizeType p = 0; p < nt; ++p) {
-                                const float b =
-                                    (mu * u_tail[p]) + (eps * n_tail[p]);
-                                b_tail[p] = b;
-                                bt_max    = std::max(bt_max, b);
-                            }
-                            float bh_max = std::numeric_limits<float>::lowest();
-                            for (SizeType p = 0; p < nh; ++p) {
-                                const float b =
-                                    (mu * u_head[p]) + (eps * n_head[p]);
-                                b_head[p] = b;
-                                bh_max    = std::max(bh_max, b);
-                            }
-                            if (bt_max + bh_max < pplan.thresh_guard) {
-                                return;
-                            }
+                            nh, sums_head);
+                        tile_prune = box_corners(sums_tail, nt, sums_head, nh,
+                                                 pplan.widths, nbins, corners);
+                        if (tile_prune &&
+                            set_parent_bounds(sums_tail, nt, corners) +
+                                    set_parent_bounds(sums_head, nh, corners) <
+                                pplan.thresh_guard) {
+                            return;
                         }
                     }
                     for (SizeType row = tile.row_begin;
@@ -2854,8 +2843,9 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
                         while (i < tile.ncols) {
                             while (i < tile.ncols) {
                                 const auto& c = coords[begin + i];
-                                if (b_tail[c.i_tail - sp.tail_lo] +
-                                        b_head[c.i_head - sp.head_lo] >=
+                                if (sums_tail.bound[c.i_tail - sp.tail_lo] +
+                                        sums_head
+                                            .bound[c.i_head - sp.head_lo] >=
                                     pplan.thresh_guard) {
                                     break;
                                 }
@@ -2869,8 +2859,9 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
                             SizeType gap             = 0;
                             for (++i; i < tile.ncols; ++i) {
                                 const auto& c = coords[begin + i];
-                                if (b_tail[c.i_tail - sp.tail_lo] +
-                                        b_head[c.i_head - sp.head_lo] >=
+                                if (sums_tail.bound[c.i_tail - sp.tail_lo] +
+                                        sums_head
+                                            .bound[c.i_head - sp.head_lo] >=
                                     pplan.thresh_guard) {
                                     run_end = i + 1;
                                     gap     = 0;
@@ -3058,9 +3049,9 @@ void shift_add_linear_batch(const float* __restrict__ folds_tree,
                             SizeType capacity) noexcept {
     const auto total_size = 2 * nbins;
     for (SizeType ileaf = 0; ileaf < n_leaves; ++ileaf) {
-        const uint32_t tree_idx_logical =
+        const SizeType tree_idx_logical =
             indices_tree[ileaf] + physical_start_idx;
-        const uint32_t tree_idx_physical = tree_idx_logical < capacity
+        const SizeType tree_idx_physical = tree_idx_logical < capacity
                                                ? tree_idx_logical
                                                : tree_idx_logical - capacity;
         // Get restrict pointers for current batch item
@@ -3092,9 +3083,9 @@ void shift_add_linear_complex_batch(const ComplexType* __restrict__ folds_tree,
         ep_phase_steps(phase_shift + l0, m, nbins, steps.data());
         for (SizeType i = 0; i < m; ++i) {
             const SizeType ileaf = l0 + i;
-            const uint32_t tree_idx_logical =
+            const SizeType tree_idx_logical =
                 indices_tree[ileaf] + physical_start_idx;
-            const uint32_t tree_idx_physical =
+            const SizeType tree_idx_physical =
                 tree_idx_logical < capacity ? tree_idx_logical
                                             : tree_idx_logical - capacity;
             const ComplexType* __restrict__ data_tree =

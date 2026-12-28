@@ -1,8 +1,6 @@
 """Production-scale EP search on CUDA, from a simulated accelerated-jerk pulse.
 
-This is the EPFreqSweep port of tmp_files/test_jerk_cuda.py. That script used a
-tiny chunk and EPMultiPassFourierCUDA with hand-made thresholds. Here the
-planner designs the thresholds and chunks the band to the device, and the
+The planner designs the thresholds and chunks the band to the device, and the
 sweep runs every chunk of the band.
 
 The pulse and the search are the same as the CLI pair in

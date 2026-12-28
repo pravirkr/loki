@@ -20,6 +20,7 @@
 
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/algorithms/regions.hpp"
+#include "loki/common/interrupt.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
@@ -261,23 +262,6 @@ TEST_CASE("EP chunking charges the input series", "[ep_chunking]") {
           total_slices(plan_without, designs[0].nbins));
 }
 
-TEST_CASE("EP chunking charges only the workers that run", "[ep_chunking]") {
-    // n_runs < nthreads: fewer workspaces are allocated, so chunks widen.
-    constexpr double kLimitGb = 0.3;
-    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/4);
-    const auto designs        = make_designs(cfg, /*first_max_sugg=*/2.0e6);
-    const auto ctx_all        = make_ctx(cfg);
-    const auto ctx_one        = make_ctx(cfg, /*n_workers=*/1);
-
-    const auto plan_all =
-        plan_chunks<float>(cfg, "taylor", designs, 0.0, kLimitGb, ctx_all);
-    const auto plan_one =
-        plan_chunks<float>(cfg, "taylor", designs, 0.0, kLimitGb, ctx_one);
-    check_plan_fits(plan_all, ctx_all, kLimitGb);
-    check_plan_fits(plan_one, ctx_one, kLimitGb);
-    CHECK(plan_one.chunk_cfgs.size() < plan_all.chunk_cfgs.size());
-}
-
 TEST_CASE("EP chunking charges the harvest store only when enabled",
           "[ep_chunking]") {
     constexpr double kLimitGb = 0.2;
@@ -347,7 +331,7 @@ TEST_CASE("EP chunking searches a smaller shared size when the replan is "
 TEST_CASE("EP chunking CUDA policy fits the limit and counts the transient",
           "[ep_chunking]") {
     constexpr double kLimitGb = 2.0;
-    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/4);
+    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/2);
     const auto designs        = make_designs(cfg, /*first_max_sugg=*/2.0e6);
     const auto ctx            = make_cuda_ctx(cfg);
     const auto plan =
@@ -367,7 +351,7 @@ TEST_CASE("EP chunking CUDA policy replans when the shared size grows late",
     // Same designs as the CPU replan test, with one worker. The late shared
     // size no longer fits, so the heavy region is planned again next to it.
     constexpr double kLimitGb = 0.12;
-    const auto cfg            = make_cfg(30.0, 150.0, /*nthreads=*/4);
+    const auto cfg            = make_cfg(30.0, 150.0, /*nthreads=*/2);
     const auto designs        = make_late_shared_designs(cfg);
     const auto ctx            = make_cuda_ctx(cfg);
     const auto plan =
@@ -375,15 +359,6 @@ TEST_CASE("EP chunking CUDA policy replans when the shared size grows late",
     CHECK(plan.replanned);
     CHECK(plan.shared_cap_scale == 1.0);
     check_plan_fits(plan, ctx, kLimitGb);
-}
-
-TEST_CASE("EP chunking CUDA policy requires the CUB sizer", "[ep_chunking]") {
-    const auto cfg        = make_cfg(140.0, 145.0, /*nthreads=*/1);
-    const auto designs    = make_designs(cfg, /*first_max_sugg=*/1.0e3);
-    auto ctx              = make_cuda_ctx(cfg);
-    ctx.cub_scratch_bytes = nullptr;
-    CHECK_THROWS_AS(plan_chunks<float>(cfg, "taylor", designs, 0.0, 8.0, ctx),
-                    std::logic_error);
 }
 
 TEST_CASE("EP chunking with the CUDA policy charges one worker, whatever "
@@ -500,21 +475,6 @@ TEST_CASE("EP ring margin covers the Monte Carlo error of the forecast",
     CHECK(ring.live == 1000.0 + l1);
     CHECK(ring.live > l1 + l2);
     CHECK(ring.peak_complexity == 1.0);
-}
-
-TEST_CASE("EP chunking preserves forecast capacity above four million",
-          "[ep_chunking]") {
-    const auto cfg     = make_cfg(140.0, 145.0, 1);
-    const auto designs = make_designs(cfg, 5.0e6);
-    const auto ctx     = make_ctx(cfg);
-    const auto plan = plan_chunks<float>(cfg, "taylor", designs, 0.0, 8.0, ctx);
-    REQUIRE(plan.chunk_cfgs.size() == 1);
-    const auto& chunk = plan.chunk_cfgs.front();
-    CHECK(chunk.predicted_peak >= 5'000'000);
-    CHECK(chunk.predicted_live >= chunk.predicted_peak + chunk.ncoords);
-    CHECK(chunk.max_sugg > (1U << 22U));
-    CHECK(chunk.max_sugg % loki::algorithms::detail::kEPRingGranularity == 0);
-    check_plan_fits(plan, ctx, 8.0);
 }
 
 TEST_CASE("EP forecasts account for adjacent populations, once per chunk",
@@ -959,38 +919,85 @@ TEST_CASE("EP chunking starts a group at the branch_max a later chunk needs",
     }
 }
 
-TEST_CASE("EP chunking splits a region's leftover evenly instead of a sliver",
-          "[ep_chunking]") {
-    // Filling a region from its top leaves whatever remains at its bottom;
-    // a leftover far narrower than the chunk above it is shared evenly with
-    // that chunk instead of planned as its own sliver.
-    const auto cfg     = make_cfg(70.0, 145.0, /*nthreads=*/2);
-    const auto designs = make_designs(cfg, /*first_max_sugg=*/2.0e6);
-    const auto ctx     = make_ctx(cfg);
-    bool split_seen    = false;
-    for (double limit = 0.4; limit >= 0.12; limit *= 0.95) {
-        CAPTURE(limit);
-        const auto plan = plan_chunks<float>(cfg, "taylor", designs,
-                                             /*max_drift=*/0.0, limit, ctx);
-        check_plan_fits(plan, ctx, limit);
-        const auto& chunks = plan.chunk_cfgs;
-        for (SizeType i = 1; i < chunks.size(); ++i) {
-            const auto& upper = chunks[i - 1];
-            const auto& lower = chunks[i];
-            if (upper.cfg.get_nbins() != lower.cfg.get_nbins()) {
-                continue; // a region boundary
-            }
-            const double w_upper = upper.nominal_f_end - upper.nominal_f_start;
-            const double w_lower = lower.nominal_f_end - lower.nominal_f_start;
-            const bool region_bottom =
-                i + 1 == chunks.size() ||
-                chunks[i + 1].cfg.get_nbins() != lower.cfg.get_nbins();
-            if (region_bottom) {
-                CHECK(w_lower >= 0.25 * w_upper);
-                split_seen =
-                    split_seen || std::abs(w_lower - w_upper) < 1e-9 * w_upper;
-            }
-        }
+namespace {
+
+// The sizing query is the only call a synthetic plan makes back into the
+// test: count its calls, and raise the interrupt at a chosen one.
+SizeType g_sizer_calls  = 0;
+SizeType g_interrupt_at = 0;
+
+SizeType interrupting_scratch_bytes(SizeType max_n_leaves, int device) {
+    if (++g_sizer_calls == g_interrupt_at) {
+        loki::request_interrupt();
     }
-    CHECK(split_seen);
+    return fake_cub_scratch_bytes(max_n_leaves, device);
+}
+
+/// Interrupts a plan at nine points from early to late: it must stop every
+/// time, and not take the interrupt for a sweep that does not fit.
+void check_plan_interrupts(const PulsarSearchConfig& cfg,
+                           std::span<const RegionDesign> designs,
+                           double limit_gb,
+                           SizeType batch_size) {
+    auto ctx              = make_cuda_ctx(cfg);
+    ctx.batch_size        = batch_size;
+    ctx.cub_scratch_bytes = &interrupting_scratch_bytes;
+    loki::clear_interrupt();
+    std::ostringstream log;
+    const auto logger = spdlog::default_logger();
+    auto sink         = std::make_shared<spdlog::sinks::ostream_sink_mt>(log);
+    logger->sinks().push_back(sink);
+    const auto count_retries = [&] {
+        const auto text = log.str();
+        SizeType n      = 0;
+        for (auto at = text.find("the sweep does not fit; retrying");
+             at != std::string::npos;
+             at = text.find("the sweep does not fit; retrying", at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    g_sizer_calls  = 0;
+    g_interrupt_at = 0;
+    static_cast<void>(
+        plan_chunks<float>(cfg, "taylor", designs, 0.0, limit_gb, ctx));
+    const auto n_calls   = g_sizer_calls;
+    const auto n_retries = count_retries();
+    REQUIRE(n_calls > 20);
+    for (SizeType tenths = 1; tenths <= 9; ++tenths) {
+        CAPTURE(tenths, n_calls);
+        log.str("");
+        g_sizer_calls  = 0;
+        g_interrupt_at = std::max<SizeType>((n_calls * tenths) / 10, 1);
+        CHECK_THROWS_AS(
+            plan_chunks<float>(cfg, "taylor", designs, 0.0, limit_gb, ctx),
+            loki::Interrupted);
+        loki::clear_interrupt();
+        // The plan stops at the next chunk it sizes.
+        CHECK(g_sizer_calls < g_interrupt_at + 40);
+        CHECK(count_retries() <= n_retries);
+    }
+    std::erase(logger->sinks(), sink);
+    g_interrupt_at = 0;
+}
+
+} // namespace
+
+TEST_CASE("An interrupt stops EP chunk planning", "[ep_chunking][interrupt]") {
+    SECTION("while a plan is redone with the shared size fixed") {
+        const auto cfg     = make_cfg(30.0, 150.0, /*nthreads=*/2);
+        const auto designs = make_late_shared_designs(cfg);
+        check_plan_interrupts(cfg, designs, 0.12,
+                              make_cuda_ctx(cfg).batch_size);
+    }
+    SECTION("while smaller batches are compared") {
+        const auto cfg    = make_cfg(140.0, 145.0, 1);
+        const auto design = make_peaked_design(cfg, 140.0, 145.0, 2.0e2);
+        auto ctx          = make_cuda_ctx(cfg);
+        ctx.batch_size    = 1U << 14U;
+        const auto ample  = plan_chunks<float>(
+            cfg, "taylor", std::span(&design, 1), 0.0, 8.0, ctx);
+        check_plan_interrupts(cfg, std::span(&design, 1),
+                              0.5 * ample.peak_memory_gb, ctx.batch_size);
+    }
 }

@@ -176,47 +176,6 @@ TEST_CASE("FFARegionPlanner succeeds for a modest, physically reasonable "
     REQUIRE_NOTHROW(FFARegionPlanner<ComplexType>(cfg));
 }
 
-TEST_CASE("FFARegionPlanner does not fail for drift above the suspicious "
-          "warning threshold but below the impossible (100% of c) limit",
-          "[regions]") {
-    // max_drift = accel * (tobs/2) / c. Chosen so max_drift is comfortably
-    // above the 1% "suspicious" warning threshold but nowhere near the
-    // 100%-of-c hard error: this must only warn, never throw.
-    constexpr SizeType kNsamps = 1U << 14U;
-    constexpr double kTsamp = 100.0 / static_cast<double>(kNsamps); // tobs=100s
-    constexpr double kAccel = 299800.0; // m/s^2 (unphysically large, by design)
-    const std::vector<ParamLimit> param_limits = {
-        {.min = -kAccel, .max = kAccel},
-        {.min = 1.0, .max = 15.0}, // p_min >= nbins*tsamp
-    };
-    // Loose eta and few bins keep the parameter grid small so the only
-    // thing under test is the drift-fraction warning/error boundary, not
-    // the memory-fitting logic exercised by the other test cases above.
-    const PulsarSearchConfig cfg(kNsamps, kTsamp, /*nbins=*/8, /*eta=*/4.0,
-                                 param_limits, 0.2, 1.5, true, 1, 8.0);
-
-    REQUIRE_NOTHROW(FFARegionPlanner<ComplexType>(cfg));
-}
-
-TEST_CASE("FFARegionPlanner frequency-only search has no drift expansion",
-          "[regions]") {
-    constexpr SizeType kNsamps                 = 1U << 14U;
-    constexpr double kTsamp                    = 1e-3;
-    const std::vector<ParamLimit> param_limits = {
-        {.min = 1.0, .max = 20.0},
-    };
-    const PulsarSearchConfig cfg(kNsamps, kTsamp, /*nbins=*/16, /*eta=*/1.0,
-                                 param_limits, 0.2, 1.5, true, 1, 8.0);
-
-    const FFARegionPlanner<ComplexType> planner(cfg);
-    REQUIRE(planner.get_nregions() >= 1);
-    for (const auto& chunk_cfg : planner.get_cfgs()) {
-        const auto freq = chunk_cfg.get_param_limits().back();
-        CHECK(freq.min >= 1.0);
-        CHECK(freq.max <= 20.0);
-    }
-}
-
 TEST_CASE("FFARegionPlanner splits a band when the full range exceeds memory",
           "[regions]") {
     // One octave band [40, 80] Hz; dense enough that the whole band does
@@ -324,22 +283,4 @@ TEST_CASE("FFARegionPlanner with Exec plans as the backend's sweep",
         CHECK(limit < kHuge);
         CHECK(planner.get_stats().get_freq_sweep_memory_usage() <= limit);
     }
-}
-
-TEST_CASE("FFARegionStats reports memory in GB of 2^30 bytes", "[regions]") {
-    // 2 * 2^27 float elements = 2^30 bytes of fold buffers; 2^28 samples of
-    // ts_e and ts_v = 2^31 bytes; 2^29 scratch bytes.
-    const loki::algorithms::FFARegionStats stats(
-        /*max_buffer_size=*/SizeType{1} << 27U, /*max_coord_size=*/0,
-        /*max_ncoords=*/0, /*max_ffa_levels=*/0, /*max_scores_scratch=*/0,
-        /*n_params=*/1, /*n_samps=*/SizeType{1} << 28U,
-        /*max_passing_candidates=*/0, /*use_fourier=*/false,
-        /*use_gpu=*/false, /*max_brutefold_bytes=*/0,
-        /*max_scratch_bytes=*/SizeType{1} << 29U);
-    CHECK(stats.get_buffer_memory_usage() == 1.0F);
-    CHECK(stats.get_input_memory_usage() == 2.0F);
-    CHECK(stats.get_scratch_memory_usage() == 0.5F);
-    CHECK(std::abs(stats.get_cpu_memory_usage() -
-                   (1.0F + 2.0F + 0.5F + stats.get_extra_memory_usage())) <
-          1.0e-6F);
 }

@@ -1,9 +1,13 @@
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <random>
+#include <span>
 #include <vector>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -15,6 +19,7 @@
 #include "lib/core/taylor_ffa.hpp"
 #include "lib/cpu/boxcar_kernels.hpp"
 #include "lib/cpu/lane_fft.hpp"
+#include "lib/detail/psr_utils.hpp"
 #include "lib/detail/utils.hpp"
 
 using loki::ComplexType;
@@ -189,6 +194,156 @@ TEST_CASE("Two fused final Fourier levels are bit-exact with the stored "
                       expected.profiles.size() * sizeof(ComplexType)) == 0);
 }
 
+namespace {
+
+// Reference for the resolve below: one half of a level (LATTER 0: tail, 1:
+// head) per pass, in plain loops.
+template <int LATTER>
+void resolve_half_accel(std::span<const SizeType> param_grid_count_cur,
+                        std::span<const SizeType> param_grid_count_prev,
+                        std::span<const loki::ParamLimit> param_limits,
+                        std::span<FFACoord> coords,
+                        SizeType ffa_level,
+                        double tseg_brute,
+                        SizeType nbins) {
+    const SizeType n_accel_cur        = param_grid_count_cur[0];
+    const SizeType n_freq_cur         = param_grid_count_cur[1];
+    const SizeType n_accel_prev       = param_grid_count_prev[0];
+    const SizeType n_freq_prev        = param_grid_count_prev[1];
+    const loki::ParamLimit& lim_accel = param_limits[0];
+    const loki::ParamLimit& lim_freq  = param_limits[1];
+
+    const double tsegment =
+        std::ldexp(tseg_brute, static_cast<int>(ffa_level - 1));
+    const auto delta_t = (static_cast<double>(LATTER) - 0.5) * tsegment;
+
+    // Pre-compute constants to avoid repeated calculations
+    const auto half_delta_t_sq = 0.5 * delta_t * delta_t;
+
+    for (SizeType accel_idx = 0; accel_idx < n_accel_cur; ++accel_idx) {
+        // Generate parameters on the fly
+        const auto a_cur = loki::psr_utils::get_param_val_at_idx(
+            lim_accel, n_accel_cur, accel_idx);
+        const auto a_new = a_cur;
+        const auto v_new = a_cur * delta_t;
+        const auto d_new = a_cur * half_delta_t_sq;
+        const auto idx_a = loki::psr_utils::get_nearest_idx_analytical(
+            a_new, lim_accel, n_accel_prev);
+        const auto coord_a_offset = accel_idx * n_freq_cur;
+        const auto idx_a_offset   = idx_a * n_freq_prev;
+
+        for (SizeType freq_idx = 0; freq_idx < n_freq_cur; ++freq_idx) {
+            const auto f_cur = loki::psr_utils::get_param_val_at_idx(
+                lim_freq, n_freq_cur, freq_idx);
+            const auto f_new = f_cur * (1.0 - (v_new * loki::utils::kInvCval));
+            const auto delay_rel = d_new * loki::utils::kInvCval;
+
+            const auto relative_phase = loki::psr_utils::get_phase_idx(
+                delta_t, f_cur, nbins, delay_rel);
+            const auto idx_f = loki::psr_utils::get_nearest_idx_analytical(
+                f_new, lim_freq, n_freq_prev);
+
+            const auto final_idx = static_cast<uint32_t>(idx_a_offset + idx_f);
+            const auto coord_idx = coord_a_offset + freq_idx;
+            if constexpr (LATTER == 0) {
+                coords[coord_idx].i_tail     = final_idx;
+                coords[coord_idx].shift_tail = relative_phase;
+            } else {
+                coords[coord_idx].i_head     = final_idx;
+                coords[coord_idx].shift_head = relative_phase;
+            }
+        }
+    }
+}
+
+template <int LATTER>
+void resolve_half_jerk(std::span<const SizeType> param_grid_count_cur,
+                       std::span<const SizeType> param_grid_count_prev,
+                       std::span<const loki::ParamLimit> param_limits,
+                       std::span<FFACoord> coords,
+                       SizeType ffa_level,
+                       double tseg_brute,
+                       SizeType nbins) {
+
+    const SizeType n_jerk_cur         = param_grid_count_cur[0];
+    const SizeType n_accel_cur        = param_grid_count_cur[1];
+    const SizeType n_freq_cur         = param_grid_count_cur[2];
+    const SizeType n_jerk_prev        = param_grid_count_prev[0];
+    const SizeType n_accel_prev       = param_grid_count_prev[1];
+    const SizeType n_freq_prev        = param_grid_count_prev[2];
+    const loki::ParamLimit& lim_jerk  = param_limits[0];
+    const loki::ParamLimit& lim_accel = param_limits[1];
+    const loki::ParamLimit& lim_freq  = param_limits[2];
+
+    const double tsegment =
+        std::ldexp(tseg_brute, static_cast<int>(ffa_level - 1));
+    const auto delta_t = (static_cast<double>(LATTER) - 0.5) * tsegment;
+
+    // Pre-compute constants to avoid repeated calculations
+    const auto delta_t_sq          = delta_t * delta_t;
+    const auto delta_t_cubed       = delta_t_sq * delta_t;
+    const auto half_delta_t_sq     = 0.5 * delta_t_sq;
+    const auto sixth_delta_t_cubed = delta_t_cubed / 6.0;
+
+    for (SizeType jerk_idx = 0; jerk_idx < n_jerk_cur; ++jerk_idx) {
+        const auto j_cur = loki::psr_utils::get_param_val_at_idx(
+            lim_jerk, n_jerk_cur, jerk_idx);
+        const auto j_new = j_cur; // No transformation needed
+
+        // Pre-compute jerk-related terms for this jerk value
+        const auto j_delta_t             = j_cur * delta_t;
+        const auto half_j_delta_t_sq     = 0.5 * j_cur * delta_t_sq;
+        const auto j_sixth_delta_t_cubed = j_cur * sixth_delta_t_cubed;
+
+        const auto idx_j = loki::psr_utils::get_nearest_idx_analytical(
+            j_new, lim_jerk, n_jerk_prev);
+        const auto coord_j_offset = jerk_idx * n_accel_cur * n_freq_cur;
+        const auto idx_j_offset   = idx_j * n_accel_prev * n_freq_prev;
+
+        for (SizeType accel_idx = 0; accel_idx < n_accel_cur; ++accel_idx) {
+            const auto a_cur = loki::psr_utils::get_param_val_at_idx(
+                lim_accel, n_accel_cur, accel_idx);
+            const auto a_new = a_cur + j_delta_t;
+            const auto v_new = (a_cur * delta_t) + half_j_delta_t_sq;
+            const auto d_new =
+                (a_cur * half_delta_t_sq) + j_sixth_delta_t_cubed;
+
+            // Find accel index once per (jerk_idx, accel_idx) pair
+            const auto idx_a = loki::psr_utils::get_nearest_idx_analytical(
+                a_new, lim_accel, n_accel_prev);
+            const auto coord_a_offset =
+                coord_j_offset + (accel_idx * n_freq_cur);
+            const auto idx_a_offset = idx_j_offset + (idx_a * n_freq_prev);
+
+            for (SizeType freq_idx = 0; freq_idx < n_freq_cur; ++freq_idx) {
+                const auto f_cur = loki::psr_utils::get_param_val_at_idx(
+                    lim_freq, n_freq_cur, freq_idx);
+                const auto f_new =
+                    f_cur * (1.0 - (v_new * loki::utils::kInvCval));
+                const auto delay_rel = d_new * loki::utils::kInvCval;
+
+                const auto relative_phase = loki::psr_utils::get_phase_idx(
+                    delta_t, f_cur, nbins, delay_rel);
+                const auto idx_f = loki::psr_utils::get_nearest_idx_analytical(
+                    f_new, lim_freq, n_freq_prev);
+
+                const auto final_idx =
+                    static_cast<uint32_t>(idx_a_offset + idx_f);
+                const auto coord_idx = coord_a_offset + freq_idx;
+                if constexpr (LATTER == 0) {
+                    coords[coord_idx].i_tail     = final_idx;
+                    coords[coord_idx].shift_tail = relative_phase;
+                } else {
+                    coords[coord_idx].i_head     = final_idx;
+                    coords[coord_idx].shift_head = relative_phase;
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
 TEST_CASE("Single-pass Taylor FFA resolve is bit-exact with per-half resolve",
           "[ffa][resolve]") {
     const int nthreads     = GENERATE(1, 4);
@@ -211,12 +366,8 @@ TEST_CASE("Single-pass Taylor FFA resolve is bit-exact with per-half resolve",
         std::vector<FFACoord> single_pass(ncoords);
         std::vector<FFACoord> row_pass(ncoords);
 
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/0, tseg, nbins,
-            /*n_params=*/2, 1);
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/1, tseg, nbins,
-            /*n_params=*/2, 1);
+        resolve_half_accel<0>(cur, prev, limits, expected, level, tseg, nbins);
+        resolve_half_accel<1>(cur, prev, limits, expected, level, tseg, nbins);
 
         loki::core::ffa_taylor_resolve_poly_batch(
             cur, prev, limits, single_pass, level, tseg, nbins, /*n_params=*/2,
@@ -245,12 +396,8 @@ TEST_CASE("Single-pass Taylor FFA resolve is bit-exact with per-half resolve",
         std::vector<FFACoord> expected(ncoords);
         std::vector<FFACoord> single_pass(ncoords);
 
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/0, tseg, nbins,
-            /*n_params=*/3, 1);
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/1, tseg, nbins,
-            /*n_params=*/3, 1);
+        resolve_half_jerk<0>(cur, prev, limits, expected, level, tseg, nbins);
+        resolve_half_jerk<1>(cur, prev, limits, expected, level, tseg, nbins);
 
         loki::core::ffa_taylor_resolve_poly_batch(
             cur, prev, limits, single_pass, level, tseg, nbins, /*n_params=*/3,
@@ -424,4 +571,218 @@ TEST_CASE("Two fused final Fourier levels with parent-bound pruning preserve "
         CHECK(pruned_ctx.hits[i].score_index == ref_ctx.hits[i].score_index);
         CHECK(pruned_ctx.hits[i].snr == ref_ctx.hits[i].snr);
     }
+}
+
+namespace {
+
+// The heteroscedastic boxcar GLRT straight from its definition, in FP64 and
+// apart from the library's scorers: the largest a E_W - b E_off over the
+// widths and start bins whose window and off-window variances pass the floor.
+double boxcar_glrt(std::span<const double> e,
+                   std::span<const double> v,
+                   std::span<const SizeType> widths) {
+    const SizeType n = e.size();
+    double e_tot     = 0.0;
+    double v_tot     = 0.0;
+    for (SizeType j = 0; j < n; ++j) {
+        e_tot += e[j];
+        v_tot += v[j];
+    }
+    double best = 0.0;
+    for (const SizeType w : widths) {
+        const double frac = static_cast<double>(w) / static_cast<double>(n);
+        for (SizeType j = 0; j < n; ++j) {
+            double e_w = 0.0;
+            double v_w = 0.0;
+            for (SizeType i = 0; i < w; ++i) {
+                e_w += e[(j + i) % n];
+                v_w += v[(j + i) % n];
+            }
+            const double v_off = v_tot - v_w;
+            if (!(v_w > 0.1 * frac * v_tot &&
+                  v_off > 0.1 * (1.0 - frac) * v_tot)) {
+                continue;
+            }
+            const double a = std::sqrt(v_off / (v_w * v_tot));
+            const double b = std::sqrt(v_w / (v_off * v_tot));
+            best           = std::max(best, (a * e_w) - (b * (e_tot - e_w)));
+        }
+    }
+    return best;
+}
+
+// One tail and one head parent, each a single level-(L-2) row, and `ncols`
+// equal final coordinates: enough for the Fourier kernel to use its bound.
+struct TwoParents {
+    SizeType nbins;
+    std::vector<float> level2; // [4 segments, 1 row, 2, nbins]
+    std::vector<FFACoord> coords_prev{{0, 0.0F, 0, 0.0F}};
+    std::vector<FFACoord> coords;
+
+    TwoParents(std::span<const float> tail_e,
+               std::span<const float> tail_v,
+               std::span<const float> head_e,
+               std::span<const float> head_v,
+               SizeType shift_head)
+        : nbins(tail_e.size()),
+          level2(8 * nbins, 0.0F),
+          coords(8, {0, 0.0F, 0, static_cast<float>(shift_head)}) {
+        const auto put = [&](std::span<const float> x, SizeType row) {
+            std::ranges::copy(x, level2.begin() +
+                                     static_cast<std::ptrdiff_t>(row * nbins));
+        };
+        put(tail_e, 0);
+        put(tail_v, 1);
+        put(head_e, 4);
+        put(head_v, 5);
+    }
+
+    [[nodiscard]] double score(std::span<const SizeType> widths) const {
+        std::vector<double> e(nbins);
+        std::vector<double> v(nbins);
+        const auto shift = static_cast<SizeType>(coords[0].shift_head);
+        for (SizeType j = 0; j < nbins; ++j) {
+            const SizeType h = (j + nbins - shift) % nbins;
+            e[j] = static_cast<double>(level2[j]) + level2[(4 * nbins) + h];
+            v[j] = static_cast<double>(level2[nbins + j]) +
+                   level2[(5 * nbins) + h];
+        }
+        return boxcar_glrt(e, v, widths);
+    }
+};
+
+std::vector<loki::detection::SnrHit> hits_of(const TwoParents& in,
+                                             float threshold,
+                                             std::span<const SizeType> widths) {
+    PrunedScoreCtx ctx{.widths          = widths,
+                       .threshold       = threshold,
+                       .scored_profiles = 0,
+                       .hits            = {}};
+    loki::core::ffa_final2_scored(
+        in.level2.data(), in.coords_prev.data(), in.coords.data(),
+        in.coords.size(), /*ncoords_prev2=*/1, in.nbins, in.coords.size(), 1,
+        /*tile_coords=*/16, &score_pruned_tile, &ctx, 1, threshold, widths);
+    return ctx.hits;
+}
+
+std::vector<loki::detection::SnrHit>
+fourier_hits_of(const TwoParents& in,
+                float threshold,
+                std::span<const SizeType> widths,
+                bool prune = true) {
+    const SizeType nbins_f = (in.nbins / 2) + 1;
+    std::vector<ComplexType> level2(8 * nbins_f);
+    loki::lane_fft::forward_batch(in.level2.data(), level2.data(), 8, in.nbins,
+                                  /*nthreads=*/1);
+    PrunedFourierScoreCtx ctx{.nbins           = in.nbins,
+                              .widths          = widths,
+                              .threshold       = threshold,
+                              .scored_profiles = 0,
+                              .hits            = {}};
+    loki::core::ffa_complex_final2_tiles(
+        level2.data(), in.coords_prev.data(), in.coords.data(),
+        in.coords.size(), 1, 1, nbins_f, in.nbins, in.coords.size(), 1,
+        /*tile_coords=*/32, &score_pruned_fourier_tile, &ctx, 1,
+        prune ? threshold : 0.0F, widths);
+    return ctx.hits;
+}
+
+} // namespace
+
+TEST_CASE("The parent bound keeps a pulse in the quiet bins of both parents",
+          "[ffa][fused][final2][prune]") {
+    // A pulse in a bin of low variance outscores what the mean variance of
+    // the parents suggests.
+    const SizeType nbins               = GENERATE(SizeType{4}, SizeType{8});
+    const std::vector<SizeType> widths = {1};
+    std::vector<float> tail_e(nbins, 0.0F);
+    std::vector<float> tail_v(nbins, 5.0F);
+    std::vector<float> head_e(nbins, 0.0F);
+    std::vector<float> head_v(nbins, 5.0F);
+    tail_e[0] = 6.0F;
+    tail_v[0] = 0.5F;
+    head_e[3] = 4.0F;
+    head_v[3] = 0.5F;
+    const TwoParents in(tail_e, tail_v, head_e, head_v, nbins - 3);
+    const double score = in.score(widths);
+    CHECK(score == Catch::Approx(nbins == 4 ? 9.8374 : 9.9293).epsilon(1e-4));
+
+    const auto below = static_cast<float>(score - 0.01);
+    const auto above = static_cast<float>(score + 0.01);
+    CHECK(hits_of(in, below, widths).size() == in.coords.size());
+    CHECK(fourier_hits_of(in, below, widths).size() == in.coords.size());
+    CHECK(hits_of(in, above, widths).empty());
+    CHECK(fourier_hits_of(in, above, widths).empty());
+}
+
+TEST_CASE("The parent bound never drops a profile above the threshold",
+          "[ffa][fused][final2][prune]") {
+    const SizeType nbins = GENERATE(SizeType{4}, SizeType{8}, SizeType{32});
+    // Widths past nbins / 2 are scored as the negative of their complement.
+    std::vector<SizeType> widths = {1, 2, nbins - 1};
+    if (nbins > 4) {
+        widths.insert(widths.begin() + 2, {3, nbins / 2, nbins - 2});
+    }
+    std::mt19937 rng(static_cast<unsigned>(nbins));
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::uniform_real_distribution<float> uniform(0.0F, 1.0F);
+    SizeType n_scored = 0;
+    for (int trial = 0; trial < 1500; ++trial) {
+        const float spread = 2.0F * uniform(rng);
+        const float zeros  = trial % 3 == 0 ? 0.3F : 0.0F;
+        const float offset = trial % 5 == 0 ? 50.0F * normal(rng) : 0.0F;
+        const auto fill    = [&](std::vector<float>& e, std::vector<float>& v) {
+            for (SizeType j = 0; j < nbins; ++j) {
+                v[j] = uniform(rng) < zeros ? 0.0F
+                                            : std::exp(spread * normal(rng));
+                e[j] = offset + (3.0F * std::sqrt(v[j]) * normal(rng));
+            }
+            // A pulse in the quietest bin.
+            const auto quiet =
+                static_cast<SizeType>(std::ranges::min_element(v) - v.begin());
+            e[quiet] += 20.0F * uniform(rng);
+            return quiet;
+        };
+        std::vector<float> tail_e(nbins);
+        std::vector<float> tail_v(nbins);
+        std::vector<float> head_e(nbins);
+        std::vector<float> head_v(nbins);
+        const SizeType tail_bin = fill(tail_e, tail_v);
+        const SizeType head_bin = fill(head_e, head_v);
+        // Aligned pulses in half of the trials, any shift in the others.
+        const SizeType shift = trial % 2 == 0
+                                   ? (tail_bin + nbins - head_bin) % nbins
+                                   : static_cast<SizeType>(trial) % nbins;
+        const TwoParents in(tail_e, tail_v, head_e, head_v, shift);
+        const double score = in.score(widths);
+        if (score < 4.1) {
+            continue;
+        }
+        ++n_scored;
+        CAPTURE(nbins, trial, score, spread, zeros, offset);
+        // Room for the FP32 scorer, whose floors can also drop a window of
+        // almost exactly the floor's variance.
+        const auto threshold = static_cast<float>(score * (1.0 - 1.0e-3));
+        // One hit or more (another width can pass too) at every coordinate.
+        REQUIRE(hits_of(in, threshold, widths).size() >= in.coords.size());
+        REQUIRE(fourier_hits_of(in, threshold, widths).size() >=
+                in.coords.size());
+
+        // Fourier folds also merge at fractions of a bin.
+        TwoParents between = in;
+        for (auto& c : between.coords) {
+            c.shift_tail = 0.99F * uniform(rng);
+            c.shift_head += 0.99F * uniform(rng);
+        }
+        const auto every = fourier_hits_of(between, 4.1F, widths, false);
+        if (every.empty()) {
+            continue;
+        }
+        const float best =
+            0.9999F *
+            std::ranges::max(every, {}, &loki::detection::SnrHit::snr).snr;
+        REQUIRE(fourier_hits_of(between, best, widths).size() ==
+                fourier_hits_of(between, best, widths, false).size());
+    }
+    CHECK(n_scored > 300);
 }

@@ -2027,10 +2027,12 @@ public:
           m_ts_v(ts_v),
           m_x(raw.size()),
           m_z(raw.size()),
-          m_mask(raw.size()) {
-        cuda_utils::check_cuda_call(
-            cudaStreamCreateWithFlags(&m_stream, cudaStreamNonBlocking),
-            "preprocess: cudaStreamCreate failed");
+          m_mask(raw.size()),
+          m_owned_stream(cuda_utils::ScopedStream::create(
+              m_device,
+              cudaStreamNonBlocking,
+              "preprocess: cudaStreamCreate failed")),
+          m_stream(m_owned_stream.get()) {
         m_scratch_alloc.stream = m_stream;
         int sms                = 1;
         int dev                = 0;
@@ -2042,9 +2044,13 @@ public:
     }
 
     ~GpuRobustStages() override {
-        (void)cudaStreamSynchronize(m_stream);
-        release_zap();
-        cudaStreamDestroy(m_stream);
+        cuda_utils::free_on_device(m_device, [this] {
+            (void)cudaStreamSynchronize(m_stream);
+            release_zap();
+        });
+        m_owned_stream.reset();
+        cuda_utils::release_on_device(m_device, m_x, m_z, m_mask, m_scratch,
+                                      m_count);
     }
 
     GpuRobustStages(const GpuRobustStages&)            = delete;
@@ -2802,7 +2808,8 @@ private:
     DVec<float> m_z;
     DVec<std::uint8_t> m_mask;
     DVec<float> m_scratch;
-    cudaStream_t m_stream{nullptr};
+    cuda_utils::ScopedStream m_owned_stream;
+    cudaStream_t m_stream; ///< m_owned_stream's
     StreamScratch m_scratch_alloc;
     SizeType m_sms{1};
 
@@ -2857,8 +2864,8 @@ private:
                 "preprocess: the spectral zap of {} samples needs {:.2f} GB "
                 "of device memory, but the device has {:.2f} GB free (CUDA "
                 "searches zap on the GPU only)",
-                m_n, static_cast<double>(need) * 1e-9,
-                static_cast<double>(free_b) * 1e-9));
+                m_n, static_cast<double>(need) / utils::kBytesPerGB,
+                static_cast<double>(free_b) / utils::kBytesPerGB));
         }
         m_n_fft = n_fft;
         m_fft.emplace(n_fft, m_device, m_stream);

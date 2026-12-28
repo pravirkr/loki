@@ -32,7 +32,8 @@ public:
                        double tsamp,
                        double t_ref,
                        int nthreads)
-        : m_freq_arr(freq_arr.begin(), freq_arr.end()),
+        : detail::BruteFoldEngine<FoldType>(Backend::kCPU),
+          m_freq_arr(freq_arr.begin(), freq_arr.end()),
           m_segment_len(segment_len),
           m_nbins(nbins),
           m_nsamps(nsamps),

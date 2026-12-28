@@ -17,6 +17,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+@pytest.fixture
+def mock_data(
+    mock_data: tuple[np.ndarray, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Writable copies: pyloki's compiled kernels reject read-only arrays."""
+    ts_e, ts_v = mock_data
+    return ts_e.copy(), ts_v.copy()
+
+
 @pytest.mark.parametrize(
     ("py_fn", "cpp_fn", "decimal"),
     [
@@ -52,7 +61,7 @@ def test_brute_fold_variants(
         nbins=default_params["nbins"],
         tsamp=default_params["tsamp"],
         t_ref=t_ref,
-        nthreads=8,
+        nthreads=1,
     )
     np.testing.assert_array_almost_equal(
         out_cpp.reshape(out_py.shape),
@@ -82,7 +91,7 @@ def test_ffa_freq(
         eta=0.5,
         param_limits=param_limits,
         use_fourier=use_fourier,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
@@ -122,7 +131,7 @@ def test_ffa_freq_fourier_return_to_time(
         eta=0.5,
         param_limits=param_limits,
         use_fourier=True,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
@@ -163,7 +172,7 @@ def test_ffa_accel(
         eta=2,
         param_limits=param_limits,
         use_fourier=use_fourier,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
@@ -205,7 +214,7 @@ def test_ffa_accel_fourier_return_to_time(
         eta=2,
         param_limits=param_limits,
         use_fourier=True,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     ).with_ffa_eta_schedule([])
     out_py = compute_ffa(TimeSeries(ts_e, ts_v, cfg_py.tsamp), cfg_py, quiet=True)
@@ -255,7 +264,7 @@ def test_ffa_jerk(
         eta=4,
         param_limits=limits,
         use_fourier=use_fourier,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     assert cfg_cpp.eta_schedule == []
@@ -307,7 +316,7 @@ def test_ffa_jerk_fourier_return_to_time(
         eta=4,
         param_limits=limits,
         use_fourier=True,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     assert cfg_cpp.eta_schedule == []

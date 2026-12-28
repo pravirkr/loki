@@ -96,7 +96,7 @@ DynamicThresholdScheme::evaluate(std::span<const float> thresholds,
                                  SizeType ntrials,
                                  std::optional<uint64_t> seed) const {
     return m_impl->m_engine->evaluate(thresholds, ntrials,
-                                      seed.value_or(std::random_device{}()),
+                                      seed ? *seed : std::random_device{}(),
                                       /*h0_only=*/false);
 }
 std::vector<float>

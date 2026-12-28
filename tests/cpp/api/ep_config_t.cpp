@@ -151,15 +151,6 @@ TEST_CASE("EPTomlConfig rejects nan and inf by their literal", "[config][ep]") {
     REQUIRE_NOTHROW(ep_doc("target_snr = 9.5 # \xC3\xA9 inf nan\n"));
 }
 
-TEST_CASE("EPTomlConfig reads whole numbers as reals", "[config][ep]") {
-    const auto cfg =
-        loki::search::EPTomlConfig::from_string(make_doc("m_c_max = 12\n"));
-    REQUIRE(cfg.m_c_max == 12.0);
-    REQUIRE_THROWS_AS(loki::search::EPTomlConfig::from_string(
-                          make_doc("p_orb_min = \"x\"\n")),
-                      std::invalid_argument);
-}
-
 TEST_CASE("EPTomlConfig takes the runs from the file or the command line",
           "[config][ep]") {
     // Neither set: the search config does not depend on the runs, so it

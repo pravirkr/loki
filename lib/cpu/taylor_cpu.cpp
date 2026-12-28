@@ -1594,8 +1594,9 @@ generate_bp_poly_taylor_approx(std::span<const SizeType> param_grid_count_init,
                                IndexType isuggest,
                                bool use_conservative_tile,
                                SizeType branch_max) {
-    error_check::check_equal(param_grid_count_init.size(), param_limits.size(),
-                             "param_arr and dparams must have the same size");
+    error_check::check_equal(
+        param_grid_count_init.size(), dparams_init.size(),
+        "param_grid_count_init and dparams_init must have the same size");
     error_check::check_equal(
         param_grid_count_init.size(), param_limits.size(),
         "param_grid_count_init and param_limits must have the same size");

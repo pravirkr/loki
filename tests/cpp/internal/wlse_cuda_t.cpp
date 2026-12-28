@@ -518,7 +518,7 @@ TEST_CASE("CUDA DTS WLSE matches CPU DTS across thread and warp scorers",
         WithinAbs(static_cast<double>(cpu_eval.back().success_h1_cumul), 0.06));
 }
 
-TEST_CASE("CUDA EPFreqSweep WLSE matches CPU sweep with harvest on same plan",
+TEST_CASE("CUDA EPFreqSweep WLSE matches the CPU sweep with harvest",
           "[cuda][ep_freq_sweep][wlse]") {
     if (!is_available(Backend::kCUDA)) {
         SKIP("CUDA unavailable");
@@ -526,7 +526,9 @@ TEST_CASE("CUDA EPFreqSweep WLSE matches CPU sweep with harvest on same plan",
     cuda_utils::set_device(0);
 
     const ScopedTempDir dir("loki_wlse_parity_ep");
-    const bool use_fourier               = GENERATE(false, true);
+    const bool use_fourier = GENERATE(false, true);
+    // On the CPU's plan, or each backend on its own (batches of the GPU).
+    const bool shared_plan               = GENERATE(true, false);
     const std::vector<ParamLimit> limits = {{-10.0, 10.0}, {140.0, 142.0}};
     const auto cfg =
         search::PulsarSearchConfig(
@@ -568,6 +570,9 @@ TEST_CASE("CUDA EPFreqSweep WLSE matches CPU sweep with harvest on same plan",
 
     const std::vector<SizeType> ref_segs{4U};
     const auto cache_file = dir.path / "wlse_plan.h5";
+    const auto gpu_cache =
+        shared_plan ? cache_file : dir.path / "wlse_plan_gpu.h5";
+    CAPTURE(use_fourier, shared_plan);
     {
         pipelines::EPFreqSweep cpu(cfg, false, 0.1F, "taylor", 0.1F, rfi,
                                    cache_file, std::nullopt, ref_segs,
@@ -576,7 +581,7 @@ TEST_CASE("CUDA EPFreqSweep WLSE matches CPU sweep with harvest on same plan",
     }
     {
         pipelines::EPFreqSweep gpu(cfg, false, 0.1F, "taylor", 0.1F, rfi,
-                                   cache_file, std::nullopt, ref_segs,
+                                   gpu_cache, std::nullopt, ref_segs,
                                    Exec::cuda(0));
         gpu.execute(ts_e, ts_v, dir.path, "gpu");
     }

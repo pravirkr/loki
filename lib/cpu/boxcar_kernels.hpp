@@ -1899,49 +1899,6 @@ private:
 #endif
 };
 
-/// Score 3D (E, V) profiles into dense [nprofiles][nwidths] scores with a
-/// chosen ScoreMode.
-inline void snr_boxcar_3d_cpu_with_mode(std::span<const float> folds,
-                                        std::span<const SizeType> widths,
-                                        std::span<float> scores,
-                                        SizeType nprofiles,
-                                        SizeType nbins,
-                                        int nthreads,
-                                        ScoreMode score_mode,
-                                        bool multi_stage = false) {
-    const auto nwidths = widths.size();
-    validate_box_widths(widths, nbins);
-    nthreads                  = std::max(nthreads, 1);
-    const float* folds_ptr    = folds.data();
-    float* scores_ptr         = scores.data();
-    const SizeType* width_ptr = widths.data();
-    if (nthreads == 1) {
-        BoxcarScorer3D scorer(nbins, width_ptr, nwidths, score_mode,
-                              multi_stage);
-        scorer.score(folds_ptr, nprofiles,
-                     [scores_ptr, nwidths](SizeType p, SizeType iw, float snr) {
-                         scores_ptr[(p * nwidths) + iw] = snr;
-                     });
-        return;
-    }
-#pragma omp parallel num_threads(nthreads) default(none)                       \
-    firstprivate(folds_ptr, scores_ptr, width_ptr, nprofiles, nbins, nwidths,  \
-                     score_mode, multi_stage)
-    {
-        const auto tid   = static_cast<SizeType>(omp_get_thread_num());
-        const auto nthr  = static_cast<SizeType>(omp_get_num_threads());
-        const auto begin = (nprofiles * tid) / nthr;
-        const auto end   = (nprofiles * (tid + 1)) / nthr;
-        BoxcarScorer3D scorer(nbins, width_ptr, nwidths, score_mode,
-                              multi_stage);
-        float* out = scores_ptr + (begin * nwidths);
-        scorer.score(folds_ptr + (begin * 2 * nbins), end - begin,
-                     [out, nwidths](SizeType p, SizeType iw, float snr) {
-                         out[(p * nwidths) + iw] = snr;
-                     });
-    }
-}
-
 /// Score 3D (E, V) profiles into max-over-width scores [nprofiles] with a
 /// chosen ScoreMode.
 inline void snr_boxcar_3d_max_cpu_with_mode(std::span<const float> folds,

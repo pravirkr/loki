@@ -740,6 +740,11 @@ float WorldTree<FoldType>::get_prune_threshold(
     if (total_candidates <= total_capacity) {
         return current_threshold;
     }
+    if (total_capacity == 0) {
+        // The unread parents fill the tree: nothing can be stored, so there
+        // is no score to rank against.
+        return current_threshold;
+    }
     error_check::check_greater_equal(
         m_scratch_scores.size(), total_candidates,
         "get_prune_threshold: Invalid scratch buffer size");

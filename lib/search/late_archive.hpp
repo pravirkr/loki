@@ -15,6 +15,8 @@
 #include "loki/algorithms/injection_truth.hpp"
 #include "loki/common/types.hpp"
 
+#include "lib/detail/utils.hpp"
+
 namespace loki::search::detail {
 
 /// Bitwise less-than over @p stride doubles (exact, deterministic, total).
@@ -374,6 +376,33 @@ filter_out_existing_leaves(std::span<const double> cand_leaves,
     return out;
 }
 
+/// Distance of a pre-report leaf to the injected signal: the largest offset of
+/// a reported parameter over its cell half-width. @p row holds the leaf's
+/// (value, error) pairs, velocity last of the @p n_params and the frequency
+/// two pairs after it; @p truth holds the signal's parameters at the leaf's
+/// epoch, frequency last. The leaf is first taken to the gauge of the report
+/// (the velocity absorbed into the frequency, s = 1 - v / c), with its errors.
+[[nodiscard]] inline double pre_report_leaf_distance(
+    const double* row, SizeType n_params, std::span<const double> truth) {
+    const auto offset = [](double diff, double err) {
+        return err > 0.0 ? (diff / err) : (diff <= 1e-12 ? 0.0 : 1e30);
+    };
+    const double f0 = row[(n_params + 1) * 2];
+    const double v  = row[(n_params - 1) * 2];
+    const double dv = row[((n_params - 1) * 2) + 1];
+    const double s  = 1.0 - (v * utils::kInvCval);
+    const double df = std::abs(f0 * dv * utils::kInvCval);
+    double d_max    = offset(std::abs((f0 * s) - truth[n_params - 1]), df);
+    for (SizeType j = 0; j + 1 < n_params; ++j) {
+        const double val = row[j * 2];
+        const double err = row[(j * 2) + 1];
+        const double dp =
+            std::hypot(err / s, (val * utils::kInvCval / (s * s)) * dv);
+        d_max = std::max(d_max, offset(std::abs((val / s) - truth[j]), dp));
+    }
+    return d_max;
+}
+
 /// Evaluates an InjectionLevelTrace on a small host batch of pre-report leaves
 /// (at epoch @p t_mid), matching PruneImpl::record_injection_trace.
 [[nodiscard]] inline algorithms::InjectionLevelTrace
@@ -398,22 +427,15 @@ trace_rescued_leaves(const algorithms::InjectionTruth& truth,
     SizeType n_in_box      = 0;
 
     for (SizeType i = 0; i < count; ++i) {
-        const double* row = leaves.data() + (i * leaves_stride);
-        double d2         = 0.0;
-        for (SizeType p = 0; p < n_params; ++p) {
-            const double val = row[2 * p];
-            const double err = row[(2 * p) + 1];
-            const double d   = err > 0.0 ? (val - truth_p[p]) / err
-                                         : (val == truth_p[p] ? 0.0 : 1e15);
-            d2 += d * d;
-        }
-        const auto dist = static_cast<float>(std::sqrt(d2));
-        const float sc  = scores[i];
-        if (dist < best_dist) {
+        const double* row  = leaves.data() + (i * leaves_stride);
+        const double d_max = pre_report_leaf_distance(row, n_params, truth_p);
+        const auto dist    = static_cast<float>(d_max);
+        const float sc     = scores[i];
+        if (dist < best_dist || (dist == best_dist && sc > best_near_score)) {
             best_dist       = dist;
             best_near_score = sc;
         }
-        if (static_cast<double>(dist) <= cell_tol) {
+        if (d_max <= cell_tol) {
             ++n_in_box;
             best_inbox_score = std::max(best_inbox_score, sc);
         }

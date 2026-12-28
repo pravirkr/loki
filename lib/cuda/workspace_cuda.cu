@@ -494,6 +494,9 @@ void PruneWorkspaceCUDA<FoldTypeCUDA>::validate(SizeType batch_size,
         branched_indices_d.size(), batch_size * branch_max,
         "PruneWorkspaceCUDA: branched_indices_d size is too small");
     error_check::check_equal(
+        passing_indices_d.size(), batch_size * branch_max,
+        "PruneWorkspaceCUDA: passing_indices_d size is too small");
+    error_check::check_equal(
         branched_param_idx_d.size(), max_branched_param_idx,
         "PruneWorkspaceCUDA: branched_param_idx_d size is too small");
     error_check::check_equal(
@@ -777,27 +780,40 @@ void EPWorkspaceCUDA<FoldTypeCUDA>::validate(SizeType batch_size,
 
 // DeviceCounter implementation
 DeviceCounter::DeviceCounter() {
-    d_ptr = nullptr;
-    h_ptr = nullptr;
-    cuda_utils::check_cuda_call(
-        cudaMalloc(&d_ptr, sizeof(uint32_t)),
-        "Failed to allocate device memory for DeviceCounter");
+    cuda_utils::check_cuda_call(cudaGetDevice(&m_device_id),
+                                "DeviceCounter: cudaGetDevice failed");
+    allocate();
+}
+
+DeviceCounter::DeviceCounter(int device_id) : m_device_id(device_id) {
+    const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
+    allocate();
+}
+
+void DeviceCounter::allocate() {
+    // A throwing constructor runs no destructor: free what was allocated.
     try {
+        cuda_utils::check_cuda_call(
+            cudaMalloc(&d_ptr, sizeof(uint32_t)),
+            "Failed to allocate device memory for DeviceCounter");
         cuda_utils::check_cuda_call(
             cudaMallocHost(&h_ptr, sizeof(uint32_t)),
             "Failed to allocate pinned memory for DeviceCounter");
+        // Safe default state
+        *h_ptr = 0;
+        cuda_utils::check_cuda_call(cudaMemset(d_ptr, 0, sizeof(uint32_t)),
+                                    "Failed to initialize DeviceCounter");
     } catch (...) {
-        cudaFree(d_ptr);
-        d_ptr = nullptr;
+        release();
         throw;
     }
-    // Safe default state
-    *h_ptr = 0;
-    cuda_utils::check_cuda_call(cudaMemset(d_ptr, 0, sizeof(uint32_t)),
-                                "Failed to initialize DeviceCounter");
 }
 
 DeviceCounter::~DeviceCounter() {
+    cuda_utils::free_on_device(m_device_id, [this] { release(); });
+}
+
+void DeviceCounter::release() noexcept {
     if (d_ptr != nullptr) {
         cudaFree(d_ptr);
     }
@@ -848,7 +864,7 @@ make_ffa_workspace_gpu(const plans::FFAPlan<FoldType>& ffa_plan,
                        int device_id) {
     cuda_utils::CudaSetDeviceGuard device_guard(device_id);
     return std::make_unique<FFAWorkspaceCudaStorage<CudaFoldType<FoldType>>>(
-        ffa_plan);
+        device_id, ffa_plan);
 }
 
 template <SupportedFoldType FoldType>
@@ -860,7 +876,7 @@ make_ffa_workspace_gpu(SizeType buffer_size,
                        int device_id) {
     cuda_utils::CudaSetDeviceGuard device_guard(device_id);
     return std::make_unique<FFAWorkspaceCudaStorage<CudaFoldType<FoldType>>>(
-        buffer_size, coord_size, n_levels, n_params);
+        device_id, buffer_size, coord_size, n_levels, n_params);
 }
 
 template <SupportedFoldType FoldType>
@@ -877,8 +893,8 @@ make_ep_workspace_gpu(SizeType batch_size,
     // Allocated on the default stream; EPMultiPass on this workspace runs
     // on its own stream, which the default stream orders before.
     return std::make_unique<EPWorkspaceCudaStorage<CudaFoldType<FoldType>>>(
-        batch_size, branch_max, max_sugg, ncoords_ffa, nparams, nbins,
-        nsegments, /*stream=*/nullptr);
+        device_id, batch_size, branch_max, max_sugg, ncoords_ffa, nparams,
+        nbins, nsegments, /*stream=*/nullptr);
 }
 
 template std::unique_ptr<loki::detail::DeviceStorage>

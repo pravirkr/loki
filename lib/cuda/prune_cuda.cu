@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -172,45 +174,6 @@ track_injection_truth_kernel(const double* __restrict__ leaves,
         };
     }
 }
-
-struct ExecutionStream {
-    cudaStream_t stream{nullptr};
-    bool owns{false};
-
-    explicit ExecutionStream(int device_id) {
-        cuda_utils::CudaSetDeviceGuard guard(device_id);
-        cuda_utils::check_cuda_call(
-            cudaStreamCreate(&stream),
-            "EPMultiPassCudaCore: cudaStreamCreate failed");
-        owns = true;
-    }
-
-    explicit ExecutionStream(cudaStream_t external_stream)
-        : stream(external_stream),
-          owns(false) {
-        if (stream == nullptr) {
-            throw std::invalid_argument("EPMultiPassCudaCore: execution_stream "
-                                        "must be non-null when using "
-                                        "an external EPWorkspaceCUDA");
-        }
-    }
-
-    ~ExecutionStream() noexcept {
-        if (owns && stream != nullptr) {
-            // Destructors may run while unwinding an exception; never throw.
-            (void)cudaStreamSynchronize(stream);
-            (void)cudaStreamDestroy(stream);
-            (void)cudaGetLastError();
-        }
-    }
-
-    ExecutionStream(const ExecutionStream&)            = delete;
-    ExecutionStream& operator=(const ExecutionStream&) = delete;
-    ExecutionStream(ExecutionStream&&)                 = delete;
-    ExecutionStream& operator=(ExecutionStream&&)      = delete;
-
-    [[nodiscard]] cudaStream_t get() const noexcept { return stream; }
-};
 
 struct LateScoreEntry {
     float score;
@@ -2721,7 +2684,9 @@ private:
                           m_cfg.get_target_snr(), m_prune_level - 1,
                           m_threshold_scheme.size(), m_cfg.get_wlse_tau_scale())
                     : 0.0F;
-        const bool track_report_scores = is_wlse && harvest_active;
+        const bool track_report_scores =
+            detection::detail::wlse_prunes(m_cfg.get_score_mode(), wlse_tau) &&
+            harvest_active;
         if (track_report_scores &&
             m_branched_report_scores_d.size() < prune_ws.max_branched_leaves) {
             m_branched_report_scores_d.resize(prune_ws.max_branched_leaves);
@@ -3193,29 +3158,25 @@ public:
           m_batch_size(batch_size),
           m_poly_basis(poly_basis),
           m_device_id(device_id),
-          m_execution_stream(device_id),
+          m_execution_stream(cuda_utils::ScopedStream::create(
+              device_id,
+              cudaStreamDefault,
+              "EPMultiPassCudaCore: cudaStreamCreate failed")),
           m_ffa_plan(m_cfg),
-          m_branching_pattern(m_ffa_plan.forecast_branching(m_poly_basis).mean),
           m_branch_max(detail::compute_branch_max(
               m_ffa_plan.forecast_branching(m_poly_basis).max_children)),
-          m_workspace_storage(m_batch_size,
-                              m_branch_max,
-                              m_max_sugg,
-                              m_ffa_plan.get_ncoords().back(),
-                              m_cfg.get_nparams(),
-                              std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>
-                                  ? m_cfg.get_nbins_f()
-                                  : m_cfg.get_nbins(),
-                              m_ffa_plan.get_nsegments_active(),
-                              m_execution_stream.get()),
           m_workspace_ptr(&m_workspace_storage) {
-        // Validate workspace
+        const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
         const auto nsegments   = m_ffa_plan.get_nsegments_active();
         const auto nbins       = std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>
                                      ? m_cfg.get_nbins_f()
                                      : m_cfg.get_nbins();
-        const auto& ws         = get_workspace();
+        m_workspace_storage    = memory::EPWorkspaceCUDA<FoldTypeCUDA>(
+            m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
+            m_cfg.get_nparams(), nbins, nsegments, m_execution_stream.get());
+        // Validate workspace
+        const auto& ws = get_workspace();
         ws.validate(m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
                     m_cfg.get_nparams(), nbins, nsegments);
     }
@@ -3241,14 +3202,15 @@ public:
           m_batch_size(batch_size),
           m_poly_basis(poly_basis),
           m_device_id(device_id),
-          m_execution_stream(execution_stream),
+          m_execution_stream(cuda_utils::ScopedStream::borrow(
+              execution_stream,
+              "EPMultiPassCudaCore: execution_stream must be non-null when "
+              "using an external EPWorkspaceCUDA")),
           m_ffa_plan(m_cfg),
           m_workspace_storage(),
           m_workspace_ptr(&workspace) {
-        // Create branching pattern and branch max
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        m_branch_max        = detail::compute_branch_max(forecast.max_children);
+        m_branch_max = detail::compute_branch_max(
+            m_ffa_plan.forecast_branching(m_poly_basis).max_children);
 
         // Validate workspaces
         const auto& ws         = get_workspace();
@@ -3285,7 +3247,10 @@ public:
           m_batch_size(batch_size),
           m_poly_basis(poly_basis),
           m_device_id(device_id),
-          m_execution_stream(pipeline.stream),
+          m_execution_stream(cuda_utils::ScopedStream::borrow(
+              pipeline.stream,
+              "EPMultiPassCudaCore: execution_stream must be non-null when "
+              "using an external EPWorkspaceCUDA")),
           m_ffa_plan(m_cfg),
           m_workspace_storage(),
           m_workspace_ptr(pipeline.ep_workspace),
@@ -3297,10 +3262,8 @@ public:
                 "EPMultiPassCudaCore: the shared pipeline needs its "
                 "workspaces and FFT manager");
         }
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        const auto branch_max_needed =
-            detail::compute_branch_max(forecast.max_children);
+        const auto branch_max_needed = detail::compute_branch_max(
+            m_ffa_plan.forecast_branching(m_poly_basis).max_children);
         const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
         const auto nsegments   = m_ffa_plan.get_nsegments_active();
         // The group's workspace and the prune functors use the group's
@@ -3327,7 +3290,11 @@ public:
         setup_rfi_control(std::move(rfi_config), nsegments);
     }
 
-    ~Impl()                      = default;
+    ~Impl() {
+        // Drains an owned stream, so nothing uses an owned workspace any more.
+        m_execution_stream.reset();
+        cuda_utils::release_on_device(m_device_id, m_workspace_storage);
+    }
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
     Impl(Impl&&)                 = delete;
@@ -3342,6 +3309,7 @@ public:
         std::tie(ts_e, ts_v) = search::detail::ep_input_series(
             m_cfg, ts_e, ts_v, "EPMultiPass::execute");
         spdlog::debug("EPMultiPassCudaCore: Initializing with FFA");
+        const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         // Create appropriate FFA fold
         std::tuple<thrust::device_vector<FoldTypeCUDA>,
                    plans::FFAPlan<HostFoldT>>
@@ -3351,6 +3319,7 @@ public:
         // memory of the fold.
         const thrust::device_vector<FoldTypeCUDA> ffa_fold_d =
             std::move(std::get<0>(result));
+        const cuda_utils::DrainOnUnwind drain(m_execution_stream.get());
         run_pruning(cuda_utils::as_span(ffa_fold_d), outdir, file_prefix,
                     timer);
     }
@@ -3418,7 +3387,6 @@ private:
     int m_device_id;
 
     plans::FFAPlan<HostFoldT> m_ffa_plan;
-    std::vector<double> m_branching_pattern;
     SizeType m_branch_max{0};
     // RFI control of the chunk and its static mask on the FFA base grid.
     PruneRFIConfig m_rfi_config;
@@ -3461,7 +3429,7 @@ private:
     }
 
     // EP workspace ownership
-    ExecutionStream m_execution_stream;
+    cuda_utils::ScopedStream m_execution_stream;
     memory::EPWorkspaceCUDA<FoldTypeCUDA> m_workspace_storage;
     // The observer pointer that always points to the active workspace.
     memory::EPWorkspaceCUDA<FoldTypeCUDA>* m_workspace_ptr{nullptr};
@@ -3682,9 +3650,12 @@ public:
                           SizeType batch_size,
                           std::string_view poly_basis,
                           int device_id)
-        : m_stream(std::in_place, device_id),
+        : m_stream(cuda_utils::ScopedStream::create(
+              device_id,
+              cudaStreamDefault,
+              "EPMultiPassCudaCore: cudaStreamCreate failed")),
           m_impl(workspace,
-                 m_stream->get(),
+                 m_stream.get(),
                  std::move(cfg),
                  threshold_scheme,
                  n_runs,
@@ -3730,8 +3701,9 @@ public:
     }
 
 private:
-    // Set only on a shared workspace. Declared first so it outlives m_impl.
-    std::optional<ExecutionStream> m_stream;
+    // Empty unless the workspace is shared. Declared first so it outlives
+    // m_impl.
+    cuda_utils::ScopedStream m_stream;
     typename EPMultiPassCudaCore<FoldTypeCUDA>::Impl m_impl;
 };
 

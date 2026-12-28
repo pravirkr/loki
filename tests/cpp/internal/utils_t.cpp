@@ -10,6 +10,8 @@
 
 #include "loki/common/types.hpp"
 
+#include "lib/detail/error_check.hpp"
+
 using Catch::Matchers::WithinAbs;
 
 namespace {

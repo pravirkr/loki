@@ -60,10 +60,15 @@ set(LOKI_CPU_ARCH
 )
 option(LOKI_ENABLE_NVTX "NVTX ranges for nsys profiling (needs the CUDA toolkit headers)" OFF)
 option(LOKI_WARNINGS_AS_ERRORS "Make compiler warnings errors in Loki's own C++ sources" OFF)
-# Debug stays unoptimized. The asan preset sets -O1 so sanitizers are usable in CI.
+# Debug stays unoptimized. The asan preset sets -O1 for the library's numerical code
+# (lib/CMakeLists.txt), where the tests spend their time.
 set(LOKI_DEBUG_OPTIMIZATION
     "-O0"
-    CACHE STRING "Optimization flag for Debug builds (-O0, or -O1 for sanitizers)"
+    CACHE STRING "Optimization flag of numerical code in Debug builds (-O0, or -O1 for sanitizers)"
+)
+set(LOKI_TEST_OPTIMIZATION
+    ""
+    CACHE STRING "Optimization flag of the C++ test sources (e.g. -O1, to compile them faster)"
 )
 option(LOKI_USE_SYSTEM_DEPS "Prefer compatible system packages over pinned bundled dependencies"
        OFF
@@ -169,8 +174,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION
 endif()
 target_compile_options(
   ${LOKI_COMPILE_OPTIONS}
-  INTERFACE "$<$<CONFIG:Debug>:${LOKI_DEBUG_OPTIMIZATION};-g>"
-            $<$<CONFIG:Release>:-O3;-DNDEBUG;-ffast-math>
+  INTERFACE $<$<CONFIG:Release>:-O3;-DNDEBUG;-ffast-math>
             $<$<CONFIG:Release>:${LOKI_MARCH_FLAG}>
             $<$<CONFIG:RelWithDebInfo>:-O2;-DNDEBUG;-g> $<$<CONFIG:MinSizeRel>:-Os;-DNDEBUG>
 )

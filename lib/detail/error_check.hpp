@@ -133,7 +133,7 @@ inline void check_power_of_2(
     Size value,
     std::string_view msg            = "",
     const std::source_location& loc = std::source_location::current()) {
-    if ((value & (value - 1)) != 0) {
+    if (value <= 0 || (value & (value - 1)) != 0) {
         const std::string composed =
             msg.empty()
                 ? fmt::format("Check failed: {} is not a power of 2", value)

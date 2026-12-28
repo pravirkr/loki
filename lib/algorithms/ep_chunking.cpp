@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
+#include "loki/common/interrupt.hpp"
 #include "loki/common/plans.hpp"
 
 #include "lib/algorithms/ep_memory.hpp"
@@ -368,6 +369,7 @@ private:
         // fixed if needed) fits.
         std::optional<ChunkPlan> first;
         while (!first) {
+            loki::check_interrupt();
             auto state = run_pass(designs, std::nullopt);
             const bool can_halve =
                 m_memory.kind == EPMemoryKind::kCuda && m_memory.batch_size > 1;
@@ -376,6 +378,8 @@ private:
                 try {
                     first = plan_from_pass(designs, std::move(state));
                     break;
+                } catch (const loki::Interrupted&) {
+                    throw; // a runtime_error too, but not one to retry
                 } catch (const std::runtime_error& e) {
                     if (!can_halve) {
                         throw;
@@ -400,12 +404,15 @@ private:
         // level. Keep halving while the forecast search time drops.
         SizeType best_batch = m_memory.batch_size;
         while (uses_seed_slices(plan) && m_memory.batch_size > 1) {
+            loki::check_interrupt();
             m_memory.batch_size /= 2;
             std::optional<ChunkPlan> trial;
             auto pass = run_pass(designs, std::nullopt);
             if (!pass.failure) {
                 try {
                     trial = plan_from_pass(designs, std::move(pass));
+                } catch (const loki::Interrupted&) {
+                    throw;
                 } catch (const std::runtime_error&) {
                     trial.reset();
                 }
@@ -467,6 +474,7 @@ private:
         double hi = 1.0;
         std::optional<std::pair<PassState, double>> best;
         for (SizeType step = 0; step < kMaxCapSearchSteps; ++step) {
+            loki::check_interrupt();
             const double mid = std::midpoint(lo, hi);
             auto trial       = run_pass(designs, shared_final.scaled(mid));
             if (!trial.failure) {
@@ -532,6 +540,7 @@ private:
             PassState state;
             state.shared_cap = shared_cap;
             for (SizeType i = 0; i < designs.size() && !state.failure; ++i) {
+                loki::check_interrupt();
                 if (designs[i].f_end > designs[i].f_start) {
                     subdivide_region(i, designs[i], state);
                 }
@@ -767,6 +776,7 @@ private:
         if (const auto it = m_cells.find(key); it != m_cells.end()) {
             return it->second;
         }
+        loki::check_interrupt();
         const auto& g =
             geometry(design_idx, design, nominal_start, nominal_end);
         const auto& region =
@@ -1087,6 +1097,7 @@ private:
         // smaller CUDA batch beats the slices is decided per plan
         // (plan_sweep).
         const EvalFn size_fn = [&](double start, double end) {
+            loki::check_interrupt();
             auto c         = scaled(design_idx, design, start, end);
             const auto fit = fits(c);
             if (fit.ok || fit.outside_cap) {
@@ -1218,6 +1229,7 @@ private:
 
         double current_f_end = f_end;
         while (current_f_end > f_start) {
+            loki::check_interrupt();
             auto found = find_largest_fitting(size_fn, current_f_end,
                                               current_f_end - f_start,
                                               boundary_tolerance);

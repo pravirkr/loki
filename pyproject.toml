@@ -149,7 +149,8 @@ not-iterable = "ignore"        # For Numba prange
 
 [tool.pytest.ini_options]
 minversion = "9.0"
-addopts = ["-ra", "-q"]
+# Fixed order and seeds: the tests set their own.
+addopts = ["-ra", "-q", "-p", "no:randomly"]
 testpaths = ["tests/python"]
 markers = [
   "slow: long or GPU-heavy checks; run with pytest -m slow",

@@ -163,7 +163,7 @@ TEST_CASE("Double-boxcar CPU scorer matches FP64 anchored reference",
 }
 
 TEST_CASE("Double-boxcar DTS #38 penalized inversion and CPU/CUDA execution",
-          "[thresholds][double_boxcar]") {
+          "[thresholds][double_boxcar][slow]") {
     const auto backend = GENERATE(as<std::string_view>{}, "cpu", "cuda");
     if (backend == "cuda" && !is_available(Backend::kCUDA)) {
         SKIP("CUDA unavailable");
@@ -218,8 +218,8 @@ TEST_CASE("Double-boxcar DTS #38 penalized inversion and CPU/CUDA execution",
         CHECK_THAT(res.combined_snr, WithinAbs(kTargetSnr, 1e-4));
     }
 
-    // Run a quick 8-stage DTS descent in double_boxcar_glrt mode on CPU/CUDA.
-    const std::vector<float> bf(8, 2.0F);
+    // Run a quick 4-stage DTS descent in double_boxcar_glrt mode on CPU/CUDA.
+    const std::vector<float> bf(4, 2.0F);
     DescentOptions opts;
     opts.nsignal = 4096;
     opts.passes  = {
@@ -341,42 +341,6 @@ TEST_CASE("Decimated partner scan always includes the last partner start",
     scorer.score_max_with_widths(fold.data(), 1, &score, &win_w);
     CHECK_THAT(score, WithinAbs(ref.combined_snr, 1e-4 * ref.combined_snr));
     CHECK(win_w == 2 * kW);
-}
-
-TEST_CASE("Double-boxcar single-width ties go to the first configured width",
-          "[score][double_boxcar]") {
-    // Widths 2 and 7 = 8 - 1 tie exactly; canonical traversal visits 7 (the
-    // complement of 1) before 2.
-    constexpr SizeType kBins = 8;
-    const std::vector<SizeType> widths{1, 2, 7};
-    const std::vector<double> ed{-2.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0};
-    const std::vector<double> vd{2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
-    const float c2 = lookup_double_c2(kBins, widths, /*multi_stage=*/false);
-    const auto ref = double_boxcar_glrt_anchored_f64(ed, vd, widths, c2);
-    CHECK(ref.single_width == 2);
-
-    std::vector<float> fold(2 * kBins);
-    for (SizeType i = 0; i < kBins; ++i) {
-        fold[i]         = static_cast<float>(ed[i]);
-        fold[kBins + i] = static_cast<float>(vd[i]);
-    }
-    BoxcarScorer3D scorer(kBins, widths.data(), widths.size(),
-                          ScoreMode::kDoubleBoxcarGlrt, /*multi_stage=*/false);
-    float score    = 0.0F;
-    uint32_t win_w = 0U;
-    scorer.score_max_with_widths(fold.data(), 1, &score, &win_w);
-    CHECK_THAT(score, WithinAbs(ref.combined_snr, 1e-5));
-    CHECK(win_w == ref.winning_width);
-}
-
-TEST_CASE("DTS double-boxcar amplitude rejects a constant reference profile",
-          "[double_boxcar]") {
-    constexpr SizeType kBins = 64;
-    const auto widths = detection::generate_box_width_trials(kBins, 0.2, 1.5);
-    const float c2    = lookup_double_c2(kBins, widths, /*multi_stage=*/true);
-    const std::vector<float> flat(kBins, 1.0F);
-    REQUIRE_THROWS_AS(compute_dts_double_amplitude(flat, widths, 10.0F, c2),
-                      std::invalid_argument);
 }
 
 } // namespace

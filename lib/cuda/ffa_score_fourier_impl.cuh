@@ -214,11 +214,11 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
         const bool active = q < nprof;
         Phasor st[Rows::kShifts];
         if constexpr (kShareSteps) {
-            // Every lane takes part; an idle transform reads an unset row
-            // and discards the result.
+            // Every lane takes part in the shuffle; an idle transform has no
+            // row to read.
             const uint32_t lane_j = threadIdx.x % kGroup;
             Phasor mine{1.0F, 0.0F};
-            if (lane_j < static_cast<uint32_t>(Rows::kShifts) &&
+            if (active && lane_j < static_cast<uint32_t>(Rows::kShifts) &&
                 (kTailShift || (lane_j % 2) == 1)) {
                 mine = fourier_phasor(FFT::stride, s_src[q].shift[lane_j], n_f,
                                       inv_n);
@@ -501,6 +501,9 @@ void launch_c2c(const ComplexTypeCUDA* fold_in,
                              false, kDepth>(fold_in, parents, prev_parents,    \
                                             ncoords_cur, ncoords_src, nbins,   \
                                             args, stream);                     \
+            } else {                                                           \
+                throw std::invalid_argument(                                   \
+                    "ffa_final_score_fourier_cuda: unsupported nbins");        \
             }                                                                  \
         } else {                                                               \
             launch_c2c_m<FinalParents, PrevParents, PortableC2C<M>, M, true,   \

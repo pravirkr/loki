@@ -52,7 +52,8 @@ template <typename Fn>
 void for_row_blocks(SizeType batch_size, int nthreads, Fn&& fn) {
     const auto nblocks = std::min<SizeType>(
         static_cast<SizeType>(std::max(nthreads, 1)), batch_size);
-#pragma omp parallel for num_threads(static_cast<int>(nblocks))                \
+#pragma omp parallel for num_threads(static_cast<int>(nblocks)) default(none)  \
+    firstprivate(batch_size, nblocks) shared(fn)                               \
     schedule(static) if (nblocks > 1)
     for (SizeType b = 0; b < nblocks; ++b) {
         const SizeType begin = (b * batch_size) / nblocks;

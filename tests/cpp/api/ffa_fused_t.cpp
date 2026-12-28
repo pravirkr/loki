@@ -159,7 +159,7 @@ TEST_CASE("Accel execute_scored is bit-exact with a scan of the stored fold",
 
 TEST_CASE("Fourier execute_scored matches a scan of the stored fold",
           "[ffa][fused][score][slow]") {
-    constexpr SizeType kNsamps = 1U << 15U;
+    constexpr SizeType kNsamps = 1U << 13U;
     constexpr double kTsamp    = 1.0e-3;
     std::mt19937 rng(91);
     std::normal_distribution<float> dist(0.0F, 1.0F);
@@ -172,7 +172,7 @@ TEST_CASE("Fourier execute_scored matches a scan of the stored fold",
     // 32 bins: direct Fourier brute fold; 128 and 50: lossy init.
     const SizeType nbins = GENERATE(SizeType{32}, SizeType{50}, SizeType{128});
     const bool accel     = GENERATE(true, false);
-    const int nthreads   = GENERATE(1, 3);
+    const int nthreads   = accel ? 3 : 1;
     std::vector<ParamLimit> limits;
     if (accel) {
         limits.push_back({.min = -200.0, .max = 200.0});

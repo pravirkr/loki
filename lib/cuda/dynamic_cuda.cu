@@ -5,21 +5,16 @@
 #include <cstring>
 #include <limits>
 
-#include <cuda/std/limits>
 #include <cuda/std/span>
-#include <cuda/std/type_traits>
 #include <fmt/format.h>
-#include <thrust/copy.h>
 
 #include "loki/common/types.hpp"
 
-#include "lib/algorithms/ep_memory.hpp"
 #include "lib/cuda/chebyshev_cuda.cuh"
 #include "lib/cuda/circular_cuda.cuh"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ep_score_cuda.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
-#include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/kadane_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/cuda/score_cuda.cuh"
@@ -325,8 +320,8 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
         cudaMemsetAsync(stats_d, 0, words * sizeof(unsigned long long), stream),
         "shift_add_score: statistics reset failed");
     const bool wlse_active =
-        detection::is_wlse_score_mode(m_cfg.get_score_mode()) &&
-        wlse_tau > 0.0F && !m_wlse_priors_d.empty();
+        detection::detail::wlse_prunes(m_cfg.get_score_mode(), wlse_tau) &&
+        !m_wlse_priors_d.empty();
     const bool track_report = wlse_active && !report_scores.empty();
     uint32_t* report_key_d  = nullptr;
     if (track_report) {

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Configure is done; run ci-tidy build in parallel with prebuild lint, then clang-tidy.
+# Configure is done; run the prebuild lint, the ci-tidy build, then clang-tidy. One
+# after the other: the formatting hooks rewrite sources the build would be reading.
 set -uo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -13,12 +14,9 @@ export BUILD_DIR="${BUILD_DIR:-build-ci-tidy}"
 
 : >"$FAILURES_FILE"
 
-cmake --build --preset ci-tidy --parallel "$(nproc)" &
-build_pid=$!
-
 PHASE=prebuild scripts/ci_static_analysis.sh
 
-if ! wait "$build_pid"; then
+if ! cmake --build --preset ci-tidy --parallel "$(nproc)"; then
     printf 'cmake build (ci-tidy)\n' >>"$FAILURES_FILE"
 fi
 

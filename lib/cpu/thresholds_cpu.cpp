@@ -527,7 +527,7 @@ make_thresholds_cpu(const ThresholdProblem& problem,
                     std::optional<uint64_t> seed,
                     int nthreads) {
     return std::make_unique<ThresholdsCpuEngine>(
-        problem, seed.value_or(std::random_device{}()), nthreads);
+        problem, seed ? *seed : std::random_device{}(), nthreads);
 }
 } // namespace detail
 

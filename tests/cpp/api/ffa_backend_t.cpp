@@ -26,6 +26,25 @@ using loki::algorithms::FFAFourier;
 using loki::algorithms::FFATime;
 using loki::search::PulsarSearchConfig;
 
+TEST_CASE("FFA::execute_scored needs the CPU backend", "[ffa][backend][cuda]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    constexpr SizeType kNsamps = 1U << 12U;
+    const std::vector<float> ts(kNsamps, 1.0F);
+    const std::vector<ParamLimit> limits = {{.min = 5.0, .max = 10.0}};
+    const PulsarSearchConfig cfg(
+        kNsamps, 1.0e-3, /*nbins=*/32, /*eta=*/0.5, limits,
+        /*ducy_max=*/0.2, /*wtsp=*/1.5, /*use_fourier=*/false, /*nthreads=*/1,
+        /*max_process_memory_gb=*/4.0, /*region_growth_factor=*/2.0,
+        /*nbins_max=*/1024, /*nbins_min_lossy_bf=*/32, /*bseg_brute=*/128);
+    FFATime ffa(cfg, /*show_progress=*/false, Exec::cuda(0));
+    std::vector<loki::detection::SnrHit> hits;
+    CHECK_THROWS_AS(
+        ffa.execute_scored(ts, ts, 5.0F, cfg.get_scoring_widths(), hits),
+        std::invalid_argument);
+}
+
 TEST_CASE("FFA backend dispatch CPU", "[ffa][backend]") {
     constexpr SizeType kNsamps = 1U << 14U;
     constexpr double kTsamp    = 1.0e-3;
