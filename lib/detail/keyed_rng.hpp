@@ -105,7 +105,13 @@ private:
  * keys give statistically independent streams, and the same key always
  * gives the same stream. Use it instead of per-thread generators: the draws
  * then depend only on (seed, key), never on threads or scheduling.
- * `branch` must be < 2^24; the other fields may use all 32 bits.
+ *
+ * Ranges: `purpose` < 2^16 (it is shifted by 48 bits, the rest is lost) and
+ * `branch` < 2^24 (shifted by 40); `stage`, `parent` and `trial` may use all
+ * 32 bits. The seed is combined with the purpose by a plain XOR, before any
+ * hashing, so seeds that differ only in their top 16 bits can give the same
+ * stream for two different purposes: derive related seeds with splitmix64,
+ * not by setting high bits.
  */
 [[nodiscard]] LOKI_HD inline PCG32 make_keyed_pcg32(uint64_t seed,
                                                     uint32_t purpose,

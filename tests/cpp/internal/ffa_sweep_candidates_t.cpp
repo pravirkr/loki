@@ -254,7 +254,7 @@ TEST_CASE("Bulk slice appends survive a capacity smaller than a chunk",
 }
 
 TEST_CASE("A real multi-chunk sweep is unaffected by accumulator capacity",
-          "[ffa_sweep_candidates][.slow]") {
+          "[ffa_sweep_candidates][slow]") {
     // A wide frequency range so the planner produces several chunks with
     // differing nbins, and a low snr_min so a large fraction of the grid
     // survives and the accumulator overflows repeatedly. f_max stays below

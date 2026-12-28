@@ -92,7 +92,7 @@ void write_ffa_toml(const std::filesystem::path& path,
     out << "snr_min = " << kSearchSnrMin << "\n";
     out << "use_fourier = " << (use_fourier ? "true" : "false") << "\n\n";
     out << "[performance]\n";
-    out << "nthreads = 4\n";
+    out << "nthreads = 1\n";
     out << "max_process_memory_gb = 4.0\n\n";
     out << "[output]\n";
     out << "outdir = \"" << outdir.string() << "\"\n";

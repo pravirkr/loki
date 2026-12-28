@@ -22,12 +22,15 @@ env:
   CCACHE_MAXSIZE: 1G
   CCACHE_COMPRESS: true
   CCACHE_COMPRESSLEVEL: 6
+  # Tests ask for one thread; only the test runners run in parallel.
+  OMP_NUM_THREADS: 1
 
 jobs:
   cpp:
     name: C++ (${{ matrix.compiler }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Includes the [slow] tests; the sanitizer job skips them.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +39,8 @@ jobs:
           - compiler: g++-11
             apt_profile: cpp-gcc11
             ccache_prefix: ci-gcc11
+            # Checks that need one compiler only, on the oldest.
+            package_checks: true
           - compiler: clang++-17
             apt_profile: cpp-clang17
             ccache_prefix: ci-clang17
@@ -50,6 +55,10 @@ jobs:
         uses: ./.github/actions/install-loki-deps
         with:
           profile: ${{ matrix.apt_profile }}
+
+      - name: Architecture rules (docs/architecture.md)
+        if: matrix.package_checks
+        run: CXX="${{ matrix.compiler }}" scripts/check_architecture.sh
 
       - id: ccache
         uses: ./.github/actions/cache-ccache
@@ -76,6 +85,7 @@ jobs:
 
       # Installed package must work for downstream find_package(loki) users.
       - name: Install and build a downstream consumer
+        if: matrix.package_checks
         run: |
           cmake --install build-ci --prefix "$RUNNER_TEMP/loki"
           cmake -S tests/consumer -B build-consumer -G Ninja \
@@ -94,7 +104,7 @@ jobs:
   cpp-sanitizer:
     name: C++ ASan/UBSan (g++-14)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     env:
       # Instrumented objects are large: at 1G this cache filled and evicted.
       CCACHE_MAXSIZE: 2G
@@ -192,7 +202,7 @@ jobs:
           cmake --preset ci-tidy \
             -D CMAKE_CXX_COMPILER="clang++-${LLVM_VERSION}"
 
-      - name: Build and static analysis (parallel prebuild + aggregate report)
+      - name: Build and static analysis (aggregate report)
         run: scripts/ci_lint_job.sh
 
       - name: Save ccache
@@ -205,7 +215,7 @@ jobs:
   python:
     name: Python (3.12)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -246,7 +256,7 @@ jobs:
             -DLOKI_ENABLE_NATIVE_ARCH=OFF
 
       - name: Run Python tests
-        run: uv run pytest -n auto --durations=15 tests/python
+        run: uv run pytest -n auto -p no:randomly --durations=15 tests/python
 
       - name: Save ccache
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'

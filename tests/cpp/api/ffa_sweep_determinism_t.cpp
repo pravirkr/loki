@@ -44,7 +44,7 @@ std::vector<double> read_param_sets_flat(const std::filesystem::path& path) {
 } // namespace
 
 TEST_CASE("CPU FFA sweep is invariant to OpenMP thread count",
-          "[ffa_sweep][.slow]") {
+          "[ffa_sweep][slow]") {
     constexpr SizeType kNsamps = 1U << 14U;
     constexpr double kTsamp    = 6.4e-5;
     const std::vector<ParamLimit> limits{{50.0, 200.0}};

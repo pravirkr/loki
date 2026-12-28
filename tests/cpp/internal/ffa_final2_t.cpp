@@ -1,7 +1,10 @@
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <random>
+#include <span>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -15,6 +18,7 @@
 #include "lib/core/taylor_ffa.hpp"
 #include "lib/cpu/boxcar_kernels.hpp"
 #include "lib/cpu/lane_fft.hpp"
+#include "lib/detail/psr_utils.hpp"
 #include "lib/detail/utils.hpp"
 
 using loki::ComplexType;
@@ -189,6 +193,156 @@ TEST_CASE("Two fused final Fourier levels are bit-exact with the stored "
                       expected.profiles.size() * sizeof(ComplexType)) == 0);
 }
 
+namespace {
+
+// Reference for the resolve below: one half of a level (LATTER 0: tail, 1:
+// head) per pass, in plain loops.
+template <int LATTER>
+void resolve_half_accel(std::span<const SizeType> param_grid_count_cur,
+                        std::span<const SizeType> param_grid_count_prev,
+                        std::span<const loki::ParamLimit> param_limits,
+                        std::span<FFACoord> coords,
+                        SizeType ffa_level,
+                        double tseg_brute,
+                        SizeType nbins) {
+    const SizeType n_accel_cur        = param_grid_count_cur[0];
+    const SizeType n_freq_cur         = param_grid_count_cur[1];
+    const SizeType n_accel_prev       = param_grid_count_prev[0];
+    const SizeType n_freq_prev        = param_grid_count_prev[1];
+    const loki::ParamLimit& lim_accel = param_limits[0];
+    const loki::ParamLimit& lim_freq  = param_limits[1];
+
+    const double tsegment =
+        std::ldexp(tseg_brute, static_cast<int>(ffa_level - 1));
+    const auto delta_t = (static_cast<double>(LATTER) - 0.5) * tsegment;
+
+    // Pre-compute constants to avoid repeated calculations
+    const auto half_delta_t_sq = 0.5 * delta_t * delta_t;
+
+    for (SizeType accel_idx = 0; accel_idx < n_accel_cur; ++accel_idx) {
+        // Generate parameters on the fly
+        const auto a_cur = loki::psr_utils::get_param_val_at_idx(
+            lim_accel, n_accel_cur, accel_idx);
+        const auto a_new = a_cur;
+        const auto v_new = a_cur * delta_t;
+        const auto d_new = a_cur * half_delta_t_sq;
+        const auto idx_a = loki::psr_utils::get_nearest_idx_analytical(
+            a_new, lim_accel, n_accel_prev);
+        const auto coord_a_offset = accel_idx * n_freq_cur;
+        const auto idx_a_offset   = idx_a * n_freq_prev;
+
+        for (SizeType freq_idx = 0; freq_idx < n_freq_cur; ++freq_idx) {
+            const auto f_cur = loki::psr_utils::get_param_val_at_idx(
+                lim_freq, n_freq_cur, freq_idx);
+            const auto f_new = f_cur * (1.0 - (v_new * loki::utils::kInvCval));
+            const auto delay_rel = d_new * loki::utils::kInvCval;
+
+            const auto relative_phase = loki::psr_utils::get_phase_idx(
+                delta_t, f_cur, nbins, delay_rel);
+            const auto idx_f = loki::psr_utils::get_nearest_idx_analytical(
+                f_new, lim_freq, n_freq_prev);
+
+            const auto final_idx = static_cast<uint32_t>(idx_a_offset + idx_f);
+            const auto coord_idx = coord_a_offset + freq_idx;
+            if constexpr (LATTER == 0) {
+                coords[coord_idx].i_tail     = final_idx;
+                coords[coord_idx].shift_tail = relative_phase;
+            } else {
+                coords[coord_idx].i_head     = final_idx;
+                coords[coord_idx].shift_head = relative_phase;
+            }
+        }
+    }
+}
+
+template <int LATTER>
+void resolve_half_jerk(std::span<const SizeType> param_grid_count_cur,
+                       std::span<const SizeType> param_grid_count_prev,
+                       std::span<const loki::ParamLimit> param_limits,
+                       std::span<FFACoord> coords,
+                       SizeType ffa_level,
+                       double tseg_brute,
+                       SizeType nbins) {
+
+    const SizeType n_jerk_cur         = param_grid_count_cur[0];
+    const SizeType n_accel_cur        = param_grid_count_cur[1];
+    const SizeType n_freq_cur         = param_grid_count_cur[2];
+    const SizeType n_jerk_prev        = param_grid_count_prev[0];
+    const SizeType n_accel_prev       = param_grid_count_prev[1];
+    const SizeType n_freq_prev        = param_grid_count_prev[2];
+    const loki::ParamLimit& lim_jerk  = param_limits[0];
+    const loki::ParamLimit& lim_accel = param_limits[1];
+    const loki::ParamLimit& lim_freq  = param_limits[2];
+
+    const double tsegment =
+        std::ldexp(tseg_brute, static_cast<int>(ffa_level - 1));
+    const auto delta_t = (static_cast<double>(LATTER) - 0.5) * tsegment;
+
+    // Pre-compute constants to avoid repeated calculations
+    const auto delta_t_sq          = delta_t * delta_t;
+    const auto delta_t_cubed       = delta_t_sq * delta_t;
+    const auto half_delta_t_sq     = 0.5 * delta_t_sq;
+    const auto sixth_delta_t_cubed = delta_t_cubed / 6.0;
+
+    for (SizeType jerk_idx = 0; jerk_idx < n_jerk_cur; ++jerk_idx) {
+        const auto j_cur = loki::psr_utils::get_param_val_at_idx(
+            lim_jerk, n_jerk_cur, jerk_idx);
+        const auto j_new = j_cur; // No transformation needed
+
+        // Pre-compute jerk-related terms for this jerk value
+        const auto j_delta_t             = j_cur * delta_t;
+        const auto half_j_delta_t_sq     = 0.5 * j_cur * delta_t_sq;
+        const auto j_sixth_delta_t_cubed = j_cur * sixth_delta_t_cubed;
+
+        const auto idx_j = loki::psr_utils::get_nearest_idx_analytical(
+            j_new, lim_jerk, n_jerk_prev);
+        const auto coord_j_offset = jerk_idx * n_accel_cur * n_freq_cur;
+        const auto idx_j_offset   = idx_j * n_accel_prev * n_freq_prev;
+
+        for (SizeType accel_idx = 0; accel_idx < n_accel_cur; ++accel_idx) {
+            const auto a_cur = loki::psr_utils::get_param_val_at_idx(
+                lim_accel, n_accel_cur, accel_idx);
+            const auto a_new = a_cur + j_delta_t;
+            const auto v_new = (a_cur * delta_t) + half_j_delta_t_sq;
+            const auto d_new =
+                (a_cur * half_delta_t_sq) + j_sixth_delta_t_cubed;
+
+            // Find accel index once per (jerk_idx, accel_idx) pair
+            const auto idx_a = loki::psr_utils::get_nearest_idx_analytical(
+                a_new, lim_accel, n_accel_prev);
+            const auto coord_a_offset =
+                coord_j_offset + (accel_idx * n_freq_cur);
+            const auto idx_a_offset = idx_j_offset + (idx_a * n_freq_prev);
+
+            for (SizeType freq_idx = 0; freq_idx < n_freq_cur; ++freq_idx) {
+                const auto f_cur = loki::psr_utils::get_param_val_at_idx(
+                    lim_freq, n_freq_cur, freq_idx);
+                const auto f_new =
+                    f_cur * (1.0 - (v_new * loki::utils::kInvCval));
+                const auto delay_rel = d_new * loki::utils::kInvCval;
+
+                const auto relative_phase = loki::psr_utils::get_phase_idx(
+                    delta_t, f_cur, nbins, delay_rel);
+                const auto idx_f = loki::psr_utils::get_nearest_idx_analytical(
+                    f_new, lim_freq, n_freq_prev);
+
+                const auto final_idx =
+                    static_cast<uint32_t>(idx_a_offset + idx_f);
+                const auto coord_idx = coord_a_offset + freq_idx;
+                if constexpr (LATTER == 0) {
+                    coords[coord_idx].i_tail     = final_idx;
+                    coords[coord_idx].shift_tail = relative_phase;
+                } else {
+                    coords[coord_idx].i_head     = final_idx;
+                    coords[coord_idx].shift_head = relative_phase;
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
 TEST_CASE("Single-pass Taylor FFA resolve is bit-exact with per-half resolve",
           "[ffa][resolve]") {
     const int nthreads     = GENERATE(1, 4);
@@ -211,12 +365,8 @@ TEST_CASE("Single-pass Taylor FFA resolve is bit-exact with per-half resolve",
         std::vector<FFACoord> single_pass(ncoords);
         std::vector<FFACoord> row_pass(ncoords);
 
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/0, tseg, nbins,
-            /*n_params=*/2, 1);
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/1, tseg, nbins,
-            /*n_params=*/2, 1);
+        resolve_half_accel<0>(cur, prev, limits, expected, level, tseg, nbins);
+        resolve_half_accel<1>(cur, prev, limits, expected, level, tseg, nbins);
 
         loki::core::ffa_taylor_resolve_poly_batch(
             cur, prev, limits, single_pass, level, tseg, nbins, /*n_params=*/2,
@@ -245,12 +395,8 @@ TEST_CASE("Single-pass Taylor FFA resolve is bit-exact with per-half resolve",
         std::vector<FFACoord> expected(ncoords);
         std::vector<FFACoord> single_pass(ncoords);
 
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/0, tseg, nbins,
-            /*n_params=*/3, 1);
-        loki::core::ffa_taylor_resolve_poly_batch(
-            cur, prev, limits, expected, level, /*latter=*/1, tseg, nbins,
-            /*n_params=*/3, 1);
+        resolve_half_jerk<0>(cur, prev, limits, expected, level, tseg, nbins);
+        resolve_half_jerk<1>(cur, prev, limits, expected, level, tseg, nbins);
 
         loki::core::ffa_taylor_resolve_poly_batch(
             cur, prev, limits, single_pass, level, tseg, nbins, /*n_params=*/3,

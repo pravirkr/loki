@@ -259,7 +259,7 @@ TEST_CASE("Fused frequency merges are exact on a level over 2^31 bytes",
     const std::vector<ParamLimit> limits = {{.min = 1.0, .max = 200.0}};
     const loki::search::FFASearchConfig cfg(
         /*nsamps=*/SizeType{1} << 23U, /*tsamp=*/64.0e-6, kNbins,
-        /*eta=*/1.0, limits, /*ducy_max=*/0.2, /*wtsp=*/1.5,
+        /*eta=*/0.5, limits, /*ducy_max=*/0.2, /*wtsp=*/1.5,
         /*use_fourier=*/false, /*nthreads=*/1, /*max_process_memory_gb=*/32.0,
         /*region_growth_factor=*/2.0, /*nbins_max=*/1024,
         /*nbins_min_lossy_bf=*/64,

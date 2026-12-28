@@ -15,18 +15,14 @@ namespace loki::cub_helpers {
 
 #if CUB_VERSION >= 200800
 template <typename T> using CubMaxOp    = ::cuda::maximum<T>;
-template <typename T> using CubMinOp    = ::cuda::minimum<T>;
 template <typename T> using ThrustMaxOp = ::cuda::maximum<T>;
 template <typename T> using ThrustMinOp = ::cuda::minimum<T>;
 #else
 // Fall back to CUB operators for older CCCL
 template <typename T> using CubMaxOp    = cub::Max;
-template <typename T> using CubMinOp    = cub::Min;
 template <typename T> using ThrustMaxOp = thrust::maximum<T>;
 template <typename T> using ThrustMinOp = thrust::minimum<T>;
 #endif // CUB_VERSION >= 200800
-
-inline constexpr double kPI = 3.14159265358979323846; // NOLINT
 
 // ---------------------------------------------------------------------------
 // Functor: uint8_t → uint32_t

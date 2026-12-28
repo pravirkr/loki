@@ -45,7 +45,7 @@ def test_brute_fold_variants_cuda(
         nbins=default_params["nbins"],
         tsamp=default_params["tsamp"],
         t_ref=t_ref,
-        nthreads=8,
+        nthreads=1,
     )
     out_cuda = fold_fn(
         ts_e,
@@ -74,7 +74,7 @@ def test_ffa_freq_cuda(
         eta=1,
         param_limits=param_limits,
         use_fourier=use_fourier,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     if use_fourier:
@@ -111,7 +111,7 @@ def test_ffa_freq_fourier_return_to_time_cuda(
         eta=1,
         param_limits=param_limits,
         use_fourier=True,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     out_cpu, _ = libloki.ffa.compute_ffa_fourier_return_to_time(
@@ -145,7 +145,7 @@ def test_ffa_accel_cuda_vs_cpu(
         eta=2,
         param_limits=param_limits,
         use_fourier=use_fourier,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     if use_fourier:
@@ -182,7 +182,7 @@ def test_ffa_accel_fourier_return_to_time_cuda(
         eta=2,
         param_limits=param_limits,
         use_fourier=True,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     out_cpu, _ = libloki.ffa.compute_ffa_fourier_return_to_time(
@@ -222,7 +222,7 @@ def test_ffa_jerk_cuda(
         eta=2,
         param_limits=param_limits.limits,
         use_fourier=use_fourier,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     if use_fourier:
@@ -264,7 +264,7 @@ def test_ffa_jerk_fourier_return_to_time_cuda(
         eta=4,
         param_limits=param_limits.limits,
         use_fourier=True,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     out_cpu, _ = libloki.ffa.compute_ffa_fourier_return_to_time(
@@ -299,7 +299,7 @@ def test_ffa_scores_cuda_vs_cpu(
         eta=1,
         param_limits=param_limits,
         use_fourier=use_fourier,
-        nthreads=8,
+        nthreads=1,
         **default_params,
     )
     scores_cpu, _ = libloki.ffa.compute_ffa_scores(

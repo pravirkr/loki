@@ -4,6 +4,8 @@
 # Usage: scripts/check_architecture.sh
 #   CXX=<compiler>   compiler for the standalone public-header check (default c++)
 #   SKIP_COMPILE=1   skip the standalone public-header check
+#   FAST_MATH_REPORT=1   print the current uses for scripts/fast_math_allowlist.txt
+#                        and exit
 #
 # Exits non-zero and prints every violation found.
 
@@ -20,18 +22,68 @@ section() { printf '%s\n' "$1"; }
 # All C++/CUDA sources under the given directories.
 sources() { find "$@" -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.cu' -o -name '*.cuh' \) 2>/dev/null; }
 
+# The given files as file:line:code, without // and /* */ comments.
+code() {
+    awk '
+        FNR == 1 { block = 0 }
+        {
+            rest = $0
+            out = ""
+            while (length(rest) > 0) {
+                if (block) {
+                    end = index(rest, "*/")
+                    if (end == 0) break
+                    rest = substr(rest, end + 2)
+                    block = 0
+                    continue
+                }
+                open = index(rest, "/*")
+                line = index(rest, "//")
+                if (line > 0 && (open == 0 || line < open)) {
+                    out = out substr(rest, 1, line - 1)
+                    break
+                }
+                if (open == 0) {
+                    out = out rest
+                    break
+                }
+                out = out substr(rest, 1, open - 1)
+                rest = substr(rest, open + 2)
+                block = 1
+            }
+            print FILENAME ":" FNR ":" out
+        }' "$@"
+}
+
+# Uses of IEEE classification, infinity and std::bit_cast (which the compiler
+# can fold away under -ffast-math) as "file token count".
+fast_math_uses() {
+    code $(sources lib src include | grep -v '^lib/detail/utils\.hpp$' | sort) |
+        grep -oE '^[^:]+:[0-9]+:|\b(isfinite|isnan|isinf|bit_cast)\b|\binfinity\(\)' |
+        awk '/:$/ { split($0, f, ":"); file = f[1]; next } { n[file " " $0]++ }
+             END { for (k in n) print k, n[k] }' | LC_ALL=C sort
+}
+if [[ "${FAST_MATH_REPORT:-0}" == 1 ]]; then
+    fast_math_uses
+    exit 0
+fi
+
 # 1. Public headers carry no GPU code and no backend macro (rule 1, rule 4).
 section "public headers are GPU-free"
 while IFS= read -r line; do fail "$line"; done < <(
     grep -rnE 'cuda_runtime|thrust/|cuda/std|cub/|LOKI_ENABLE_' include/)
 
 # 2. Include prefixes (rule 5). Repo headers are "loki/..." (public) or
-#    "lib/..." (private). A bare "file.hpp" is a same-directory include.
+#    "lib/..." (private). A bare "file.hpp" is a same-directory include. The
+#    Python module also has "bindings/...", its own directory in src/.
 section "include prefixes are loki/ or lib/"
 while IFS= read -r line; do fail "$line"; done < <(
-    sources lib tests/cpp bench applications |
+    sources include lib tests/cpp bench applications |
         xargs grep -nE '#include "[^"]*/' |
-        grep -vE '#include "(loki|lib)/')
+        grep -vE '#include "(loki|lib)/'
+    sources src |
+        xargs grep -nE '#include "[^"]*/' |
+        grep -vE '#include "(loki|lib|bindings)/')
 
 section "private lib/ headers stay out of public code"
 while IFS= read -r line; do fail "$line"; done < <(
@@ -70,7 +122,26 @@ while IFS= read -r line; do fail "$line"; done < <(
         grep -v '^lib/cpu/xsimd\.hpp$' |
         xargs grep -nE '#include <xsimd/')
 
-# 4. Public headers open only the namespaces rule 7 allows.
+# 3e. The build uses -ffast-math (Numerics): utils::is_finite and
+#     utils::is_nan, never the IEEE classification functions or infinity. The
+#     uses reviewed so far are listed in scripts/fast_math_allowlist.txt; only
+#     a use beyond that list fails.
+section "no new isfinite, isnan, infinity() or bit_cast under -ffast-math"
+while IFS= read -r line; do fail "$line"; done < <(
+    awk 'NR == FNR { if ($0 !~ /^#/ && NF == 3) allowed[$1 " " $2] = $3; next }
+         $3 > allowed[$1 " " $2] + 0 {
+             printf "%s: %d use(s) of %s, %d allowed\n", $1, $3, $2, allowed[$1 " " $2]
+         }' scripts/fast_math_allowlist.txt <(fast_math_uses))
+
+# 3f. The Kadane kernels have no production caller, but they are kept.
+section "the Kadane kernels are present"
+for f in lib/cpu/kadane_cpu.cpp lib/cuda/kadane_cuda.cu lib/cuda/kadane_cuda.cuh \
+    lib/cuda/kadane_device.cuh lib/detection/kadane.hpp; do
+    [[ -s $f ]] || fail "$f: missing"
+done
+
+# 4. Public headers open only the namespaces rule 7 allows: no other name, and
+#    no inline, nested (indented) or anonymous namespace.
 section "public namespaces follow the directory"
 for h in $(find include/loki -mindepth 2 -name '*.hpp'); do
     d=$(basename "$(dirname "$h")")
@@ -79,8 +150,10 @@ for h in $(find include/loki -mindepth 2 -name '*.hpp'); do
         utils) ok='loki::math|loki::memory|loki::psr_utils|loki::detail' ;;
         *) ok="loki::$d" ;;
     esac
-    while IFS= read -r ns; do fail "$h: namespace $ns"; done < <(
-        grep -oE '^namespace [A-Za-z_:]+' "$h" | awk '{print $2}' | grep -vxE "$ok")
+    while IFS= read -r ns; do fail "$h: $ns"; done < <(
+        code "$h" | cut -d: -f3- |
+            grep -E '^[[:space:]]*(inline[[:space:]]+)?namespace\b' |
+            grep -vxE "namespace ($ok) \{.*")
 done
 
 # 5. Every public header compiles on its own (rule 1).

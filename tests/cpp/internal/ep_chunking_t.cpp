@@ -264,7 +264,7 @@ TEST_CASE("EP chunking charges the input series", "[ep_chunking]") {
 TEST_CASE("EP chunking charges only the workers that run", "[ep_chunking]") {
     // n_runs < nthreads: fewer workspaces are allocated, so chunks widen.
     constexpr double kLimitGb = 0.3;
-    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/4);
+    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/2);
     const auto designs        = make_designs(cfg, /*first_max_sugg=*/2.0e6);
     const auto ctx_all        = make_ctx(cfg);
     const auto ctx_one        = make_ctx(cfg, /*n_workers=*/1);
@@ -347,7 +347,7 @@ TEST_CASE("EP chunking searches a smaller shared size when the replan is "
 TEST_CASE("EP chunking CUDA policy fits the limit and counts the transient",
           "[ep_chunking]") {
     constexpr double kLimitGb = 2.0;
-    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/4);
+    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/2);
     const auto designs        = make_designs(cfg, /*first_max_sugg=*/2.0e6);
     const auto ctx            = make_cuda_ctx(cfg);
     const auto plan =
@@ -367,7 +367,7 @@ TEST_CASE("EP chunking CUDA policy replans when the shared size grows late",
     // Same designs as the CPU replan test, with one worker. The late shared
     // size no longer fits, so the heavy region is planned again next to it.
     constexpr double kLimitGb = 0.12;
-    const auto cfg            = make_cfg(30.0, 150.0, /*nthreads=*/4);
+    const auto cfg            = make_cfg(30.0, 150.0, /*nthreads=*/2);
     const auto designs        = make_late_shared_designs(cfg);
     const auto ctx            = make_cuda_ctx(cfg);
     const auto plan =

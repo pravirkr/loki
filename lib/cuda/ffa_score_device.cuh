@@ -1683,8 +1683,8 @@ struct Phasor {
  * accurate for any argument. Reducing t_hi * inv_nbins instead is exact only
  * for a power-of-two nbins (2.4e-4 at nbins 1000); for a power of two both
  * give the same bits, since scaling by inv_nbins then commutes with rounding.
- * This avoids the FP64 phase of fourier_phase (ep_fourier_device.cuh) and
- * the large-argument error of __sincosf. @p inv_nbins is 1 / nbins in float.
+ * This needs no FP64 phase and avoids the large-argument error of __sincosf.
+ * @p inv_nbins is 1 / nbins in float.
  */
 __device__ __forceinline__ Phasor fourier_phasor(uint32_t k,
                                                  float shift,

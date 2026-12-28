@@ -290,7 +290,7 @@ constexpr SizeType kMergeWidth = MergeBatch::size;
  * load each) and the block step d^W are computed in double from d and rounded
  * to float once; the blocks then advance by one float product each. Built
  * from a float d by float products, d^W carried about W roundings into every
- * block: the phase drifted to ~2e-5 at k = 512, ~1e-6 now (B10). The tables
+ * block: the phase drifted to ~2e-5 at k = 512, ~1e-6 now. The tables
  * are filled for a block of coordinates before their merges, so this work
  * stays off the merges' dependency chains.
  */

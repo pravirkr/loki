@@ -59,4 +59,4 @@ repos:
         entry: env SKIP_COMPILE=1 scripts/check_architecture.sh
         language: system
         pass_filenames: false
-        files: ^(include|lib|src|tests|bench|applications)/
+        files: ^((include|lib|src|tests|bench|applications)/|scripts/(check_architecture\.sh|fast_math_allowlist\.txt)$)

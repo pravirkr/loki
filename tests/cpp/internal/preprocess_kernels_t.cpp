@@ -453,14 +453,14 @@ TEST_CASE("preprocess: z-score method reproduces the legacy path",
         o.fast_median   = fast;
         std::vector<float> e(n);
         std::vector<float> v(n);
-        loki::io::preprocess(raw, tsamp, e, v, o, loki::Exec::cpu(4));
+        loki::io::preprocess(raw, tsamp, e, v, o, loki::Exec::cpu(1));
 
         // Legacy TimeSeries::read preprocessing.
         auto ref = raw;
         loki::math::subtract_running_filter(
-            ref, 2500, loki::math::FilterMethod::kMedian, fast, 101, 4);
+            ref, 2500, loki::math::FilterMethod::kMedian, fast, 101, 1);
         loki::math::zscore(ref, loki::LocMethod::kMean, loki::ScaleMethod::kIqr,
-                           4);
+                           1);
         REQUIRE(e == ref);
         REQUIRE(std::ranges::all_of(v, [](float a) { return a == 1.0F; }));
     }

@@ -15,9 +15,10 @@ the FFA and EP workloads and the comparison tools).
 
 - Freeze golden runs with injected pulses before a cycle. The harness
   (`bench/scripts/golden_runs/`: `run_golden.sh` runs seeded FFA and EP
-  searches on cpu and cuda, `compare_h5.py` compares two output trees file
-  by file) does not overflow the EP world tree, so a change to the trimming
-  path needs its own check.
+  searches on cpu and cuda, `compare_h5.py` compares two output trees object
+  by object) overflows the EP world tree in two cases: a circular search,
+  compared by invariants on CUDA, and a Taylor search with exact score ties at
+  the trimming cutoff, compared bit for bit.
 - A change that keeps the arithmetic (layout, fusion with identical
   operations, host work, memory model) **must stay bit-exact**, proven by a
   unit test.

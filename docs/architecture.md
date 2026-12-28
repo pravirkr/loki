@@ -471,7 +471,13 @@ The script checks that:
 - `"lib/..."` never appears in `include/`, `src/`, `applications/` or
   `tests/cpp/api/`;
 - `LOKI_ENABLE_*` appears only where rule 4 allows it;
-- public headers open only the namespaces rule 7 allows;
+- public headers open only the namespaces rule 7 allows, and no inline,
+  nested or anonymous one;
+- `lib/`, `src/` and `include/` gain no use of `isfinite`, `isnan`, `isinf`,
+  `infinity()` or `std::bit_cast` beyond the reviewed ones in
+  `scripts/fast_math_allowlist.txt` ("Numerics"; `FAST_MATH_REPORT=1` prints
+  the current uses);
+- the Kadane kernels are still there;
 - every public header compiles on its own.
 
 A new rule should come with a new check in the script.

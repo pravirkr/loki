@@ -48,8 +48,9 @@ python bench/scripts/ffa/compare_ffa.py $LOKI_BENCH_WORK/runs/{base,new}_W4/W4_f
 
 | Script | Purpose |
 |---|---|
-| `run_golden.sh` | Seeded `loki simulate`, then a small FFA search and an accelerated EP search (with candidates) per backend (default `cpu cuda`) with one `loki` binary. Runs in well under a minute. The EP case does not overflow the world tree, so the trimming path is not covered. |
-| `compare_h5.py` | Two `run_golden.sh` output trees file by file: every dataset and attribute bit-exact (or `--rtol`), ignoring attributes that record time, host, version, paths or run provenance (`backend`, `config_toml`, `config_effective`). Exit 0 when all match. Against a build before `ab3637c`, CPU EP files still differ in the planner's `chunk_memory_gb` attribute (memory-model change). |
+| `run_golden.sh` | Seeded `loki simulate`, then small FFA and EP searches per backend (default `cpu cuda`) with one `loki` binary on one thread, about 30 s in all: frequency, accelerated and time-domain FFA, spectral zap, red-noise whitening, `double_boxcar_glrt`, multi-run, jerk, circular and `boxcar_wlse_oup4` EP, `publish`, `refold`, a circular search that overflows the world tree, and a Taylor search whose leaves tie exactly at the trimming cutoff. Time-domain EP runs on the CPU only by default. `GOLDEN_CASES` picks cases; `GOLDEN_INPUTS` reuses the series of an earlier tree. |
+| `golden_helpers.py` | Called by `run_golden.sh`: the red-noise series, the exact-tie search (through the Python module of the same build) and `environment_key.json`. |
+| `compare_h5.py` | Two `run_golden.sh` output trees object by object, bit-exact (or `--rtol`). Everything is compared except a fixed list of version, commit, command-line and timing names. Missing or extra objects, dtype and shape changes, an empty tree and a different environment key fail. `--expected-delta` takes a manifest of intended differences; `--self-test` checks that each kind of mutation is caught. |
 
 ```bash
 bench/scripts/golden_runs/run_golden.sh base/loki $LOKI_BENCH_WORK/golden/base
@@ -57,9 +58,13 @@ bench/scripts/golden_runs/run_golden.sh build/applications/loki $LOKI_BENCH_WORK
 python bench/scripts/golden_runs/compare_h5.py $LOKI_BENCH_WORK/golden/{base,new}
 ```
 
-Time-domain CUDA folds jitter run to run; the harness searches in the
-Fourier domain, so the datasets of the cpu and of the cuda outputs are each
-expected bit-identical between builds that keep the arithmetic.
+The cpu and the cuda outputs are each expected bit-identical between builds
+that keep the arithmetic, on the same CPU and GPU model and toolchain. Two
+CUDA cases need care: the flat table of an FFA search without candidates is
+sorted before the comparison (its row order depends on scheduling), and the
+overflowing circular search is compared by invariants only (top S/N, numbers
+of overloads and detections), because the leaves it trims depend on
+scheduling.
 
 ## Threshold schemes (`schemes/`)
 

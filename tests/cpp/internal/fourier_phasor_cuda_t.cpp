@@ -40,6 +40,14 @@ old_fourier_phasor(uint32_t k, float shift, float inv_nbins) {
     return ph;
 }
 
+// The EP phase before fourier_phasor: -2 pi k shift / nbins formed in double
+// and rounded to float. Rounding a phase of up to pi * nbins radians loses
+// accuracy.
+__device__ float old_fourier_phase(uint32_t k, float shift, uint32_t nbins) {
+    return static_cast<float>(-2.0F * std::numbers::pi * k * shift /
+                              static_cast<double>(nbins));
+}
+
 // Per (k, shift): cos/sin of the EP phasor, of the FFA phasor, of the old EP
 // path (float-rounded phase, __sincosf) and of the old FFA phasor.
 __global__ void kernel_phasors(const uint32_t* k,
@@ -59,8 +67,7 @@ __global__ void kernel_phasors(const uint32_t* k,
         loki::core::detail::fourier_phasor(k[i], shift[i], nf, inv);
     o[2] = ffa.c;
     o[3] = ffa.s;
-    __sincosf(loki::core::detail::fourier_phase(k[i], shift[i], nbins), &o[5],
-              &o[4]);
+    __sincosf(old_fourier_phase(k[i], shift[i], nbins), &o[5], &o[4]);
     const auto old = old_fourier_phasor(k[i], shift[i], inv);
     o[6]           = old.c;
     o[7]           = old.s;
@@ -134,10 +141,10 @@ TEST_CASE("Fourier phasors (EP, FFA) are accurate for any nbins",
     std::mt19937 rng(20261014U);
     for (const uint32_t nbins : {50U, 64U, 100U, 128U, 257U, 1000U, 1024U}) {
         const auto err = max_errors(nbins, rng);
-        UNSCOPED_INFO("nbins " << nbins << ": ep_phasor " << err.ep
-                               << ", fourier_phasor " << err.ffa
-                               << ", old fourier_phasor " << err.old_ffa
-                               << ", fourier_phase + __sincosf " << err.legacy);
+        UNSCOPED_INFO(
+            "nbins " << nbins << ": ep_phasor " << err.ep << ", fourier_phasor "
+                     << err.ffa << ", old fourier_phasor " << err.old_ffa
+                     << ", old_fourier_phase + __sincosf " << err.legacy);
         CHECK(err.ep < 1e-6);
         CHECK(err.ffa < 1e-6);
         // A power-of-two nbins keeps the FFA outputs bit for bit.
