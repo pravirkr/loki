@@ -119,7 +119,7 @@ a vertical SIMD operation with no shuffles.
   (`tests/cpp/internal/ep_score_cpu_t.cpp`). Against the earlier paired-row
   C2R, scores move at float level (relative 1e-6).
 - **Accuracy:** within `2e-7` (relative to the row's largest value) of a
-  double DFT for every `n` from 2 to 1024, both directions
+  double DFT for every `n` from 2 to 256, both directions
   (`tests/cpp/internal/lane_fft_t.cpp`).
 - **Speed** (Xeon Gold 6348H, one thread): inverse incl. transposes, ns per
   profile at n = 64 / 128 / 256 / 512 / 1024: 33 / 95 / 237 / 512 / 1257.

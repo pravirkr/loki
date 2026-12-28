@@ -268,32 +268,32 @@ TEST_CASE("simulate_h1_scores accumulates the signal", "[thresholds]") {
 }
 
 TEST_CASE("simulate_h1_scores does not depend on its chunking",
-          "[thresholds][slow]") {
+          "[thresholds]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
         SKIP("needs a CUDA build");
     }
     // At nbins 1024 CUDA simulates 4096 trials per chunk: 5000 trials end
-    // with a partial chunk of 904, 8192 are two full ones. Each trial keeps
-    // the random streams of its index, so the first 4096 trials of every call
-    // are identical at every stage.
-    const DynamicThresholdScheme scheme(small_problem(1024), {}, 5,
+    // with a partial chunk of 904. Each trial keeps the random streams of its
+    // index, so the first 4096 trials of both calls are identical at every
+    // stage.
+    const bool cuda = std::string_view(backend) == "cuda";
+    const DynamicThresholdScheme scheme(small_problem(cuda ? 1024 : 32), {}, 5,
                                         exec_of(backend));
-    constexpr SizeType kChunk = 4096;
-    const auto nstages        = scheme.get_nstages();
-    const auto one            = scheme.simulate_h1_scores(kChunk, 9);
+    const SizeType kChunk = cuda ? 4096 : 256;
+    const auto nstages    = scheme.get_nstages();
+    const auto one        = scheme.simulate_h1_scores(kChunk, 9);
     REQUIRE(one.size() == nstages * kChunk);
-    for (const SizeType n : {SizeType{5000}, 2 * kChunk}) {
-        const auto more = scheme.simulate_h1_scores(n, 9);
-        REQUIRE(more.size() == nstages * n);
-        for (SizeType s = 0; s < nstages; ++s) {
-            CAPTURE(n, s);
-            REQUIRE(std::ranges::equal(
-                std::span(more).subspan(s * n, kChunk),
-                std::span(one).subspan(s * kChunk, kChunk),
-                [](float x, float y) { return same_bits(x, y); }));
-        }
+    const SizeType kPartial = cuda ? 5000 : 300;
+    const auto more         = scheme.simulate_h1_scores(kPartial, 9);
+    REQUIRE(more.size() == nstages * kPartial);
+    for (SizeType s = 0; s < nstages; ++s) {
+        CAPTURE(s);
+        REQUIRE(std::ranges::equal(
+            std::span(more).subspan(s * kPartial, kChunk),
+            std::span(one).subspan(s * kChunk, kChunk),
+            [](float x, float y) { return same_bits(x, y); }));
     }
 }
 

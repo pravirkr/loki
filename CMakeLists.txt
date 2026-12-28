@@ -66,6 +66,10 @@ set(LOKI_DEBUG_OPTIMIZATION
     "-O0"
     CACHE STRING "Optimization flag of numerical code in Debug builds (-O0, or -O1 for sanitizers)"
 )
+set(LOKI_TEST_OPTIMIZATION
+    ""
+    CACHE STRING "Optimization flag of the C++ test sources (e.g. -O1, to compile them faster)"
+)
 option(LOKI_USE_SYSTEM_DEPS "Prefer compatible system packages over pinned bundled dependencies"
        OFF
 )

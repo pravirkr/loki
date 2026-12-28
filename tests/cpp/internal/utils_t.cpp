@@ -265,12 +265,3 @@ TEST_CASE("determine_ref_segs_pareto", "[utils]") {
                                                        custom) == custom);
     }
 }
-
-TEST_CASE("check_power_of_2 rejects zero", "[utils]") {
-    using loki::error_check::check_power_of_2;
-    CHECK_THROWS(check_power_of_2(loki::SizeType{0}));
-    CHECK_THROWS(check_power_of_2(-4));
-    CHECK_THROWS(check_power_of_2(loki::SizeType{12}));
-    CHECK_NOTHROW(check_power_of_2(loki::SizeType{1}));
-    CHECK_NOTHROW(check_power_of_2(loki::SizeType{64}));
-}

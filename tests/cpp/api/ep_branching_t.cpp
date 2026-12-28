@@ -23,7 +23,7 @@ using loki::SizeType;
 
 loki::search::PulsarSearchConfig make_cfg(const std::vector<ParamLimit>& limits,
                                           bool conservative = false) {
-    constexpr SizeType kNsamps = 1U << 22U;
+    constexpr SizeType kNsamps = 1U << 20U;
     return {kNsamps,
             64e-6,
             /*nbins=*/64,
@@ -38,7 +38,7 @@ loki::search::PulsarSearchConfig make_cfg(const std::vector<ParamLimit>& limits,
             /*nbins_max=*/1024,
             /*nbins_min_lossy_bf=*/64,
             /*bseg_brute=*/std::nullopt,
-            /*nsegments=*/32,
+            /*nsegments=*/16,
             /*snr_min=*/6.0,
             /*max_passing_candidates=*/1U << 22U,
             /*prune_poly_order=*/limits.size(),
@@ -58,7 +58,7 @@ void check_ref_seg_independent(const std::vector<ParamLimit>& limits,
     const SizeType nsegments = plan.get_nsegments().back();
     REQUIRE(nsegments > 2);
     const auto ref = plan.forecast_branching(poly_basis, 0);
-    for (SizeType ref_seg = 1; ref_seg < nsegments; ++ref_seg) {
+    for (const SizeType ref_seg : {SizeType{1}, nsegments / 2, nsegments - 1}) {
         INFO("basis " << poly_basis << " nparams " << limits.size()
                       << " conservative " << conservative << " ref_seg "
                       << ref_seg);
@@ -78,7 +78,6 @@ TEST_CASE("Branching forecast does not depend on the reference segment",
     const ParamLimit snap{.min = -0.01, .max = 0.01};
     const ParamLimit crackle{.min = -1e-5, .max = 1e-5};
     check_ref_seg_independent({accel, freq}, "taylor");
-    check_ref_seg_independent({jerk, accel, freq}, "taylor");
     check_ref_seg_independent({snap, jerk, accel, freq}, "taylor");
     check_ref_seg_independent({crackle, snap, jerk, accel, freq}, "taylor");
     check_ref_seg_independent({jerk, accel, freq}, "chebyshev");

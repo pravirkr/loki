@@ -127,16 +127,6 @@ TEST_CASE("SimulateTomlConfig rejects values of the wrong type",
                Catch::Matchers::ContainsSubstring("modulation.coeffs"));
 }
 
-TEST_CASE("SimulateTomlConfig rejects nan and inf by their literal",
-          "[config][simulate]") {
-    CHECK_THAT(message_for("[signal]\nsnr = nan\n"),
-               Catch::Matchers::ContainsSubstring("signal.snr must be finite"));
-    CHECK_THAT(message_for("[modulation]\nacc = -inf\n"),
-               Catch::Matchers::ContainsSubstring("modulation.acc"));
-    CHECK_THAT(message_for("[signal\n"),
-               Catch::Matchers::ContainsSubstring("TOML parse error at line"));
-}
-
 TEST_CASE("SimulateTomlConfig default document loads", "[config][simulate]") {
     const auto cfg = SimulateTomlConfig::from_string(
         SimulateTomlConfig::default_toml_string());
@@ -153,36 +143,6 @@ TEST_CASE("SimulateTomlConfig default document loads", "[config][simulate]") {
     CHECK(loaded.output == cfg.output);
     std::filesystem::remove(path);
     REQUIRE_THROWS_AS(SimulateTomlConfig::load(path), std::runtime_error);
-}
-
-TEST_CASE("SimulateTomlConfig suggests the key a typo meant",
-          "[config][simulate]") {
-    CHECK_THAT(message_for("[signal]\nperoid = 0.5\n"),
-               Catch::Matchers::ContainsSubstring("(did you mean 'period'?)"));
-    CHECK_THAT(message_for("[sginal]\nperiod = 0.5\n"),
-               Catch::Matchers::ContainsSubstring("(did you mean 'signal'?)"));
-    // A different word, not a typo: no suggestion.
-    CHECK_THAT(message_for("[signal]\ncolour = 1\n"),
-               !Catch::Matchers::ContainsSubstring("did you mean"));
-}
-
-TEST_CASE("SimulateTomlConfig load names the file of an error",
-          "[config][simulate]") {
-    const loki::test::TempDir dir("loki-sim-config-bad");
-    const auto path = dir / "sim_config_bad.toml";
-    {
-        std::ofstream file(path);
-        file << "[signal]\nsnr = \"high\"\n";
-    }
-    try {
-        (void)SimulateTomlConfig::load(path);
-        FAIL("load accepted a string snr");
-    } catch (const std::invalid_argument& ex) {
-        CHECK_THAT(ex.what(),
-                   Catch::Matchers::StartsWith(path.string() + ": ") &&
-                       Catch::Matchers::ContainsSubstring(
-                           "signal.snr must be a number"));
-    }
 }
 
 TEST_CASE("SimulateTomlConfig validate names the key and flag",

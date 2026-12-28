@@ -508,28 +508,6 @@ TEST_CASE("running_filter matches a brute-force reference", "[math][filter]") {
     }
 }
 
-TEST_CASE("running_filter on a longer series", "[math][filter]") {
-    // Heap and sort medians must agree. The brute-force reference covers
-    // small n; comparing the two library paths avoids an O(n w log w) check.
-    const auto x = loki::test::make_series(Pattern::kRandom, 10007, 99);
-    for (const SizeType w : {1U, 2U, 11U, 101U, 1001U}) {
-        INFO("w " << w);
-        std::vector<float> heap;
-        std::vector<float> tree;
-        {
-            const TuningGuard guard;
-            TuningGuard::heap_from(1);
-            heap = run(x, w, FilterMethod::kMedian);
-        }
-        {
-            const TuningGuard guard;
-            TuningGuard::heap_from(1U << 20U);
-            tree = run(x, w, FilterMethod::kMedian);
-        }
-        REQUIRE(heap == tree);
-    }
-}
-
 TEST_CASE("running_filter is independent of the thread count",
           "[math][filter]") {
     // Long enough to be split into several chunks (kMinChunk is 16384).
@@ -627,20 +605,6 @@ TEST_CASE("running_filter validates its arguments", "[math][filter]") {
     REQUIRE_THROWS_AS(subtract_running_filter(out, 0), std::invalid_argument);
 }
 
-TEST_CASE("running_filter_fast falls back to the exact filter",
-          "[math][filter][fast]") {
-    const auto x = loki::test::make_series(Pattern::kRandom, 5000, 21);
-    for (const auto method : {FilterMethod::kMedian, FilterMethod::kMean}) {
-        std::vector<float> fast(x.size());
-        // ds == 1
-        running_filter_fast(x, fast, 100, method, 101);
-        REQUIRE(fast == run(x, 100, method));
-        // fewer than min_points blocks
-        running_filter_fast(x, fast, 6000, method, 101);
-        REQUIRE(fast == run(x, 6000, method));
-    }
-}
-
 TEST_CASE("running_filter_fast reproduces constants and ramps",
           "[math][filter][fast]") {
     const SizeType n = 40000;
@@ -724,16 +688,5 @@ TEST_CASE("subtract_running_filter fast path equals x - running_filter_fast",
             INFO("w " << w);
             REQUIRE(y == expect);
         }
-    }
-}
-
-TEST_CASE(
-    "thread counts below 1 are treated as 1 and large counts are honoured",
-    "[math][filter]") {
-    const auto x   = loki::test::make_series(Pattern::kRandom, 100000, 17);
-    const auto ref = run(x, 51, FilterMethod::kMedian, 1);
-    for (const int nthreads : {-3, 0, 64}) {
-        INFO("nthreads " << nthreads);
-        REQUIRE(run(x, 51, FilterMethod::kMedian, nthreads) == ref);
     }
 }

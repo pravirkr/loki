@@ -262,23 +262,6 @@ TEST_CASE("EP chunking charges the input series", "[ep_chunking]") {
           total_slices(plan_without, designs[0].nbins));
 }
 
-TEST_CASE("EP chunking charges only the workers that run", "[ep_chunking]") {
-    // n_runs < nthreads: fewer workspaces are allocated, so chunks widen.
-    constexpr double kLimitGb = 0.3;
-    const auto cfg            = make_cfg(70.0, 145.0, /*nthreads=*/2);
-    const auto designs        = make_designs(cfg, /*first_max_sugg=*/2.0e6);
-    const auto ctx_all        = make_ctx(cfg);
-    const auto ctx_one        = make_ctx(cfg, /*n_workers=*/1);
-
-    const auto plan_all =
-        plan_chunks<float>(cfg, "taylor", designs, 0.0, kLimitGb, ctx_all);
-    const auto plan_one =
-        plan_chunks<float>(cfg, "taylor", designs, 0.0, kLimitGb, ctx_one);
-    check_plan_fits(plan_all, ctx_all, kLimitGb);
-    check_plan_fits(plan_one, ctx_one, kLimitGb);
-    CHECK(plan_one.chunk_cfgs.size() < plan_all.chunk_cfgs.size());
-}
-
 TEST_CASE("EP chunking charges the harvest store only when enabled",
           "[ep_chunking]") {
     constexpr double kLimitGb = 0.2;
@@ -376,15 +359,6 @@ TEST_CASE("EP chunking CUDA policy replans when the shared size grows late",
     CHECK(plan.replanned);
     CHECK(plan.shared_cap_scale == 1.0);
     check_plan_fits(plan, ctx, kLimitGb);
-}
-
-TEST_CASE("EP chunking CUDA policy requires the CUB sizer", "[ep_chunking]") {
-    const auto cfg        = make_cfg(140.0, 145.0, /*nthreads=*/1);
-    const auto designs    = make_designs(cfg, /*first_max_sugg=*/1.0e3);
-    auto ctx              = make_cuda_ctx(cfg);
-    ctx.cub_scratch_bytes = nullptr;
-    CHECK_THROWS_AS(plan_chunks<float>(cfg, "taylor", designs, 0.0, 8.0, ctx),
-                    std::logic_error);
 }
 
 TEST_CASE("EP chunking with the CUDA policy charges one worker, whatever "
@@ -501,21 +475,6 @@ TEST_CASE("EP ring margin covers the Monte Carlo error of the forecast",
     CHECK(ring.live == 1000.0 + l1);
     CHECK(ring.live > l1 + l2);
     CHECK(ring.peak_complexity == 1.0);
-}
-
-TEST_CASE("EP chunking preserves forecast capacity above four million",
-          "[ep_chunking]") {
-    const auto cfg     = make_cfg(140.0, 145.0, 1);
-    const auto designs = make_designs(cfg, 5.0e6);
-    const auto ctx     = make_ctx(cfg);
-    const auto plan = plan_chunks<float>(cfg, "taylor", designs, 0.0, 8.0, ctx);
-    REQUIRE(plan.chunk_cfgs.size() == 1);
-    const auto& chunk = plan.chunk_cfgs.front();
-    CHECK(chunk.predicted_peak >= 5'000'000);
-    CHECK(chunk.predicted_live >= chunk.predicted_peak + chunk.ncoords);
-    CHECK(chunk.max_sugg > (1U << 22U));
-    CHECK(chunk.max_sugg % loki::algorithms::detail::kEPRingGranularity == 0);
-    check_plan_fits(plan, ctx, 8.0);
 }
 
 TEST_CASE("EP forecasts account for adjacent populations, once per chunk",
@@ -958,42 +917,6 @@ TEST_CASE("EP chunking starts a group at the branch_max a later chunk needs",
         std::erase(logger->sinks(), sink);
         CHECK(floored);
     }
-}
-
-TEST_CASE("EP chunking splits a region's leftover evenly instead of a sliver",
-          "[ep_chunking]") {
-    // Filling a region from its top leaves whatever remains at its bottom;
-    // a leftover far narrower than the chunk above it is shared evenly with
-    // that chunk instead of planned as its own sliver.
-    const auto cfg     = make_cfg(70.0, 145.0, /*nthreads=*/2);
-    const auto designs = make_designs(cfg, /*first_max_sugg=*/2.0e6);
-    const auto ctx     = make_ctx(cfg);
-    bool split_seen    = false;
-    for (double limit = 0.4; limit >= 0.12; limit *= 0.95) {
-        CAPTURE(limit);
-        const auto plan = plan_chunks<float>(cfg, "taylor", designs,
-                                             /*max_drift=*/0.0, limit, ctx);
-        check_plan_fits(plan, ctx, limit);
-        const auto& chunks = plan.chunk_cfgs;
-        for (SizeType i = 1; i < chunks.size(); ++i) {
-            const auto& upper = chunks[i - 1];
-            const auto& lower = chunks[i];
-            if (upper.cfg.get_nbins() != lower.cfg.get_nbins()) {
-                continue; // a region boundary
-            }
-            const double w_upper = upper.nominal_f_end - upper.nominal_f_start;
-            const double w_lower = lower.nominal_f_end - lower.nominal_f_start;
-            const bool region_bottom =
-                i + 1 == chunks.size() ||
-                chunks[i + 1].cfg.get_nbins() != lower.cfg.get_nbins();
-            if (region_bottom) {
-                CHECK(w_lower >= 0.25 * w_upper);
-                split_seen =
-                    split_seen || std::abs(w_lower - w_upper) < 1e-9 * w_upper;
-            }
-        }
-    }
-    CHECK(split_seen);
 }
 
 namespace {

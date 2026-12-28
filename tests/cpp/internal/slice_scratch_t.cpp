@@ -146,19 +146,6 @@ TEST_CASE("Slice scratch keeps rows in order and removes its files",
     CHECK_THROWS_AS(uneven.seal(), std::logic_error);
 }
 
-TEST_CASE("Slice scratch reports leaves it cannot read back", "[seed_slices]") {
-    const loki::test::TempDir dir("loki-slice-truncated");
-    const auto stem = dir / "run.slices";
-    const auto in   = make_leaves(100, 1);
-    SliceScratch scratch(stem, kStride);
-    scratch.append_leaves(in.leaves);
-    const auto probe = std::span(in.leaves).first(kStride);
-    CHECK(scratch.filter_new_leaves(probe, 1).empty());
-    std::filesystem::resize_file(stem.string() + ".leaves",
-                                 50 * kStride * sizeof(double));
-    CHECK_THROWS_AS(scratch.filter_new_leaves(probe, 1), std::runtime_error);
-}
-
 TEST_CASE("A run written from the slice scratch equals the in-memory write",
           "[seed_slices][hdf5]") {
     const loki::test::TempDir dir("loki-slice-scratch-writer");

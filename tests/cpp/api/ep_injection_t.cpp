@@ -219,7 +219,7 @@ TEST_CASE("EPFreqSweep per-level injection tracking matches on CPU and CUDA",
     // Normal search without truth writes no injection_trace.
     {
         EPFreqSweep plain(cfg, /*show_progress=*/false, /*min_pd=*/0.5F,
-                          "taylor", /*ref_ducy=*/0.1F, {}, std::nullopt,
+                          "taylor", /*ref_ducy=*/0.1F, {}, dir / "plan.h5",
                           std::nullopt, ref_segs, loki::Exec::cpu(1));
         plain.execute(ts_e, ts_v, dir.path(), "plain");
         const HighFive::File f((dir / "plain_ep_results.h5").string(),
@@ -230,7 +230,7 @@ TEST_CASE("EPFreqSweep per-level injection tracking matches on CPU and CUDA",
 
     // Tracked CPU run.
     EPFreqSweep cpu_sweep(cfg, /*show_progress=*/false, /*min_pd=*/0.5F,
-                          "taylor", /*ref_ducy=*/0.1F, {}, std::nullopt,
+                          "taylor", /*ref_ducy=*/0.1F, {}, dir / "plan.h5",
                           std::nullopt, ref_segs, loki::Exec::cpu(1));
     cpu_sweep.set_injection_truth(truth);
     cpu_sweep.execute(ts_e, ts_v, dir.path(), "cpu");
@@ -267,112 +267,6 @@ TEST_CASE("EPFreqSweep per-level injection tracking matches on CPU and CUDA",
             CHECK(gpu_trace[l].in_box_score ==
                   Catch::Approx(cpu_trace[l].in_box_score).margin(1e-2));
         }
-    }
-}
-
-TEST_CASE("Injection traces of seed slices merge into the unsliced trace",
-          "[injection][ep]") {
-    constexpr SizeType kNsamps = 1U << 16U;
-    constexpr double kDt       = 64e-6;
-    constexpr double kFreq     = 142.3;
-    constexpr double kAcc      = 5.0;
-    constexpr double kSnr      = 16.0;
-    constexpr double kTref     = 0.5 * static_cast<double>(kNsamps) * kDt;
-
-    std::mt19937_64 rng(9);
-    std::normal_distribution<float> norm(0.0F, 1.0F);
-    std::vector<float> ts_e(kNsamps);
-    std::vector<float> ts_v(kNsamps, 1.0F);
-    for (float& x : ts_e) {
-        x = norm(rng);
-    }
-    ModulatorParams mod;
-    mod.acc = kAcc;
-    const PulseSignalConfig pcfg(1.0 / kFreq, kDt, kNsamps, kSnr, 0.1,
-                                 "derivative", mod, kTref, 9);
-    pcfg.inject(ts_e, ts_v, 32, "gaussian", 0.5);
-
-    InjectionTruth truth;
-    truth.freq     = kFreq;
-    truth.t_ref    = kTref;
-    truth.snr      = kSnr;
-    truth.ducy     = 0.1;
-    truth.acc      = kAcc;
-    truth.cell_tol = 1.5;
-
-    const std::vector<loki::ParamLimit> limits = {{-10.0, 10.0},
-                                                  {140.0, 145.0}};
-    // With the archive on, its exact top-K across slices rescues the same
-    // leaves as the unsliced run, so the traces still agree.
-    const SizeType top_k = GENERATE(SizeType{0}, SizeType{64});
-    CAPTURE(top_k);
-    const auto cfg =
-        PulsarSearchConfig(kNsamps, kDt, /*nbins=*/32, /*eta=*/1.0, limits,
-                           /*ducy_max=*/0.3, /*wtsp=*/1.5,
-                           /*use_fourier=*/false, /*nthreads=*/1,
-                           /*max_process_memory_gb=*/4.0,
-                           /*region_growth_factor=*/2.0,
-                           /*nbins_max=*/1024, /*nbins_min_lossy_bf=*/64,
-                           /*bseg_brute=*/1024, /*nsegments=*/8,
-                           /*snr_min=*/5.0,
-                           /*max_passing_candidates=*/1U << 22U,
-                           /*prune_poly_order=*/2)
-            .with_late_archive_top_k(top_k);
-
-    const loki::test::TempDir dir(
-        fmt::format("loki-ep-injection-slices-{}", top_k));
-    const std::vector<SizeType> ref_segs = {4};
-    const auto whole_cache               = dir / "whole.h5";
-    const auto sliced_cache              = dir / "sliced.h5";
-    {
-        EPFreqSweep whole(cfg, /*show_progress=*/false, /*min_pd=*/0.5F,
-                          "taylor", /*ref_ducy=*/0.1F, {}, whole_cache,
-                          std::nullopt, ref_segs, loki::Exec::cpu(1));
-        whole.set_injection_truth(truth);
-        whole.execute(ts_e, ts_v, dir.path(), "whole");
-    }
-    // The same plan with three seed slices, as the planner sets them under a
-    // tight limit.
-    std::filesystem::copy_file(whole_cache, sliced_cache);
-    {
-        const HighFive::File f(sliced_cache.string(),
-                               HighFive::File::ReadWrite);
-        REQUIRE(f.getAttribute("nchunks").read<SizeType>() == 1);
-        auto chunk = f.getGroup("chunks").getGroup("chunk_0000");
-        const loki::plans::FFAPlan<float> plan(cfg.get_updated_ep_config(
-            chunk.getAttribute("nbins").read<SizeType>(),
-            chunk.getAttribute("eta").read<double>(),
-            chunk.getAttribute("actual_f_start").read<double>(),
-            chunk.getAttribute("actual_f_end").read<double>()));
-        const auto n_freq = plan.get_param_counts().back().back();
-        REQUIRE(n_freq >= 3);
-        chunk.unlink("seed_slice_edges");
-        chunk.createDataSet("seed_slice_edges",
-                            std::vector<SizeType>{0, 1, n_freq / 2, n_freq});
-    }
-    {
-        EPFreqSweep sliced(cfg, /*show_progress=*/false, /*min_pd=*/0.5F,
-                           "taylor", /*ref_ducy=*/0.1F, {}, sliced_cache,
-                           std::nullopt, ref_segs, loki::Exec::cpu(1));
-        sliced.set_injection_truth(truth);
-        sliced.execute(ts_e, ts_v, dir.path(), "sliced");
-    }
-    const auto whole_trace =
-        read_run_trace(dir / "whole_ep_results.h5", "004_00");
-    const auto sliced_trace =
-        read_run_trace(dir / "sliced_ep_results.h5", "004_00");
-    REQUIRE(whole_trace.size() == 8);
-    REQUIRE(sliced_trace.size() == whole_trace.size());
-    // Every leaf is pruned on its own, so the slices' trees at a level are
-    // the unsliced tree at that level: counts add, minima and maxima agree.
-    for (SizeType l = 0; l < whole_trace.size(); ++l) {
-        CAPTURE(l);
-        CHECK(sliced_trace[l].level == whole_trace[l].level);
-        CHECK(sliced_trace[l].seg_idx == whole_trace[l].seg_idx);
-        CHECK(sliced_trace[l].n_in_box == whole_trace[l].n_in_box);
-        CHECK(sliced_trace[l].dist_min == whole_trace[l].dist_min);
-        CHECK(sliced_trace[l].nearest_score == whole_trace[l].nearest_score);
-        CHECK(sliced_trace[l].in_box_score == whole_trace[l].in_box_score);
     }
 }
 

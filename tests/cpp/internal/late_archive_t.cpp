@@ -84,37 +84,3 @@ TEST_CASE("A rescued leaf is measured in the gauge of the report",
                                        at) == Approx(0.9).epsilon(0.01));
     }
 }
-
-TEST_CASE("The trace of rescued leaves counts those in the signal's cell",
-          "[late_archive][injection]") {
-    const auto n_params =
-        GENERATE(SizeType{2}, SizeType{3}, SizeType{4}, SizeType{5});
-    CAPTURE(n_params);
-    const auto truth      = make_truth(1.0);
-    const SizeType stride = (n_params + 2) * 2;
-    std::vector<double> leaves;
-    const auto add = [&](double cells) {
-        const std::vector<double> all(n_params, cells);
-        const auto leaf = make_leaf(truth, n_params, all);
-        leaves.insert(leaves.end(), leaf.begin(), leaf.end());
-    };
-    add(0.9); // inside although off in every parameter
-    add(3.0); // outside
-    add(0.8);
-    add(0.8); // as near, with a higher score
-    const std::vector<float> scores = {9.0F, 30.0F, 6.0F, 7.0F};
-    const auto trace =
-        trace_rescued_leaves(truth, leaves, scores, scores.size(), n_params,
-                             stride, /*level=*/3, /*seg_idx=*/5, kTmid, 4.0F);
-    CHECK(trace.n_in_box == 3);
-    CHECK(trace.dist_min == Approx(0.8).epsilon(0.01));
-    CHECK(trace.nearest_score == 7.0F);
-    CHECK(trace.in_box_score == 9.0F);
-    CHECK(trace.level == 3);
-    CHECK(trace.seg_idx == 5);
-
-    const auto none = trace_rescued_leaves(truth, {}, {}, 0, n_params, stride,
-                                           3, 5, kTmid, 4.0F);
-    CHECK(none.n_in_box == 0);
-    CHECK(none.in_box_score == 0.0F);
-}

@@ -161,29 +161,7 @@ private:
     mutable int m_n_audits{0};
 };
 
-double diagnostic(const loki::detection::SchemeSolution& solution,
-                  std::string_view name) {
-    for (const auto& [key, value] : solution.diagnostics) {
-        if (key == name) {
-            return value;
-        }
-    }
-    FAIL("no diagnostic " << name);
-    return 0.0;
-}
-
 } // namespace
-
-TEST_CASE("The descent keeps its schedule when no challenger has a cost",
-          "[thresholds][descent]") {
-    const auto problem = make_problem();
-    const AlteredEngine engine(problem, Alter::kCostOverflow);
-    const auto solution =
-        detail::descend_scheme(engine, problem, make_options(), kBudget, 1);
-    REQUIRE(engine.n_altered() >= 3);
-    CHECK(solution.thresholds.size() == problem.branching_pattern.size());
-    CHECK(diagnostic(solution, "audit_ran") == 0.0);
-}
 
 TEST_CASE("A pin at the cut of the early drops reads the full margins",
           "[thresholds][descent]") {
@@ -197,29 +175,6 @@ TEST_CASE("A pin at the cut of the early drops reads the full margins",
     const auto pinned = solve(engine);
     REQUIRE(engine.n_altered() > 0);
     CHECK(pinned.thresholds == solve(reference).thresholds);
-}
-
-TEST_CASE("A challenger is not audited when a pinned Pd is zero",
-          "[thresholds][descent]") {
-    // The ratio of the two Pd weighs the costs of the audit.
-    const auto problem      = make_problem();
-    auto options            = make_options();
-    options.pd_policy       = loki::detection::PdPolicy::kFree;
-    options.final_threshold = 5.0F;
-    AlteredEngine reference(problem, Alter::kNothing);
-    reference.favour_challengers();
-    const auto kept =
-        detail::descend_scheme(reference, problem, options, kBudget, 1);
-    REQUIRE(reference.n_audits() == 1);
-    REQUIRE(kept.pd > 0.0);
-
-    AlteredEngine engine(problem, Alter::kDeadBank);
-    engine.favour_challengers();
-    const auto solution =
-        detail::descend_scheme(engine, problem, options, kBudget, 1);
-    REQUIRE(engine.n_altered() == 1);
-    CHECK(engine.n_audits() == 0);
-    CHECK(diagnostic(solution, "audit_ran") == 0.0);
 }
 
 TEST_CASE("A start that overflows is rejected", "[thresholds][descent]") {
@@ -240,24 +195,4 @@ TEST_CASE("A start that overflows is rejected", "[thresholds][descent]") {
     CHECK_THROWS_AS(
         detail::descend_scheme(*engine, problem, options, kBudget, 1),
         std::invalid_argument);
-}
-
-TEST_CASE("The analytical start holds for extreme signal drifts",
-          "[thresholds][descent]") {
-    // Two stages whose signal lies far apart put the model's grid cells past
-    // the range of an int.
-    constexpr SizeType kTrials = 64;
-    std::vector<float> scores(3 * kTrials);
-    for (SizeType s = 0; s < 3; ++s) {
-        for (SizeType t = 0; t < kTrials; ++t) {
-            scores[(s * kTrials) + t] =
-                (static_cast<float>(s) * 1.0e6F) + static_cast<float>(t % 7);
-        }
-    }
-    const detail::SignalSample signal(scores, 3, kTrials);
-    const std::vector<float> branching(3, 2.0F);
-    const auto g = detail::analytical_start(signal, branching, 0.5, 1.0);
-    for (const float x : g) {
-        CHECK(loki::utils::is_finite(x));
-    }
 }

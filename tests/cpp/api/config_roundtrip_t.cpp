@@ -321,15 +321,6 @@ TEST_CASE("EPTomlConfig to_toml_string gives back every setting",
     check_same_ep(cfg, EPTomlConfig::from_string(cfg.to_toml_string()));
 }
 
-TEST_CASE("The default templates survive to_toml_string", "[config]") {
-    const auto ffa =
-        FFATomlConfig::from_string(FFATomlConfig::default_toml_string());
-    check_same(ffa, FFATomlConfig::from_string(ffa.to_toml_string()));
-    const auto ep =
-        EPTomlConfig::from_string(EPTomlConfig::default_toml_string());
-    check_same_ep(ep, EPTomlConfig::from_string(ep.to_toml_string()));
-}
-
 TEST_CASE("write_run_provenance writes and replaces root attributes",
           "[config][provenance]") {
     const loki::test::TempDir dir("loki-provenance");

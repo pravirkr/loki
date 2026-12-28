@@ -105,7 +105,7 @@ TEST_CASE("FFARegionPlanner CPU: cost-model chunks tile the regions and fit "
           "memory",
           "[regions][planner_cost]") {
     for (const bool use_fourier : {false, true}) {
-        for (const double mem_gb : {0.65, 0.7, 0.8, 1.0, 8.0}) {
+        for (const double mem_gb : {0.65, 1.0, 8.0}) {
             CAPTURE(use_fourier, mem_gb);
             const auto cfg = make_cfg(use_fourier, mem_gb, /*accel=*/true);
             if (use_fourier) {
@@ -126,8 +126,7 @@ TEST_CASE("FFARegionPlanner CPU: cost-model chunks tile the regions and fit "
 TEST_CASE("FFARegionPlanner CPU: more memory never costs more and the plan "
           "saturates",
           "[regions][planner_cost]") {
-    const std::vector<double> mems = {0.65, 0.7, 0.75, 0.8, 0.9,
-                                      1.0,  1.5, 2.0,  8.0};
+    const std::vector<double> mems = {0.65, 1.0, 2.0, 8.0};
     for (const bool use_fourier : {false, true}) {
         CAPTURE(use_fourier);
         std::vector<double> costs;

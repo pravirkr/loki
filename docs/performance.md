@@ -265,9 +265,8 @@ line; before the fix it is the wall time less the sweep. Detections,
 clusters and candidates are bit-identical between the two builds. The
 candidate stage is still about 70 % of the run; clustering steps that move
 floats (a 2-D index, closed-form roots) are the next option if that
-matters. On the stress fixture (4965 trials of one source,
-`tests/cpp/api/candidates_stress_t.cpp`) the clustering went from 1.40 s to
-0.043 s on an M-series laptop, bit-identical.
+matters. On 4965 trials of one source the clustering went from 1.40 s to 0.043 s on an
+M-series laptop, bit-identical.
 
 `ep_production_cuda.py` reports the split (`sweep_s`, `post_sweep_s`) and
 runs the candidate stage with the CLI's default `[candidates]`. It feeds
@@ -286,9 +285,8 @@ at every recursion level and a 64-step bisection per sign change. The fix
 (bit-exact, see `lib/search/candidates.cpp`): fixed-size stack storage for
 the polynomials, and a lower bound on the span from the endpoint values that
 rejects most pairs before any root is found. The lower bound never changes a
-link decision. `tests/cpp/api/candidates_stress_t.cpp` checks the result
-against references computed in the same process (pairwise closure, anchored
-assignment, phase extents). The bit-identity to the previous implementation
+link decision. `tests/cpp/api/candidates_t.cpp` checks the result against
+the full pairwise graph. The bit-identity to the previous implementation
 was verified by fingerprint when the fix was made; that pattern is platform-
 specific (it differs on a no-FMA clang build), so it is not asserted in CI.
 

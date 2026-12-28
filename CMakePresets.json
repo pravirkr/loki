@@ -76,6 +76,7 @@
         "LOKI_CUDA": "OFF",
         "LOKI_BUILD_PYTHON": "OFF",
         "LOKI_ENABLE_NATIVE_ARCH": "OFF",
+        "LOKI_TEST_OPTIMIZATION": "-O1",
         "LOKI_WARNINGS_AS_ERRORS": "ON"
       }
     },

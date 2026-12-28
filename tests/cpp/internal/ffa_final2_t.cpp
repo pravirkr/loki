@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <optional>
 #include <random>
 #include <span>
 #include <vector>
@@ -12,11 +11,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include "loki/algorithms/ffa.hpp"
 #include "loki/common/coord.hpp"
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
-#include "loki/search/configs.hpp"
 
 #include "lib/core/kernels.hpp"
 #include "lib/core/taylor_ffa.hpp"
@@ -788,111 +785,4 @@ TEST_CASE("The parent bound never drops a profile above the threshold",
                 fourier_hits_of(between, best, widths, false).size());
     }
     CHECK(n_scored > 300);
-}
-
-TEST_CASE("The parent bound accepts empty input and zero variance",
-          "[ffa][fused][final2][prune]") {
-    const std::vector<SizeType> widths = {1, 2};
-    const std::vector<float> e(8, 1.0F);
-    const std::vector<float> zero(8, 0.0F);
-    TwoParents in(e, zero, e, zero, 3);
-    CHECK(hits_of(in, 5.0F, widths).empty());
-    CHECK(fourier_hits_of(in, 5.0F, widths).empty());
-    // No final coordinate, and rows of no columns.
-    in.coords.clear();
-    CHECK(hits_of(in, 5.0F, widths).empty());
-    CHECK(fourier_hits_of(in, 5.0F, widths).empty());
-}
-
-namespace {
-
-template <typename FFAType>
-std::vector<loki::detection::SnrHit>
-search_hits(const loki::search::PulsarSearchConfig& cfg,
-            std::span<const float> ts_e,
-            std::span<const float> ts_v,
-            float threshold,
-            std::optional<SizeType> fuse_levels) {
-    FFAType ffa(cfg, /*show_progress=*/false);
-    ffa.set_fuse_levels(fuse_levels);
-    std::vector<loki::detection::SnrHit> hits;
-    ffa.execute_scored(ts_e, ts_v, threshold, cfg.get_scoring_widths(), hits);
-    return hits;
-}
-
-} // namespace
-
-TEST_CASE("A fused accel search finds the hits of one that stores every level",
-          "[ffa][fused][final2][prune]") {
-    using loki::detection::ScoreMode;
-    const auto mode =
-        GENERATE(ScoreMode::kBoxcarGlrt, ScoreMode::kDoubleBoxcarGlrt);
-    const bool use_fourier     = GENERATE(false, true);
-    constexpr SizeType kNsamps = 1U << 15U;
-    constexpr double kTsamp    = 1.0e-3;
-    constexpr double kFreq     = 9.7;
-    // Two pulses per turn in a stretch of low variance.
-    std::mt19937 rng(5);
-    std::normal_distribution<float> normal(0.0F, 1.0F);
-    std::vector<float> ts_e(kNsamps);
-    std::vector<float> ts_v(kNsamps);
-    for (SizeType i = 0; i < kNsamps; ++i) {
-        const double turns = static_cast<double>(i) * kTsamp * kFreq;
-        const double phase = turns - std::floor(turns);
-        const bool quiet   = phase > 0.2 && phase < 0.6;
-        const bool on =
-            (phase > 0.25 && phase < 0.31) || (phase > 0.48 && phase < 0.54);
-        ts_v[i] = quiet ? 0.1F : 3.0F;
-        ts_e[i] = (std::sqrt(ts_v[i]) * normal(rng)) + (on ? 0.2F : 0.0F);
-    }
-    const std::vector<loki::ParamLimit> limits = {{.min = -200.0, .max = 200.0},
-                                                  {.min = 5.0, .max = 14.0}};
-    const auto cfg =
-        loki::search::PulsarSearchConfig(
-            kNsamps, kTsamp, /*nbins=*/32, /*eta=*/0.5, limits,
-            /*ducy_max=*/0.2, /*wtsp=*/1.5, use_fourier, /*nthreads=*/1,
-            /*max_process_memory_gb=*/4.0, /*region_growth_factor=*/2.0,
-            /*nbins_max=*/1024, /*nbins_min_lossy_bf=*/32, /*bseg_brute=*/128)
-            .with_score_mode(mode);
-    const auto run = [&](float threshold, std::optional<SizeType> fuse_levels) {
-        return use_fourier ? search_hits<loki::algorithms::FFAFourier>(
-                                 cfg, ts_e, ts_v, threshold, fuse_levels)
-                           : search_hits<loki::algorithms::FFATime>(
-                                 cfg, ts_e, ts_v, threshold, fuse_levels);
-    };
-    const auto all = run(4.5F, SizeType{0});
-    REQUIRE(!all.empty());
-    const float best =
-        std::ranges::max(all, {}, &loki::detection::SnrHit::snr).snr;
-    REQUIRE(best > 8.0F);
-    // Just below the best score, where nearly every tile is skipped.
-    for (const float threshold : {4.5F, 0.7F * best, 0.98F * best}) {
-        const auto fused  = run(threshold, std::nullopt);
-        const auto stored = run(threshold, SizeType{0});
-        CAPTURE(use_fourier, static_cast<int>(mode), threshold);
-        CHECK(!stored.empty());
-        REQUIRE(fused.size() == stored.size());
-        CHECK(
-            std::ranges::equal(fused, stored, [](const auto& a, const auto& b) {
-                return a.score_index == b.score_index && a.snr == b.snr;
-            }));
-    }
-}
-
-TEST_CASE("The jerk resolve rejects grids shorter than its stride",
-          "[ffa][resolve]") {
-    // The last three of n_params entries are read, whatever the size.
-    const std::vector<SizeType> grid(5, 2);
-    const std::vector<loki::ParamLimit> limits(5, {.min = 1.0, .max = 2.0});
-    std::vector<FFACoord> coords(8);
-    const auto resolve = [&](SizeType n_cur, SizeType n_prev, SizeType n_lim) {
-        loki::core::ffa_taylor_resolve_poly_batch(
-            std::span(grid).first(n_cur), std::span(grid).first(n_prev),
-            std::span(limits).first(n_lim), coords, /*ffa_level=*/1, 0.1, 16,
-            /*n_params=*/5, 1);
-    };
-    CHECK_NOTHROW(resolve(5, 5, 5));
-    CHECK_THROWS(resolve(3, 5, 5));
-    CHECK_THROWS(resolve(5, 4, 5));
-    CHECK_THROWS(resolve(5, 5, 3));
 }

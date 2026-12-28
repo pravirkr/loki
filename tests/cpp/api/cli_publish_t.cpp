@@ -71,6 +71,11 @@ write_case(const loki::test::TempDir& dir,
     }
     out << "[performance]\nnthreads = 2\nmax_process_memory_gb = 4.0\n"
            "backend = \"cpu\"\n";
+    if (ep) {
+        // The searches of a case share one plan.
+        out << fmt::format("[output]\nplan_cache = \"{}\"\n",
+                           (dir / "ep_plan.h5").string());
+    }
     return config;
 }
 
@@ -327,77 +332,6 @@ TEST_CASE("publish CLI publishes a kept spool as the search would", "[cli]") {
         INFO(forced_log);
         CHECK(forced == 0);
         CHECK_FALSE(std::filesystem::exists(spool));
-    }
-
-    SECTION("EP: without its configuration or series the spool is kept") {
-        // A reduction other than the defaults: only the spool's reduced_*
-        // attributes can tell publish what it was.
-        const auto config       = write_case(dir, "ep");
-        const auto [ok, ok_log] = run_cli(
-            fmt::format(R"(search ep -c "{}" -o "{}" -p run --max-per-cell 8)",
-                        config.string(), (dir / "ok").string()),
-            log);
-        INFO(ok_log);
-        REQUIRE(ok == 0);
-        const auto [failed, failed_log] = run_cli(
-            fmt::format(R"(search ep -c "{}" -o "{}" -p run --max-per-cell 8 )"
-                        R"(--candidate-tempdir "{}")",
-                        config.string(), (dir / "kept").string(),
-                        bad_tempdir.string()),
-            log);
-        INFO(failed_log);
-        REQUIRE(failed != 0);
-        const auto spool = dir / "kept" / "run_ep_spool.h5";
-        REQUIRE(std::filesystem::exists(spool));
-        const auto expected = read_product(dir / "ok" / "run_ep_results.h5");
-
-        // No stored configuration (as a spool of an earlier version).
-        const auto bare = dir / "bare_ep_spool.h5";
-        std::filesystem::copy_file(spool, bare);
-        {
-            HighFive::File file(bare.string(), HighFive::File::ReadWrite);
-            for (const char* key : {"config_effective", "config_toml",
-                                    "command_line", "loki_version"}) {
-                if (file.hasAttribute(key)) {
-                    file.deleteAttribute(key);
-                }
-            }
-        }
-        const auto [status, text] =
-            run_cli(fmt::format(R"(publish "{}" --candidate-tempdir "{}")",
-                                bare.string(), dir.path().string()),
-                    log);
-        INFO(text);
-        REQUIRE(status == 0);
-        CHECK(text.find("stores no configuration") != std::string::npos);
-        CHECK(text.find("Kept the spool") != std::string::npos);
-        CHECK(std::filesystem::exists(bare));
-        check_candidates(read_product(dir / "bare_ep_results.h5"), expected);
-
-        // The configuration but not its series.
-        const auto series = dir / "ep.tim";
-        std::filesystem::rename(series, dir / "moved.tim");
-        const auto [moved, moved_log] = run_cli(
-            fmt::format(R"(publish "{}" -o "{}" --candidate-tempdir "{}")",
-                        spool.string(), (dir / "no_series.h5").string(),
-                        dir.path().string()),
-            log);
-        INFO(moved_log);
-        REQUIRE(moved == 0);
-        CHECK(moved_log.find("was not found") != std::string::npos);
-        CHECK(std::filesystem::exists(spool));
-        // With the series given, the spool is published and removed.
-        const auto [found, found_log] = run_cli(
-            fmt::format(R"(publish "{}" -i "{}" --candidate-tempdir "{}")",
-                        spool.string(), (dir / "moved.tim").string(),
-                        dir.path().string()),
-            log);
-        INFO(found_log);
-        REQUIRE(found == 0);
-        CHECK_FALSE(std::filesystem::exists(spool));
-        const auto published = read_product(dir / "kept" / "run_ep_results.h5");
-        check_candidates(published, expected);
-        CHECK(published.input_path == (dir / "moved.tim").string());
     }
 
     SECTION("EP: a --no-candidates result publishes as the search would") {

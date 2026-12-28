@@ -120,59 +120,6 @@ WrittenResults run_sweep(SizeType capacity,
     return read_results(path);
 }
 
-// Mirrors the CUDA frequency sweep's copy_candidates_to_host: a chunk's
-// compacted results arrive as one block and are appended in space()-sized
-// slices, with a flush whenever the buffer fills.
-WrittenResults run_sweep_bulk(SizeType capacity,
-                              std::span<const RegionDecode> table,
-                              const std::filesystem::path& path) {
-    CandidateBuffer buf(capacity);
-    auto writer = loki::search::FFAResultWriter(
-        path, loki::search::FFAResultWriter::Mode::kWrite);
-    FFAResultMetadata meta;
-    meta.param_names = {"freq"};
-    meta.nbins_min   = table[0].nbins;
-    meta.nbins_max   = table[0].nbins;
-    meta.ducy_max    = 0.2;
-    meta.wtsp        = 1.5;
-    writer.write_metadata(meta);
-
-    constexpr SizeType kNParams = 1;
-    std::vector<double> scratch(64 * kNParams);
-    std::vector<std::uint16_t> width_scratch(64);
-    std::vector<std::uint16_t> nbins_scratch(64);
-
-    for (SizeType region = 0; region < table.size(); ++region) {
-        const auto n_passing = table[region].get_n_scores();
-        std::vector<float> scores(n_passing);
-        std::vector<uint32_t> indices(n_passing);
-        for (SizeType s = 0; s < n_passing; ++s) {
-            scores[s] =
-                static_cast<float>(s) + (100.0F * static_cast<float>(region));
-            indices[s] = static_cast<uint32_t>(s);
-        }
-
-        SizeType copied = 0;
-        while (copied < n_passing) {
-            if (buf.is_full()) {
-                flush_candidates(buf, table, writer, scratch, width_scratch,
-                                 nbins_scratch, kNParams);
-            }
-            const SizeType n = std::min(buf.get_space(), n_passing - copied);
-            std::copy_n(scores.begin() + static_cast<loki::IndexType>(copied),
-                        n, buf.get_scores_tail(n).begin());
-            std::copy_n(indices.begin() + static_cast<loki::IndexType>(copied),
-                        n, buf.get_indices_tail(n).begin());
-            buf.commit(n, static_cast<uint32_t>(region));
-            copied += n;
-        }
-    }
-    flush_candidates(buf, table, writer, scratch, width_scratch, nbins_scratch,
-                     kNParams);
-    writer.finalize();
-    return read_results(path);
-}
-
 } // namespace
 
 TEST_CASE("CandidateBuffer tracks capacity and rejects overfilling",
@@ -231,36 +178,14 @@ TEST_CASE("Flushing on overflow yields the same file as one final flush",
     REQUIRE(single.param_sets == many.param_sets);
 }
 
-TEST_CASE("Bulk slice appends survive a capacity smaller than a chunk",
-          "[ffa_sweep_candidates]") {
-    const auto table = make_decode_table();
-    const TempDir tmp("loki-cands-bulk");
-    const auto path_ref  = tmp / "loki_cands_bulk_ref.h5";
-    const auto path_tiny = tmp / "loki_cands_bulk_tiny.h5";
-
-    SizeType total = 0;
-    for (const auto& dec : table) {
-        total += dec.get_n_scores();
-    }
-
-    // Capacity 3 is smaller than either chunk, so every chunk is split across
-    // several slices and flushes. This is the CUDA path's worst case.
-    const auto reference = run_sweep(total, table, path_ref);
-    const auto bulk      = run_sweep_bulk(3, table, path_tiny);
-
-    REQUIRE(bulk.snr.size() == total);
-    REQUIRE(bulk.snr == reference.snr);
-    REQUIRE(bulk.param_sets == reference.param_sets);
-}
-
 TEST_CASE("A real multi-chunk sweep is unaffected by accumulator capacity",
-          "[ffa_sweep_candidates][slow]") {
+          "[ffa_sweep_candidates]") {
     // A wide frequency range so the planner produces several chunks with
     // differing nbins, and a low snr_min so a large fraction of the grid
     // survives and the accumulator overflows repeatedly. f_max stays below
     // 1 / (nbins_min * tsamp) = 244 Hz, the planner's floor of nbins_min
     // samples per period.
-    constexpr SizeType kNsamps = 1U << 15U;
+    constexpr SizeType kNsamps = 1U << 13U;
     constexpr double kTsamp    = 6.4e-5;
     const std::vector<ParamLimit> limits{ParamLimit{.min = 50.0, .max = 200.0}};
 

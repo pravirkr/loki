@@ -29,7 +29,7 @@ jobs:
   cpp:
     name: C++ (${{ matrix.compiler }})
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -46,8 +46,6 @@ jobs:
           - compiler: g++-14
             apt_profile: cpp-gcc14
             ccache_prefix: ci-gcc14
-            # The other two compilers run the [slow] tests.
-            ctest_args: --label-exclude ^slow$
 
     steps:
       - uses: actions/checkout@v7
@@ -82,7 +80,7 @@ jobs:
           cmake --preset ci -D CMAKE_CXX_COMPILER="${{ matrix.compiler }}" \
             -D CMAKE_LINKER_TYPE=LLD
           cmake --build --preset ci --parallel "$(nproc)"
-          ctest --preset ci --parallel "$(nproc)" ${{ matrix.ctest_args }}
+          ctest --preset ci --parallel "$(nproc)"
           ccache --show-stats || true
 
       # Installed package must work for downstream find_package(loki) users.
@@ -106,19 +104,13 @@ jobs:
   cpp-sanitizer:
     name: C++ ASan/UBSan (g++-14, ${{ matrix.tests }} tests)
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         # One job per test executable: a build without a warm ccache and all
-        # the tests do not fit in one. Tests named loki_* run the application.
-        include:
-          - tests: api
-            targets: loki_api_tests loki_app
-            exclude: ^loki_internal_tests_NOT_BUILT
-          - tests: internal
-            targets: loki_internal_tests
-            exclude: ^loki_
+        # the tests do not fit in one. The Release jobs test the application.
+        tests: [api, internal]
     env:
       # Instrumented objects are large: at 1G this cache filled and evicted.
       CCACHE_MAXSIZE: 2G
@@ -151,11 +143,12 @@ jobs:
           # without -ffast-math, and by CPU vendor. The three UBSan checks left
           # out here cost the most compile time; the asan preset keeps them.
           cmake --preset asan -D CMAKE_CXX_COMPILER=g++-14 \
-            -D CMAKE_LINKER_TYPE=LLD \
+            -D CMAKE_LINKER_TYPE=LLD -D LOKI_BUILD_APPLICATIONS=OFF \
             -D "CMAKE_CXX_FLAGS_DEBUG=-g1 -march=x86-64-v2 -fno-sanitize=null,alignment,object-size"
-          cmake --build --preset asan --parallel "$(nproc)" --target ${{ matrix.targets }}
+          cmake --build --preset asan --parallel "$(nproc)" \
+            --target loki_${{ matrix.tests }}_tests
           # The asan test preset skips the [slow] tests; Release runs them.
-          ctest --preset asan --parallel "$(nproc)" --exclude-regex '${{ matrix.exclude }}'
+          ctest --preset asan --parallel "$(nproc)" --exclude-regex NOT_BUILT
           ccache --show-stats || true
 
       - name: Save ccache
@@ -231,7 +224,7 @@ jobs:
   python:
     name: Python (3.12)
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 

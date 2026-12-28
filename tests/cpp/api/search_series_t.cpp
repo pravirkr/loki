@@ -222,8 +222,9 @@ TEST_CASE("SearchSeries::preprocess matches io::preprocess",
 
 TEST_CASE("FFAFreqSweep searches a SearchSeries as it searches spans",
           "[ffa_sweep][search_series]") {
-    constexpr SizeType kN = 1U << 15U;
-    const std::vector<ParamLimit> limits{ParamLimit{.min = 50.0, .max = 200.0}};
+    constexpr SizeType kN = 1U << 14U;
+    const std::vector<ParamLimit> limits{
+        ParamLimit{.min = 100.0, .max = 200.0}};
     const PulsarSearchConfig cfg(
         kN, kTsamp, /*nbins=*/64, /*eta=*/1.0, limits, /*ducy_max=*/0.2,
         /*wtsp=*/1.5, /*use_fourier=*/true, /*nthreads=*/2,

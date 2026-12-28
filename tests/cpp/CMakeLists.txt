@@ -44,6 +44,13 @@ foreach(kind api internal)
     message(FATAL_ERROR "No C++ test sources found in ${CMAKE_CURRENT_SOURCE_DIR}/${kind}.")
   endif()
   set(_target ${LOKI_LIBRARY_NAME}_${kind}_tests)
+  if(LOKI_TEST_OPTIMIZATION)
+    # A source property comes after the target's -O3.
+    set_source_files_properties(
+      ${_sources} PROPERTIES COMPILE_OPTIONS
+                             "$<$<COMPILE_LANGUAGE:CXX>:${LOKI_TEST_OPTIMIZATION}>"
+    )
+  endif()
   add_executable(${_target} ${_sources})
   target_link_libraries(
     ${_target} PRIVATE loki_fmt loki_spdlog ${PROJECT_NAME}::${LOKI_LIBRARY_NAME}

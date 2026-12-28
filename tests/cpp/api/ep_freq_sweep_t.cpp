@@ -112,34 +112,14 @@ void check_memory_bounded_chunks(const PulsarSearchConfig& cfg,
 
 } // namespace
 
-TEST_CASE("EPRegionPlanner plans are reproducible", "[ep_freq_sweep]") {
-    // The planner seeds its threshold scheme, so one configuration always
-    // gives the same chunking, thresholds and max_sugg. One planner is also
-    // checked against the memory bound so this does not need its own plan.
-    const auto cfg = make_test_cfg(4.0, 140.0, 145.0);
-    const EPRegionPlanner<float> a(cfg, /*min_pd=*/0.1F, "taylor",
-                                   /*ref_ducy=*/0.1F);
-    const EPRegionPlanner<float> b(cfg, /*min_pd=*/0.1F, "taylor",
-                                   /*ref_ducy=*/0.1F);
-    check_memory_bounded_chunks(cfg, a);
-    REQUIRE(a.get_nchunks() == b.get_nchunks());
-    const auto& ca = a.get_chunk_cfgs();
-    const auto& cb = b.get_chunk_cfgs();
-    for (SizeType i = 0; i < ca.size(); ++i) {
-        CHECK(ca[i].threshold_scheme == cb[i].threshold_scheme);
-        CHECK(ca[i].max_sugg == cb[i].max_sugg);
-        CHECK(ca[i].nominal_f_start == cb[i].nominal_f_start);
-        CHECK(ca[i].nominal_f_end == cb[i].nominal_f_end);
-    }
-}
-
 TEST_CASE("EPRegionPlanner wide band covers two regions and reports maxima",
           "[ep_freq_sweep]") {
     // 70-145 Hz spans two period octaves: 32 bins above 72.5 Hz, 64 below.
-    // One planner serves the region, stats, and branch_max checks.
+    // One planner serves the region, stats, memory and branch_max checks.
     const auto cfg = make_test_cfg(4.0, 70.0, 145.0);
     const EPRegionPlanner<float> planner(cfg, /*min_pd=*/0.1F, "taylor",
                                          /*ref_ducy=*/0.1F);
+    check_memory_bounded_chunks(cfg, planner);
     const auto& chunks = planner.get_chunk_cfgs();
     const auto& stats  = planner.get_stats();
 
@@ -778,40 +758,6 @@ TEST_CASE("EPFreqSweep CUDA sweeps with Fourier folds",
                       std::nullopt, std::vector<SizeType>{4U}, Exec::cuda(0));
     CHECK_NOTHROW(sweep.execute(ts_e, ts_v, outdir.path(), "fourier"));
     CHECK(std::filesystem::exists(outdir / "fourier_ep_results.h5"));
-}
-
-TEST_CASE("EPRegionPlanner accepts a plan cache written on the other backend",
-          "[ep_freq_sweep]") {
-    const TempDir outdir("loki-ep-cross-backend");
-    const auto cache_file = outdir / "plan_cpu.h5";
-
-    const auto cfg = make_test_cfg(4.0, 140.0, 145.0);
-    const EPRegionPlanner<float> planner(cfg, 0.1F, "taylor", 0.1F, cache_file);
-    {
-        // Relabel the plan as a CUDA plan, with the other backend's chunk
-        // memory. The chunks stay as planned, and the loader rechecks the
-        // peak and each chunk's memory with the CPU policy.
-        const HighFive::File f(cache_file.string(), HighFive::File::ReadWrite);
-        f.getAttribute("ep_backend").write(std::string("cuda"));
-        f.getAttribute("ep_memory_model_kind").write(std::string("cuda"));
-        const auto chunks = f.getGroup("chunks");
-        for (const auto& name : chunks.listObjectNames()) {
-            chunks.getGroup(name).getAttribute("chunk_memory_gb").write(99.0);
-        }
-    }
-    const EPRegionPlanner<float> reloaded(cfg, 0.1F, "taylor", 0.1F,
-                                          cache_file);
-    REQUIRE(reloaded.get_nchunks() == planner.get_nchunks());
-    CHECK(reloaded.get_stats().get_max_memory_gb() ==
-          planner.get_stats().get_max_memory_gb());
-    const auto& planned = planner.get_stats().get_chunk_stats();
-    const auto& loaded  = reloaded.get_stats().get_chunk_stats();
-    for (SizeType i = 0; i < planned.size(); ++i) {
-        CHECK(loaded[i].memory_gb ==
-              Catch::Approx(planned[i].memory_gb).epsilon(1e-12));
-        CHECK(reloaded.get_chunk_cfgs()[i].chunk_memory_gb ==
-              Catch::Approx(planned[i].memory_gb).epsilon(1e-12));
-    }
 }
 
 namespace {

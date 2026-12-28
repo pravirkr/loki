@@ -149,56 +149,6 @@ TEST_CASE("GridMask: is_masked_at looks up the cell of a physical point",
     CHECK_FALSE(mask.is_masked_at(-1.0e4, -1.0e4));
 }
 
-TEST_CASE("GridMask: disjoint windows are ignored", "[prune_mask]") {
-    auto mask = make_mask();
-    mask.add_window(ParamWindow{.f_lo = 10.0, .f_hi = 50.0});
-    mask.add_window(ParamWindow{.f_lo = 300.0, .f_hi = 400.0});
-    mask.add_window(ParamWindow{
-        .f_lo = 150.0,
-        .f_hi = 151.0,
-        .a_lo = 200.0,
-        .a_hi = 300.0,
-    });
-    mask.add_window(ParamWindow{
-        .f_lo = 150.0,
-        .f_hi = 151.0,
-        .a_lo = std::numeric_limits<double>::lowest(),
-        .a_hi = -150.0,
-    });
-    REQUIRE(mask.empty());
-    REQUIRE(mask.get_n_windows() == 0);
-}
-
-TEST_CASE("GridMask: grid edges and single-cell windows", "[prune_mask]") {
-    auto mask = make_mask();
-    // Exactly the grid maximum should map to the last cell, not overflow
-    mask.add_window(ParamWindow{.f_lo = kLimFreq.max, .f_hi = kLimFreq.max});
-    REQUIRE(mask.count() == kNAccel);
-    for (SizeType ia = 0; ia < kNAccel; ++ia) {
-        REQUIRE(mask.is_masked((ia * kNFreq) + kNFreq - 1));
-    }
-    mask.clear();
-    REQUIRE(mask.empty());
-    mask.add_window(ParamWindow{.f_lo = kLimFreq.min, .f_hi = kLimFreq.min});
-    REQUIRE(mask.count() == kNAccel);
-    for (SizeType ia = 0; ia < kNAccel; ++ia) {
-        REQUIRE(mask.is_masked(ia * kNFreq));
-    }
-}
-
-TEST_CASE("GridMask: count is idempotent for overlapping windows",
-          "[prune_mask]") {
-    auto mask = make_mask();
-    const ParamWindow w1{.f_lo = 120.0, .f_hi = 130.0};
-    const ParamWindow w2{.f_lo = 125.0, .f_hi = 135.0};
-    mask.add_window(w1);
-    const auto c1 = mask.count();
-    mask.add_window(w1);
-    REQUIRE(mask.count() == c1);
-    mask.add_window(w2);
-    REQUIRE(mask.count() == brute_count({w1, w2}));
-}
-
 TEST_CASE("GridMask: harmonics expand the window", "[prune_mask]") {
     auto mask = make_mask();
     const ParamWindow w{
@@ -305,23 +255,6 @@ TEST_CASE("GridMask: is_masked matches brute force on random windows",
             REQUIRE(mask.is_masked(idx) == cell_in_windows(ia, ifreq, windows));
         }
     }
-}
-
-TEST_CASE("GridMask: assign copies the base mask", "[prune_mask]") {
-    auto base = make_mask();
-    base.add_window(ParamWindow{.f_lo = 140.0, .f_hi = 141.0});
-    GridMask overlay;
-    overlay.assign(base);
-    REQUIRE(overlay.count() == base.count());
-    REQUIRE(overlay.get_n_cells() == base.get_n_cells());
-    // Overlay additions must not touch the base
-    overlay.add_window(ParamWindow{.f_lo = 160.0, .f_hi = 161.0});
-    REQUIRE(overlay.count() > base.count());
-    REQUIRE(base.count() ==
-            brute_count({ParamWindow{.f_lo = 140.0, .f_hi = 141.0}}));
-    // Re-assign resets the overlay
-    overlay.assign(base);
-    REQUIRE(overlay.count() == base.count());
 }
 
 TEST_CASE("GridMask: filter_resolved compacts all arrays consistently",

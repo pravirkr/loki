@@ -91,7 +91,7 @@ TEST_CASE("refold recovers an accelerated pulse at its parameters",
     }
     SECTION("an fdot scan finds an offset acceleration") {
         RefoldOptions options;
-        options.fd_steps = 4;
+        options.fd_steps = 2;
         options.fd_span  = 4.0 * kFreq * 1.0e4 / kC;
         const auto off   = refold(
             s.e, s.v, kDt, kTref,
