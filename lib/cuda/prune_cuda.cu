@@ -2684,7 +2684,9 @@ private:
                           m_cfg.get_target_snr(), m_prune_level - 1,
                           m_threshold_scheme.size(), m_cfg.get_wlse_tau_scale())
                     : 0.0F;
-        const bool track_report_scores = is_wlse && harvest_active;
+        const bool track_report_scores =
+            detection::detail::wlse_prunes(m_cfg.get_score_mode(), wlse_tau) &&
+            harvest_active;
         if (track_report_scores &&
             m_branched_report_scores_d.size() < prune_ws.max_branched_leaves) {
             m_branched_report_scores_d.resize(prune_ws.max_branched_leaves);

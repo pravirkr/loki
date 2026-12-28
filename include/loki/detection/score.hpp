@@ -50,7 +50,11 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
+/// Constants and scratch of the `*_with_cache` scorers for one set of boxcar
+/// widths (at least one, each in [1, nbins - 1]). A cache serves profiles of
+/// @p nbins bins only; the scorers throw std::invalid_argument for others.
 struct BoxcarWidthsCache {
+    SizeType nbins;
     std::vector<SizeType> widths;
     SizeType wmax;
     SizeType ntemplates;
@@ -85,13 +89,13 @@ bool snr_boxcar_threshold_with_cache(std::span<const float> arr,
                                      SizeType nbins,
                                      BoxcarWidthsCache& cache,
                                      float threshold,
-                                     float stdnoise = 1.0F) noexcept;
+                                     float stdnoise = 1.0F);
 
 // Compute the maximum Boxcar S/N of a single pulse profile with a cache
 float snr_boxcar_max_with_cache(std::span<const float> arr,
                                 SizeType nbins,
                                 BoxcarWidthsCache& cache,
-                                float stdnoise = 1.0F) noexcept;
+                                float stdnoise = 1.0F);
 
 void snr_boxcar_2d(std::span<const float> folds,
                    std::span<const SizeType> widths,

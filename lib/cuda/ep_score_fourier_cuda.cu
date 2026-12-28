@@ -15,6 +15,7 @@
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/cuda/ffa_score_fourier_impl.cuh"
 #include "lib/detail/error_check.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
@@ -477,8 +478,9 @@ void launch_m(const EPFourierScoreArgs& args,
     }
     const bool is_double =
         args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt;
-    const bool is_wlse = loki::detection::is_wlse_score_mode(args.score_mode) &&
-                         args.wlse_priors != nullptr && args.wlse_tau > 0.0F;
+    const bool is_wlse =
+        loki::detection::detail::wlse_prunes(args.score_mode, args.wlse_tau) &&
+        args.wlse_priors != nullptr;
     constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     const auto launch         = [&]<bool kSerial>() {
         if (profiles_per_block != nullptr) {

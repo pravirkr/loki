@@ -251,7 +251,7 @@ std::vector<double> CircularModulator::to_derivatives_series(int n) const {
         coeffs[4]          = utils::kCval * x_sin * omega2 * omega2;
         const double d2    = coeffs[2];
         const double d3    = coeffs[3];
-        const double ratio = d2 == 0.0 ? 0.0 : coeffs[4] / d2;
+        const double ratio = -omega2; // of each derivative to the one two below
         for (int k = 5; k <= n; ++k) {
             if ((k % 2) == 0) {
                 coeffs[static_cast<SizeType>(k)] =

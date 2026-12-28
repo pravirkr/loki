@@ -610,7 +610,7 @@ private:
                             : m_engine.h1_margins_above(
                                   g, kPinCut, m_budget.nbank, salted(kBankPin));
             float shift = shift_to_target(margins, m_target);
-            if (!m_has_floor && shift < kPinCut) {
+            if (!m_has_floor && shift <= kPinCut) {
                 margins = pin_bank().margins(g);
                 shift   = shift_to_target(margins, m_target);
             }
@@ -707,6 +707,9 @@ private:
         }
         std::vector<float> g = challenger;
         const Pinned pinned  = pin_on_bank(g);
+        if (m_interior && !(pinned.pd > 0.0 && m_pinned.pd > 0.0)) {
+            return; // no ratio of Pd to weigh the costs with
+        }
         const double r =
             m_interior ? pinned.pd / std::max(m_pinned.pd, 1e-9) : 1.0;
         m_audit = m_engine.paired_union_audit(

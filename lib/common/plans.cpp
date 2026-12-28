@@ -69,16 +69,14 @@ dispatch_branching(std::string_view poly_basis,
                 "Conservative tile is not supported for chebyshev "
                 "branching pattern generation");
         }
-        if (n_params == 5) {
-            throw std::invalid_argument("nparams > 5 not supported for "
+        if (n_params > 4) {
+            throw std::invalid_argument("nparams > 4 not supported for "
                                         "branching pattern for chebyshev "
                                         "basis");
         }
-        if (n_params <= 4) {
-            return core::generate_bp_poly_chebyshev(
-                param_arr, dparams, tseg_ffa, n_segs_active, nbins, eta,
-                ref_seg, on_stage);
-        }
+        return core::generate_bp_poly_chebyshev(param_arr, dparams, tseg_ffa,
+                                                n_segs_active, nbins, eta,
+                                                ref_seg, on_stage);
     }
     throw std::invalid_argument(
         fmt::format("Invalid poly_basis ({}) for branching pattern generation",

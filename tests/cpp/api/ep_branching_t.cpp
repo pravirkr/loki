@@ -165,6 +165,17 @@ TEST_CASE("FFAPlan preserves use_conservative_tile without slicing",
     REQUIRE_NOTHROW(
         flat_plan.get_branching_pattern_approx("chebyshev", 0U, 1000));
 
+    // The Chebyshev basis stops at snap.
+    const std::vector<ParamLimit> crackle_limits{
+        {.min = -1.0e-4, .max = 1.0e-4}, {.min = -1.0e-2, .max = 1.0e-2},
+        {.min = -2.0, .max = 2.0},       {.min = -500.0, .max = 500.0},
+        {.min = 120.0, .max = 240.0},
+    };
+    const loki::plans::FFAPlan<loki::ComplexType> crackle_plan(
+        make_cfg(crackle_limits, /*conservative=*/false));
+    REQUIRE_THROWS_AS(crackle_plan.get_branching_pattern("chebyshev", 0U),
+                      std::invalid_argument);
+
     const auto approx_cons =
         cons_plan.get_branching_pattern_approx("taylor", 0U, 1000);
     const auto approx_flat =

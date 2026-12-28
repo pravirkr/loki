@@ -225,6 +225,20 @@ the FFA and EP workloads and the comparison tools).
   ms with atomics, 215 ms serial), at 64 frequencies and 256 bins 29.9 ms
   (22.7 ms with atomics).
 
+- The bound that skips final CPU FFA tiles is a true upper bound. With the
+  last two levels fused, a tile is merged and scored only if a bound from its
+  two parents reaches the threshold. The earlier bound took the variance as
+  uniform across a profile and lost pulses in bins of low variance (N = 4:
+  bound 8.66 for a score of 9.84). It now takes each variance factor at the
+  corner of the tile's variance range that is worst for the sign of its sum,
+  and applies to `boxcar_glrt` only. On 2^20 samples of white noise with one
+  pulsar, 80-160 Hz, `|a| <= 400 m/s^2`, 64 bins, one core of an EPYC 9654,
+  the detections are the same and fewer of the 1.43 M final profiles are
+  scored: 0.23 M against 0.39 M in the Fourier domain (0.74 s against 0.80
+  s), 128 against 33,000 in the time domain (0.30 s in both).
+  `std::max({a, b, c})` instead of two pairwise calls in the innermost loop
+  cost 25%.
+
 ## Deferred, with the reason
 
 | Item | Why deferred |

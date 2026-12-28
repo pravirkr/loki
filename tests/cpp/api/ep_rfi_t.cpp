@@ -799,3 +799,10 @@ TEST_CASE("EP candidates publish an RFI-controlled sweep",
     CHECK_THROWS_AS(loki::io::read_candidate_by_id(product, ~0ULL),
                     std::invalid_argument);
 }
+
+TEST_CASE("RFI control needs at least two segments", "[ep][rfi]") {
+    loki::algorithms::PruneRFIConfig rfi;
+    CHECK_THROWS(rfi.validate(0));
+    CHECK_THROWS(rfi.validate(1));
+    CHECK_NOTHROW(rfi.validate(2));
+}

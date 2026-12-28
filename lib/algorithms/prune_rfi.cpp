@@ -29,6 +29,8 @@ void validate_harvest_geometry(double harvest_mask_ntiles) {
 } // namespace
 
 void PruneRFIConfig::validate(SizeType nsegments) const {
+    error_check::check_greater_equal(
+        nsegments, SizeType{2}, "PruneRFIConfig: nsegments must be at least 2");
     for (const auto& w : pulsar_mask) {
         error_check::check(utils::is_finite(w.f_lo) && utils::is_finite(w.f_hi),
                            "PruneRFIConfig: pulsar_mask window frequencies "

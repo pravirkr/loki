@@ -320,8 +320,8 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
         cudaMemsetAsync(stats_d, 0, words * sizeof(unsigned long long), stream),
         "shift_add_score: statistics reset failed");
     const bool wlse_active =
-        detection::is_wlse_score_mode(m_cfg.get_score_mode()) &&
-        wlse_tau > 0.0F && !m_wlse_priors_d.empty();
+        detection::detail::wlse_prunes(m_cfg.get_score_mode(), wlse_tau) &&
+        !m_wlse_priors_d.empty();
     const bool track_report = wlse_active && !report_scores.empty();
     uint32_t* report_key_d  = nullptr;
     if (track_report) {

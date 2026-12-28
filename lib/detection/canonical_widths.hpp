@@ -199,6 +199,12 @@ inline void validate_wlse_mode_compat(ScoreMode mode,
     return tau_f;
 }
 
+/// True when a stage prunes on the width-marginalised score. The host and the
+/// kernels must agree: the raw scores for reporting exist only then.
+[[nodiscard]] inline bool wlse_prunes(ScoreMode mode, float tau) noexcept {
+    return is_wlse_score_mode(mode) && tau > 0.0F;
+}
+
 /// Compute normalized FP32 WLSE width priors aligned 1:1 with @p widths.
 /// Normalizes in double precision, casts to float, and verifies every stored
 /// weight is a finite positive normal FP32 value (>= FLT_MIN) so FTZ under

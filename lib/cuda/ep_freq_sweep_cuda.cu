@@ -89,8 +89,10 @@ public:
               .batch_size = algorithms::detail::kEPBatchSizeCuda,
               .harvest = algorithms::detail::EPHarvestBound::from(rfi_config),
               .rfi_active = rfi_config.is_active(),
-              .kind       = algorithms::detail::EPMemoryKind::kCuda,
-              .device     = device_id,
+              .wlse_active =
+                  detection::is_wlse_score_mode(m_base_cfg.get_score_mode()),
+              .kind   = algorithms::detail::EPMemoryKind::kCuda,
+              .device = device_id,
               .cub_scratch_bytes =
                   &algorithms::detail::ep_cuda_cub_scratch_bytes,
               .share_ffa_fold = true,

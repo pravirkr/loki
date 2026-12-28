@@ -253,6 +253,11 @@ void ffa_complex_final_tiles(const ComplexType* __restrict__ fold_in,
  * are merged from level L-2 into per-thread scratch (same arithmetic as
  * `ffa_iter`), then the final profiles from scratch. Bit-identical to
  * storing both levels. Sort the outputs by index.
+ *
+ * With `threshold` >= 4 and the `widths` of a single-boxcar GLRT score
+ * (ScoreMode::kBoxcarGlrt), profiles that a bound from their two parents
+ * proves below the threshold are neither merged nor passed to `score_fn`.
+ * Other scores need `threshold` = 0.
  */
 void ffa_final2_scored(const float* __restrict__ fold_in,
                        const coord::FFACoord* __restrict__ coords_prev,

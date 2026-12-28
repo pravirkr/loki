@@ -820,6 +820,11 @@ public:
         const auto ncoords_cur  = nbatch;
         const auto ncoords_prev = m_ffa_plan.get_ncoords()[final - 1];
         const auto& ws          = get_workspace();
+        // The bound that skips tiles holds for the single-boxcar score only.
+        const float prune_threshold =
+            score_ctx.score_mode == detection::ScoreMode::kBoxcarGlrt
+                ? score_ctx.threshold
+                : 0.0F;
         if constexpr (std::is_same_v<FoldType, float>) {
             error_check::check(!m_is_freq_only,
                                "FFA::run_final_scored: no fused final level "
@@ -835,8 +840,7 @@ public:
                         m_ffa_plan.get_ncoords_offsets()[final - 1],
                     coords, ncoords_cur, m_ffa_plan.get_ncoords()[final - 2],
                     nbins, row_len, row_len_prev, tile, &offset_score_tile,
-                    &shifted, m_nthreads, score_ctx.threshold,
-                    score_ctx.widths);
+                    &shifted, m_nthreads, prune_threshold, score_ctx.widths);
             } else {
                 core::ffa_final_scored(src, coords, ncoords_cur, ncoords_prev,
                                        nbins, row_len, row_len_prev, tile,
@@ -863,7 +867,7 @@ public:
                     coords, ncoords_cur, ncoords_prev,
                     m_ffa_plan.get_ncoords()[final - 2], m_cfg.get_nbins_f(),
                     nbins, row_len, row_len_prev, tile, &offset_tile, &shifted,
-                    m_nthreads, score_ctx.threshold, score_ctx.widths);
+                    m_nthreads, prune_threshold, score_ctx.widths);
             } else {
                 core::ffa_complex_final_tiles(
                     src, coords, ncoords_cur, ncoords_prev, m_cfg.get_nbins_f(),

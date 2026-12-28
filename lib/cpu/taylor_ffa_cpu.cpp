@@ -158,16 +158,17 @@ void ffa_taylor_resolve_jerk_batch_both(
     int nthreads) {
     constexpr SizeType kParams = 3;
     error_check::check_greater_equal(
-        param_grid_count_cur.size(), kParams,
-        "param_grid_count_cur should have 3 elements");
-    error_check::check_greater_equal(
-        param_grid_count_prev.size(), kParams,
-        "param_grid_count_prev should have 3 elements");
-    error_check::check_greater_equal(param_limits.size(), kParams,
-                                     "param_limits should have 3 elements");
-    error_check::check_greater_equal(
         param_stride, kParams,
         "param_stride should be greater than or equal to 3");
+    error_check::check_greater_equal(
+        param_grid_count_cur.size(), param_stride,
+        "param_grid_count_cur should have param_stride elements");
+    error_check::check_greater_equal(
+        param_grid_count_prev.size(), param_stride,
+        "param_grid_count_prev should have param_stride elements");
+    error_check::check_greater_equal(
+        param_limits.size(), param_stride,
+        "param_limits should have param_stride elements");
 
     nthreads                    = std::max(nthreads, 1);
     const SizeType po           = param_stride - kParams;

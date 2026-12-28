@@ -10,6 +10,7 @@
 #include "lib/cuda/ep_score_device.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/detail/error_check.hpp"
+#include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core {
@@ -354,8 +355,8 @@ void launch_regime(const EPTimeScoreArgs& args, cudaStream_t stream) {
             args, kEtaFloor, stream);
         return;
     }
-    if (loki::detection::is_wlse_score_mode(args.score_mode) &&
-        args.wlse_priors != nullptr && args.wlse_tau > 0.0F) {
+    if (loki::detection::detail::wlse_prunes(args.score_mode, args.wlse_tau) &&
+        args.wlse_priors != nullptr) {
         launch_cfg<kSerial, false, detail::kEPWidthGroup, false, true>(
             args, kEtaFloor, stream);
         return;

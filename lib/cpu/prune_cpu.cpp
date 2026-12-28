@@ -341,27 +341,8 @@ private:
                               std::span<const float> scores) {
             const SizeType n = scores.size();
             for (SizeType i = 0; i < n; ++i) {
-                const SizeType lo   = i * stride;
-                const double f0     = leaves[lo + ((n_params + 1) * 2) + 0];
-                const double v      = leaves[lo + ((n_params - 1) * 2) + 0];
-                const double dv     = leaves[lo + ((n_params - 1) * 2) + 1];
-                const double s      = 1.0 - (v * utils::kInvCval);
-                const double f_leaf = f0 * s;
-                const double df     = std::abs(f0 * dv * utils::kInvCval);
-                const double df_err = std::abs(f_leaf - truth_p[n_params - 1]);
-                double d_max =
-                    df > 0.0 ? (df_err / df) : (df_err <= 1e-12 ? 0.0 : 1e30);
-                for (SizeType j = 0; j + 1 < n_params; ++j) {
-                    const double val = leaves[lo + (j * 2) + 0];
-                    const double err = leaves[lo + (j * 2) + 1];
-                    const double p   = val / s;
-                    const double dp  = std::hypot(
-                        err / s, (val * utils::kInvCval / (s * s)) * dv);
-                    const double diff = std::abs(p - truth_p[j]);
-                    const double dj =
-                        dp > 0.0 ? (diff / dp) : (diff <= 1e-12 ? 0.0 : 1e30);
-                    d_max = std::max(d_max, dj);
-                }
+                const double d_max = search::detail::pre_report_leaf_distance(
+                    leaves.data() + (i * stride), n_params, truth_p);
                 const auto d_f = static_cast<float>(d_max);
                 const float sc = scores[i];
                 if (d_f < best_dist ||

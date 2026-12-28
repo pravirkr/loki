@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -460,5 +461,58 @@ TEST_CASE("snr_boxcar_3d_max with a score mode matches across backends",
         for (SizeType p = 0; p < nprofiles; ++p) {
             CHECK_THAT(gpu[p], WithinAbs(dbl[p], 1e-5));
         }
+    }
+}
+
+TEST_CASE("Host scorers reject empty and out-of-range widths", "[score]") {
+    using namespace loki::detection;
+    constexpr SizeType kNbins = 16;
+    const std::vector<float> folds(2 * kNbins, 1.0F);
+    const auto profile = std::span(folds).first(kNbins);
+    std::vector<float> scores(4);
+    for (const auto& widths :
+         {std::vector<SizeType>{}, std::vector<SizeType>{0},
+          std::vector<SizeType>{1, kNbins},
+          std::vector<SizeType>{kNbins + 5}}) {
+        CAPTURE(widths);
+        const auto out = std::span(scores).first(widths.size());
+        const auto one = std::span(scores).first(1);
+        CHECK_THROWS_AS(snr_boxcar_1d(profile, widths, out),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(snr_boxcar_2d(profile, widths, out, 1, kNbins),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(snr_boxcar_2d_max(profile, widths, one, 1, kNbins),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(snr_boxcar_3d(folds, widths, out, 1, kNbins),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(snr_boxcar_3d_max(folds, widths, one, 1, kNbins),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(snr_boxcar_3d_max(folds, widths, one, 1, kNbins,
+                                          ScoreMode::kBoxcarGlrt, 0.0F),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(BoxcarWidthsCache(widths, kNbins),
+                        std::invalid_argument);
+    }
+}
+
+TEST_CASE("A width cache serves the bin count it was built for", "[score]") {
+    using namespace loki::detection;
+    const std::vector<SizeType> widths = {1, 2, 4};
+    BoxcarWidthsCache cache(widths, 16);
+    CHECK(cache.nbins == 16);
+    // More bins would run past its scratch, fewer would use wrong constants.
+    for (const SizeType nbins : {SizeType{8}, SizeType{64}}) {
+        CAPTURE(nbins);
+        const std::vector<float> folds(2 * nbins, 1.0F);
+        const auto profile = std::span(folds).first(nbins);
+        std::vector<float> score(1);
+        CHECK_THROWS_AS(snr_boxcar_max_with_cache(profile, nbins, cache),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(
+            snr_boxcar_threshold_with_cache(profile, nbins, cache, 5.0F),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            snr_boxcar_3d_max_with_cache(folds, score, 1, nbins, cache),
+            std::invalid_argument);
     }
 }
