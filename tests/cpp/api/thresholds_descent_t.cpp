@@ -59,7 +59,7 @@ DynamicThresholdScheme make(std::string_view backend,
 
 } // namespace
 
-TEST_CASE("solve delivers the target Pd", "[thresholds][descent]") {
+TEST_CASE("solve delivers the target Pd", "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
@@ -102,7 +102,7 @@ TEST_CASE("solve delivers the target Pd", "[thresholds][descent]") {
 }
 
 TEST_CASE("solve with PdPolicy::kFree minimises C / Pd",
-          "[thresholds][descent]") {
+          "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
@@ -126,7 +126,7 @@ TEST_CASE("solve with PdPolicy::kFree minimises C / Pd",
 }
 
 TEST_CASE("solve pins Pd on steep and irregular trees",
-          "[thresholds][descent]") {
+          "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {
@@ -157,7 +157,7 @@ TEST_CASE("solve pins Pd on steep and irregular trees",
 }
 
 TEST_CASE("solve keeps the last threshold above its floor",
-          "[thresholds][descent]") {
+          "[thresholds][descent][slow]") {
     const auto* backend = GENERATE("cpu", "cuda");
     CAPTURE(backend);
     if (skip_backend(backend)) {

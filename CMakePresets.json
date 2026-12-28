@@ -61,7 +61,8 @@
         "LOKI_BUILD_PYTHON": "OFF",
         "LOKI_ENABLE_NATIVE_ARCH": "OFF",
         "LOKI_DEBUG_OPTIMIZATION": "-O1",
-        "CMAKE_CXX_FLAGS": "-O1 -fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS_DEBUG": "-g1",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
       }
     },

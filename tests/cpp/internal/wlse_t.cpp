@@ -477,7 +477,7 @@ TEST_CASE("WLSE guards reject FFA and non-WLSE parameter overrides",
 }
 
 TEST_CASE("CPU DTS supports WLSE modes with descent and custom priors",
-          "[dts][wlse]") {
+          "[dts][wlse][slow]") {
     const std::vector<float> bp(15, 1.8F);
     const auto ws = detection::generate_box_width_trials(64, 0.3, 1.5);
     const std::vector<float> tuned_64 = {

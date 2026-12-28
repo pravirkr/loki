@@ -21,6 +21,15 @@ if(CMAKE_CUDA_COMPILER)
   set_source_files_properties(${LOKI_LIBRARY_CUDA_SOURCES} PROPERTIES LANGUAGE CUDA)
 endif()
 
+# LOKI_DEBUG_OPTIMIZATION covers the numerical code. The rest has no hot loop and
+# stays at -O0 in Debug builds, to compile faster.
+set(LOKI_LIBRARY_NUMERICAL_SOURCES ${LOKI_LIBRARY_CXX_SOURCES})
+list(FILTER LOKI_LIBRARY_NUMERICAL_SOURCES EXCLUDE REGEX "/lib/(io|pipelines|search)/")
+set_source_files_properties(
+  ${LOKI_LIBRARY_NUMERICAL_SOURCES}
+  PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:${LOKI_DEBUG_OPTIMIZATION}>"
+)
+
 add_library(${LOKI_LIBRARY_NAME} ${LOKI_LIBRARY_ALL_SOURCES})
 add_library(${PROJECT_NAME}::${LOKI_LIBRARY_NAME} ALIAS ${LOKI_LIBRARY_NAME})
 

@@ -403,7 +403,7 @@ TEST_CASE("preprocess: the noise zap seed follows the data",
 }
 
 TEST_CASE("preprocess: robust beats z-score under non-stationary noise",
-          "[io][preprocess]") {
+          "[io][preprocess][slow]") {
     const SizeType n      = 1U << 20U;
     const double period   = 731.3;
     const SizeType nbins  = 64;

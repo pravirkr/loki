@@ -162,7 +162,7 @@ TEST_CASE("pruned H1 margins and survivor counts are bit-exact across nbins",
 // 128 bins, and the H1 fold buffers hold 64 MB per chunk, so 2^17 trials at
 // 256 bins and 2^15 at 1024 bins each take four chunks (trial_offset > 0).
 TEST_CASE("pruned H1 is bit-exact at production depth (127 stages)",
-          "[thresholds]") {
+          "[thresholds][slow]") {
     const std::vector<float> bp(127, 1.1F);
     std::vector<float> thresholds(bp.size());
     for (SizeType s = 0; s < bp.size(); ++s) {

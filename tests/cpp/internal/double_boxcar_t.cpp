@@ -163,7 +163,7 @@ TEST_CASE("Double-boxcar CPU scorer matches FP64 anchored reference",
 }
 
 TEST_CASE("Double-boxcar DTS #38 penalized inversion and CPU/CUDA execution",
-          "[thresholds][double_boxcar]") {
+          "[thresholds][double_boxcar][slow]") {
     const auto backend = GENERATE(as<std::string_view>{}, "cpu", "cuda");
     if (backend == "cuda" && !is_available(Backend::kCUDA)) {
         SKIP("CUDA unavailable");
