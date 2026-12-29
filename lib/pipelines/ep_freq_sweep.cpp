@@ -1,6 +1,5 @@
 #include "loki/pipelines/ep_freq_sweep.hpp"
 
-#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -11,17 +10,16 @@
 #include <utility>
 #include <vector>
 
-#include <spdlog/spdlog.h>
-
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/backend.hpp"
-#include "loki/common/interrupt.hpp"
 #include "loki/common/types.hpp"
+#include "loki/pipelines/result_hooks.hpp"
 #include "loki/search/configs.hpp"
 
 #include "lib/common/dispatch.hpp"
 #include "lib/io/candidate_results.hpp"
 #include "lib/pipelines/ep_freq_sweep_engine.hpp"
+#include "lib/pipelines/staged_search.hpp"
 #include "lib/pipelines/sweep_input.hpp"
 #include "lib/search/ep_support.hpp"
 
@@ -69,6 +67,7 @@ public:
         : m_engine(std::move(engine)) {}
     std::unique_ptr<detail::EPFreqSweepEngine> m_engine;
     std::optional<search::CandidateOptions> candidates;
+    ResultHooks hooks;
     Exec exec;
 };
 
@@ -158,12 +157,17 @@ void EPFreqSweep::set_injection_truth(
     m_impl->m_engine->set_injection_truth(std::move(truth));
 }
 
+void EPFreqSweep::set_result_hooks(ResultHooks hooks) {
+    m_impl->hooks = std::move(hooks);
+}
+
 namespace {
 
 /// Searches @p input; with candidates, through a staging spool that is
 /// published, or kept for publish_candidates() when that fails.
 void run_ep(detail::EPFreqSweepEngine& engine,
             const std::optional<search::CandidateOptions>& candidates,
+            const ResultHooks& hooks,
             const detail::SweepInput& input,
             const std::filesystem::path& outdir,
             std::string_view file_prefix,
@@ -171,71 +175,23 @@ void run_ep(detail::EPFreqSweepEngine& engine,
     observation.validate();
     if (!candidates) {
         engine.execute(input, outdir, file_prefix);
+        if (hooks.product) {
+            hooks.product(outdir /
+                          (std::string(file_prefix) + "_ep_results.h5"));
+        }
         return;
     }
-    std::filesystem::create_directories(outdir);
-    std::filesystem::path staging;
-    for (unsigned int attempt = 0; attempt < 100; ++attempt) {
-        staging =
-            outdir /
-            (".loki-ep-" +
-             std::to_string(
-                 std::chrono::steady_clock::now().time_since_epoch().count()) +
-             "-" + std::to_string(attempt));
-        if (std::filesystem::create_directory(staging)) {
-            break;
-        }
-        staging.clear();
-    }
-    if (staging.empty()) {
-        throw std::runtime_error("cannot create EP staging directory");
-    }
-    const auto cleanup = [&] {
-        std::error_code error;
-        std::filesystem::remove_all(staging, error);
-    };
-    try {
-        engine.execute(input, staging, "spool");
-    } catch (...) {
-        cleanup();
-        throw;
-    }
-    const auto spool = staging / "spool_ep_results.h5";
-    // The search finished: keep its runs so postprocessing can be retried
-    // without searching again, and remove the staging directory.
-    const auto keep_spool = [&](std::string_view reason) {
-        const auto kept = outdir / (std::string(file_prefix) + "_ep_spool.h5");
-        std::error_code error;
-        std::filesystem::rename(spool, kept, error);
-        if (!error) {
-            cleanup();
-            std::error_code size_error;
-            const auto bytes = std::filesystem::file_size(kept, size_error);
-            spdlog::error(
-                "EP candidate postprocessing {}; the completed search is kept "
-                "in '{}' ({:.1f} MB). Publish it with `loki publish '{}'` "
-                "(Python: libloki.prune.EPFreqSweep.publish_candidates)",
-                reason, kept.string(),
-                size_error ? 0.0 : static_cast<double>(bytes) / 1.0e6,
-                kept.string());
-        } else {
-            spdlog::error("EP candidate postprocessing {}; completed runs "
-                          "remain in '{}' ({})",
-                          reason, staging.string(), error.message());
-        }
-    };
-    try {
-        EPFreqSweep::publish_candidates(
-            spool, outdir / (std::string(file_prefix) + "_ep_results.h5"),
-            *candidates, observation);
-    } catch (const loki::Interrupted&) {
-        keep_spool("was interrupted");
-        throw;
-    } catch (...) {
-        keep_spool("failed");
-        throw;
-    }
-    cleanup();
+    detail::run_staged_search(
+        "ep", outdir, file_prefix, hooks,
+        [&](const std::filesystem::path& staging) {
+            engine.execute(input, staging, "spool");
+        },
+        [&](const std::filesystem::path& spool,
+            const std::filesystem::path& output) {
+            io::detail::write_ep_candidate_results(spool, output, observation,
+                                                   *candidates, std::nullopt,
+                                                   hooks.product);
+        });
 }
 
 } // namespace
@@ -245,7 +201,7 @@ void EPFreqSweep::execute(std::span<const float> ts_e,
                           const std::filesystem::path& outdir,
                           std::string_view file_prefix,
                           const io::ObservationMetadata& observation) {
-    run_ep(*m_impl->m_engine, m_impl->candidates,
+    run_ep(*m_impl->m_engine, m_impl->candidates, m_impl->hooks,
            detail::SweepInput::host(ts_e, ts_v), outdir, file_prefix,
            observation);
 }
@@ -254,7 +210,7 @@ void EPFreqSweep::execute(const io::SearchSeries& series,
                           const std::filesystem::path& outdir,
                           std::string_view file_prefix,
                           const io::ObservationMetadata& observation) {
-    run_ep(*m_impl->m_engine, m_impl->candidates,
+    run_ep(*m_impl->m_engine, m_impl->candidates, m_impl->hooks,
            detail::sweep_input(series, m_impl->exec, "EPFreqSweep::execute"),
            outdir, file_prefix, observation);
 }

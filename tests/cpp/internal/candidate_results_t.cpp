@@ -36,8 +36,8 @@ void spool(const std::filesystem::path& path, std::size_t count) {
     writer.write_metadata(meta);
     std::vector<double> params;
     std::vector<float> snr;
-    std::vector<std::uint16_t> widths(count, 1);
-    std::vector<std::uint16_t> bins(count, 10);
+    std::vector<std::uint32_t> widths(count, 1);
+    std::vector<std::uint32_t> bins(count, 10);
     for (std::size_t i = 0; i < count; ++i) {
         params.push_back(0);
         params.push_back(10 + static_cast<double>(i % 4));
@@ -332,7 +332,7 @@ TEST_CASE(
         writer.write_metadata(meta);
         const std::vector<double> params{10, 10.18, 10.09};
         const std::vector<float> snr{20, 19, 10};
-        const std::vector<std::uint16_t> widths(3, 1), bins(3, 10);
+        const std::vector<std::uint32_t> widths(3, 1), bins(3, 10);
         writer.write_results(params, snr, widths, bins, 3, 1);
         writer.finalize();
     }
@@ -718,8 +718,8 @@ TEST_CASE("Candidate publication reports needed memory_gb on budget overflow",
         constexpr std::size_t kCount = 200;
         std::vector<double> params;
         std::vector<float> snr;
-        std::vector<std::uint16_t> widths(kCount, 1);
-        std::vector<std::uint16_t> bins(kCount, 10);
+        std::vector<std::uint32_t> widths(kCount, 1);
+        std::vector<std::uint32_t> bins(kCount, 10);
         for (std::size_t i = 0; i < kCount; ++i) {
             params.push_back(0);
             params.push_back(10.0 + static_cast<double>(i));

@@ -43,6 +43,7 @@ void write_result(const std::filesystem::path& path,
     }
     HighFive::File file(path.string(), HighFive::File::Truncate);
     file.createAttribute("schema_version", std::string("1.0"));
+    file.createAttribute("complete", 1);
     if (n_trials > 0.0) {
         auto search = file.createGroup("search");
         search.createAttribute("n_trials", n_trials);

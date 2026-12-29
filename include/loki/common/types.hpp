@@ -28,42 +28,13 @@ template <typename T>
 concept SupportedFoldType =
     std::is_same_v<T, float> || std::is_same_v<T, ComplexType>;
 
-template <typename T>
-concept TriviallyCopyable = std::is_trivially_copyable_v<T>;
-
-// NOLINTBEGIN(cppcoreguidelines-macro-usage)
-// Helper macro for stringification
-#define STRINGIFY(x) STRINGIFY_IMPL(x)
-#define STRINGIFY_IMPL(x) #x
-
-inline constexpr SizeType kUnrollFactor = 8;
-
-#if defined(__clang__)
-#define UNROLL_N(N) _Pragma(STRINGIFY(clang loop unroll_count(N)))
-#define UNROLL_VECTORIZE_N(N)                                                  \
-    _Pragma(STRINGIFY(clang loop unroll_count(N) vectorize(enable)))
-#elif defined(__GNUC__)
-#define UNROLL_N(N) _Pragma(STRINGIFY(GCC unroll N))
-#define UNROLL_VECTORIZE_N(N)                                                  \
-    _Pragma(STRINGIFY(GCC unroll N)) _Pragma("GCC ivdep")
-#else
-#define UNROLL_N(N)
-#define UNROLL_VECTORIZE_N(N)
-#endif
-
-#define UNROLL_VECTORIZE UNROLL_VECTORIZE_N(kUnrollFactor)
-// NOLINTEND(cppcoreguidelines-macro-usage)
-// UNROLL_VECTORIZE_N is not supported for gcc < 14.0
-
 // Keyed on the compiler, not on the backend: the header is identical in every
 // build, and nvcc-compiled translation units get host/device qualifiers.
 #if defined(__CUDACC__)
 #define LOKI_HD __host__ __device__
-#define LOKI_D __device__
 #define LOKI_H __host__
 #else
 #define LOKI_HD
-#define LOKI_D
 #define LOKI_H
 #endif
 

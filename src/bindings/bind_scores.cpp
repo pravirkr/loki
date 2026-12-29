@@ -6,7 +6,6 @@
 #include <vector>
 
 #include <pybind11/functional.h>
-#include <pybind11/iostream.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -19,7 +18,6 @@
 
 namespace loki {
 using detection::MatchedFilter;
-using search::PulsarSearchConfig;
 
 namespace py = pybind11;
 
@@ -56,32 +54,33 @@ void bind_scores(py::module_& m) {
              py::arg("shape") = "boxcar")
         .def_property_readonly("ntemplates", &MatchedFilter::get_ntemplates)
         .def_property_readonly("nbins", &MatchedFilter::get_nbins)
-        .def_property_readonly("templates",
-                               [](MatchedFilter& mf) {
-                                   // return a py::array_t<float> from a
-                                   // std::vector<float> also reshape the array
-                                   // to 2d using ntemplates and nbins
-                                   return as_pyarray(mf.get_templates());
-                               })
-        .def("compute", [](MatchedFilter& self,
-                           const py::array_t<float, py::array::c_style>& arr) {
-            if (arr.ndim() != 1) {
-                throw std::runtime_error(
-                    "Input and output arrays must be 1-dimensional");
-            }
-            if (arr.size() != static_cast<py::ssize_t>(self.get_nbins())) {
-                throw std::runtime_error("Input array size must match nbins");
-            }
-            const auto nprofiles  = arr.shape(0);
-            const auto ntemplates = self.get_ntemplates();
-
-            auto snr = py::array_t<float, py::array::c_style>(
-                py::array::ShapeContainer(
-                    {nprofiles, static_cast<py::ssize_t>(ntemplates)}));
-            self.compute(std::span<const float>(arr.data(), arr.size()),
-                         std::span<float>(snr.mutable_data(), snr.size()));
-            return snr;
-        });
+        .def_property_readonly(
+            "templates",
+            [](MatchedFilter& mf) {
+                return as_pyarray(mf.get_templates())
+                    .reshape({mf.get_ntemplates(), mf.get_nbins()});
+            })
+        .def(
+            "compute",
+            [](MatchedFilter& self, const PyArrayT<float>& arr) {
+                if (arr.ndim() != 1 && arr.ndim() != 2) {
+                    throw std::runtime_error(
+                        "Input array must be (nprofiles, nbins), or (nbins,) "
+                        "for one profile");
+                }
+                const auto nprofiles =
+                    arr.ndim() == 2 ? arr.shape(0) : py::ssize_t{1};
+                PyArrayT<float> snr({nprofiles, static_cast<py::ssize_t>(
+                                                    self.get_ntemplates())});
+                const auto in  = to_span<const float>(arr);
+                const auto out = to_span<float>(snr);
+                long_call([&] { self.compute(in, out); });
+                return snr;
+            },
+            py::arg("arr"),
+            "Maximum over phase of each profile's circular convolution with "
+            "each template, shape (nprofiles, ntemplates). arr holds the "
+            "profiles the filter was built for, (nprofiles, nbins).");
     m_scores.def(
         "generate_box_width_trials",
         [](SizeType nbins, double ducy_max, double wtsp) {
@@ -89,19 +88,26 @@ void bind_scores(py::module_& m) {
                 detection::generate_box_width_trials(nbins, ducy_max, wtsp);
             return as_pyarray_ref(trials);
         },
-        py::arg("nbins"), py::arg("ducy_max") = 0.3, py::arg("wtsp") = 1.5);
+        py::arg("nbins"), py::arg("ducy_max") = 0.2, py::arg("wtsp") = 1.5);
 
     m_scores.def(
         "snr_boxcar_1d",
         [](const PyArrayT<float>& arr, const PyArrayT<SizeType>& widths,
            float stdnoise) {
+            if (arr.ndim() != 1 || widths.ndim() != 1) {
+                throw std::runtime_error(
+                    "Input array and widths must be 1-dimensional");
+            }
             if (arr.size() == 0 || widths.size() == 0) {
                 throw std::runtime_error("Input arrays cannot be empty");
             }
-            auto out = PyArrayT<float>(widths.size());
-            detection::snr_boxcar_1d(to_span<const float>(arr),
-                                     to_span<const SizeType>(widths),
-                                     to_span<float>(out), stdnoise);
+            auto out            = PyArrayT<float>(widths.size());
+            const auto arr_s    = to_span<const float>(arr);
+            const auto widths_s = to_span<const SizeType>(widths);
+            const auto out_s    = to_span<float>(out);
+            long_call([&] {
+                detection::snr_boxcar_1d(arr_s, widths_s, out_s, stdnoise);
+            });
             return out;
         },
         py::arg("arr"), py::arg("widths"), py::arg("stdnoise") = 1.0F);
@@ -113,17 +119,21 @@ void bind_scores(py::module_& m) {
                 throw std::runtime_error("Input array must be 2-dimensional, "
                                          "widths must be 1-dimensional");
             }
-            if (arr.shape(0) == 0 || arr.shape(1) == 0 || widths.size() == 0) {
+            if (arr.size() == 0 || widths.size() == 0) {
                 throw std::runtime_error("Input arrays cannot be empty");
             }
             const auto nprofiles = arr.shape(0);
             const auto nbins     = arr.shape(1);
 
-            auto out = PyArrayT<float>({nprofiles, widths.size()});
-            detection::snr_boxcar_2d(
-                to_span<const float>(arr), to_span<const SizeType>(widths),
-                to_span<float>(out), nprofiles, nbins, stdnoise,
-                make_exec(backend, device, nthreads));
+            auto out            = PyArrayT<float>({nprofiles, widths.size()});
+            const auto arr_s    = to_span<const float>(arr);
+            const auto widths_s = to_span<const SizeType>(widths);
+            const auto out_s    = to_span<float>(out);
+            const auto exec     = make_exec(backend, device, nthreads);
+            long_call([&] {
+                detection::snr_boxcar_2d(arr_s, widths_s, out_s, nprofiles,
+                                         nbins, stdnoise, exec);
+            });
             return out;
         },
         py::arg("arr"), py::arg("widths"), py::arg("stdnoise") = 1.0F,
@@ -137,17 +147,21 @@ void bind_scores(py::module_& m) {
                 throw std::runtime_error("Input array must be 2-dimensional, "
                                          "widths must be 1-dimensional");
             }
-            if (arr.shape(0) == 0 || arr.shape(1) == 0 || widths.size() == 0) {
+            if (arr.size() == 0 || widths.size() == 0) {
                 throw std::runtime_error("Input arrays cannot be empty");
             }
             const auto nprofiles = arr.shape(0);
             const auto nbins     = arr.shape(1);
 
-            auto out = PyArrayT<float>(nprofiles);
-            detection::snr_boxcar_2d_max(
-                to_span<const float>(arr), to_span<const SizeType>(widths),
-                to_span<float>(out), nprofiles, nbins, stdnoise,
-                make_exec(backend, device, nthreads));
+            auto out            = PyArrayT<float>(nprofiles);
+            const auto arr_s    = to_span<const float>(arr);
+            const auto widths_s = to_span<const SizeType>(widths);
+            const auto out_s    = to_span<float>(out);
+            const auto exec     = make_exec(backend, device, nthreads);
+            long_call([&] {
+                detection::snr_boxcar_2d_max(arr_s, widths_s, out_s, nprofiles,
+                                             nbins, stdnoise, exec);
+            });
             return out;
         },
         py::arg("arr"), py::arg("widths"), py::arg("stdnoise") = 1.0F,
@@ -157,21 +171,26 @@ void bind_scores(py::module_& m) {
         "snr_boxcar_3d",
         [](const PyArrayT<float>& arr, const PyArrayT<SizeType>& widths,
            int nthreads, std::string_view backend, int device) {
-            if (arr.ndim() != 3 || widths.ndim() != 1) {
-                throw std::runtime_error("Input array must be 3-dimensional, "
-                                         "widths must be 1-dimensional");
+            if (arr.ndim() != 3 || arr.shape(1) != 2 || widths.ndim() != 1) {
+                throw std::runtime_error(
+                    "Input array must have shape (nprofiles, 2, nbins), "
+                    "widths must be 1-dimensional");
             }
-            if (arr.shape(0) == 0 || arr.shape(1) == 0 || widths.size() == 0) {
+            if (arr.size() == 0 || widths.size() == 0) {
                 throw std::runtime_error("Input arrays cannot be empty");
             }
             const auto nprofiles = arr.shape(0);
             const auto nbins     = arr.shape(2);
 
-            auto out = PyArrayT<float>({nprofiles, widths.size()});
-            detection::snr_boxcar_3d(to_span<const float>(arr),
-                                     to_span<const SizeType>(widths),
-                                     to_span<float>(out), nprofiles, nbins,
-                                     make_exec(backend, device, nthreads));
+            auto out            = PyArrayT<float>({nprofiles, widths.size()});
+            const auto arr_s    = to_span<const float>(arr);
+            const auto widths_s = to_span<const SizeType>(widths);
+            const auto out_s    = to_span<float>(out);
+            const auto exec     = make_exec(backend, device, nthreads);
+            long_call([&] {
+                detection::snr_boxcar_3d(arr_s, widths_s, out_s, nprofiles,
+                                         nbins, exec);
+            });
             return out;
         },
         py::arg("arr"), py::arg("widths"), py::arg("nthreads") = 1,
@@ -181,29 +200,33 @@ void bind_scores(py::module_& m) {
         [](const PyArrayT<float>& arr, const PyArrayT<SizeType>& widths,
            int nthreads, std::string_view backend, int device,
            const ScoreModeArg& score_mode, float double_c2) {
-            if (arr.ndim() != 3 || widths.ndim() != 1) {
-                throw std::runtime_error("Input array must be 3-dimensional, "
-                                         "widths must be 1-dimensional");
+            if (arr.ndim() != 3 || arr.shape(1) != 2 || widths.ndim() != 1) {
+                throw std::runtime_error(
+                    "Input array must have shape (nprofiles, 2, nbins), "
+                    "widths must be 1-dimensional");
             }
-            if (arr.shape(0) == 0 || arr.shape(1) == 0 || widths.size() == 0) {
+            if (arr.size() == 0 || widths.size() == 0) {
                 throw std::runtime_error("Input arrays cannot be empty");
             }
             const auto nprofiles = arr.shape(0);
             const auto nbins     = arr.shape(2);
 
-            auto out        = PyArrayT<float>(nprofiles);
-            const auto mode = resolve_score_mode(score_mode);
-            const auto exec = make_exec(backend, device, nthreads);
-            if (mode == detection::ScoreMode::kBoxcarGlrt) {
-                detection::snr_boxcar_3d_max(
-                    to_span<const float>(arr), to_span<const SizeType>(widths),
-                    to_span<float>(out), nprofiles, nbins, exec);
-            } else {
-                detection::snr_boxcar_3d_max(to_span<const float>(arr),
-                                             to_span<const SizeType>(widths),
-                                             to_span<float>(out), nprofiles,
-                                             nbins, mode, double_c2, exec);
-            }
+            auto out            = PyArrayT<float>(nprofiles);
+            const auto mode     = resolve_score_mode(score_mode);
+            const auto exec     = make_exec(backend, device, nthreads);
+            const auto arr_s    = to_span<const float>(arr);
+            const auto widths_s = to_span<const SizeType>(widths);
+            const auto out_s    = to_span<float>(out);
+            long_call([&] {
+                if (mode == detection::ScoreMode::kBoxcarGlrt) {
+                    detection::snr_boxcar_3d_max(arr_s, widths_s, out_s,
+                                                 nprofiles, nbins, exec);
+                } else {
+                    detection::snr_boxcar_3d_max(arr_s, widths_s, out_s,
+                                                 nprofiles, nbins, mode,
+                                                 double_c2, exec);
+                }
+            });
             return out;
         },
         py::arg("arr"), py::arg("widths"), py::arg("nthreads") = 1,

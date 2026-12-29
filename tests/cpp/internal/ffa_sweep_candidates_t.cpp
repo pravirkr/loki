@@ -63,18 +63,21 @@ std::vector<RegionDecode> make_decode_table() {
 struct WrittenResults {
     std::vector<double> param_sets;
     std::vector<float> snr;
-    std::vector<std::uint16_t> width;
-    std::vector<std::uint16_t> nbins;
+    std::vector<std::uint32_t> width;
+    std::vector<std::uint32_t> nbins;
 };
 
 WrittenResults read_results(const std::filesystem::path& path) {
     const HighFive::File file(path.string(), HighFive::File::ReadOnly);
     WrittenResults out;
-    file.getDataSet("snr").read(out.snr);
-    file.getDataSet("width").read(out.width);
-    file.getDataSet("nbins").read(out.nbins);
+    // Published results hold the rows in /candidates, spools at the root.
+    const auto table =
+        file.getGroup(file.exist("candidates") ? "candidates" : "/");
+    table.getDataSet("snr").read(out.snr);
+    table.getDataSet("width").read(out.width);
+    table.getDataSet("nbins").read(out.nbins);
     std::vector<std::vector<double>> rows;
-    file.getDataSet("param_sets").read(rows);
+    table.getDataSet("param_sets").read(rows);
     for (const auto& row : rows) {
         out.param_sets.insert(out.param_sets.end(), row.begin(), row.end());
     }
@@ -99,8 +102,8 @@ WrittenResults run_sweep(SizeType capacity,
 
     constexpr SizeType kNParams = 1;
     std::vector<double> scratch(64 * kNParams);
-    std::vector<std::uint16_t> width_scratch(64);
-    std::vector<std::uint16_t> nbins_scratch(64);
+    std::vector<std::uint32_t> width_scratch(64);
+    std::vector<std::uint32_t> nbins_scratch(64);
 
     for (SizeType region = 0; region < table.size(); ++region) {
         const auto n_scores = table[region].get_n_scores();

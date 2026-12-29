@@ -574,7 +574,7 @@ void read_harvested(const HighFive::File& file,
     if (snr.empty() || dims.size() != 2 || dims[1] != nparams) {
         return;
     }
-    const auto n = std::min(top_n, snr.size());
+    const auto n = std::min({top_n, snr.size(), dims[0]});
     std::vector<double> params(n * nparams);
     g.getDataSet("param_sets")
         .select({0, 0}, {n, nparams})
@@ -587,6 +587,9 @@ void read_harvested(const HighFive::File& file,
     if (g.exist("n_runs")) {
         g.getDataSet("n_runs").read(n_runs);
     }
+    // read() takes the dataset's length, which can be short in a damaged file.
+    level.resize(snr.size(), 0);
+    n_runs.resize(snr.size(), 0);
     for (std::size_t i = 0; i < n; ++i) {
         CandidateRow row{.row    = i,
                          .id     = i,
@@ -612,7 +615,12 @@ read_candidate_file_summary(const std::filesystem::path& path,
         throw std::invalid_argument(
             fmt::format("result file not found: {}", path.string()));
     }
-    if (H5Fis_hdf5(path.string().c_str()) <= 0) {
+#if H5_VERSION_GE(1, 12, 0)
+    const auto is_hdf5 = H5Fis_accessible(path.string().c_str(), H5P_DEFAULT);
+#else
+    const auto is_hdf5 = H5Fis_hdf5(path.string().c_str());
+#endif
+    if (is_hdf5 <= 0) {
         throw std::invalid_argument(
             fmt::format("not an HDF5 file: {}", path.string()));
     }

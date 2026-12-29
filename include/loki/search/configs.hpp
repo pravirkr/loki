@@ -58,7 +58,7 @@ struct FFATomlConfig {
         std::optional<double> p_orb_min;      ///< seconds
         std::optional<double> p_orb_min_tobs; ///< in units of T_obs
         double m_c_max{10.0};
-        double m_p_min{1.2};
+        double m_p_min{1.4};
     };
     std::optional<OrbitLimits> orbit;
 
@@ -236,10 +236,8 @@ public:
     void set_max_process_memory_gb(double max_process_memory_gb);
 
     // --- Methods ---
-    [[nodiscard]] std::vector<double>
-    get_dparams_f(double tseg_cur) const noexcept;
-    [[nodiscard]] std::vector<double>
-    get_dparams(double tseg_cur) const noexcept;
+    [[nodiscard]] std::vector<double> get_dparams_f(double tseg_cur) const;
+    [[nodiscard]] std::vector<double> get_dparams(double tseg_cur) const;
     [[nodiscard]] std::vector<double> get_dparams_actual(double tseg_cur) const;
     [[nodiscard]] std::vector<SizeType>
     get_param_grid_count(double tseg_cur) const;
@@ -252,12 +250,6 @@ public:
                                                      double eta,
                                                      double f_min,
                                                      double f_max) const;
-
-    /// The same config with @p target_n_segs FFA output segments (clamped to
-    /// the brute segments an explicit bseg_brute gives), unless nsegments
-    /// was set explicitly.
-    [[nodiscard]] FFASearchConfig
-    with_ep_default_nsegments(SizeType target_n_segs = 128) const;
 
     /// The same config with @p nsegments FFA output segments.
     [[nodiscard]] FFASearchConfig with_nsegments(SizeType nsegments) const;
@@ -416,8 +408,9 @@ public:
                                                        double f_min,
                                                        double f_max) const;
 
-    /// Same as FFASearchConfig::with_ep_default_nsegments, keeping the EP
-    /// fields.
+    /// The same config with @p target_n_segs FFA output segments (clamped to
+    /// the brute segments an explicit bseg_brute gives, or a series too short
+    /// for them), unless nsegments was set explicitly.
     [[nodiscard]] EPSearchConfig with_ep_default_nsegments(
         SizeType target_n_segs = kDefaultEPSegments) const;
 
@@ -448,10 +441,10 @@ public:
     /// disables the late-level greedy archive completely.
     [[nodiscard]] EPSearchConfig with_late_archive_top_k(SizeType top_k) const;
 
-    /// This configuration with get_score_mode() = @p mode, keeping the EP
-    /// fields.
+    /// Same as FFASearchConfig::with_score_mode, but keeps the EP fields. A
+    /// distinct name, as for get_updated_ep_config().
     [[nodiscard]] EPSearchConfig
-    with_score_mode(detection::ScoreMode mode) const;
+    with_ep_score_mode(detection::ScoreMode mode) const;
 
     /// This configuration with get_wlse_tau_scale() = @p scale (> 0, finite).
     /// Throws std::invalid_argument if get_score_mode() is not a WLSE mode and

@@ -4,7 +4,6 @@
 #include <optional>
 
 #include <fmt/format.h>
-#include <pybind11/iostream.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -53,7 +52,7 @@ template <SupportedFoldType FoldType>
 void bind_ffa_class(py::module& m, const std::string& name) {
     auto cls =
         py::class_<FFA<FoldType>>(m, name.c_str())
-            .def(py::init([](const PulsarSearchConfig& cfg, bool show_progress,
+            .def(py::init([](const FFASearchConfig& cfg, bool show_progress,
                              std::string_view backend, int device) {
                      return std::make_unique<FFA<FoldType>>(
                          cfg, show_progress, make_exec(backend, device));

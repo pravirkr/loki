@@ -336,8 +336,13 @@ template <typename Cfg> toml_utils::Schema<Cfg> ffa_fields() {
                                 path));
                         }
                     }
+                    const double freq = array_number((*entry)[0], path);
+                    if (!(freq > 0.0)) {
+                        throw std::invalid_argument(
+                            fmt::format("{} frequency must be positive", path));
+                    }
                     birdies.push_back(io::Birdie{
-                        .freq        = array_number((*entry)[0], path),
+                        .freq        = freq,
                         .width       = array_number((*entry)[1], path),
                         .harmonics   = harmonics,
                         .width_grows = width_grows,
@@ -760,7 +765,7 @@ score_mode = "boxcar_glrt"
 # p_orb_min_tobs = 5.0
 # p_orb_min = 100.0      # seconds, instead of p_orb_min_tobs
 # m_c_max = 10.0          # companion mass, M_sun
-# m_p_min = 1.2           # pulsar mass, M_sun
+# m_p_min = 1.4           # pulsar mass, M_sun
 
 [performance]
 # Number of CPU OpenMP threads (clamped to hardware concurrency)
@@ -914,6 +919,12 @@ CandidateOptions FFATomlConfig::candidate_options() const {
                                      : max_query;
         const auto add_birdies = [&](std::span<const io::Birdie> list) {
             for (const auto& b : list) {
+                // Otherwise the harmonics below would not end.
+                if (!utils::is_finite(b.freq) || !(b.freq > 0.0) ||
+                    !utils::is_finite(b.width) || b.width < 0.0) {
+                    throw std::invalid_argument(
+                        "birdies need freq > 0 and width >= 0");
+                }
                 const SizeType limit =
                     b.harmonics == 0 ? std::numeric_limits<SizeType>::max()
                                      : b.harmonics;
@@ -1278,6 +1289,11 @@ public:
         m_param_names.assign(kParamNames.end() - m_nparams, kParamNames.end());
         m_f_min = m_param_limits[m_nparams - 1].min;
         m_f_max = m_param_limits[m_nparams - 1].max;
+        // Before the brute length, chosen from the cycles at f_max.
+        error_check::check(utils::is_finite(m_f_min) && m_f_min > 0.0,
+                           "Frequency f_min must be positive");
+        error_check::check(utils::is_finite(m_f_max) && m_f_max > m_f_min,
+                           "Frequency f_max must be greater than f_min");
         // Before the brute length, whose default needs at least this many
         // brute segments.
         m_nsegments = nsegments.value_or(1);
@@ -1493,11 +1509,12 @@ public:
         }
         // An explicit brute length fixes the brute segments; otherwise the
         // default brute length is chosen to give at least `target` of them
-        // (segments of >= 2 samples).
+        // (segments of >= 2 samples). Either way one FFA level stays above it.
         SizeType target = std::bit_floor(std::max<SizeType>(1, target_n_segs));
-        target          = std::min(target, m_bseg_brute_explicit.has_value()
-                                               ? m_nsegments_brute
-                                               : std::bit_floor(m_nsamps / 2));
+        target =
+            std::min(target, m_bseg_brute_explicit.has_value()
+                                 ? std::max<SizeType>(1, m_nsegments_brute / 2)
+                                 : std::bit_floor(m_nsamps / 4));
         return make_config(m_nbins, m_eta, m_param_limits, target);
     }
 
@@ -1691,10 +1708,8 @@ private:
         }
         error_check::check_greater_equal(m_nparams, 1,
                                          "nparams must be at least 1");
-        error_check::check_greater(m_f_min, 0.0,
-                                   "Frequency f_min must be positive");
-        error_check::check_greater(
-            m_f_max, m_f_min, "Frequency f_max must be greater than f_min");
+        error_check::check_greater(m_max_passing_candidates, 0,
+                                   "max_passing_candidates must be positive");
         for (SizeType iparam = 0; iparam < m_nparams; ++iparam) {
             const auto& param_limit = m_param_limits[iparam];
             error_check::check_greater_equal(
@@ -2249,12 +2264,10 @@ SizeType FFASearchConfig::get_n_boxcar_kadane_biases() const noexcept {
 void FFASearchConfig::set_max_process_memory_gb(double max_process_memory_gb) {
     m_impl->set_max_process_memory_gb(max_process_memory_gb);
 }
-std::vector<double>
-FFASearchConfig::get_dparams_f(double tseg_cur) const noexcept {
+std::vector<double> FFASearchConfig::get_dparams_f(double tseg_cur) const {
     return m_impl->get_dparams_f(tseg_cur);
 }
-std::vector<double>
-FFASearchConfig::get_dparams(double tseg_cur) const noexcept {
+std::vector<double> FFASearchConfig::get_dparams(double tseg_cur) const {
     return m_impl->get_dparams(tseg_cur);
 }
 std::vector<double> FFASearchConfig::get_dparams_actual(double tseg_cur) const {
@@ -2275,11 +2288,6 @@ FFASearchConfig FFASearchConfig::get_updated_config(SizeType nbins,
                                                     double f_min,
                                                     double f_max) const {
     return m_impl->get_updated_config(nbins, eta, f_min, f_max);
-}
-
-FFASearchConfig
-FFASearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
-    return m_impl->with_ep_default_nsegments(target_n_segs);
 }
 
 std::vector<double> FFASearchConfig::get_eta_schedule() const {
@@ -2592,8 +2600,7 @@ EPSearchConfig EPSearchConfig::get_updated_ep_config(SizeType nbins,
 
 EPSearchConfig
 EPSearchConfig::with_ep_default_nsegments(SizeType target_n_segs) const {
-    return {FFASearchConfig::with_ep_default_nsegments(target_n_segs),
-            *m_ep_impl};
+    return {m_impl->with_ep_default_nsegments(target_n_segs), *m_ep_impl};
 }
 
 EPSearchConfig
@@ -2640,7 +2647,7 @@ EPSearchConfig EPSearchConfig::with_late_archive_top_k(SizeType top_k) const {
 }
 
 EPSearchConfig
-EPSearchConfig::with_score_mode(detection::ScoreMode mode) const {
+EPSearchConfig::with_ep_score_mode(detection::ScoreMode mode) const {
     detection::detail::validate_wlse_mode_compat(
         mode, m_ep_impl->m_wlse_tau_scale, m_ep_impl->m_wlse_priors);
     return {FFASearchConfig::with_score_mode(mode), *m_ep_impl};
@@ -2782,8 +2789,8 @@ std::string_view EPTomlConfig::default_toml_string() {
 # Path to input timeseries (.tim or .dat format), read by `search ep`
 timeseries = "input.tim"
 
-# Sample count and sample interval. `search ep --plan-only` reads no data, so
-# these are required there. A search takes them from the timeseries.
+# Sample count and sample interval, for `search ep --plan-only` without a
+# timeseries. Otherwise the header of the timeseries gives them.
 nsamps = 2097152
 tsamp = 0.0000640
 
@@ -3017,7 +3024,7 @@ late_archive_top_k = 64
 # p_orb_min_tobs = 5.0
 # p_orb_min = 100.0      # seconds, instead of p_orb_min_tobs
 # m_c_max = 10.0          # companion mass, M_sun
-# m_p_min = 1.2           # pulsar mass, M_sun
+# m_p_min = 1.4           # pulsar mass, M_sun
 
 [performance]
 # Number of CPU OpenMP threads (0 = all hardware threads)
@@ -3174,7 +3181,7 @@ EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
     const EPSearchConfig base_ep =
         EPSearchConfig(
             base_toml.to_search_config(override_nsamps, override_tsamp))
-            .with_score_mode(score_mode);
+            .with_ep_score_mode(score_mode);
     auto ffa = nsegments.has_value() ? base_ep.with_nsegments(*nsegments)
                                      : base_ep.with_ep_default_nsegments(
                                            EPSearchConfig::kDefaultEPSegments);

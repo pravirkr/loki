@@ -148,7 +148,7 @@ class TestFFASensitivity:
     def file_id(self) -> str:
         return (
             f"{nparam_to_str[self.nprams]}_nsamps_{int(np.log2(self.cfg.nsamps)):02d}_"
-            f"period_{self.cfg.period:.3f}_os_{self.cfg.os:.1f}"
+            f"period_{self.cfg.period:.3f}_ds_{self.cfg.ds:.1f}"
         )
 
     def run(self, outdir: str | Path) -> str:
@@ -239,7 +239,7 @@ class TestFFASensitivity:
     def _save(self, outpath: Path) -> str:
         outfile = outpath / f"loki_ffa_sensitivity_{self.file_id}.h5"
         with h5py.File(outfile, "w") as f:
-            for attr in ["period", "os", "nsamps", "fold_bins_ideal", "dt", "snr"]:
+            for attr in ["period", "ds", "nsamps", "fold_bins_ideal", "dt", "snr"]:
                 f.attrs[attr] = getattr(self.cfg, attr)
             for arr in [
                 "ducy_arr",

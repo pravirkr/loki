@@ -74,25 +74,12 @@ leaves whose reintegrated score clears `snr_min` are not lost before `ascend`,
 `snr_min` (`loki publish` or re-running) reuses the cached plan without
 invalidation.
 
-On three production configurations (2, 3 and 5 parameters, 127 stages, 16 to
-1024 bins, target 0.1) every region's thresholds, counted on 2^17 independent
-signal trials, held Pd 0.0995-0.1048 (the previous design, a grid search with
-a re-fit above 128 bins: 0.0997-0.166), and cost 19-28 % fewer evaluated leaves
-per plan (geometric mean: 0.721, 0.810 and 0.790; every single region from 46 %
-fewer to 3 % fewer). The peak chunk population `max_sugg` rose by 4.4 %, 34.2 %
-and 0.6 % (2, 3 and 5 parameters; peak chunk memory 1.43 to 1.44, 5.48 to 5.58
-and 28.83 to 28.97 GB), with the same number of chunks: fewer leaves over the
-whole tree, but a higher peak population.
-
 Memory and runtime of a design are bounded. It allocates no search pools,
 only samples, and their sizes follow the memory limit (a quarter of it, at
 most 4 GB: 24 B per trial and bin for a signal sample, 12 B for a noise
 evaluation; at most 2^17 signal and 2^15 noise trials, at least 2^13 and
-2^11). On CUDA a chained design takes 0.11-0.16 s up to 128 bins and 0.19 /
-0.28 / 0.52 s at 256 / 512 / 1024 bins (whole `--plan-only` plans of the
-three production searches, warm: 2.5-2.7 / 2.5 / 13.1-13.2 s, against
-30.6 / 18.1 / 29.0 s with the previous design). The designs run once per plan and are kept in the
-plan cache.
+2^11). The designs run once per plan and are kept in the plan cache (see
+[performance.md](performance.md) for measured design timings and leaf counts).
 
 A chunk is sized from its own design's final noise evaluation: see [Planning](#planning). A
 chunk that does not fit first prunes its seeds in slices, then narrows; on
@@ -161,8 +148,9 @@ measured):
 - searching: the final leaves of three runs (the one the engine fills, the
   one the writer writes and one waiting), at most `slice_spill_rows()` each,
   doubled for the growth of the vectors that collect them
-  (`EPCudaHostMemory`, `ep_cuda_host_memory`), then the candidate budget
-  `candidates.memory_gb`, which starts once the writer has drained.
+  (`EPCudaHostMemory`, `ep_cuda_host_memory`), plus the candidate budget
+  `candidates.memory_gb`: the writer reduces each run within it during the
+  sweep.
 
 A 2^26-sample circular search forecasts 0.65 GB loading (0.64 GB measured)
 and 0.88 GB searching without candidates (0.15 GB measured on noise). The
@@ -250,7 +238,7 @@ Differences from the CPU policy:
   `max_sugg` and the seed slices: a conservative-tile search can overload
   where the normal one does not.
   A cached `branch_max` is trusted on load: every input of the forecast is
-  part of the cache key, and a forecast change bumps the memory model
+  part of the cache key, and a forecast change bumps the cache
   version (replaying the forecast on every load cost ~0.4 s). If a
   minimum-width CUDA chunk cannot fit (after the group
   `branch_max` replan in [Width search](#width-search)), planning retries with
@@ -528,7 +516,7 @@ Give either explicit limits (`search.acc_*`, `search.jerk_*`) or a
 order = "jerk"          # "accel" | "jerk" | "snap" | "crackle"
 p_orb_min_tobs = 5.0    # or p_orb_min in seconds
 m_c_max = 10.0
-m_p_min = 1.2
+m_p_min = 1.4
 ```
 
 `f_min` and `f_max` are then intrinsic spin frequencies, widened by `v/c`.
@@ -759,9 +747,18 @@ The CUDA sweep writes owned host snapshots directly into the final HDF5
 chunk/run layout using one writer thread. Successful completion waits for all
 writes and propagates errors; interrupted files are not resumable. The CLI
 caches plans in `<outdir>/<prefix>_ep_plan.h5` by default. Set
-`output.use_plan_cache = false` or pass `--no-plan-cache` to disable automatic
-caching. Explicit cache paths retain strict validation; obsolete implicit
-caches are regenerated.
+`output.use_plan_cache = false` to disable automatic caching, or pass
+`--no-plan-cache` to plan without any cache, `output.plan_cache` included. A
+cache that no longer matches the search, or that another loki version wrote, is
+replanned and replaced. The exception is a cache you name (`--plan-cache` or
+`output.plan_cache`) that holds a plan for other resources: another backend,
+another `max_process_memory_gb` (on the CPU, less the candidate budget) or, on
+the CPU, another `nthreads`. It may serve other runs, so the search stops, names
+both sets and keeps the file; choose another `--plan-cache`, pass
+`--no-plan-cache`, or delete it. A CPU search can still use a CUDA plan that
+fits its memory, and the reverse. A cache that does not record these values is
+replaced; a named file that is not HDF5 never is. The file is written under a temporary name and renamed, so an
+interrupted run never leaves a partial cache.
 
 ## Choosing the limit and the search
 
@@ -807,17 +804,16 @@ planning when the candidate-enabled sweep overload is used, and so does a
 Taylor search without candidates that reduces its runs (`max_per_cell` not
 0, as by default). CLI dry runs,
 plan-only runs, cache preparation and execution use this same reservation.
-The legacy diagnostic-only API does not reserve a candidate index. Its CPU
-memory model now additionally covers a uint32 winning-width result per final
-leaf, up to `4 * max_sugg` bytes per worker. Memory-model version 12 invalidates
-older caches so this term cannot be omitted.
+The diagnostic-only API does not reserve a candidate index. Its CPU memory
+model includes one uint32 winning width per final leaf, up to `4 * max_sugg`
+bytes per worker.
 
 CUDA recovers final widths in batches using existing device index/score
 scratch, so it requires no additional problem-sized device allocation. The
 owned host result snapshot has one additional uint32 per leaf. At most three
 snapshots can coexist (the current producer, a pending payload and the active
 write), bounding this addition by `3 * 4 * capacity` bytes per seed slice of
-the chunk (a run of K slices merges up to K trees' final leaves). As before, CUDA's
+the chunk (a run of K slices merges up to K trees' final leaves). CUDA's
 search cap bounds device memory, and native host snapshots are outside it.
 The candidate graph has its separate host budget and starts after the writer
 has drained. EP source/provenance indexing is charged against that budget;

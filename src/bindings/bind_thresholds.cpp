@@ -9,7 +9,6 @@
 #include <vector>
 
 #include <pybind11/functional.h>
-#include <pybind11/iostream.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -21,7 +20,6 @@
 #include "pybind_utils.hpp"
 
 namespace loki {
-using search::PulsarSearchConfig;
 
 namespace py = pybind11;
 
@@ -316,7 +314,14 @@ void bind_thresholds(py::module_& m) {
         py::arg("score_mode")     = ScoreModeArg{"boxcar_glrt"},
         py::arg("double_profile") = py::none(),
         py::arg("wlse_tau_scale") = 1.0F,
-        py::arg("wlse_priors")    = std::vector<float>{});
+        py::arg("wlse_priors")    = std::vector<float>{},
+        R"doc(Monte Carlo of one fixed threshold per stage.
+
+As DynamicThresholdScheme.evaluate, without a scheme: ``thresholds`` and
+``branching_pattern`` have one entry per stage, and ``ntrials`` is the number
+of trials per stage. Returns one state (a structured array row) per stage.
+``seed=None`` draws a random one; a given seed gives the same result for the
+same thresholds and ntrials.)doc");
 }
 
 } // namespace loki

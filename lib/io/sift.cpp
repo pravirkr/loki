@@ -97,6 +97,20 @@ std::pair<SiftFile, std::string> read_file(const std::filesystem::path& path,
             "publish it first with `loki publish`)",
             path.string()));
     }
+    const auto root = file.getGroup("/");
+    const auto version =
+        optional_attribute<std::string>(root, "schema_version").value_or("");
+    if (version != "1" && !version.starts_with("1.")) {
+        throw std::invalid_argument(
+            fmt::format("'{}' has candidate schema version '{}'; this loki "
+                        "reads version 1",
+                        path.string(), version));
+    }
+    if (optional_attribute<int>(root, "complete").value_or(0) != 1) {
+        throw std::invalid_argument(
+            fmt::format("'{}' is an incomplete result file (complete is not 1)",
+                        path.string()));
+    }
     SiftFile out;
     out.path = path;
     std::string key;

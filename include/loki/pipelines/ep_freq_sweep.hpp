@@ -13,6 +13,7 @@
 #include "loki/common/types.hpp"
 #include "loki/io/observation.hpp"
 #include "loki/io/search_series.hpp"
+#include "loki/pipelines/result_hooks.hpp"
 #include "loki/search/candidates.hpp"
 #include "loki/search/configs.hpp"
 
@@ -101,6 +102,9 @@ public:
     /// Optional truth ephemeris for per-level injection tracking (Taylor basis
     /// only). When set, each run records `injection_trace` per level.
     void set_injection_truth(std::optional<algorithms::InjectionTruth> truth);
+
+    /// Callbacks of execute() that add metadata to its files.
+    void set_result_hooks(ResultHooks hooks);
 
     /// Retry postprocessing of a completed EP spool without searching again.
     /// With no override, snr_min is read from the saved search configuration.

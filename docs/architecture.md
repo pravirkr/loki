@@ -133,7 +133,7 @@ Domains are `algorithms`, `common`, `detection`, `io`, `pipelines`, `search`,
   device, and run on that device. In a build without a GPU backend they throw
   `throw_unavailable(..., kCUDA)`.
 - A public free function that is CPU-only by design (no `Exec`, e.g.
-  `MatchedFilter`, `append_snr_boxcar_3d_hits`) may be defined in its facade
+  `MatchedFilter`, `snr_boxcar_1d`) may be defined in its facade
   `.cpp`. Kernels it shares with a CPU engine go in a `lib/cpu/` header (e.g.
   `cpu/boxcar_kernels.hpp`).
 - Name GPU-only checks after `kGPUBackend` or the caller's `exec.backend`,
@@ -335,14 +335,19 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   `LOKI_FORCE_CURAND_RNG`. The CUDA `DynamicThresholdScheme` keys every trial
   on its stage, branch and trial index, so its results are reproducible per
   seed.
-- On the GPU, the CUDA EP search in the Fourier domain is not
-  bit-reproducible on real data: two identical
-  runs of a 2^26-sample jerk search (2026-11, L40) gave final-leaf S/N that
-  differed by up to 7.6e-6 (absolute, below 1e-6 relative), and so slightly
-  different leaf sets near `snr_min`; the cause has not been investigated.
-  Production needs statistical, not bit, reproducibility: the same
-  detections, with S/N within 1e-4 relative. Every other path is
-  deterministic for a fixed seed.
+- The CUDA EP search in the Fourier domain repeats bit for bit on the same
+  GPU, toolchain, build and configuration in Taylor searches, and in
+  circular-orbit searches whose tree never overflows. When a circular-orbit
+  search overflows, its result depends on scheduling: the crackle children
+  claim their output slots with an atomic counter
+  (`lib/cuda/circular_cuda.cu`), and the trim then keeps other leaves from run
+  to run. The strongest S/N agrees within 1e-5 relative, but the number of
+  detections varies. Leaves that tie exactly at the trimming cutoff also
+  claim slots atomically (`lib/cuda/prune_cuda.cu`); that case is not
+  characterised separately for Taylor searches. Nothing is bit-identical by
+  contract between two GPU models, or between the CPU and a GPU. Production
+  needs statistical, not bit, reproducibility: the same detections, with S/N
+  within 1e-4 relative. Every other path is deterministic for a fixed seed.
 - Preprocessing on the GPU is bit-identical to the CPU without a spectral
   zap. With one, the whole-series transforms run on cuFFT, so the output
   agrees with the CPU's at float level only (`docs/preprocessing.md`); the
@@ -352,8 +357,8 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   product, bit for bit, in any thread count. Ties are broken by S/N, then the
   frequency derivatives (lower first, frequency first), then the narrower
   duty cycle, then the larger `nbins`, then the identity `(run << 32) | leaf`
-  (`candidate_brighter`). A near-tie that run-to-run
-  jitter reverses can still change which leaf represents a cluster.
+  (`candidate_brighter`). A near-tie that an overflowing
+  circular-orbit search reverses can still change which leaf represents a cluster.
 - The CUDA `FFAFreqSweep` merges the last FFA level(s) on chip with the
   boxcar scorer. In the time domain this is bit-identical to storing the
   levels and calling `score_and_filter_cuda_d`
@@ -503,6 +508,9 @@ can still fail there:
 - In a file nvcc compiles, range-for over a braced list
   (`for (auto [a, b] : {std::pair{...}, ...})`) fails in nvcc < 12.6. Name
   the list (a `constexpr std::array`).
+- In a template that nvcc compiles, name the type of a designated initializer
+  passed to a function (`v.push_back(Ref{.score = s})`). nvcc 12.2 drops the
+  member names of `v.push_back({.score = s})`.
 - Keep host-only template code (pocketfft, large `std::` algorithms on
   `double`) out of the files nvcc compiles. nvcc 12.2 hits an internal
   compiler error on some of it; a CPU test goes in its own `*_t.cpp`, not in

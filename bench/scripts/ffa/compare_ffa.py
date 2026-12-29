@@ -20,10 +20,11 @@ import numpy as np
 
 def load(path: str) -> tuple[list[tuple], np.ndarray, list[str]]:
     with h5py.File(path, "r") as f:
-        params = f["param_sets"][...]
-        snr = f["snr"][...]
-        width = f["width"][...]
-        nbins = f["nbins"][...]
+        table = f["candidates"] if "candidates" in f else f
+        params = table["param_sets"][...]
+        snr = table["snr"][...]
+        width = table["width"][...]
+        nbins = table["nbins"][...]
         names = [str(n) for n in f.attrs["param_names"]]
     keys = [
         (*params[i].tolist(), int(nbins[i]), int(width[i])) for i in range(len(snr))

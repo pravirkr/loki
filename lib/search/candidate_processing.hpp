@@ -174,6 +174,10 @@ public:
     void set_expected_detections(std::size_t count) noexcept {
         m_expected_detections = count;
     }
+    /// The memory_gb that grouping needs if none of @p detections share a
+    /// track or a cluster.
+    [[nodiscard]] double
+    worst_case_memory_gb(std::size_t detections) const noexcept;
     std::uint64_t append(const Candidate& candidate);
     void finish();
     [[nodiscard]] std::uint64_t cluster_id(std::uint64_t provisional) const;
@@ -186,6 +190,14 @@ private:
         std::uint64_t parent{};
         std::uint64_t member_count{1}; // Meaningful on union-find roots only.
     };
+    // Both node/cluster vector reallocations, two tree indexes, union-find
+    // remapping and serialization scratch are covered conservatively.
+    static constexpr std::size_t kBytesPerNode =
+        8 * sizeof(Node) + 8 * sizeof(CandidateCluster) + 512;
+    // Includes old + new vector allocations during growth, map nodes, and
+    // harmonic/serialization scratch. The remaining half is reserved for I/O.
+    static constexpr std::size_t kBytesPerCluster =
+        8 * sizeof(CandidateCluster) + 256;
     std::uint64_t root(std::uint64_t node);
     std::uint64_t append_transitive(const Candidate& candidate);
     void finish_transitive();

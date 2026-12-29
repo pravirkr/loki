@@ -20,5 +20,5 @@ dependencies:
   - numpy>=2.0
   - h5py>=3.11
   - pip
-  - pytest
+  - pytest>=9.0
   - pytest-xdist

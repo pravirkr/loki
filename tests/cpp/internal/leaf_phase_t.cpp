@@ -16,8 +16,8 @@
 
 // leaf_phase must give the phase the search itself gives a leaf: the search's
 // ascend resolve on the leaf, against leaf_phase on the same leaf after the
-// search's report (gauge) step. The resolve's phase includes the leaf's own
-// delay d0, so it is f0 * d0 / c behind leaf_phase.
+// search's report (gauge) step. The resolve's phase is relative to the first
+// segment, the anchor.
 
 namespace {
 
@@ -46,17 +46,12 @@ check_against_resolve(std::vector<double> leaves,
                       std::pair<double, double> coord_cur) {
     const SizeType stride   = (n_params + 2) * 2;
     const SizeType n_leaves = leaves.size() / stride;
-    std::vector<double> f0(n_leaves);
-    std::vector<double> d0(n_leaves);
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        f0[i] = leaves[(i * stride) + ((n_params + 1) * 2)];
-        d0[i] = leaves[(i * stride) + (n_params * 2)];
-    }
     loki::core::poly_taylor_report_batch(leaves, coord_cur, n_leaves, n_params);
     std::vector<LeafModel> models;
     for (SizeType i = 0; i < n_leaves; ++i) {
         const std::span<const double> leaf(leaves.data() + (i * stride),
                                            stride);
+        double anchor = 0.0;
         for (SizeType s = 0; s < segments.size(); ++s) {
             const std::vector<double> times{segments[s].first};
             std::vector<double> phase(1);
@@ -64,8 +59,9 @@ check_against_resolve(std::vector<double> leaves,
                 leaf, n_params, times, coord_cur.first, phase, kSignificant);
             if (s == 0) {
                 models.push_back(model);
+                anchor = phase[0];
             }
-            const double cycles = phase[0] - (f0[i] * d0[i] / kC);
+            const double cycles = phase[0] - anchor;
             const double bins =
                 (cycles - std::floor(cycles)) * static_cast<double>(kNbins);
             INFO("leaf " << i << " segment " << s << " n_params " << n_params);

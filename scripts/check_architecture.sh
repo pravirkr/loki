@@ -169,6 +169,14 @@ for h in $(find include/loki -mindepth 2 -name '*.hpp'); do
             grep -vxE "namespace ($ok) \{.*")
 done
 
+# 4b. loki.hpp exports every public header but handle_access.hpp, which only
+#     the library's own tests and tools use.
+section "loki.hpp includes every public header"
+for h in $(cd include && find loki -mindepth 2 -name '*.hpp' | sort); do
+    [[ $h == loki/utils/handle_access.hpp ]] && continue
+    grep -qF "#include \"$h\"" include/loki/loki.hpp || fail "$h: not in loki.hpp"
+done
+
 # 5. Every public header compiles on its own (rule 1).
 if [[ "${SKIP_COMPILE:-0}" != 1 ]]; then
     section "public headers compile standalone"

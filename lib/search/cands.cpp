@@ -140,7 +140,7 @@ HighFive::CompoundType create_compound_prune_timer_stats() {
         {"shift_add", HighFive::create_datatype<float>()},
         {"score", HighFive::create_datatype<float>()},
         {"transform", HighFive::create_datatype<float>()},
-        {"threshold", HighFive::create_datatype<float>()},
+        {"batch_add", HighFive::create_datatype<float>()},
         {"rfi", HighFive::create_datatype<float>()},
     };
 }
@@ -741,13 +741,13 @@ void FFAResultWriter::ensure_datasets(SizeType n_params) {
     const HighFive::DataSpace width_space({0},
                                           {HighFive::DataSpace::UNLIMITED});
     h5_file().createDataSet("width", width_space,
-                            HighFive::create_datatype<std::uint16_t>(),
+                            HighFive::create_datatype<std::uint32_t>(),
                             row_props);
 
     const HighFive::DataSpace nbins_space({0},
                                           {HighFive::DataSpace::UNLIMITED});
     h5_file().createDataSet("nbins", nbins_space,
-                            HighFive::create_datatype<std::uint16_t>(),
+                            HighFive::create_datatype<std::uint32_t>(),
                             row_props);
 
     h5_file().createDataSet("detection_id", snr_space,
@@ -757,9 +757,11 @@ void FFAResultWriter::ensure_datasets(SizeType n_params) {
 }
 
 FFAResultMetadata::FFAResultMetadata(const search::FFASearchConfig& cfg,
-                                     std::string_view config_toml)
+                                     std::string_view config_toml,
+                                     std::string_view backend)
     : param_names(cfg.get_param_names()),
       config_toml(config_toml),
+      backend(backend),
       tsamp(cfg.get_tsamp()),
       nsamps(cfg.get_nsamps()),
       tobs(cfg.get_tobs()),
@@ -784,10 +786,14 @@ void FFAResultWriter::write_metadata(const FFAResultMetadata& metadata) {
     }
     ensure_datasets(metadata.param_names.size());
 
-    h5_file().createAttribute("ffa_version", "0.1.0-cpp");
+    h5_file().createAttribute("ffa_version",
+                              std::string(LOKI_PRODUCER_VERSION));
     h5_file().createAttribute("complete", 0);
     h5_file().createAttribute("param_names", metadata.param_names);
     h5_file().createAttribute("config_toml", metadata.config_toml);
+    if (!metadata.backend.empty()) {
+        h5_file().createAttribute("backend", metadata.backend);
+    }
     h5_file().createAttribute("tsamp", metadata.tsamp);
     h5_file().createAttribute("nsamps", metadata.nsamps);
     h5_file().createAttribute("tobs", metadata.tobs);
@@ -867,8 +873,8 @@ void FFAResultWriter::write_regions(std::span<const FFASearchConfig> configs) {
 void FFAResultWriter::write_results(
     std::span<const double> param_sets,
     std::span<const float> scores,
-    std::span<const std::uint16_t> widths_bins,
-    std::span<const std::uint16_t> nbins,
+    std::span<const std::uint32_t> widths_bins,
+    std::span<const std::uint32_t> nbins,
     SizeType n_param_sets,
     SizeType n_params,
     std::span<const std::uint64_t> detection_ids) {
@@ -912,9 +918,9 @@ void FFAResultWriter::write_results(
               HighFive::create_datatype<std::uint64_t>());
     append_1d("snr", scores.data(), HighFive::create_datatype<float>());
     append_1d("width", widths_bins.data(),
-              HighFive::create_datatype<std::uint16_t>());
+              HighFive::create_datatype<std::uint32_t>());
     append_1d("nbins", nbins.data(),
-              HighFive::create_datatype<std::uint16_t>());
+              HighFive::create_datatype<std::uint32_t>());
 
     auto param_dset     = h5_file().getDataSet("param_sets");
     const auto old_dims = param_dset.getSpace().getDimensions();
@@ -1004,11 +1010,11 @@ void PruneResultWriter::write_metadata(
     const std::scoped_lock lock(m_hdf5_mutex);
 
     HighFive::File file = open_file();
-    if (file.exist("pruning_version")) {
+    if (file.hasAttribute("pruning_version")) {
         throw std::runtime_error("Metadata already exists in file. Use "
                                  "append mode or new file.");
     }
-    file.createAttribute("pruning_version", "1.0.0-cpp");
+    file.createAttribute("pruning_version", std::string(LOKI_PRODUCER_VERSION));
     file.createAttribute("param_names", param_names);
     file.createAttribute("nsegments", nsegments);
     file.createAttribute("max_sugg", max_sugg);
@@ -1349,7 +1355,8 @@ void PruneResultWriter::write_run_group(
         throw std::runtime_error(
             fmt::format("Run name {} already exists.", run_name));
     }
-    HighFive::Group run_group = runs_group.createGroup(std::string(run_name));
+    HighFive::Group run_group = runs_group.createGroup(
+        std::string(run_name), io::detail::run_group_props());
 
     run_group.createAttribute("total_pruning_gflops", total_pruning_gflops);
 
@@ -1377,9 +1384,8 @@ void PruneResultWriter::write_run_group(
         .width = std::nullopt,
     };
 
-    run_group.createDataSet(
-        "snail_scheme", snail_scheme,
-        io::detail::small_table_props({snail_scheme.size()}));
+    run_group.createDataSet("snail_scheme", snail_scheme,
+                            io::detail::small_table_props(snail_scheme));
     if (write_widths) {
         ds.width =
             run_group.createDataSet("width", HighFive::DataSpace({n_leaves}),
@@ -1387,20 +1393,18 @@ void PruneResultWriter::write_run_group(
     }
     write_rows(ds);
     if (!level_stats.empty()) {
-        run_group.createDataSet(
-            "level_stats", level_stats,
-            io::detail::small_table_props({level_stats.size()}));
+        run_group.createDataSet("level_stats", level_stats,
+                                io::detail::small_table_props(level_stats));
     }
     if (!pstats.get_circular_counts().empty()) {
         const auto& circular = pstats.get_circular_counts();
-        run_group.createDataSet(
-            "level_stats_circular", circular,
-            io::detail::small_table_props({circular.size()}));
+        run_group.createDataSet("level_stats_circular", circular,
+                                io::detail::small_table_props(circular));
     }
     if (!pstats.get_injection_trace().empty()) {
         const auto& trace = pstats.get_injection_trace();
         run_group.createDataSet("injection_trace", trace,
-                                io::detail::small_table_props({trace.size()}));
+                                io::detail::small_table_props(trace));
     }
     if (!timer_stats.empty()) {
         run_group.createDataSet("timer_stats", timer_stats);

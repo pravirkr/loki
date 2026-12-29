@@ -20,6 +20,7 @@ def _write(
 ):
     with h5py.File(path, "w") as h:
         h.attrs["schema_version"] = "1.0"
+        h.attrs["complete"] = 1
         if n_trials is not None:
             h.create_group("search").attrs["n_trials"] = float(n_trials)
         obs = h.create_group("observation")

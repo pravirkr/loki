@@ -128,11 +128,11 @@ template <typename FoldType> struct LateArchive {
             refs.reserve(total);
             for (SizeType i = 0; i < n_dst; ++i) {
                 refs.push_back(
-                    {.score = dst.scores[i], .from_src = false, .idx = i});
+                    Ref{.score = dst.scores[i], .from_src = false, .idx = i});
             }
             for (SizeType i = 0; i < n_src; ++i) {
                 refs.push_back(
-                    {.score = src.scores[i], .from_src = true, .idx = i});
+                    Ref{.score = src.scores[i], .from_src = true, .idx = i});
             }
             const auto leaf_ptr = [&](const Ref& r) noexcept {
                 return (r.from_src ? src.leaves.data() : dst.leaves.data()) +

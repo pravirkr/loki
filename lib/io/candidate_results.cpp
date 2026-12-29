@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <queue>
@@ -139,11 +140,10 @@ void copy_object(const HighFive::File& source,
 template <typename Source, typename Target>
 void copy_attributes(const Source& source,
                      const Target& target,
-                     bool skip_selection_counts = false) {
+                     std::initializer_list<std::string_view> skip = {}) {
     for (const auto& name : source.listAttributeNames()) {
         if (target.hasAttribute(name) ||
-            (skip_selection_counts &&
-             (name == "n_clusters" || name == "n_candidates"))) {
+            std::ranges::find(skip, name) != skip.end()) {
             continue;
         }
         const auto attr  = source.getAttribute(name);
@@ -162,8 +162,12 @@ void copy_attributes(const Source& source,
             rd < 0 ? -1 : H5Awrite(dst, type.getId(), data.data());
         if (H5Tdetect_class(type.getId(), H5T_VLEN) > 0 ||
             H5Tis_variable_str(type.getId()) > 0) {
+#if H5_VERSION_GE(1, 12, 0)
+            H5Treclaim(type.getId(), space.getId(), H5P_DEFAULT, data.data());
+#else
             H5Dvlen_reclaim(type.getId(), space.getId(), H5P_DEFAULT,
                             data.data());
+#endif
         }
         H5Aclose(dst);
         if (wr < 0) {
@@ -304,7 +308,8 @@ void copy_ep_chunks(const HighFive::File& raw,
                 }
                 const auto& reduction = reductions[found->second];
                 const auto src_run    = raw.getGroup(run_path);
-                auto dst_run          = dst_runs.createGroup(run);
+                auto dst_run =
+                    dst_runs.createGroup(run, detail::run_group_props());
                 for (const auto& object : src_run.listObjectNames()) {
                     if (object != "leaf_index" &&
                         std::ranges::find(kLeafDatasets, object) ==
@@ -372,8 +377,8 @@ std::vector<Candidate> read_candidates(const HighFive::File& file,
                                        std::size_t nparams) {
     std::vector<Candidate> records(count);
     auto scores = read_rows<float>(file, "snr", start, count);
-    auto widths = read_rows<std::uint16_t>(file, "width", start, count);
-    auto bins   = read_rows<std::uint16_t>(file, "nbins", start, count);
+    auto widths = read_rows<std::uint32_t>(file, "width", start, count);
+    auto bins   = read_rows<std::uint32_t>(file, "nbins", start, count);
     auto ids    = read_rows<std::uint64_t>(file, "detection_id", start, count);
     std::vector<double> params(count * nparams);
     if (count != 0) {
@@ -449,7 +454,8 @@ std::vector<EPSource> ep_sources(const HighFive::File& file,
         const auto path  = "chunks/" + chunk_name;
         const auto chunk = file.getGroup(path);
         if (!chunk.exist("runs")) {
-            throw std::invalid_argument("EP spool is missing completed runs");
+            // A chunk without runs has no leaves (the spool is complete).
+            continue;
         }
         std::uint64_t chunk_id = 0;
         chunk.getAttribute("chunk_id").read(chunk_id);
@@ -706,24 +712,25 @@ void write_zap_windows(HighFive::Group& group,
                           search::CandidateOptions::kZapWindowRatioMax);
 }
 
+/// Writes the columns of one table. `/detections` has only those of a trial;
+/// @p clusters adds those of a cluster (`/clusters`, `/candidates`).
 class TableWriter {
 public:
     TableWriter(HighFive::Group group,
                 std::size_t nparams,
                 std::size_t batch_size,
-                const search::detail::ZapWindowIndex& zap_windows)
+                const search::detail::ZapWindowIndex& zap_windows,
+                bool clusters)
         : m_group(std::move(group)),
           m_nparams(nparams),
-          m_zap_windows(&zap_windows) {
+          m_zap_windows(&zap_windows),
+          m_clusters(clusters) {
         m_batch.reserve(batch_size);
         m_ids.reserve(batch_size);
         m_limit = batch_size;
         for (const auto* name : {"f0", "f1", "f2", "duty_cycle"}) {
             create<double>(name);
         }
-        create<double>("phase_extent");
-        m_group.getDataSet("phase_extent")
-            .createAttribute("units", std::string("cycles"));
         create<float>("snr");
         for (const auto* name :
              {"width", "nbins", "source_region", "source_index"}) {
@@ -731,11 +738,16 @@ public:
         }
         create<std::uint64_t>("id");
         create<std::uint64_t>("cluster_id");
-        create<std::uint64_t>("member_count");
-        create<std::int64_t>("parent_cluster_id");
-        create<std::uint32_t>("harmonic_numerator");
-        create<std::uint32_t>("harmonic_denominator");
-        create<std::uint8_t>("selected");
+        if (m_clusters) {
+            create<double>("phase_extent");
+            m_group.getDataSet("phase_extent")
+                .createAttribute("units", std::string("cycles"));
+            create<std::uint64_t>("member_count");
+            create<std::int64_t>("parent_cluster_id");
+            create<std::uint32_t>("harmonic_numerator");
+            create<std::uint32_t>("harmonic_denominator");
+            create<std::uint8_t>("selected");
+        }
         create<std::uint8_t>("has_parameter_errors");
         create<std::uint8_t>("outside_prior");
         create<std::uint8_t>("leaf_basis");
@@ -786,8 +798,6 @@ public:
         column<double>("duty_cycle", [](const auto& c) {
             return c.representative.duty_cycle();
         });
-        column<double>("phase_extent",
-                       [](const auto& c) { return c.phase_extent; });
         column<float>("snr",
                       [](const auto& c) { return c.representative.snr; });
         column<std::uint32_t>(
@@ -802,18 +812,9 @@ public:
         });
         column<std::uint64_t>(
             "id", [](const auto& c) { return c.representative.id; });
-        column<std::uint64_t>("member_count",
-                              [](const auto& c) { return c.member_count; });
-        column<std::int64_t>("parent_cluster_id",
-                             [](const auto& c) { return c.parent_cluster_id; });
-        column<std::uint32_t>("harmonic_numerator", [](const auto& c) {
-            return c.harmonic_numerator;
-        });
-        column<std::uint32_t>("harmonic_denominator", [](const auto& c) {
-            return c.harmonic_denominator;
-        });
-        column<std::uint8_t>("selected",
-                             [](const auto& c) { return c.selected ? 1 : 0; });
+        if (m_clusters) {
+            flush_cluster_columns();
+        }
         column<std::uint8_t>("has_parameter_errors", [](const auto& c) {
             return c.representative.has_parameter_errors ? 1 : 0;
         });
@@ -858,6 +859,22 @@ public:
     }
 
 private:
+    void flush_cluster_columns() {
+        column<double>("phase_extent",
+                       [](const auto& c) { return c.phase_extent; });
+        column<std::uint64_t>("member_count",
+                              [](const auto& c) { return c.member_count; });
+        column<std::int64_t>("parent_cluster_id",
+                             [](const auto& c) { return c.parent_cluster_id; });
+        column<std::uint32_t>("harmonic_numerator", [](const auto& c) {
+            return c.harmonic_numerator;
+        });
+        column<std::uint32_t>("harmonic_denominator", [](const auto& c) {
+            return c.harmonic_denominator;
+        });
+        column<std::uint8_t>("selected",
+                             [](const auto& c) { return c.selected ? 1 : 0; });
+    }
     template <typename T> void create(const std::string& name) {
         HighFive::DataSetCreateProps props;
         props.add(HighFive::Chunking({m_limit}));
@@ -885,6 +902,7 @@ private:
     HighFive::Group m_group;
     std::size_t m_nparams;
     const search::detail::ZapWindowIndex* m_zap_windows;
+    bool m_clusters;
     std::size_t m_limit{};
     std::size_t m_rows{};
     std::vector<CandidateCluster> m_batch;
@@ -926,12 +944,31 @@ void check_reduced_run(const HighFive::Group& run,
     }
 }
 
+/// Warns, before the slow grouping and writing, that nothing reduces a large
+/// number of trials.
+void warn_if_unreduced(const search::CandidateOptions& options,
+                       std::uint64_t n_detections) {
+    constexpr std::uint64_t kManyDetections = 100'000;
+    if (options.max_per_cell == 0 && n_detections > kManyDetections) {
+        spdlog::warn(
+            "{} detections and max_per_cell = 0, which keeps them all: "
+            "grouping "
+            "can take minutes to hours and much memory, and the result can "
+            "reach gigabytes. Pass --max-per-cell 32 ([candidates] "
+            "max_per_cell) to "
+            "keep the strongest trials of each frequency cell, or raise the "
+            "S/N threshold",
+            n_detections);
+    }
+}
+
 void publish_candidate_results(const std::filesystem::path& spool,
                                const std::filesystem::path& output,
                                const ObservationMetadata& observation,
                                const search::CandidateOptions& options,
                                bool ep,
-                               double snr_min) {
+                               double snr_min,
+                               const ResultFinalizer& finalize) {
     options.validate();
     observation.validate();
     const auto started = std::chrono::steady_clock::now();
@@ -1099,6 +1136,7 @@ void publish_candidate_results(const std::filesystem::path& spool,
         }
     } else {
         const auto count = raw.getDataSet("snr").getDimensions()[0];
+        warn_if_unreduced(options, count);
         progress.phase("reading and sorting detections", count);
         for (std::size_t start = 0; start < count; start += batch) {
             progress.poke();
@@ -1109,6 +1147,9 @@ void publish_candidate_results(const std::filesystem::path& spool,
         }
     }
     drain(nullptr);
+    if (ep) {
+        warn_if_unreduced(options, nrows);
+    }
     const std::uint64_t cell_dropped =
         (cap ? cap->dropped() : 0) + spool_cell_dropped;
     dominated += spool_dominated;
@@ -1116,6 +1157,14 @@ void publish_candidate_results(const std::filesystem::path& spool,
     progress.phase("merging sorted runs", 0);
     const auto sorted = sort.finish();
     processor.set_expected_detections(nrows);
+    const bool singleton_stream = !options.cluster && !options.flag_harmonics;
+    if (const double worst_gb = processor.worst_case_memory_gb(nrows);
+        !singleton_stream && worst_gb > options.memory_gb) {
+        spdlog::warn("Grouping {} detections can need up to {:.2f} GB, above "
+                     "candidate memory_gb = {:.2f}: if it runs out, publish "
+                     "the kept spool again with a larger budget",
+                     nrows, worst_gb, options.memory_gb);
+    }
     // The atomic publication file must live beside the destination, even if
     // scratch sorting is explicitly placed on another filesystem.
     ScratchDirectory publication(output.parent_path().empty()
@@ -1139,10 +1188,11 @@ void publish_candidate_results(const std::filesystem::path& spool,
                                    std::string("kinematic_taylor"));
             result.createAttribute(
                 "parameter_order",
-                "descending kinematic derivative, frequency last");
-            result.createAttribute("parameter_units",
-                                   "frequency Hz; acceleration m/s^2; jerk "
-                                   "m/s^3; higher orders m/s^k");
+                std::string("descending kinematic derivative, frequency last"));
+            result.createAttribute(
+                "parameter_units",
+                std::string("frequency Hz; acceleration m/s^2; "
+                            "jerk m/s^3; higher orders m/s^k"));
             result.createAttribute("n_detections",
                                    static_cast<std::uint64_t>(nrows));
             result.createAttribute("n_cell_dropped", cell_dropped);
@@ -1174,8 +1224,6 @@ void publish_candidate_results(const std::filesystem::path& spool,
             config.createAttribute("dominance_kappa", options.dominance_kappa);
             config.createAttribute("max_candidates", options.max_candidates);
             config.createAttribute("memory_gb", options.memory_gb);
-            config.createAttribute("temporary_directory",
-                                   options.temporary_directory.string());
             auto obs = result.createGroup("observation");
             if (observation.dm) {
                 obs.createAttribute("dm", *observation.dm);
@@ -1211,7 +1259,21 @@ void publish_candidate_results(const std::filesystem::path& spool,
             result.createAttribute("tobs", tobs);
             result.createAttribute("tsamp", tsamp);
             auto search_group = result.createGroup("search");
-            copy_attributes(raw.getGroup("/"), search_group);
+            // How the search was run stays at the root, as in its own result.
+            copy_attributes(
+                raw.getGroup("/"), search_group,
+                {"config_effective", "command_line", "loki_version"});
+            for (const char* name :
+                 {"config_effective", "command_line", "loki_version"}) {
+                if (raw.hasAttribute(name)) {
+                    result.createAttribute(
+                        name, raw.getAttribute(name).read<std::string>());
+                }
+            }
+            if (raw.hasAttribute("backend")) {
+                result.createAttribute(
+                    "backend", raw.getAttribute("backend").read<std::string>());
+            }
             if (raw.exist("regions")) {
                 copy_object(raw, "regions", search_group, "regions");
             }
@@ -1221,7 +1283,8 @@ void publish_candidate_results(const std::filesystem::path& spool,
             if (ep) {
                 copy_ep_chunks(raw, result, progress, sources, reductions,
                                options, snr_min);
-                copy_attributes(raw.getGroup("/"), result, true);
+                copy_attributes(raw.getGroup("/"), result,
+                                {"n_clusters", "n_candidates"});
                 search::write_harvested(result);
                 config.createAttribute("snr_min", snr_min);
                 config.createAttribute(
@@ -1248,19 +1311,17 @@ void publish_candidate_results(const std::filesystem::path& spool,
             }
             // Raw rows are written in sorted order, so membership is appended
             // sequentially without an in-memory mapping of every detection.
-            auto detection_group = options.retain_detections
-                                       ? result.createGroup("detections")
-                                       : result.createGroup("_discarded");
             const search::detail::ZapWindowIndex zap_windows(
                 options.zap_windows);
-            TableWriter detections(detection_group, nparams, batch,
-                                   zap_windows);
+            std::optional<TableWriter> detections;
+            if (options.retain_detections) {
+                detections.emplace(result.createGroup("detections"), nparams,
+                                   batch, zap_windows, /*clusters=*/false);
+            }
             TableWriter clusters(result.createGroup("clusters"), nparams, batch,
-                                 zap_windows);
+                                 zap_windows, /*clusters=*/true);
             TableWriter candidates(result.createGroup("candidates"), nparams,
-                                   batch, zap_windows);
-            const bool singleton_stream =
-                !options.cluster && !options.flag_harmonics;
+                                   batch, zap_windows, /*clusters=*/true);
             progress.phase(singleton_stream ? "writing detections"
                                             : "clustering detections",
                            nrows);
@@ -1283,15 +1344,14 @@ void publish_candidate_results(const std::filesystem::path& spool,
                     } else {
                         id = processor.append(c);
                     }
-                    if (options.retain_detections) {
-                        detections.append(CandidateCluster{.representative = c},
-                                          id);
+                    if (detections) {
+                        detections->append(
+                            CandidateCluster{.representative = c}, id);
                     }
                 }
             }
-            detections.flush();
-            if (!options.retain_detections) {
-                result.unlink("_discarded");
+            if (detections) {
+                detections->flush();
             }
             if (!singleton_stream) {
                 progress.phase("finishing clusters", 0);
@@ -1330,19 +1390,11 @@ void publish_candidate_results(const std::filesystem::path& spool,
             candidates.flush();
             result.createAttribute("n_clusters", cluster_count);
             result.createAttribute("n_candidates", selected);
-            // Transitional aliases refer to SELECTED candidates, never raw
-            // detections. Existing recovery/summary readers remain useful.
-            for (const auto* name : {"snr", "param_sets", "width", "nbins"}) {
-                const auto target = std::string("candidates/") + name;
-                if (H5Lcreate_hard(result.getId(), target.c_str(),
-                                   result.getId(), name, H5P_DEFAULT,
-                                   H5P_DEFAULT) < 0) {
-                    throw std::runtime_error(
-                        "cannot create candidate compatibility alias");
-                }
-            }
             result.getAttribute("complete").write(1);
             result.flush();
+        }
+        if (finalize) {
+            finalize(publish);
         }
         std::filesystem::rename(publish, output);
     } catch (...) {
@@ -1364,15 +1416,18 @@ void publish_candidate_results(const std::filesystem::path& spool,
 void write_candidate_results(const std::filesystem::path& spool,
                              const std::filesystem::path& output,
                              const ObservationMetadata& observation,
-                             const search::CandidateOptions& options) {
-    publish_candidate_results(spool, output, observation, options, false, 0);
+                             const search::CandidateOptions& options,
+                             const ResultFinalizer& finalize) {
+    publish_candidate_results(spool, output, observation, options, false, 0,
+                              finalize);
 }
 
 void write_ep_candidate_results(const std::filesystem::path& spool,
                                 const std::filesystem::path& output,
                                 const ObservationMetadata& observation,
                                 const search::CandidateOptions& options,
-                                std::optional<double> snr_min) {
+                                std::optional<double> snr_min,
+                                const ResultFinalizer& finalize) {
     if (!snr_min) {
         const HighFive::File raw(spool.string(), HighFive::File::ReadOnly);
         double saved = 7;
@@ -1384,6 +1439,6 @@ void write_ep_candidate_results(const std::filesystem::path& spool,
             "EP candidate S/N minimum must be finite and non-negative");
     }
     publish_candidate_results(spool, output, observation, options, true,
-                              *snr_min);
+                              *snr_min, finalize);
 }
 } // namespace loki::io::detail

@@ -107,7 +107,7 @@ void write_ffa_toml(const std::filesystem::path& path,
         return 0.0F;
     }
     const HighFive::File file(result_h5.string(), HighFive::File::ReadOnly);
-    if (!file.exist("snr") || !file.exist("param_sets")) {
+    if (!file.exist("candidates")) {
         return 0.0F;
     }
     std::vector<std::string> param_names;
@@ -115,9 +115,9 @@ void write_ffa_toml(const std::filesystem::path& path,
         file.getAttribute("param_names").read(param_names);
     }
     std::vector<float> snrs;
-    file.getDataSet("snr").read(snrs);
+    file.getDataSet("candidates/snr").read(snrs);
     std::vector<std::vector<double>> param_rows;
-    file.getDataSet("param_sets").read(param_rows);
+    file.getDataSet("candidates/param_sets").read(param_rows);
     if (snrs.size() != param_rows.size()) {
         return 0.0F;
     }
@@ -165,11 +165,11 @@ void write_ffa_toml(const std::filesystem::path& path,
         return 0.0F;
     }
     const HighFive::File file(result_h5.string(), HighFive::File::ReadOnly);
-    if (!file.exist("snr")) {
+    if (!file.exist("candidates")) {
         return 0.0F;
     }
     std::vector<float> snrs;
-    file.getDataSet("snr").read(snrs);
+    file.getDataSet("candidates/snr").read(snrs);
     if (snrs.empty()) {
         return 0.0F;
     }

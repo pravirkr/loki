@@ -79,40 +79,6 @@ constexpr SizeType ep_cuda_batch_for_nbins(SizeType nbins,
     return std::min(max_batch, wanted);
 }
 
-/// Version of this model. Bump it with every change to the formulas and to
-/// the branching forecast (a cached branch_max is trusted on load): plan
-/// caches store it and are rejected when it differs.
-///  3: CUDA policy (EPMemoryKind), transient FFA scratch of the CUDA model.
-///  4: the Kadane scorer is fused too, so it no longer keeps the irfft scratch.
-///  5: shared FFA/tree arena, branch lookahead and score-only overflow.
-///  6: bounded canonical shift-add scratch for fused overflow recomputation.
-///  7: remove branch lookahead after the SNR-10 timing regression.
-///  9: no cuFFT: the CUDA reserve is 0.5 GiB for any number of FFT sizes.
-/// 10: CPU pruning scores in fused tiles: no irfft scratch per worker.
-/// 11: ring capacity from the margin-inflated live forecast, rounded up to a
-///     multiple of kEPRingGranularity (was bit_ceil).
-/// 12: final winning-width reporting, uint32 per surviving CPU leaf.
-/// 13: CPU Fourier phase-step table included in transient FFA bytes.
-/// 14: CUDA RFI control without harvesting does not count harvest staging.
-/// 15: branch_max is the forecast's worst leaf, without a floor of 32;
-///     the CUDA batch of a chunk is kEPCudaBatchWork / nbins.
-/// 16: seed slices: the tree holds the largest slice; a CPU worker also
-///     holds the final leaves of a run's finished slices.
-/// 17: a chunk group starts at the branch_max of a minimum chunk that only
-///     fails by raising it (see plan_chunks).
-/// 18: a region's leftover below a quarter of the chunk above it is split
-///     evenly with that chunk instead of planned as a sliver.
-/// 19: that split happens only when both halves fit (the upper half is no
-///     longer placed alone); a minimum chunk snapped to its region's start
-///     keeps the minimum width's slice allowance; the CUDA batch is halved
-///     when the replanned sweep does not fit.
-/// 20: the circular forecast no longer halves a frequency's branching at its
-///     first snap split.
-/// 21: symmetric zero-centred derivative ranges use odd grid counts (keeping
-///     zero on a cell centre) and EP branching uses kBranchShiftRelTol to
-///     avoid 2^7 vs 3^4 frequency-split bifurcation.
-constexpr std::uint32_t kEPMemoryModelVersion = 21U;
-
 /// Worst-case size of the per-run harvest store (see PruneRFIConfig).
 /// Normalised: all fields are zero/false when harvesting is disabled.
 struct EPHarvestBound {

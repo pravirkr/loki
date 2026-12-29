@@ -40,6 +40,10 @@ void poly_chebyshev_resolve_batch(std::span<const double> leaves_branch,
                                   SizeType n_leaves,
                                   SizeType n_params);
 
+/// Resolves every segment visited so far, to refold the leaves. The phases are
+/// relative to the first one, the anchor, as in poly_chebyshev_resolve_batch():
+/// segments added after a mid-run ascend stay aligned with the refolded
+/// profile.
 void poly_chebyshev_ascend_resolve_batch(
     std::span<const double> leaves_branch,
     std::span<SizeType> param_indices,

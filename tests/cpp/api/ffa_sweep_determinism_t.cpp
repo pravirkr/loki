@@ -24,16 +24,14 @@ namespace {
 std::vector<float> read_snr(const std::filesystem::path& path) {
     const HighFive::File file(path.string(), HighFive::File::ReadOnly);
     std::vector<float> snr;
-    if (file.exist("snr")) {
-        file.getDataSet("snr").read(snr);
-    }
+    file.getDataSet("candidates/snr").read(snr);
     return snr;
 }
 
 std::vector<double> read_param_sets_flat(const std::filesystem::path& path) {
     const HighFive::File file(path.string(), HighFive::File::ReadOnly);
     std::vector<std::vector<double>> rows;
-    file.getDataSet("param_sets").read(rows);
+    file.getDataSet("candidates/param_sets").read(rows);
     std::vector<double> flat;
     for (const auto& row : rows) {
         flat.insert(flat.end(), row.begin(), row.end());

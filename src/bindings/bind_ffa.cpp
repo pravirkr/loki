@@ -5,7 +5,6 @@
 #include <utility>
 
 #include <pybind11/functional.h>
-#include <pybind11/iostream.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -20,7 +19,6 @@
 namespace loki {
 using pipelines::FFAFreqSweep;
 using search::FFASearchConfig;
-using search::PulsarSearchConfig;
 
 namespace py = pybind11;
 

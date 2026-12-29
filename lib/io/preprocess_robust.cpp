@@ -955,6 +955,11 @@ birdie_ranges(std::span<const Birdie> birdies, double t_obs, SizeType nf) {
     out.reserve(birdies.size());
     const double max_bin = static_cast<double>(nf - 1);
     for (const auto& bd : birdies) {
+        // Otherwise the harmonics below would not end.
+        if (!utils::is_finite(bd.freq) || !(bd.freq > 0.0) ||
+            !utils::is_finite(bd.width) || bd.width < 0.0) {
+            throw std::invalid_argument("birdies need freq > 0 and width >= 0");
+        }
         const SizeType limit = bd.harmonics == 0
                                    ? std::numeric_limits<SizeType>::max()
                                    : bd.harmonics;

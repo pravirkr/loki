@@ -4,7 +4,6 @@
 #include <string_view>
 #include <vector>
 
-#include <pybind11/iostream.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <spdlog/spdlog.h>
@@ -26,7 +25,6 @@ PYBIND11_MODULE(libloki, m) {
     // comes from here, so a build on PYTHONPATH needs no install.
     m.attr("__version__") = LOKI_VERSION;
 
-    py::add_ostream_redirect(m, "ostream_redirect");
     // A long call stopped by Ctrl-C (see LongCall in pybind_utils.hpp).
     // NOLINTNEXTLINE(performance-unnecessary-value-param): pybind11's signature
     py::register_exception_translator([](std::exception_ptr p) {

@@ -9,7 +9,7 @@ if(LOKI_LIBRARY_CXX_SOURCES STREQUAL "")
 endif()
 set(LOKI_LIBRARY_ALL_SOURCES ${LOKI_LIBRARY_CXX_SOURCES})
 
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   file(GLOB LOKI_LIBRARY_CUDA_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cuda/*.cu)
   if(LOKI_LIBRARY_CUDA_SOURCES STREQUAL "")
     message(
@@ -34,13 +34,18 @@ add_library(${LOKI_LIBRARY_NAME} ${LOKI_LIBRARY_ALL_SOURCES})
 add_library(${PROJECT_NAME}::${LOKI_LIBRARY_NAME} ALIAS ${LOKI_LIBRARY_NAME})
 
 target_compile_features(${LOKI_LIBRARY_NAME} PUBLIC cxx_std_20)
+# A 0.x minor release may change the ABI, so the soname holds both numbers.
+set_target_properties(
+  ${LOKI_LIBRARY_NAME}
+  PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+)
 
 # The backend macros are PRIVATE: they only select which engines the facades
 # can build. Installed headers are identical in every build; callers ask
 # loki::available_backends() at run time. LOKI_ENABLE_GPU marks "a GPU backend
 # is compiled in"; LOKI_ENABLE_CUDA names which one.
 set(LOKI_BACKEND_DEFINITIONS "")
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   list(APPEND LOKI_BACKEND_DEFINITIONS LOKI_ENABLE_CUDA LOKI_ENABLE_GPU)
 endif()
 set(LOKI_BACKEND_DEFINITIONS
@@ -49,11 +54,10 @@ set(LOKI_BACKEND_DEFINITIONS
 )
 target_compile_definitions(${LOKI_LIBRARY_NAME} PRIVATE ${LOKI_BACKEND_DEFINITIONS})
 
-# Record the actual producer release in the common candidate product.
-set_property(SOURCE io/candidate_results.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-             LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
-set_property(SOURCE search/provenance.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-             LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
+# The release that writes a result file or a plan cache.
+set_property(SOURCE algorithms/ep_regions.cpp io/candidate_results.cpp
+                    pipelines/ep_sweep_common.cpp search/cands.cpp search/provenance.cpp
+             APPEND PROPERTY COMPILE_DEFINITIONS LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
 
 # The git commit of the build, for loki::git_commit() (lib/common/build_info.cpp,
 # the header's one user): regenerated at every build (written only when it
@@ -76,7 +80,7 @@ target_include_directories(${LOKI_LIBRARY_NAME} PRIVATE ${PROJECT_BINARY_DIR})
 
 # Dependencies
 include(${PROJECT_SOURCE_DIR}/cmake/LokiDependencies.cmake)
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   include(${PROJECT_SOURCE_DIR}/cmake/LokiCUDADependencies.cmake)
 endif()
 
@@ -102,7 +106,7 @@ target_include_directories(
 )
 
 # CUDA headers are used by lib/cuda/ only; public headers never include them.
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   set(LOKI_CUDA_INCLUDE_DIRS ${CUDAToolkit_INCLUDE_DIRS})
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
     list(PREPEND LOKI_CUDA_INCLUDE_DIRS "${CUDAToolkit_INCLUDE_DIRS}/cccl")
@@ -116,7 +120,6 @@ target_link_libraries(
   PRIVATE $<BUILD_INTERFACE:loki_fmt>
           $<BUILD_INTERFACE:loki_spdlog>
           $<BUILD_INTERFACE:${LOKI_COMPILE_OPTIONS}>
-          $<BUILD_INTERFACE:CLI11::CLI11>
           $<BUILD_INTERFACE:xsimd>
           $<BUILD_INTERFACE:Boost::math>
           $<BUILD_INTERFACE:BS_thread_pool>
@@ -131,17 +134,21 @@ if(TARGET loki_fmt_spdlog)
   target_sources(${LOKI_LIBRARY_NAME} PRIVATE $<TARGET_OBJECTS:loki_fmt_spdlog>)
 endif()
 
-# System/runtime deps: PRIVATE for shared loki, PUBLIC for static loki.
+# System/runtime deps. A static loki exports its PRIVATE ones as link-only, so
+# consumers link the OpenMP runtime without inheriting -fopenmp.
+target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE OpenMP::OpenMP_CXX Threads::Threads)
 if(BUILD_SHARED_LIBS)
-  target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE OpenMP::OpenMP_CXX HDF5::HDF5)
+  target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE HDF5::HDF5)
 else()
-  target_link_libraries(${LOKI_LIBRARY_NAME} PUBLIC OpenMP::OpenMP_CXX HDF5::HDF5)
+  target_link_libraries(${LOKI_LIBRARY_NAME} PUBLIC HDF5::HDF5)
 endif()
 
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   # cuRAND is used through its device headers only (lib/cuda/device_rng.cuh), so
   # libcurand is not linked.
-  target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE ${LOKI_CUDA_OPTIONS} CUDA::cuda_driver)
+  target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:${LOKI_CUDA_OPTIONS}>
+                                                     CUDA::cuda_driver
+  )
   if(LOKI_NEEDS_CURANDDX)
     target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:mathdx::curanddx>)
   endif()
@@ -163,7 +170,7 @@ endif()
 # toolkit, usable in CPU-only builds too.
 if(LOKI_ENABLE_NVTX)
   find_package(CUDAToolkit REQUIRED)
-  target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE CUDA::nvtx3)
+  target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:CUDA::nvtx3>)
   target_compile_definitions(${LOKI_LIBRARY_NAME} PRIVATE LOKI_NVTX)
   message(STATUS "NVTX ranges: ON")
 endif()
@@ -176,9 +183,9 @@ target_include_directories(${LOKI_LIBRARY_NAME}_internal INTERFACE ${PROJECT_SOU
 target_compile_definitions(${LOKI_LIBRARY_NAME}_internal INTERFACE ${LOKI_BACKEND_DEFINITIONS})
 # Private headers include fmt and spdlog (lib/detail/progress.hpp, ...).
 target_link_libraries(
-  ${LOKI_LIBRARY_NAME}_internal INTERFACE loki_fmt loki_spdlog
+  ${LOKI_LIBRARY_NAME}_internal INTERFACE loki_fmt loki_spdlog OpenMP::OpenMP_CXX
 )
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   target_include_directories(
     ${LOKI_LIBRARY_NAME}_internal SYSTEM INTERFACE ${LOKI_CUDA_INCLUDE_DIRS}
   )

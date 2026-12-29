@@ -179,7 +179,7 @@ public:
         auto writer = search::FFAResultWriter(
             result_file, search::FFAResultWriter::Mode::kWrite);
         writer.write_metadata(
-            search::FFAResultMetadata(m_base_cfg, config_toml));
+            search::FFAResultMetadata(m_base_cfg, config_toml, "cuda"));
         writer.write_regions(m_region_planner.get_cfgs());
 
         // The input on the device: a resident series in place, host input
@@ -320,8 +320,8 @@ private:
     std::vector<float> m_scores_staging;
     std::vector<uint32_t> m_indices_staging;
     std::vector<double> m_write_param_sets_batch;
-    std::vector<std::uint16_t> m_width_batch;
-    std::vector<std::uint16_t> m_nbins_batch;
+    std::vector<std::uint32_t> m_width_batch;
+    std::vector<std::uint32_t> m_nbins_batch;
     cuda_utils::ScopedStream m_stream;
 
     std::unique_ptr<search::FFAStatsCollection> m_ffa_stats;

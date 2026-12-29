@@ -338,7 +338,6 @@ BoxcarWidthsCache::BoxcarWidthsCache(std::span<const SizeType> widths,
       ntemplates(widths.size()),
       h_vals(widths.size()),
       b_vals(widths.size()),
-      fold_norm_buffer(nbins),
       psum_buffer(nbins + wmax) {
 
     // Precompute h_vals and b_vals for all widths
@@ -367,6 +366,8 @@ BoxcarWidthsCache::BoxcarWidthsCache(std::span<const SizeType> widths,
 
 std::vector<SizeType>
 generate_box_width_trials(SizeType fold_bins, double ducy_max, double wtsp) {
+    error_check::check(utils::is_finite(wtsp) && wtsp >= 1.0,
+                       "wtsp must be finite and >= 1.0");
     return detail::generate_box_width_trials_impl(fold_bins, ducy_max, wtsp);
 }
 
@@ -664,26 +665,6 @@ void snr_boxcar_3d(DeviceSpan<const float> folds,
 #endif
 }
 
-void append_snr_boxcar_3d_hits(const float* folds,
-                               SizeType profile_base,
-                               SizeType nprofiles,
-                               SizeType nbins,
-                               std::span<const SizeType> widths,
-                               float threshold,
-                               std::span<float> psum,
-                               std::vector<SnrHit>& hits) {
-    if (nprofiles == 0 || widths.empty() || nbins == 0) {
-        return;
-    }
-    const SizeType wmax = *std::ranges::max_element(widths);
-    error_check::check_greater_equal(
-        psum.size(), nbins + wmax,
-        "append_snr_boxcar_3d_hits: psum is shorter than nbins + max width");
-    detail::BoxcarScorer3D scorer(nbins, widths.data(), widths.size());
-    detail::append_boxcar_hits(scorer, folds, profile_base, nprofiles,
-                               threshold, hits);
-}
-
 void snr_boxcar_3d_max(std::span<const float> folds,
                        std::span<const SizeType> widths,
                        std::span<float> scores,
@@ -773,30 +754,6 @@ void snr_boxcar_3d_max_with_cache(std::span<const float> folds,
         "at least nprofiles * 2 * nbins");
     snr_boxcar_3d_max_with_cache_impl(folds.data(), nprofiles, nbins,
                                       scores.data(), nullptr, 0.0F, cache);
-}
-
-SizeType score_and_filter_max_with_cache(std::span<const float> folds,
-                                         std::span<float> scores,
-                                         std::span<SizeType> indices_filtered,
-                                         float threshold,
-                                         SizeType nprofiles,
-                                         SizeType nbins,
-                                         BoxcarWidthsCache& cache) {
-    check_cache_nbins(cache, nbins);
-    error_check::check_greater_equal(
-        scores.size(), nprofiles,
-        "score_and_filter_max_with_cache: scores should be at least nprofiles");
-    error_check::check_greater_equal(
-        indices_filtered.size(), nprofiles,
-        "score_and_filter_max_with_cache: indices_filtered should be at least "
-        "nprofiles");
-    error_check::check_greater_equal(
-        folds.size(), nprofiles * 2 * nbins,
-        "score_and_filter_max_with_cache: folds should be at least nprofiles * "
-        "2 * nbins");
-    return snr_boxcar_3d_max_with_cache_impl(
-        folds.data(), nprofiles, nbins, scores.data(), indices_filtered.data(),
-        threshold, cache);
 }
 
 } // namespace loki::detection

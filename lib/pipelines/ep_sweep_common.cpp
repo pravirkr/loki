@@ -38,7 +38,8 @@ void initialize_ep_results(
     std::string_view backend) {
     HighFive::File main_h5 = io::detail::open_result_file(
         result_file.string(), HighFive::File::Overwrite);
-    main_h5.createAttribute("ep_sweep_version", std::string("1.0.0-cpp"));
+    main_h5.createAttribute("ep_sweep_version",
+                            std::string(LOKI_PRODUCER_VERSION));
     main_h5.createAttribute("backend", std::string(backend));
     main_h5.createAttribute("complete", 0);
     main_h5.createAttribute("param_names", base_cfg.get_param_names());
@@ -115,18 +116,17 @@ void initialize_ep_results(
     main_h5.createAttribute("n_trials", total_trials);
     main_h5.createAttribute("total_pruning_gflops", 0.0);
 }
-} // namespace
 
-double
-merge_ep_sweep_results(const std::filesystem::path& tmp_dir,
-                       const std::filesystem::path& result_file,
-                       const std::vector<algorithms::EPChunkConfig>& chunk_cfgs,
-                       const search::PulsarSearchConfig& base_cfg,
-                       float min_pd,
-                       std::string_view poly_basis,
-                       float ref_ducy,
-                       float total_runtime,
-                       bool copy_rfi_config) {
+/// The merged file of merge_ep_sweep_results(), written in place.
+double merge_chunks(const std::filesystem::path& tmp_dir,
+                    const std::filesystem::path& result_file,
+                    const std::vector<algorithms::EPChunkConfig>& chunk_cfgs,
+                    const search::PulsarSearchConfig& base_cfg,
+                    float min_pd,
+                    std::string_view poly_basis,
+                    float ref_ducy,
+                    float total_runtime,
+                    bool copy_rfi_config) {
     initialize_ep_results(result_file, chunk_cfgs, base_cfg, min_pd, poly_basis,
                           ref_ducy, total_runtime, "cpu");
     HighFive::File main_h5 = io::detail::open_result_file(
@@ -182,7 +182,34 @@ merge_ep_sweep_results(const std::filesystem::path& tmp_dir,
     }
     main_h5.getAttribute("total_pruning_gflops").write(accumulated_flops);
     main_h5.getAttribute("complete").write(1);
+    main_h5.flush(); // closing the file does not report a failed write
     return accumulated_flops;
+}
+} // namespace
+
+double
+merge_ep_sweep_results(const std::filesystem::path& tmp_dir,
+                       const std::filesystem::path& result_file,
+                       const std::vector<algorithms::EPChunkConfig>& chunk_cfgs,
+                       const search::PulsarSearchConfig& base_cfg,
+                       float min_pd,
+                       std::string_view poly_basis,
+                       float ref_ducy,
+                       float total_runtime,
+                       bool copy_rfi_config) {
+    // Merged under another name, so that @p result_file is always complete.
+    const auto partial = std::filesystem::path(result_file) += ".partial";
+    try {
+        const double flops =
+            merge_chunks(tmp_dir, partial, chunk_cfgs, base_cfg, min_pd,
+                         poly_basis, ref_ducy, total_runtime, copy_rfi_config);
+        std::filesystem::rename(partial, result_file);
+        return flops;
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove(partial, error);
+        throw;
+    }
 }
 
 EPSweepWriter::EPSweepWriter(
@@ -353,6 +380,7 @@ double EPSweepWriter::finish(float runtime) {
             search::write_harvested(file);
         }
         file.getAttribute("complete").write(1);
+        file.flush(); // closing the file does not report a failed write
     }
     std::filesystem::rename(m_partial_file, m_file);
     m_published = true;

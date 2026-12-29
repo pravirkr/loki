@@ -31,9 +31,9 @@ the FFA and EP workloads and the comparison tools).
   study at 2^25 samples.
 - CUDA FFA folds, scores, and candidate sets are bit-reproducible run to run
   (within-chunk candidate row order in `FFAFreqSweep` uses atomic slot
-  claiming); the CUDA EP search in the Fourier domain is not
-  (`docs/architecture.md`): compare EP against the old-vs-old jitter, not
-  against zero.
+  claiming); so is the CUDA EP search, except a circular-orbit
+  search whose tree overflows (`docs/architecture.md`): compare that one
+  against the old-vs-old jitter, not against zero.
 - Kernel math, RNG streams and output formats never change as a side effect
   of a layout or API change.
 
@@ -1149,11 +1149,15 @@ What keeps it fast:
   from 18.4 to 14.9 s at 256, and did not gain at 16 (2.5 and 2.6 s).
 - **CPU signal trials in tiles** of 64 per thread (about 3 MB at 1024 bins
   instead of 3.2 GB of folds).
-- **Warp scorer.** Above 64 bins a warp scores one trial, with the prefix sum in
-  shared memory instead of spilled thread-local memory. It gives the bits of the
-  one-thread path, and both come from one source: merging the boxcar, WLSE and
-  double-boxcar scorers of the two paths left `evaluate()` within 1 %, except
-  WLSE at 32 and 64 bins (1-3 % slower).
+- **Register scorer.** At 32, 64 and 128 bins one thread scores a `boxcar_glrt`
+  trial, fully unrolled, with the prefix sum in registers
+  (`RegScorer<128, *>` at 128 bins).
+- **Warp scorer.** Everything else above 64 bins (256 bins and more, and the
+  WLSE and double-boxcar scores at 128) has a warp score one trial, with the
+  prefix sum in shared memory instead of spilled thread-local memory. It gives
+  the bits of the one-thread path, and both come from one source: merging the
+  boxcar, WLSE and double-boxcar scorers of the two paths left `evaluate()`
+  within 1 %, except WLSE at 32 and 64 bins (1-3 % slower).
 - **Pruned signal samples.** Above 128 bins the pin and report banks drop dead
   trials (compaction every 8 stages) and need two fold buffers instead of the
   stage × trial score matrix.
@@ -1972,4 +1976,4 @@ Do not retry:
     - **Survey sweep 1 (`35–42 Hz`, `N = 256`, clean, `0` overloads, `488M` leaves):** empirical leaf reduction matches DTS forecast (`−23.6 %` `oup4`, `−23.7 %` `tuned-0.78`, `−26.1 %` `ush6`, `−27.5 %` `oup4-0.78`), `nsys score_kernel_s` drops **`−21.0 %`** (`tuned-0.78`: `6.374 -> 5.034 s`, `13.05 -> 13.51 ns/leaf`, `+3.5 %`), and `sweep_s` drops **`−9.6 %` (`oup4`), `−11.6 %` (`tuned-0.78`), `−12.9 %` (`ush6`), `−17.5 %` (`oup4-0.78`)** (`10.99 -> 9.07–9.94 s`). Top blind candidate S/N drops slightly from `9.90` (`boxcar_glrt`) to `9.79` under all WLSE rules.
     - **Survey sweep 2 (`218–232 Hz`, `N = 64`, clean, `0` overloads, `1.67B` leaves):** the known pulsar stays rank 1 at identical `M_max = 9.72` across all 5 rules (`52 -> 25` clusters for `oup4`/`tuned-0.78`); leaves drop `−7.7 %` (`oup4`), `−10.4 %` (`tuned-0.78`), `−15.2 %` (`ush6`), but exact `expf()` adds `+0.434 ns/leaf` (`3.877 -> 4.311 ns/leaf`, **`+11.2 %`** at `85.4 %` GPU busy), cancelling the `N = 64` leaf cut (`sweep_s` `9.04 -> 9.14 s` `oup4`, `8.89 s` `tuned-0.78` `−1.6 %`, `8.49 s` `ush6` `−6.1 %`).
     - **Overloaded bright-source / unzapped-birdie bands (survey sweep 3, `N = 32`, with a 71–89σ birdie, `222–285` overloads; survey sweep 4, `N = 64`, with a 21.7σ pulsar, `61–81` overloads):** early-stage noise leaves drop `20–30 %`, but once bright-source sidelobes hit the world-tree cap (`rate = 1.0` at late stages), total leaves are cap-dominated (`tuned-0.78`: `+1.4 %` on sweep 4, `+12.6 %` on raw sweep 3; on cleaned sweep 3, `oup4-0.78` increases leaves `+10.5 %` / sweep `+11.8 %` and `ush6` `+13.7 %` / `+16.8 %`, while `tuned-0.78` is `−0.2 %` / `+3.1 %`).
-  - **Verdict:** Keep **opt-in only** (not default); beneficial on clean/whitened `nbins >= 256` searches (`−12–18 %` GPU `sweep_s`), neutral at `nbins <= 64` due to exact `expf()` ALU overhead (`~0.44 ns/leaf`). Future `N = 64` speedup requires testing hardware SFU `__expf` against DTS calibration.
+  - **Verdict:** Keep **opt-in only** (not default); beneficial on clean/whitened `nbins >= 256` searches (`−12–18 %` GPU `sweep_s`), neutral at `nbins <= 64`, where the log-sum-exp costs `~0.44 ns/leaf`. Release builds already use the hardware `__expf` (`-use_fast_math`), so a faster exponential is not available there.

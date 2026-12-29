@@ -59,8 +59,10 @@ void require_same_product(const std::filesystem::path& a,
                 column<std::uint64_t>(fb, t + "id"));
         REQUIRE(column<std::uint64_t>(fa, t + "cluster_id") ==
                 column<std::uint64_t>(fb, t + "cluster_id"));
-        REQUIRE(column<std::uint64_t>(fa, t + "member_count") ==
-                column<std::uint64_t>(fb, t + "member_count"));
+        if (fa.exist(t + "member_count")) { // not a column of /detections
+            REQUIRE(column<std::uint64_t>(fa, t + "member_count") ==
+                    column<std::uint64_t>(fb, t + "member_count"));
+        }
         REQUIRE(column<std::uint32_t>(fa, t + "source_index") ==
                 column<std::uint32_t>(fb, t + "source_index"));
     }

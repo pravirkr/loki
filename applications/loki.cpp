@@ -14,7 +14,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -58,6 +57,7 @@
 #include "loki/simulation/configs.hpp"
 #include "loki/simulation/modulate.hpp"
 #include "loki/simulation/pulse.hpp"
+#include "loki/simulation/simulation.hpp"
 
 #include "console.hpp"
 #include "help_format.hpp"
@@ -160,6 +160,18 @@ void inline_birdies_file(loki::search::FFATomlConfig& cfg) {
     cfg.birdies_file.reset();
 }
 
+/// `--max-per-cell N` alone is enough: cells are as wide as the EP default
+/// unless the configuration or another option sets their width.
+void default_cell_width(loki::search::CandidateOptions& options) {
+    if (options.max_per_cell != 0 && options.cell_bins == 0 &&
+        options.cell_log_width == 0) {
+        options.cell_bins =
+            loki::search::CandidateOptions::ep_defaults().cell_bins;
+        SPDLOG_INFO("Frequency cells of {:g} Fourier bins (--max-per-cell)",
+                    options.cell_bins);
+    }
+}
+
 /// Records how @p result_file was produced: the effective config (after
 /// defaults and command-line overrides, with the sample count and interval
 /// the search read from its input), the command line, the version, and the
@@ -200,42 +212,6 @@ void record_red_noise(const std::filesystem::path& result_file,
     }
 }
 
-/// Runs @p execute, a search that keeps `<spool>` when its post-processing
-/// fails. If it fails after keeping a new spool, records the provenance of
-/// the search there (as record_provenance) so `loki publish` can recover the
-/// configuration, then rethrows the original error.
-template <typename TomlConfig, typename Execute>
-void execute_recording_spool(
-    Execute&& execute,
-    const std::filesystem::path& spool,
-    const TomlConfig& cfg,
-    loki::SizeType nsamps,
-    double tsamp,
-    std::string_view config_toml                            = {},
-    const std::optional<loki::io::PreprocessReport>& report = std::nullopt) {
-    std::error_code error;
-    const auto before =
-        std::filesystem::exists(spool, error)
-            ? std::optional(std::filesystem::last_write_time(spool, error))
-            : std::nullopt;
-    try {
-        std::forward<Execute>(execute)();
-    } catch (...) {
-        try {
-            if (std::filesystem::exists(spool, error) &&
-                (!before ||
-                 std::filesystem::last_write_time(spool, error) != *before)) {
-                record_provenance(spool, cfg, nsamps, tsamp, config_toml);
-                record_red_noise(spool, report);
-            }
-        } catch (const std::exception& e) {
-            spdlog::warn("could not record the configuration in '{}': {}",
-                         spool.string(), e.what());
-        }
-        throw;
-    }
-}
-
 std::string lower_copy(std::string text) {
     for (char& ch : text) {
         if (ch >= 'A' && ch <= 'Z') {
@@ -263,23 +239,44 @@ std::filesystem::path resolve_output(std::filesystem::path path,
     return path;
 }
 
+/// The value of -c/--config, in every form the parser takes: `-c X`, `-cX`,
+/// `-qc X` (after the flags -q and -v), `--config X` and `--config=X`.
 std::optional<std::string> find_config_arg(int argc, char* const* argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if ((arg == "-c" || arg == "--config") && i + 1 < argc) {
-            return std::string(argv[i + 1]);
-        }
+        std::string_view attached;
         if (arg.starts_with("--config=")) {
             return std::string(arg.substr(9));
+        }
+        if (arg.starts_with("-") && !arg.starts_with("--")) {
+            const auto flag = arg.find_first_not_of("qv", 1);
+            if (flag == std::string_view::npos || arg[flag] != 'c') {
+                continue;
+            }
+            attached = arg.substr(flag + 1);
+        } else if (arg != "--config") {
+            continue;
+        }
+        if (!attached.empty()) {
+            return std::string(attached);
+        }
+        if (i + 1 < argc) {
+            return std::string(argv[i + 1]);
         }
     }
     return std::nullopt;
 }
 
+/// Whether the command line runs subcommand @p name (`ffa` and `ep` below
+/// `search`). Only the position of a command counts, so an option's value,
+/// such as `-p ep`, is not taken for one.
 bool has_subcommand(int argc, char* const* argv, std::string_view name) {
     for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) == name) {
-            return true;
+        const std::string_view arg = argv[i];
+        if (arg == "--log-file") { // the only global option with a value
+            ++i;
+        } else if (!arg.starts_with("-") && arg != "search") {
+            return arg == name;
         }
     }
     return false;
@@ -523,6 +520,65 @@ void warn_long_masked_run(const std::optional<loki::io::PreprocessReport>& rep,
     }
 }
 
+/// A finite double, checked on its bits (-ffast-math, docs/architecture.md).
+bool is_finite_bits(double value) {
+    constexpr std::uint64_t kExponent = 0x7FF0000000000000ULL;
+    // volatile, or the compiler may fold the test to true
+    const volatile auto bits = std::bit_cast<std::uint64_t>(value);
+    return (bits & kExponent) != kExponent;
+}
+
+std::string json_string(std::string_view text) {
+    std::string out = "\"";
+    for (const char ch : text) {
+        switch (ch) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                out += fmt::format("\\u{:04x}", static_cast<int>(ch));
+            } else {
+                out += ch;
+            }
+        }
+    }
+    return out + "\"";
+}
+
+/// --ref-segs replaces the configuration's n_runs, and --n-runs its
+/// ref_segs; both on the command line remain an error.
+void choose_runs(loki::search::EPTomlConfig& cfg,
+                 const std::vector<loki::SizeType>& ref_segs,
+                 const CLI::Option& n_runs) {
+    if (!ref_segs.empty()) {
+        cfg.ref_segs = ref_segs;
+        if (n_runs.count() == 0) {
+            cfg.n_runs.reset();
+        }
+    } else if (n_runs.count() > 0) {
+        cfg.ref_segs.reset();
+    }
+}
+
+/// The dimensions given on the command line.
+struct PlanDims {
+    std::optional<loki::SizeType> nsamps;
+    std::optional<double> tsamp;
+};
+
 struct SearchDims {
     loki::SizeType nsamps;
     double tsamp;
@@ -682,26 +738,30 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
                                         /*show_progress=*/true, exec);
     const double plan_s     = seconds_since(plan_start);
     const auto search_start = SteadyClock::now();
-    execute_recording_spool(
-        [&] {
-            sweep.execute(loaded.series, outdir_path, toml_cfg.prefix,
-                          config_toml, observation);
-        },
-        outdir_path / fmt::format("{}_ffa_spool.h5", toml_cfg.prefix), toml_cfg,
-        actual_nsamps, dt, {}, loaded.report);
-    const double search_s = seconds_since(search_start);
+    const auto describe     = [&](const std::filesystem::path& file) {
+        record_provenance(file, toml_cfg, actual_nsamps, dt);
+        record_red_noise(file, loaded.report);
+    };
+    sweep.set_result_hooks({
+        .spool = describe,
+        .product =
+            [&](const std::filesystem::path& file) {
+                describe(file);
+                record_run_stats(
+                    file, {.timing_s    = {{"load", loaded.load_s},
+                                           {"preprocess", loaded.preprocess_s},
+                                           {"plan", plan_s},
+                                           {"search_and_postprocess",
+                                            seconds_since(search_start)},
+                                           {"total", seconds_since(run_start)}},
+                           .peak_rss_gb = std::nullopt});
+            },
+    });
+    sweep.execute(loaded.series, outdir_path, toml_cfg.prefix, config_toml,
+                  observation);
 
     const auto result_file =
         outdir_path / fmt::format("{}_ffa_results.h5", toml_cfg.prefix);
-    record_provenance(result_file, toml_cfg, actual_nsamps, dt);
-    record_red_noise(result_file, loaded.report);
-    record_run_stats(result_file,
-                     {.timing_s    = {{"load", loaded.load_s},
-                                      {"preprocess", loaded.preprocess_s},
-                                      {"plan", plan_s},
-                                      {"search_and_postprocess", search_s},
-                                      {"total", seconds_since(run_start)}},
-                      .peak_rss_gb = std::nullopt});
     SPDLOG_INFO("FFA search complete. Inspecting results in {}",
                 result_file.string());
 
@@ -710,13 +770,17 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
             const HighFive::File h5(result_file.string(),
                                     HighFive::File::ReadOnly);
             std::vector<std::pair<std::string, std::string>> rows;
-            const auto n_cands = h5.exist("snr") ? [&] {
-                const auto dims = h5.getDataSet("snr").getDimensions();
+            // The selected candidates; without candidate processing, the root
+            // datasets with every trial.
+            const std::string table =
+                h5.exist("candidates") ? "candidates/" : "";
+            const auto n_cands = h5.exist(table + "snr") ? [&] {
+                const auto dims = h5.getDataSet(table + "snr").getDimensions();
                 return dims.empty() ? 0UL : dims[0];
             }()
-                                                 : 0UL;
+                                                         : 0UL;
             if (n_cands > 0) {
-                const auto snr_dset     = h5.getDataSet("snr");
+                const auto snr_dset     = h5.getDataSet(table + "snr");
                 float top_snr           = 0.0F;
                 size_t top_idx          = 0;
                 constexpr size_t kChunk = 65536;
@@ -732,9 +796,7 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
                     }
                 }
 
-                // Root datasets hold the selected candidates; every passing
-                // trial is in /detections when retained. With candidate
-                // processing disabled they hold every trial.
+                // Every passing trial is in /detections when retained.
                 if (h5.exist("detections/snr")) {
                     const auto n_detections =
                         h5.getDataSet("detections/snr").getDimensions();
@@ -743,16 +805,15 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
                                                          ? 0UL
                                                          : n_detections[0]));
                 }
-                rows.emplace_back(h5.exist("candidates")
-                                      ? "Selected candidates"
-                                      : "Detections above snr_min",
+                rows.emplace_back(table.empty() ? "Detections above snr_min"
+                                                : "Selected candidates",
                                   std::to_string(n_cands));
                 rows.emplace_back(
                     "Top candidate SNR",
                     fmt::format("{:.2f} (candidate #{})", top_snr, top_idx));
 
-                if (h5.exist("param_sets")) {
-                    const auto p_dset = h5.getDataSet("param_sets");
+                if (h5.exist(table + "param_sets")) {
+                    const auto p_dset = h5.getDataSet(table + "param_sets");
                     auto p_dims       = p_dset.getDimensions();
                     if (p_dims.size() == 2 && p_dims[0] == n_cands &&
                         p_dims[1] > 0 && h5.hasAttribute("param_names")) {
@@ -990,15 +1051,15 @@ EPHostForecast ep_cuda_host_forecast(const loki::search::EPTomlConfig& cfg,
     // The series and its variance, 4 bytes a sample each. The z-score
     // preprocessing runs on the host into a second pair.
     const bool host_preprocess =
-        cfg.preprocess && cfg.to_preprocess_options().method !=
-                              loki::io::PreprocessMethod::kRobust;
+        cfg.preprocess &&
+        cfg.preprocessing.method != loki::io::PreprocessMethod::kRobust;
     const double bytes_per_sample = host_preprocess ? 16.0 : 8.0;
     const auto host       = loki::algorithms::ep_cuda_host_memory(nparams);
     const bool candidates = ep_candidate_memory(cfg);
-    // Candidate processing starts once the sweep has written every run.
+    // The sweep reduces each run within the candidate budget as it writes it.
     const double search_data_gb =
-        std::max(static_cast<double>(host.sweep_bytes()) / kBytesPerGb,
-                 candidates ? cfg.candidates.memory_gb : 0.0);
+        (static_cast<double>(host.sweep_bytes()) / kBytesPerGb) +
+        (candidates ? cfg.candidates.memory_gb : 0.0);
     return {.load_gb =
                 kCudaHostBaseGb +
                 (bytes_per_sample * static_cast<double>(nsamps) / kBytesPerGb),
@@ -1121,13 +1182,20 @@ void plan_and_print_ep(const loki::search::EPTomlConfig& toml_cfg,
     const SizeType workers =
         exec.backend == loki::Backend::kCPU ? n_workers : SizeType{1};
     const auto load_path = force_replan ? std::nullopt : cache_path;
+    // Only a cache the user named keeps a plan made for other resources.
+    const bool automatic = !toml_cfg.plan_cache.has_value();
+    if (force_replan && cache_path.has_value()) {
+        // Before the planning, which can take minutes.
+        loki::algorithms::check_ep_plan_cache_owner(*cache_path, cfg, exec,
+                                                    automatic);
+    }
     if (cfg.get_use_fourier()) {
         const loki::algorithms::EPRegionPlanner<loki::ComplexType> planner(
             cfg, toml_cfg.min_pd, toml_cfg.poly_basis, toml_cfg.ref_ducy,
             load_path, toml_cfg.prune_rfi_config(), n_workers, toml_cfg.n_runs,
             toml_cfg.ref_segs, exec);
         if (force_replan && cache_path.has_value()) {
-            planner.save_cache(*cache_path);
+            planner.save_cache(*cache_path, automatic);
         }
         print_ep_plan(planner, toml_cfg, cfg, exec.backend, workers,
                       cache_path);
@@ -1140,7 +1208,7 @@ void plan_and_print_ep(const loki::search::EPTomlConfig& toml_cfg,
             load_path, toml_cfg.prune_rfi_config(), n_workers, toml_cfg.n_runs,
             toml_cfg.ref_segs, exec);
         if (force_replan && cache_path.has_value()) {
-            planner.save_cache(*cache_path);
+            planner.save_cache(*cache_path, automatic);
         }
         print_ep_plan(planner, toml_cfg, cfg, exec.backend, workers,
                       cache_path);
@@ -1152,19 +1220,21 @@ void plan_and_print_ep(const loki::search::EPTomlConfig& toml_cfg,
 
 /// `search ep --plan-only`: plans the chunks, writes the plan cache and prints
 /// the plan. No samples are read: the sample count and interval come from
-/// [input] nsamps and tsamp (--nsamps, --tsamp) when both are set, else from
-/// the header of the input timeseries.
+/// --nsamps and --tsamp, then from the header of the input timeseries, then
+/// from [input] nsamps and tsamp. @p cli_dims are the values given on the
+/// command line.
 int run_plan_ep(loki::search::EPTomlConfig toml_cfg,
+                const PlanDims& cli_dims,
                 bool clamp_default_runs = false) {
     check_frequency_range(toml_cfg);
     toml_cfg.check_rfi_backend();
     const loki::Exec exec = search_exec(toml_cfg);
-    if ((!toml_cfg.nsamps.has_value() || !toml_cfg.tsamp.has_value()) &&
+    if ((!cli_dims.nsamps.has_value() || !cli_dims.tsamp.has_value()) &&
         !toml_cfg.timeseries_path.empty() &&
         std::filesystem::exists(toml_cfg.timeseries_path)) {
         const auto dims = dry_run_dims(toml_cfg);
-        toml_cfg.nsamps = dims.nsamps;
-        toml_cfg.tsamp  = dims.tsamp;
+        toml_cfg.nsamps = cli_dims.nsamps.value_or(dims.nsamps);
+        toml_cfg.tsamp  = cli_dims.tsamp.value_or(dims.tsamp);
     }
     if (!toml_cfg.nsamps.has_value() || !toml_cfg.tsamp.has_value()) {
         throw std::invalid_argument(
@@ -1370,7 +1440,9 @@ prepare_ep_plan_cache(const loki::search::EPTomlConfig& toml_cfg,
     const auto workers = loki::algorithms::ep_sweep_n_workers(
         cfg.get_nthreads(), toml_cfg.n_runs, toml_cfg.ref_segs);
     // A cache that no longer matches the configuration is replanned and
-    // overwritten; planning errors themselves propagate.
+    // overwritten, unless the user named it and it was planned for another
+    // backend, memory cap or thread count; planning errors propagate.
+    const bool automatic = !toml_cfg.plan_cache.has_value();
     if (std::filesystem::exists(path)) {
         try {
             const loki::algorithms::EPRegionPlanner<FoldType> cached(
@@ -1378,7 +1450,11 @@ prepare_ep_plan_cache(const loki::search::EPTomlConfig& toml_cfg,
                 path, toml_cfg.prune_rfi_config(), workers, toml_cfg.n_runs,
                 toml_cfg.ref_segs, exec);
             return path;
+        } catch (const loki::Interrupted&) {
+            throw;
         } catch (const std::exception& error) {
+            loki::algorithms::check_ep_plan_cache_owner(path, cfg, exec,
+                                                        automatic);
             SPDLOG_WARN("EP plan cache '{}' is stale, replanning: {}",
                         path.string(), error.what());
         }
@@ -1387,7 +1463,7 @@ prepare_ep_plan_cache(const loki::search::EPTomlConfig& toml_cfg,
         cfg, toml_cfg.min_pd, toml_cfg.poly_basis, toml_cfg.ref_ducy,
         std::nullopt, toml_cfg.prune_rfi_config(), workers, toml_cfg.n_runs,
         toml_cfg.ref_segs, exec);
-    fresh.save_cache(path);
+    fresh.save_cache(path, automatic);
     return path;
 }
 
@@ -1534,22 +1610,24 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
     toml_cfg.target_snr     = ep_cfg.get_target_snr();
     const double plan_s     = seconds_since(plan_start);
     const auto search_start = SteadyClock::now();
-    execute_recording_spool(
-        [&] {
-            sweep.execute(loaded.series, outdir_path, toml_cfg.prefix,
-                          observation);
-        },
-        outdir_path / fmt::format("{}_ep_spool.h5", toml_cfg.prefix), toml_cfg,
-        actual_nsamps, dt, config_toml, loaded.report);
-    const double execute_s = seconds_since(search_start);
+    const auto describe     = [&](const std::filesystem::path& file) {
+        record_provenance(file, toml_cfg, actual_nsamps, dt, config_toml);
+        record_red_noise(file, loaded.report);
+    };
+    sweep.set_result_hooks({
+        .spool = describe,
+        .product =
+            [&](const std::filesystem::path& file) {
+                describe(file);
+                record_run_stats(file, ep_run_stats(file, loaded, plan_s,
+                                                    seconds_since(search_start),
+                                                    seconds_since(run_start)));
+            },
+    });
+    sweep.execute(loaded.series, outdir_path, toml_cfg.prefix, observation);
 
     const auto result_file =
         outdir_path / fmt::format("{}_ep_results.h5", toml_cfg.prefix);
-    record_provenance(result_file, toml_cfg, actual_nsamps, dt, config_toml);
-    record_red_noise(result_file, loaded.report);
-    record_run_stats(result_file,
-                     ep_run_stats(result_file, loaded, plan_s, execute_s,
-                                  seconds_since(run_start)));
     print_ep_summary(result_file);
     return 0;
 }
@@ -1736,12 +1814,12 @@ void print_injection_summary(const std::filesystem::path& result_file,
                 out += ", ";
             }
             out += fmt::format(
-                "{{\"chunk\": \"{}\", \"f_start\": {:.6f}, \"f_end\": {:.6f}, "
+                "{{\"chunk\": {}, \"f_start\": {:.6f}, \"f_end\": {:.6f}, "
                 "\"nbins\": {}, \"eta\": {:.4g}, \"n_levels\": {}, "
                 "\"n_runs\": {}, \"n_recovered\": {}, \"pd\": {:.6f}, "
                 "\"runs\": [",
-                cs.name, cs.f_start, cs.f_end, cs.nbins, cs.eta, cs.n_levels,
-                cs.runs.size(), n_rec, pd);
+                json_string(cs.name), cs.f_start, cs.f_end, cs.nbins, cs.eta,
+                cs.n_levels, cs.runs.size(), n_rec, pd);
             for (std::size_t ri = 0; ri < cs.runs.size(); ++ri) {
                 const auto& r = cs.runs[ri];
                 const double rt =
@@ -1752,12 +1830,12 @@ void print_injection_summary(const std::filesystem::path& result_file,
                     out += ", ";
                 }
                 out += fmt::format(
-                    "{{\"run\": \"{}\", \"deepest\": {}, \"max_level\": {}, "
+                    "{{\"run\": {}, \"deepest\": {}, \"max_level\": {}, "
                     "\"lost_at\": {}, \"recovered\": {}, "
                     "\"score_deepest\": {:.4f}, \"thresh_lost\": {:.4f}, "
                     "\"final_snr\": {:.4f}, \"retention\": {:.4f}, "
                     "\"dist_final\": {:.4g}}}",
-                    r.run, r.deepest, r.max_level, r.lost_at,
+                    json_string(r.run), r.deepest, r.max_level, r.lost_at,
                     r.recovered ? "true" : "false", r.score_deepest,
                     r.thresh_lost, r.final_snr, rt, r.dist_final);
             }
@@ -1899,13 +1977,9 @@ int run_inject(loki::search::EPTomlConfig toml_cfg,
         }
         actual_nsamps = *toml_cfg.nsamps;
         dt            = *toml_cfg.tsamp;
-        ts_e.resize(actual_nsamps);
+        ts_e          = loki::simulation::generate_white_noise(actual_nsamps,
+                                                               cli.noise_seed);
         ts_v.assign(actual_nsamps, 1.0F);
-        std::mt19937_64 rng(cli.noise_seed);
-        std::normal_distribution<float> dist(0.0F, 1.0F);
-        for (float& x : ts_e) {
-            x = dist(rng);
-        }
     }
 
     const auto ep_cfg = toml_cfg.to_ep_search_config(actual_nsamps, dt);
@@ -2043,42 +2117,6 @@ std::string layout_text(const loki::io::CandidateFileSummary& s) {
 std::string format_param(const std::string& name, double value) {
     return name == "freq" ? fmt::format("{:.6f}", value)
                           : fmt::format("{:.6g}", value);
-}
-
-/// A finite double, checked on its bits (-ffast-math, docs/architecture.md).
-bool is_finite_bits(double value) {
-    constexpr std::uint64_t kExponent = 0x7FF0000000000000ULL;
-    return (std::bit_cast<std::uint64_t>(value) & kExponent) != kExponent;
-}
-
-std::string json_string(std::string_view text) {
-    std::string out = "\"";
-    for (const char ch : text) {
-        switch (ch) {
-        case '"':
-            out += "\\\"";
-            break;
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\r':
-            out += "\\r";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            if (static_cast<unsigned char>(ch) < 0x20) {
-                out += fmt::format("\\u{:04x}", static_cast<int>(ch));
-            } else {
-                out += ch;
-            }
-        }
-    }
-    return out + "\"";
 }
 
 std::string json_number(double value) {
@@ -2256,7 +2294,7 @@ std::string inspect_text(const loki::io::CandidateFileSummary& s,
         s.loki_version ? *s.loki_version : s.producer_version;
     std::string version =
         loki_version.empty() ? std::string() : "loki " + loki_version;
-    if (!s.writer_version.empty()) {
+    if (!s.writer_version.empty() && s.writer_version != loki_version) {
         version += fmt::format("{}writer {}{}", version.empty() ? "" : " (",
                                s.writer_version, version.empty() ? "" : ")");
     }
@@ -2813,6 +2851,9 @@ refold_text(const RefoldCli& cli,
 }
 
 int run_refold(RefoldCli cli) {
+    if (std::ranges::any_of(cli.freqs, [](double f) { return !(f > 0.0); })) {
+        throw std::invalid_argument("refold: --f must be positive");
+    }
     const int nthreads = cli.threads > 0 ? cli.threads : omp_get_max_threads();
     cli.options.nthreads = nthreads;
 
@@ -3013,7 +3054,10 @@ PublishSource read_publish_source(const std::filesystem::path& path) {
     const HighFive::File file(path.string(), HighFive::File::ReadOnly);
     if (file.hasAttribute("schema_version")) {
         throw std::invalid_argument(fmt::format(
-            "'{}' is already a published result file", path.string()));
+            "'{}' is already a published result file. Publish the search's "
+            "spool or the file of a --no-candidates search; to reduce the "
+            "detections, search again with --max-per-cell",
+            path.string()));
     }
     PublishSource src;
     if (file.hasAttribute("ffa_version")) {
@@ -3269,6 +3313,7 @@ int publish_as(const PublishCli& cli, const PublishSource& src) {
     }
     if (cli.max_per_cell) {
         options.max_per_cell = *cli.max_per_cell;
+        default_cell_width(options);
     }
     if (cli.retain_detections) {
         options.retain_detections = *cli.retain_detections;
@@ -3319,7 +3364,7 @@ int publish_as(const PublishCli& cli, const PublishSource& src) {
         staging, {.config_effective     = effective,
                   .command_line         = src.command_line.value_or(""),
                   .loki_version         = LOKI_VERSION,
-                  .config_toml          = src.config_toml.value_or(""),
+                  .config_toml          = {}, // copied from the spool
                   .publish_command_line = run_command_line()});
 
     // The red-noise report of the search's preprocessing, if it whitened.
@@ -3575,6 +3620,18 @@ std::string sift_json(const SiftCli& cli, const loki::io::SiftResult& r) {
     return out;
 }
 
+/// @p text as a quoted CSV field.
+std::string csv_string(std::string_view text) {
+    std::string out = "\"";
+    for (const char ch : text) {
+        out += ch;
+        if (ch == '"') {
+            out += ch;
+        }
+    }
+    return out + "\"";
+}
+
 void write_sift_csv(const std::filesystem::path& path,
                     const loki::io::SiftResult& r) {
     std::ofstream out(path);
@@ -3598,11 +3655,11 @@ void write_sift_csv(const std::filesystem::path& path,
                 fmt::format("{}{:g}:{:.2f}", curve.empty() ? "" : " ", dm, snr);
         }
         out << fmt::format(
-            "{},{:.9g},{:.17g},{:.17g},{:.6g},{},{},\"{}\",{},{},{},{},{},{},"
+            "{},{:.9g},{:.17g},{:.17g},{:.6g},{},{},{},{},{},{},{},{},{},"
             "{},{},{},{},{},{},{},{}\n",
             i, b.snr, b.freq, b.fdot, b.duty_cycle, opt(r.files[b.file].dm),
-            r.files[b.file].segment, r.files[b.file].path.string(), b.id,
-            g.members.size(), g.segments.size(), sift_segments(g),
+            r.files[b.file].segment, csv_string(r.files[b.file].path.string()),
+            b.id, g.members.size(), g.segments.size(), sift_segments(g),
             g.dm_curve.empty() ? ""
                                : fmt::format("{:g}", g.dm_curve.front().first),
             g.dm_curve.empty() ? ""
@@ -3904,7 +3961,7 @@ int main(int argc, char** argv) {
     grp_candidates->add_option("--harmonic-doppler-min-snr",
                                ffa_cfg.candidates.harmonic_doppler_min_snr,
                                "Minimum parent S/N for that (default: 20)");
-    grp_candidates->add_option(
+    const auto* ffa_max_per_cell = grp_candidates->add_option(
         "--max-per-cell", ffa_cfg.candidates.max_per_cell,
         "Strongest trials kept per frequency cell of each run or region "
         "before grouping; zero "
@@ -4075,14 +4132,16 @@ int main(int argc, char** argv) {
                           ep_cfg.preprocessing.fast_median_min_points,
                           "zscore: width of the short series used by "
                           "--fast-median");
-    ep_grp_io->add_option("--nsamps", ep_cfg.nsamps,
-                          "Sample count, for --plan-only without an input "
-                          "(otherwise read from the input's header)");
-    ep_grp_io->add_option("--tsamp", ep_cfg.tsamp,
-                          "Sample interval in seconds, for --plan-only "
-                          "without an input");
+    const auto* opt_ep_nsamps =
+        ep_grp_io->add_option("--nsamps", ep_cfg.nsamps,
+                              "Sample count, for --plan-only without an input "
+                              "(otherwise read from the input's header)");
+    const auto* opt_ep_tsamp =
+        ep_grp_io->add_option("--tsamp", ep_cfg.tsamp,
+                              "Sample interval in seconds, for --plan-only "
+                              "without an input");
     ep_grp_io->add_flag("--no-plan-cache", ep_no_plan_cache,
-                        "Disable automatic EP plan caching");
+                        "Plan without a cache ([output] plan_cache too)");
     ep_grp_io->add_option("--plan-cache", ep_plan_cache_path,
                           "Plan cache file (HDF5) to write or reuse");
 
@@ -4218,8 +4277,8 @@ int main(int argc, char** argv) {
         "Reference duty cycle of the pruning, in (0, 1] (default: 0.1)");
     ep_grp_pruning->add_option("--prune-poly-order", ep_cfg.prune_poly_order,
                                "Polynomial order of the pruning (default: 3)");
-    ep_grp_pruning->add_option("--n-runs", ep_cfg.n_runs,
-                               "Number of runs to prune (default: all)");
+    const auto* opt_ep_n_runs = ep_grp_pruning->add_option(
+        "--n-runs", ep_cfg.n_runs, "Number of runs to prune (default: all)");
     ep_grp_pruning
         ->add_option("--ref-segs", ep_ref_segs,
                      "Explicit reference segments, comma separated")
@@ -4636,7 +4695,7 @@ int main(int argc, char** argv) {
                            inject_ep_cfg.preprocessing.filter_window,
                            "Baseline (running median) window in seconds");
     inj_grp_io->add_flag("--no-plan-cache", inject_no_plan_cache,
-                         "Disable automatic EP plan caching");
+                         "Plan without a cache ([output] plan_cache too)");
     inj_grp_io->add_option("--plan-cache", inject_plan_cache_path,
                            "Plan cache file (HDF5) to write or reuse");
     inj_grp_io->add_flag("--json", inject_cli.json,
@@ -4681,8 +4740,8 @@ int main(int argc, char** argv) {
                            "Reference duty cycle");
     inj_grp_ep->add_option("--prune-poly-order", inject_ep_cfg.prune_poly_order,
                            "Polynomial order of pruning");
-    inj_grp_ep->add_option("--n-runs", inject_ep_cfg.n_runs,
-                           "Number of runs to prune");
+    const auto* opt_inject_n_runs = inj_grp_ep->add_option(
+        "--n-runs", inject_ep_cfg.n_runs, "Number of runs to prune");
     inj_grp_ep
         ->add_option("--ref-segs", inject_ref_segs,
                      "Explicit reference segments, comma separated")
@@ -4732,6 +4791,9 @@ int main(int argc, char** argv) {
         SPDLOG_ERROR("{}", ex.what());
         return 1;
     }
+    if (ffa_max_per_cell->count() > 0) {
+        default_cell_width(ffa_cfg.candidates);
+    }
     if (!backend_name.empty()) {
         ffa_cfg.backend = loki::parse_backend(backend_name);
     }
@@ -4747,6 +4809,7 @@ int main(int argc, char** argv) {
     }
     if (ep_no_plan_cache) {
         ep_cfg.use_plan_cache = false;
+        ep_cfg.plan_cache.reset();
     }
     const auto parse_method = [](const std::string& name) {
         return name == "zscore" ? loki::io::PreprocessMethod::kZScore
@@ -4761,9 +4824,7 @@ int main(int argc, char** argv) {
     if (!ep_plan_cache_path.empty()) {
         ep_cfg.plan_cache = std::filesystem::path(ep_plan_cache_path);
     }
-    if (!ep_ref_segs.empty()) {
-        ep_cfg.ref_segs = ep_ref_segs;
-    }
+    choose_runs(ep_cfg, ep_ref_segs, *opt_ep_n_runs);
     if (!inject_backend_name.empty()) {
         inject_ep_cfg.backend = loki::parse_backend(inject_backend_name);
     }
@@ -4773,6 +4834,7 @@ int main(int argc, char** argv) {
     }
     if (inject_no_plan_cache) {
         inject_ep_cfg.use_plan_cache = false;
+        inject_ep_cfg.plan_cache.reset();
     }
     if (!inject_preproc_method.empty()) {
         inject_ep_cfg.preprocessing.method =
@@ -4782,9 +4844,7 @@ int main(int argc, char** argv) {
         inject_ep_cfg.plan_cache =
             std::filesystem::path(inject_plan_cache_path);
     }
-    if (!inject_ref_segs.empty()) {
-        inject_ep_cfg.ref_segs = inject_ref_segs;
-    }
+    choose_runs(inject_ep_cfg, inject_ref_segs, *opt_inject_n_runs);
     if (!ep_pulsar_mask.empty() || ep_harvest || ep_impulsive_veto ||
         ep_harvest_min_snr || ep_harvest_offset) {
         auto& rfi = ep_cfg.rfi ? *ep_cfg.rfi : ep_cfg.rfi.emplace();
@@ -4934,7 +4994,14 @@ int main(int argc, char** argv) {
             }
 
             if (ep_plan_only) {
-                return run_plan_ep(ep_cfg, clamp_default_runs);
+                PlanDims dims;
+                if (opt_ep_nsamps->count() > 0) {
+                    dims.nsamps = ep_cfg.nsamps;
+                }
+                if (opt_ep_tsamp->count() > 0) {
+                    dims.tsamp = ep_cfg.tsamp;
+                }
+                return run_plan_ep(ep_cfg, dims, clamp_default_runs);
             }
             inline_birdies_file(ep_cfg);
             return run_search_ep(ep_cfg, config_toml, ep_dry_run,

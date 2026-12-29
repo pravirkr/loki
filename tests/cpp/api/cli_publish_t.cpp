@@ -90,17 +90,17 @@ struct Product {
     std::string input_path;
     std::string command_line;
     std::string publish_command_line;
+    std::vector<std::string> root_attributes;
+    std::vector<std::string> search_attributes;
 };
 
 Product read_product(const std::filesystem::path& path) {
     const HighFive::File file(path.string(), HighFive::File::ReadOnly);
     Product p;
-    file.getDataSet("snr").read(p.snr);
-    file.getDataSet("param_sets").read(p.params);
-    if (file.exist("candidates")) {
-        file.getDataSet("candidates/f0").read(p.f0);
-        file.getDataSet("candidates/in_zap_window").read(p.in_zap_window);
-    }
+    file.getDataSet("candidates/snr").read(p.snr);
+    file.getDataSet("candidates/param_sets").read(p.params);
+    file.getDataSet("candidates/f0").read(p.f0);
+    file.getDataSet("candidates/in_zap_window").read(p.in_zap_window);
     file.getAttribute("n_candidates").read(p.n_candidates);
     file.getAttribute("n_detections").read(p.n_detections);
     const auto observation = file.getGroup("observation");
@@ -113,6 +113,11 @@ Product read_product(const std::filesystem::path& path) {
     if (file.hasAttribute("publish_command_line")) {
         file.getAttribute("publish_command_line").read(p.publish_command_line);
     }
+    p.root_attributes = file.getGroup("/").listAttributeNames();
+    std::erase(p.root_attributes, "publish_command_line");
+    p.search_attributes = file.getGroup("search").listAttributeNames();
+    std::ranges::sort(p.root_attributes);
+    std::ranges::sort(p.search_attributes);
     return p;
 }
 
@@ -129,6 +134,8 @@ void check_candidates(const Product& published, const Product& searched) {
 void check_same(const Product& published, const Product& searched) {
     check_candidates(published, searched);
     CHECK(published.input_path == searched.input_path);
+    CHECK(published.root_attributes == searched.root_attributes);
+    CHECK(published.search_attributes == searched.search_attributes);
     CHECK(published.command_line.find(" search ") != std::string::npos);
     CHECK(published.publish_command_line.find(" publish ") !=
           std::string::npos);
@@ -354,10 +361,12 @@ TEST_CASE("publish CLI publishes a kept spool as the search would", "[cli]") {
         const auto [n_runs, n_reduced] = runs_reduced_by_search(file);
         CHECK(n_runs > 0);
         CHECK(n_reduced == n_runs);
-        // max_per_cell = 0 keeps every final leaf: no run is reduced.
+        // max_per_cell = 0 keeps every final leaf: no run is reduced. Without
+        // a candidate budget the search plans with more memory, and the
+        // shared plan cache is not replaced for that.
         const auto [full, full_log] = run_cli(
             fmt::format(R"(search ep -c "{}" -o "{}" -p run --no-candidates )"
-                        R"(--max-per-cell 0)",
+                        R"(--max-per-cell 0 --no-plan-cache)",
                         config.string(), (dir / "full").string()),
             log);
         INFO(full_log);

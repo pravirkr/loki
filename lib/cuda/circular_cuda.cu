@@ -435,20 +435,20 @@ kernel_validate_branches_circular(const double* __restrict__ leaves_branch,
     validation_mask[tid] = 1U;
 }
 
-__global__ void
-kernel_circ_taylor_resolve_batch(const double* __restrict__ leaves_tree,
-                                 const uint8_t* __restrict__ validation_mask,
-                                 uint32_t* __restrict__ param_indices,
-                                 float* __restrict__ phase_shift,
-                                 const ParamLimit* __restrict__ param_limits,
-                                 cuda::std::pair<double, double> coord_add,
-                                 cuda::std::pair<double, double> coord_cur,
-                                 cuda::std::pair<double, double> coord_init,
-                                 uint32_t n_accel_init,
-                                 uint32_t n_freq_init,
-                                 uint32_t nbins,
-                                 uint32_t n_leaves,
-                                 double propagator_significance) {
+__device__ __forceinline__ void
+resolve_circ_taylor(const double* __restrict__ leaves_tree,
+                    const uint8_t* __restrict__ validation_mask,
+                    uint32_t* __restrict__ param_indices,
+                    float* __restrict__ phase_shift,
+                    const ParamLimit* __restrict__ param_limits,
+                    cuda::std::pair<double, double> coord_add,
+                    cuda::std::pair<double, double> coord_cur,
+                    cuda::std::pair<double, double> coord_init,
+                    uint32_t n_accel_init,
+                    uint32_t n_freq_init,
+                    uint32_t nbins,
+                    uint32_t n_leaves,
+                    double propagator_significance) {
     constexpr uint32_t kLeavesStride = 14;
 
     // Compute locally
@@ -471,7 +471,7 @@ kernel_circ_taylor_resolve_batch(const double* __restrict__ leaves_tree,
     if (tid >= n_leaves) {
         return;
     }
-    if (validation_mask[tid] == 0) {
+    if (validation_mask != nullptr && validation_mask[tid] == 0) {
         return;
     }
 
@@ -536,6 +536,26 @@ kernel_circ_taylor_resolve_batch(const double* __restrict__ leaves_tree,
     phase_shift[tid]   = utils::get_phase_idx_device(dt, f0, nbins, delay_rel);
 }
 
+__global__ void
+kernel_circ_taylor_resolve_batch(const double* __restrict__ leaves_tree,
+                                 const uint8_t* __restrict__ validation_mask,
+                                 uint32_t* __restrict__ param_indices,
+                                 float* __restrict__ phase_shift,
+                                 const ParamLimit* __restrict__ param_limits,
+                                 cuda::std::pair<double, double> coord_add,
+                                 cuda::std::pair<double, double> coord_cur,
+                                 cuda::std::pair<double, double> coord_init,
+                                 uint32_t n_accel_init,
+                                 uint32_t n_freq_init,
+                                 uint32_t nbins,
+                                 uint32_t n_leaves,
+                                 double propagator_significance) {
+    resolve_circ_taylor(leaves_tree, validation_mask, param_indices,
+                        phase_shift, param_limits, coord_add, coord_cur,
+                        coord_init, n_accel_init, n_freq_init, nbins, n_leaves,
+                        propagator_significance);
+}
+
 __global__ void kernel_circ_taylor_ascend_resolve_batch(
     const double* __restrict__ leaves_tree,
     uint32_t* __restrict__ param_indices,
@@ -549,79 +569,16 @@ __global__ void kernel_circ_taylor_ascend_resolve_batch(
     uint32_t n_leaves,
     uint32_t n_segments,
     double propagator_significance) {
-    constexpr uint32_t kLeavesStride = 14;
-
     const uint32_t iseg = blockIdx.y;
     if (iseg >= n_segments) {
         return;
     }
-    const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
-    if (tid >= n_leaves) {
-        return;
-    }
-
-    // Compute locally
-    const double dt        = coord_segments[iseg].first - coord_cur.first;
-    const double dt2       = dt * dt;
-    const double half_dt2  = 0.5 * dt2;
-    const double sixth_dt3 = dt2 * dt / 6.0;
-    const double twenty_fourth_dt4     = dt2 * dt2 / 24.0;
-    const double onehundred_twenty_dt5 = (dt2 * dt2 * dt) / 120.0;
-
-    const SizeType lo   = static_cast<SizeType>(tid) * kLeavesStride;
-    const double c_cur  = leaves_tree[lo + 0];
-    const double dc_cur = leaves_tree[lo + 1];
-    const double s_cur  = leaves_tree[lo + 2];
-    const double ds_cur = leaves_tree[lo + 3];
-    const double j_cur  = leaves_tree[lo + 4];
-    const double dj_cur = leaves_tree[lo + 5];
-    const double a_cur  = leaves_tree[lo + 6];
-    const double da_cur = leaves_tree[lo + 7];
-    const double v_cur  = leaves_tree[lo + 8];
-    const double d_cur  = leaves_tree[lo + 10];
-    const double f0     = leaves_tree[lo + 12];
-
-    double a_new, v_new, d_new;
-    const uint32_t mask_circular =
-        get_circ_taylor_mask_device(c_cur, dc_cur, s_cur, ds_cur, j_cur, dj_cur,
-                                    a_cur, da_cur, propagator_significance);
-    if (mask_circular == kMaskTaylor) {
-        a_new = a_cur + (j_cur * dt) + (s_cur * half_dt2) + (c_cur * sixth_dt3);
-        v_new = v_cur + (a_cur * dt) + (j_cur * half_dt2) +
-                (s_cur * sixth_dt3) + (c_cur * twenty_fourth_dt4);
-        d_new = d_cur + (v_cur * dt) + (a_cur * half_dt2) +
-                (j_cur * sixth_dt3) + (s_cur * twenty_fourth_dt4) +
-                (c_cur * onehundred_twenty_dt5);
-    } else {
-        const double omega_orb_sq =
-            mask_circular == kMaskSnap ? -s_cur / a_cur : -c_cur / j_cur;
-        const double omega_orb = std::sqrt(omega_orb_sq);
-        // Evolve the phase to the new time t_j = t_i + delta_t
-        const double omega_dt = omega_orb * dt;
-        const double cos_odt  = std::cos(omega_dt);
-        const double sin_odt  = std::sin(omega_dt);
-        a_new = (a_cur * cos_odt) + ((j_cur / omega_orb) * sin_odt);
-        const double j_new =
-            (j_cur * cos_odt) - ((a_cur * omega_orb) * sin_odt);
-        const double v_circ_cur = -j_cur / omega_orb_sq;
-        const double v_circ_new = -j_new / omega_orb_sq;
-        const double d_circ_new = -a_new / omega_orb_sq;
-        const double d_circ_cur = -a_cur / omega_orb_sq;
-        v_new                   = v_circ_new + (v_cur - v_circ_cur);
-        d_new = d_circ_new + (d_cur - d_circ_cur) + ((v_cur - v_circ_cur) * dt);
-    }
-    const double f_new     = f0 * (1.0 - (v_new * utils::kInvCval));
-    const double delay_rel = d_new * utils::kInvCval;
-
-    const uint32_t idx_a = utils::get_nearest_idx_analytical_device(
-        a_new, param_limits[3].min, param_limits[3].max, n_accel_init);
-    const uint32_t idx_f = utils::get_nearest_idx_analytical_device(
-        f_new, param_limits[4].min, param_limits[4].max, n_freq_init);
-
-    const SizeType out_idx = (static_cast<SizeType>(iseg) * n_leaves) + tid;
-    param_indices[out_idx] = (idx_a * n_freq_init) + idx_f;
-    phase_shift[out_idx] =
-        utils::get_phase_idx_device(dt, f0, nbins, delay_rel);
+    // The resolve kernel's phases, relative to the first segment (the anchor).
+    const SizeType offset = static_cast<SizeType>(iseg) * n_leaves;
+    resolve_circ_taylor(
+        leaves_tree, nullptr, param_indices + offset, phase_shift + offset,
+        param_limits, coord_segments[iseg], coord_cur, coord_segments[0],
+        n_accel_init, n_freq_init, nbins, n_leaves, propagator_significance);
 }
 
 template <bool UseConservativeTile>

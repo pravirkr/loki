@@ -210,8 +210,8 @@ inline void flush_candidates(CandidateBuffer& buf,
                              std::span<const RegionDecode> decode_table,
                              search::FFAResultWriter& writer,
                              std::span<double> param_sets_scratch,
-                             std::span<std::uint16_t> width_scratch,
-                             std::span<std::uint16_t> nbins_scratch,
+                             std::span<std::uint32_t> width_scratch,
+                             std::span<std::uint32_t> nbins_scratch,
                              SizeType n_params) {
     if (buf.get_size() == 0) {
         return;
@@ -260,8 +260,8 @@ inline void flush_candidates(CandidateBuffer& buf,
                                       static_cast<IndexType>(k * n_params));
             }
             width_scratch[k] =
-                static_cast<std::uint16_t>(dec.widths[width_idx]);
-            nbins_scratch[k] = static_cast<std::uint16_t>(dec.nbins);
+                static_cast<std::uint32_t>(dec.widths[width_idx]);
+            nbins_scratch[k] = static_cast<std::uint32_t>(dec.nbins);
         }
 
         writer.write_results(

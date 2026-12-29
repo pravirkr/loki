@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25...3.31)
 
 project(
   loki
-  VERSION 0.0.3
+  VERSION 0.1.0
   LANGUAGES CXX
   DESCRIPTION "A high-performance C++ Pulsar searching library"
 )
@@ -42,7 +42,6 @@ else()
 endif()
 
 # loki configuration options
-option(LOKI_BUILD_DOCS "Build documentation" OFF)
 option(LOKI_BUILD_PYTHON "Build Python bindings" ON)
 option(LOKI_PYTHON_INPLACE "Copy the built Python module into src/loki/ (PYTHONPATH=src)" OFF)
 option(LOKI_BUILD_TESTING "Build C++ tests" OFF)
@@ -179,7 +178,10 @@ target_compile_options(
             $<$<CONFIG:RelWithDebInfo>:-O2;-DNDEBUG;-g> $<$<CONFIG:MinSizeRel>:-Os;-DNDEBUG>
 )
 
-# CUDA toolchain detection (LOKI_CUDA user option; LOKI_ENABLE_CUDA is the C++ macro).
+# CUDA toolchain detection. LOKI_CUDA is the user option, LOKI_ENABLE_CUDA the C++ macro.
+# LOKI_USE_CUDA is what the build files test: CMAKE_CUDA_COMPILER stays in the cache
+# when a build directory is switched to LOKI_CUDA=OFF.
+set(LOKI_USE_CUDA OFF)
 if(LOKI_CUDA STREQUAL "ON" OR LOKI_CUDA STREQUAL "AUTO")
   include(CheckLanguage)
   # nvcc usually lives outside the default PATH; seed CUDACXX before check_language.
@@ -203,6 +205,7 @@ if(LOKI_CUDA STREQUAL "ON" OR LOKI_CUDA STREQUAL "AUTO")
   check_language(CUDA)
   if(CMAKE_CUDA_COMPILER)
     enable_language(CUDA)
+    set(LOKI_USE_CUDA ON)
   elseif(LOKI_CUDA STREQUAL "ON")
     message(FATAL_ERROR "LOKI_CUDA=ON but no CUDA compiler (nvcc) was found. "
                         "Install CUDA >= 12.2 or use LOKI_CUDA=AUTO/OFF."
@@ -214,7 +217,7 @@ elseif(LOKI_CUDA STREQUAL "OFF")
   message(STATUS "CUDA disabled by user (LOKI_CUDA=OFF). Building CPU-only.")
 endif()
 
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.2.0)
     # CUDA 12.0/12.1 ship a CCCL without cuda::std::span.
     message(FATAL_ERROR "CUDA >= 12.2 required. Found: ${CMAKE_CUDA_COMPILER_VERSION}")
@@ -293,11 +296,6 @@ endif()
 # Install / export: find_package(loki) + target loki::loki
 include(CMakePackageConfigHelpers)
 
-set(LOKI_BUILT_WITH_CUDA OFF)
-if(CMAKE_CUDA_COMPILER)
-  set(LOKI_BUILT_WITH_CUDA ON)
-endif()
-
 install(
   TARGETS ${LOKI_LIBRARY_NAME}
   EXPORT lokiTargets
@@ -307,10 +305,6 @@ install(
   INCLUDES
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
-
-if(CMAKE_CUDA_COMPILER)
-  install(TARGETS ${LOKI_CUDA_OPTIONS} EXPORT lokiTargets)
-endif()
 
 install(
   DIRECTORY ${PROJECT_SOURCE_DIR}/include/
@@ -338,7 +332,7 @@ configure_package_config_file(
 write_basic_package_version_file(
   ${CMAKE_CURRENT_BINARY_DIR}/lokiConfigVersion.cmake
   VERSION ${PROJECT_VERSION}
-  COMPATIBILITY SameMajorVersion
+  COMPATIBILITY SameMinorVersion
 )
 
 install(
@@ -351,7 +345,7 @@ install(
 include(FeatureSummary)
 feature_summary(WHAT ALL)
 
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   message(
     STATUS
       "loki build mode: CPU + CUDA (LOKI_CUDA=${LOKI_CUDA}; backends chosen at run time via Exec)"

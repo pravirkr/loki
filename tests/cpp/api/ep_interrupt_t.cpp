@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -176,6 +177,45 @@ TEST_CASE("an interrupt stops EP candidate publication without leftovers",
     REQUIRE_NOTHROW(EPFreqSweep::publish_candidates(
         spool, output, options, loki::io::ObservationMetadata{}, 0.0));
     CHECK(std::filesystem::exists(output));
+}
+
+TEST_CASE("a search is a named spool until its result is in place",
+          "[interrupt][ep_freq_sweep]") {
+    const TempDir outdir("loki-ep-spool-last");
+    const auto cfg          = make_cfg();
+    const auto [ts_e, ts_v] = noise(cfg.get_nsamps());
+    const std::vector<SizeType> ref_segs{2U, 4U};
+    const auto spool  = outdir / "run_ep_spool.h5";
+    const auto output = outdir / "run_ep_results.h5";
+    EPFreqSweep sweep(cfg, small_options(), false, 0.1F, "taylor", 0.1F, {},
+                      std::nullopt, std::nullopt, ref_segs);
+    bool described = false;
+    bool fail      = true;
+    sweep.set_result_hooks({
+        .spool =
+            [&](const std::filesystem::path& file) {
+                described = file == spool && std::filesystem::exists(spool);
+            },
+        .product =
+            [&](const std::filesystem::path& file) {
+                // What a kill at this point would leave.
+                CHECK(described);
+                CHECK(std::filesystem::exists(spool));
+                CHECK(std::filesystem::exists(file));
+                CHECK_FALSE(std::filesystem::exists(output));
+                if (fail) {
+                    throw std::runtime_error("killed");
+                }
+            },
+    });
+    CHECK_THROWS_AS(sweep.execute(ts_e, ts_v, outdir.path(), "run"),
+                    std::runtime_error);
+    CHECK(leftovers(outdir.path(), {"run_ep_spool.h5"}).empty());
+    REQUIRE_NOTHROW(EPFreqSweep::publish_candidates(spool, outdir / "again.h5",
+                                                    small_options()));
+    fail = false;
+    sweep.execute(ts_e, ts_v, outdir.path(), "run");
+    CHECK(leftovers(outdir.path(), {"run_ep_results.h5", "again.h5"}).empty());
 }
 
 namespace {

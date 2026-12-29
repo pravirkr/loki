@@ -4,7 +4,8 @@
 include(CMakeFindDependencyMacro)
 
 # Hard system dependencies required by every loki build.
-find_dependency(OpenMP)
+find_dependency(OpenMP COMPONENTS CXX)
+find_dependency(Threads)
 find_dependency(HDF5)
 
 # CUDA is only required when this loki build was configured with CUDA support.

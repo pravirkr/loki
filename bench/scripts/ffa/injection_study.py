@@ -53,8 +53,9 @@ def best_snr(loki: str, cfg: str, out: Path, f0: float, acc: float) -> float:
     if r.returncode != 0:
         return math.nan
     with h5py.File(out / "inj_ffa_results.h5", "r") as f:
-        params = f["param_sets"][...]
-        snr = f["snr"][...]
+        table = f["candidates"] if "candidates" in f else f
+        params = table["param_sets"][...]
+        snr = table["snr"][...]
     near = (np.abs(params[:, 1] - f0) < 2e-3 * f0) & (np.abs(params[:, 0] - acc) < 15)
     return float(snr[near].max()) if near.any() else 0.0
 

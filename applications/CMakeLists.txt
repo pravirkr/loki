@@ -19,6 +19,7 @@ foreach(source_file IN LISTS LOKI_APPLICATION_SOURCES)
             $<BUILD_INTERFACE:loki_spdlog>
             ${LOKI_LIBRARY_NAME}
             CLI11::CLI11
+            OpenMP::OpenMP_CXX
             ${LOKI_COMPILE_OPTIONS}
             $<BUILD_INTERFACE:HighFive::HighFive>
   )

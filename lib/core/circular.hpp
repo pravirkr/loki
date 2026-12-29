@@ -100,6 +100,10 @@ void circ_taylor_resolve_batch(std::span<const double> leaves_tree,
                                SizeType n_leaves,
                                double propagator_significance);
 
+/// Resolves every segment visited so far, to refold the leaves. The phases are
+/// relative to the first one, the anchor, as in circ_taylor_resolve_batch():
+/// segments added after a mid-run ascend stay aligned with the refolded
+/// profile.
 void circ_taylor_ascend_resolve_batch(
     std::span<const double> leaves_tree,
     std::span<SizeType> param_indices,

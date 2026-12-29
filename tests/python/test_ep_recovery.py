@@ -123,6 +123,32 @@ def test_ep_freq_sweep_recovers_injected_pulsar(tmp_path: Path, backend: str) ->
     )
 
 
+@pytest.mark.parametrize("backend", ["cpu", "cuda"])
+def test_mid_run_ascend_keeps_later_segments_aligned(
+    tmp_path: Path, backend: str
+) -> None:
+    """The score accumulated after a mid-run refold matches a full refold."""
+    if backend == "cuda" and not _cuda_built():
+        pytest.skip("CUDA backend not built")
+    ts_e, ts_v = _make_injected()
+    search = libloki.prune.EPMultiPassTime(
+        _search_config(np.array([[-10.0, 10.0], [142.0, 143.0]])),
+        [2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0],
+        ref_segs=[0],
+        ascend_levels=[4],
+        show_progress=False,
+        backend=backend,
+    )
+    search.execute(ts_e, ts_v, str(tmp_path), "ascend")
+    with h5py.File(next(tmp_path.glob("ascend*.h5")), "r") as handle:
+        run = next(iter(handle["runs"].values()))
+        best = int(np.argmax(run["scores"][:]))
+        refold = float(run["scores"][best])
+        accumulated = float(run["scores_ep"][best])
+    assert refold >= RECOVER_SNR_MIN
+    assert accumulated > 0.9 * refold
+
+
 def test_ep_freq_sweep_recovers_with_five_parameters(tmp_path: Path) -> None:
     """A circular search plans and prunes by its orbit limits."""
     ts_e, ts_v = _make_injected()

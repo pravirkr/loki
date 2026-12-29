@@ -6,14 +6,14 @@ from loki.libloki.ffa import compute_ffa_scores
 from pyloki.periodogram import Periodogram
 
 if TYPE_CHECKING:
-    from loki.libloki.configs import PulsarSearchConfig
+    from loki.libloki.configs import FFASearchConfig
     from loki.libloki.plans import FFAPlanTime
     from pyloki.io.timeseries import TimeSeries
 
 
 def ffa_search(
     tseries: TimeSeries,
-    search_cfg: PulsarSearchConfig,
+    search_cfg: FFASearchConfig,
     *,
     quiet: bool = False,
     show_progress: bool = False,
@@ -26,7 +26,7 @@ def ffa_search(
     ----------
     tseries : TimeSeries
         The time series to search.
-    search_cfg : PulsarSearchConfig
+    search_cfg : FFASearchConfig
         The configuration object for the search.
     quiet : bool, default=False
         Whether to suppress logging.

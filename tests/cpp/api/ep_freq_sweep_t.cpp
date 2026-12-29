@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <numbers>
 #include <optional>
 #include <random>
@@ -15,6 +17,8 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <fmt/format.h>
 #include <highfive/highfive.hpp>
 
@@ -28,6 +32,7 @@
 
 #include "temp_dir.hpp"
 
+using Catch::Matchers::ContainsSubstring;
 using loki::Backend;
 using loki::Exec;
 using loki::ParamLimit;
@@ -175,6 +180,44 @@ TEST_CASE("EPRegionPlanner rejects a stale plan cache version",
         std::invalid_argument);
 }
 
+TEST_CASE("A plan cache made for other resources is not replaced",
+          "[ep_freq_sweep]") {
+    const TempDir dir("loki-ep-plan-owner");
+    const auto cache_file = dir / "plan.h5";
+    const auto bytes      = [&] {
+        std::ifstream in(cache_file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const EPRegionPlanner<float> planner(make_test_cfg(4.0, 140.0, 145.0), 0.1F,
+                                         "taylor", 0.1F, cache_file);
+    // The same resources: replaced, whatever was planned.
+    REQUIRE_NOTHROW(planner.save_cache(cache_file));
+    const auto original = bytes();
+    const EPRegionPlanner<float> other(make_test_cfg(3.0, 140.0, 145.0), 0.1F,
+                                       "taylor", 0.1F);
+    CHECK_THROWS_WITH(other.save_cache(cache_file),
+                      ContainsSubstring("max_process_memory_gb 4"));
+    CHECK(bytes() == original);
+    REQUIRE_NOTHROW(other.save_cache(cache_file, /*replace=*/true));
+    CHECK(bytes() != original);
+    REQUIRE_NOTHROW(planner.save_cache(cache_file, /*replace=*/true));
+    // A cache that does not record its resources is replaced.
+    {
+        HighFive::File file(cache_file.string(), HighFive::File::ReadWrite);
+        file.deleteAttribute("ep_backend");
+    }
+    REQUIRE_NOTHROW(other.save_cache(cache_file));
+    // So is a damaged one, but not a file that never was one.
+    std::filesystem::resize_file(cache_file, 1000);
+    REQUIRE_NOTHROW(other.save_cache(cache_file));
+    std::ofstream(cache_file) << "[search]\n";
+    CHECK_THROWS_WITH(other.save_cache(cache_file),
+                      ContainsSubstring("not an HDF5 file"));
+    CHECK(bytes() == "[search]\n");
+    CHECK(std::distance(std::filesystem::directory_iterator(dir.path()), {}) ==
+          1);
+}
+
 TEST_CASE("EPRegionPlanner HDF5 cache round-trip and validation",
           "[ep_freq_sweep]") {
     const TempDir outdir("loki-ep-plan-cache");
@@ -289,12 +332,7 @@ TEST_CASE("EPRegionPlanner HDF5 cache round-trip and validation",
     CHECK_THROWS_AS(reloaded.load_cache(outdir / "does_not_exist_xyz.h5"),
                     std::runtime_error);
 
-    // 6. Memory model inputs: model version, workers, harvest store
-    {
-        const auto bad = make_modified_cache("cache_bad_model.h5",
-                                             "ep_memory_model_version", 1U);
-        CHECK_THROWS_AS(reloaded.load_cache(bad), std::invalid_argument);
-    }
+    // 6. Memory model inputs: workers, harvest store
     {
         // The memory-model kind is informational: a plan from the other
         // backend loads, and its peak is rechecked with this backend's policy.

@@ -6,7 +6,6 @@
 #include <vector>
 
 #include <pybind11/functional.h>
-#include <pybind11/iostream.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -168,9 +167,6 @@ void bind_configs(py::module_& m) {
         .def("dparams_actual", &FFASearchConfig::get_dparams_actual,
              py::arg("tseg_cur"))
         .def("has_explicit_nsegments", &FFASearchConfig::has_explicit_nsegments)
-        .def("with_ep_default_nsegments",
-             &FFASearchConfig::with_ep_default_nsegments,
-             py::arg("target_n_segs") = 128)
         .def("with_nsegments", &FFASearchConfig::with_nsegments,
              py::arg("nsegments"))
         .def(
@@ -319,7 +315,7 @@ void bind_configs(py::module_& m) {
         .def(
             "with_score_mode",
             [](const PulsarSearchConfig& self, const ScoreModeArg& mode) {
-                return self.with_score_mode(resolve_score_mode(mode));
+                return self.with_ep_score_mode(resolve_score_mode(mode));
             },
             py::arg("score_mode"),
             "Return a copy with the given scoring statistic (ScoreMode or "
@@ -513,7 +509,7 @@ void bind_configs(py::module_& m) {
         },
         py::arg("f_min"), py::arg("f_max"), py::kw_only(),
         py::arg("poly_order"), py::arg("p_orb_min"), py::arg("m_c_max") = 10.0,
-        py::arg("m_p_min") = 1.2,
+        py::arg("m_p_min") = 1.4,
         "param_limits (rows [crackle], [snap], [jerk], accel, freq) covering "
         "circular "
         "orbits with P_orb >= p_orb_min s, m_c <= m_c_max and m_p >= m_p_min; "

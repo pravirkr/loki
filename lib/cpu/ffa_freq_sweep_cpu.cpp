@@ -128,7 +128,7 @@ public:
         auto writer = search::FFAResultWriter(
             result_file, search::FFAResultWriter::Mode::kWrite);
         writer.write_metadata(
-            search::FFAResultMetadata(m_base_cfg, config_toml));
+            search::FFAResultMetadata(m_base_cfg, config_toml, "cpu"));
         writer.write_regions(m_region_planner.get_cfgs());
 
         search::FFATimerStats ffa_timer_stats_pipeline;
@@ -181,8 +181,8 @@ private:
     memory::FFAWorkspaceCPU<FoldType> m_ffa_workspace;
     SizeType m_total_passing_scores{};
     std::vector<double> m_write_param_sets_batch;
-    std::vector<std::uint16_t> m_width_batch;
-    std::vector<std::uint16_t> m_nbins_batch;
+    std::vector<std::uint32_t> m_width_batch;
+    std::vector<std::uint32_t> m_nbins_batch;
 
     search::FFAStatsCollection m_ffa_stats;
     // Persistent input/output buffers

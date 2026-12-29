@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
-import inspect
-
+import numpy as np
 import pytest
 
 pytest.importorskip("pyloki")
 
-from loki import search, sim_ffa  # noqa: E402
+from pyloki.io.timeseries import TimeSeries  # noqa: E402
+
+from loki.libloki.configs import FFASearchConfig  # noqa: E402
+from loki.search import ffa_search  # noqa: E402
 
 
-def test_ffa_search_forwards_backend() -> None:
-    params = inspect.signature(search.ffa_search).parameters
-    assert params["backend"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert params["device"].kind is inspect.Parameter.KEYWORD_ONLY
-
-
-def test_sim_ffa_uses_current_config_kwargs() -> None:
-    source = inspect.getsource(sim_ffa)
-    for removed in ("tol_bins=", "use_fft_shifts="):
-        assert removed not in source
+def test_ffa_search_returns_plan_and_periodogram() -> None:
+    nsamps, tsamp = 1 << 12, 1.0e-3
+    ts_e = np.random.default_rng(1).normal(size=nsamps).astype(np.float32)
+    tseries = TimeSeries(ts_e, np.ones(nsamps, dtype=np.float32), tsamp)
+    cfg = FFASearchConfig(
+        nsamps=nsamps,
+        tsamp=tsamp,
+        nbins=16,
+        eta=1.0,
+        param_limits=np.array([[5.0, 10.0]]),
+    )
+    plan, pgram = ffa_search(tseries, cfg, quiet=True, backend="cpu", device=0)
+    assert pgram.snrs.shape == (*plan.param_counts[-1], cfg.n_scoring_widths)
+    assert 5.0 <= pgram.find_best_params()["freq"] <= 10.0

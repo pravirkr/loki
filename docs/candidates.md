@@ -7,8 +7,8 @@ distill candidates across DMs.
 
 ## Switching candidate processing off
 
-Candidate processing is on by default. Turn it off to get the output of
-earlier versions:
+Candidate processing is on by default. Turn it off to write raw search outputs
+only:
 
 - TOML: `[candidates] enabled = false`;
 - CLI: `loki search ffa --no-candidates` or `loki search ep --no-candidates`;
@@ -16,18 +16,17 @@ earlier versions:
 
 With processing off, nothing is grouped, selected or sorted. FFA reserves
 no host memory for it: the whole `max_process_memory_gb` goes to the
-search. FFA writes the flat detection file `<prefix>_ffa_results.h5` of
-earlier versions, one root row per passing trial with the search attributes
-at the root. It also carries two additive items, `detection_id` and
-`/regions`. This flat file is also the spool candidate processing starts
-from, so `loki publish` (or `FFAFreqSweep.publish_candidates`) can
-publish it later. EP writes
-its run groups; Taylor runs still save their winning `width`. A Taylor EP
-search reduces each run as it writes it, as with processing on (below), and
-reserves `memory_gb` for that on the CPU: `loki publish` of the result then
-gives the product the search with candidates would have written. Add
-`max_per_cell = 0` (`--max-per-cell 0`) to keep every final leaf, as earlier
-versions did. `publish_candidates` refuses options with processing off.
+search. FFA writes a flat detection file `<prefix>_ffa_results.h5` with one
+root row per passing trial (`snr`, `param_sets`, `width`, `nbins`,
+`detection_id`), `/regions`, and the search attributes at the root. This flat
+file is also the spool candidate processing starts from, so `loki publish`
+(or `FFAFreqSweep.publish_candidates`) can publish it later. EP writes its
+run groups; Taylor runs still save their winning `width`. A Taylor EP search
+reduces each run as it writes it, as with processing on (below), and reserves
+`memory_gb` for that on the CPU: `loki publish` of the result then gives the
+product the search with candidates would have written. Add `max_per_cell = 0`
+(`--max-per-cell 0`) to keep every final leaf. `publish_candidates` refuses
+options with processing off.
 
 ## EP candidates
 
@@ -46,8 +45,7 @@ The result remains `<prefix>_ep_results.h5`. Existing `/chunks/.../runs/...`
 diagnostics and search attributes are preserved alongside `/observation`,
 `/processing`, `/search`, `/detections`, `/clusters` and `/candidates`.
 `retain_detections = false` removes the common raw table; the run
-diagnostics remain available. Root compatibility arrays refer to selected
-candidates, as for FFA.
+diagnostics remain available.
 
 With the reduction on, a run group keeps only its retained leaves: its
 `param_sets`, `scores`, `scores_ep` and `width` hold one row per retained leaf,
@@ -168,7 +166,10 @@ under the leaf's own model (an orbit, or a polynomial where its terms are not
 significant), so the common tables hold them as for a Taylor search.
 Clustering compares candidates by the Taylor track through crackle; over an
 observation that is a small fraction of the orbit, the next term is small,
-and it largely cancels between two candidates on the same orbit.
+and it largely cancels between two candidates on the same orbit. Clustering of
+circular-orbit candidates is experimental: over a larger fraction of the orbit
+the truncated tracks of one source drift apart, and it then keeps several
+clusters.
 
 In Python, pass `candidates=CandidateOptions.ep_defaults()` to opt in with
 the EP defaults (a plain `CandidateOptions()` keeps every leaf);
@@ -248,9 +249,11 @@ sorted run paths, independent of writer completion order. Both indices have
 explicit overflow checks. Every common row retains its original score,
 width, bin count and native parameters.
 
-Publication is atomic. If postprocessing fails after the search completes,
-the previous product is preserved and completed runs are kept in
-`<prefix>_ep_spool.h5`. Retry without searching again with
+Publication is atomic. The completed search is `<prefix>_ep_spool.h5`, with
+its configuration, before postprocessing starts, and is removed only once the
+result is in place. If postprocessing fails or the process is killed there
+(out of memory, SIGKILL), the previous product is preserved and the spool
+stays; the next search with the same prefix replaces it. Retry without searching again with
 `loki publish results/search_ep_spool.h5` (see
 [Publishing a kept spool](#publishing-a-kept-spool)), or in Python:
 
@@ -580,7 +583,9 @@ track in its index, so such a search exhausts `memory_gb` long before
 `max_candidates` applies. `max_per_cell` bounds the input instead: only the
 `max_per_cell` strongest trials of each frequency cell of each source, by the
 detection order above, are sorted, grouped and written. Zero `max_per_cell`
-keeps every trial.
+keeps every trial; with more than 100,000 detections it logs a warning.
+On the command line `--max-per-cell 32` is enough: without a configured cell
+width it uses the EP default, `cell_bins = 64`.
 
 **EP searches reduce their final leaves by default**: `search ep` and
 `EPFreqSweep.publish_candidates` start from
@@ -662,7 +667,8 @@ cap: with `max_per_cell = 0` it has no effect.
 ## Common HDF5 schema 1.0
 
 Root attributes include `schema_version`, `producer`, `algorithm`, `complete`,
-`param_names`, parameter-model/order/units descriptions, and counts
+`param_names`, `backend` (`cpu` or `cuda`, when the search recorded it),
+parameter-model/order/units descriptions, and counts
 `n_detections`, `n_cell_dropped`, `n_dominated`, `n_clusters`, `n_candidates`. The initial algorithm is `ffa` and
 the model is `kinematic_taylor`.
 
@@ -695,8 +701,10 @@ derivative in Hz, Hz/s and Hz/s². Other columns include `snr`, `width`, `nbins`
 `duty_cycle`, `member_count`, `phase_extent`, `parent_cluster_id`, `harmonic_numerator`,
 `harmonic_denominator`, `selected`, `outside_prior`, `leaf_basis` and `p_orb` (both
 0 outside circular-orbit searches) and `in_zap_window`. Nonapplicable relationship fields are
-zero/-1. On raw detection rows, only `cluster_id` encodes membership; `phase_extent` is zero and cluster
-counts, relationships and selection must be read from `/clusters`.
+zero/-1. `phase_extent`, `member_count`, `parent_cluster_id`,
+`harmonic_numerator`, `harmonic_denominator` and `selected` describe a cluster:
+`/clusters` and `/candidates` have them, `/detections` does not. A detection's
+`cluster_id` is its row in `/clusters`.
 
 `/observation` records `searched_nsamps`, `original_nsamps`, `tsamp`, `tobs`,
 `reference_time_seconds`, source/input identity, and optionally `dm`,
@@ -728,8 +736,8 @@ selection and serialization succeed. `complete=1` is set explicitly before
 publication. An abandoned raw writer does not finalize in its destructor.
 
 If the search finishes but postprocessing fails (the candidate memory budget,
-a full scratch disk, an HDF5 error), the search's detections are kept as
-`<prefix>_ffa_spool.h5` beside the intended output and the error is
+a full scratch disk, an HDF5 error, a killed process), the search's detections
+are kept as `<prefix>_ffa_spool.h5` beside the intended output and the error is
 rethrown. Publish them without searching again with
 `loki publish out/run_ffa_spool.h5 --memory-gb 8` (see
 [Publishing a kept spool](#publishing-a-kept-spool)), or in Python, with
@@ -829,8 +837,8 @@ loki inspect trial_ffa_results.h5 --profile  # also the top candidate's profile
 
 `--profile` draws the folded profile only when the file stores one (a
 `folds` dataset of shape `[rows, 2, nbins]` in the table); the search
-products above do not, so it says so. The search writes no backend
-attribute, so the backend shows as "not recorded". C++ tools get the same
+products above do not, so it says so. A file written before searches recorded
+their backend shows it as "not recorded". C++ tools get the same
 summary from `loki::io::read_candidate_file_summary`
 (`loki/io/candidate_file.hpp`).
 
@@ -918,8 +926,8 @@ loki publish out/raw_ffa_results.h5 -o out/run.h5   # a --no-candidates result
   existing file is replaced only with `--force`, and a published result file
   is refused.
 - **Candidate options.** From `-c`, else the configuration the file stores
-  (`loki search`, when it keeps a spool, records its effective configuration and
-  command line there), else the defaults, with a warning. `--memory-gb`,
+  (`loki search` records its effective configuration and command line in the
+  spool before it publishes), else the defaults, with a warning. `--memory-gb`,
   `--candidate-tempdir`, `--cluster`/`--no-cluster`, `--max-candidates`,
   `--max-per-cell`, `--retain-detections`/`--no-retain-detections` and
   (EP) `--snr-min` override them. The stored configuration includes the
@@ -963,6 +971,9 @@ loki sift 'results/*.h5' --json --members > groups.json
 - **DM and segment** come from each file's `/observation`, never from its
   name: `dm`, and the segment from `start_mjd` (files with the same first
   sample share one; without it, the same input series).
+- **Equal segments.** Use segments of equal length. S/N is compared between
+  segments as reported, not scaled by the length, and a longer segment then
+  dominates the best member, the S/N per DM trial and `edge`.
 - **Per group:** the best member (S/N, frequency, fdot, its file, DM and
   candidate id), the best S/N per DM trial, the segments, and two
   discriminators. `edge` is the best S/N at the lowest and highest DM of all
@@ -1064,67 +1075,34 @@ especially for truncated searches or folding a longer original observation.
 `--pepoch` overrides the supplied native reference MJD; it does not propagate
 parameters to another epoch.
 
-The default folding frame is topocentric. Barycentric candidates require
-explicit `--timing-frame barycentric` and a compatible downstream workflow;
-Loki does not convert timing frames. Unknown frames require an explicit choice.
+The folding frame is the one the file records; barycentric candidates need a
+downstream workflow that folds barycentric data. Loki does not convert timing
+frames: a `--timing-frame` other than the recorded one is an error, and a file
+without a recorded frame requires the option.
 Unknown DM requires `--dm`. Unknown epoch requires `--pepoch` when derivatives
 are nonzero. Nonzero terms above jerk cannot be represented by this format and
 are rejected rather than silently truncated.
 
-## Migration and shared candidate contract
+## File format compatibility and shared candidate contract
 
-### Behaviour changes for existing FFA users
+### File format and legacy files
 
-- **Default `snr_min` is 7, was 6** (C++ `FFASearchConfig`, Python, both TOML
-  templates). It is the FFA detection threshold, so a search relying on the
-  default writes fewer detections. Keep the old behaviour with
-  `[search] snr_min = 6.0`. Candidate-enabled Taylor EP applies `snr_min`
-  to final reintegrated scores after all runs finish. Its pruning uses the
-  independent `target_snr`, which is unchanged. Diagnostic-only EP output
-  (the constructor without candidate options, or `max_per_cell = 0`)
-  retains all final leaves without this candidate filter.
-- **Root datasets now mean the selected candidates.** `snr`, `param_sets`,
-  `width` and `nbins` are hard links to `/candidates`: one row per selected
-  representative, sorted by S/N, not one row per passing trial. Every passing
-  trial is in `/detections` (when `retain_detections`).
-- **Types and names.** `width` and `nbins` are `uint32` (were `uint16`). Root
-  `detection_id` is gone: use `/detections/id` and `/candidates/id`. The search
-  attributes (`ffa_version`, `config_toml`, `tsamp`, `nsamps`, `tobs`, `f_min`,
-  `f_max`, `snr_min`, `ducy_max`, `wtsp`, `eta`, `region_growth_factor`,
-  `phase_tolerance`, `bseg_*`, ...) moved to the
-  `/search` group; the root keeps `param_names`, `complete` and the schema
-  attributes.
-- **CPU memory.** The candidate budget `candidates.memory_gb` (default 1 GB) is
-  reserved inside `max_process_memory_gb`. A CPU search with
-  `max_process_memory_gb <= memory_gb` now fails at construction; lower
-  `[candidates] memory_gb` or raise the search cap. Taylor EP uses the same
-  reservation, also without candidates unless `max_per_cell = 0` (it reduces
-  its runs as it writes them). CUDA keeps its device search cap and a
-  separate host candidate budget.
+Result files and spools use the HDF5 1.10 file format, and each EP run's
+`level_stats` and `snail_scheme` are deflate-compressed (with byte shuffle).
+Any reader built on HDF5 1.10 or newer with zlib (h5py, HighFive, the HDF5
+tools) reads them transparently; HDF5 1.8 tools cannot open them.
 
-### Reading old files
-
-Result files and spools are written in the HDF5 1.10 file format, and each
-EP run's `level_stats` and `snail_scheme` are deflate-compressed (with byte
-shuffle). Any reader built on HDF5 1.10 or newer with zlib (h5py, HighFive,
-the HDF5 tools) reads them transparently; paths, types and values are
-unchanged. HDF5 1.8 tools cannot open them. Files written before this change
-remain readable.
-
-Existing flat FFA files remain readable through `loki.candidates.CandidateFile`;
+Flat FFA files (`--no-candidates`, or pre-schema files without
+`schema_version`) remain readable through `loki.candidates.CandidateFile`;
 missing observational metadata can be supplied during export. Readers must
-check `schema_version` rather than assume the root names still mean all
-passing trials.
+check `schema_version` and `complete`: only a file without `schema_version`
+has the root datasets, with one row per passing trial (and `uint16` `width`
+and `nbins` in pre-0.1 flat files).
 
-EP products written before `leaf_basis` and `p_orb` existed lack those
-columns and have all-zero `param_errors` with `has_parameter_errors` 0;
-loki reads them as polynomial leaves without errors. Publishing such a spool
-again fills both from its final leaves (their basis slot is 0 there).
-
-Legacy EP files without saved winning widths are not accepted as common
-candidate products. Width identity is required for duty-aware grouping and
-cannot be inferred from a maximum-over-width score alone. Completed current
-Taylor spools can be published using `EPFreqSweep.publish_candidates`.
+EP files without saved winning widths cannot be published into common
+candidate products: width identity is required for duty-aware grouping and
+cannot be inferred from a maximum-over-width score alone. Completed Taylor
+spools can be published using `EPFreqSweep.publish_candidates`.
 
 ### Shared candidate contract
 

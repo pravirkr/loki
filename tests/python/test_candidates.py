@@ -216,6 +216,11 @@ def test_ffa_common_schema_and_repeated_execution(
         export_pulsarx(
             tmp_path / "first_ffa_results.h5", output, timing_frame="barycentric"
         )
+    # The recorded frame is the default.
+    with h5py.File(tmp_path / "first_ffa_results.h5", "r+") as handle:
+        handle["observation"].attrs["barycentric"] = True
+    summary = export_pulsarx(tmp_path / "first_ffa_results.h5", output)
+    assert summary["timing_frame"] == "barycentric"
 
 
 def test_disabled_candidates_write_the_flat_detection_file(

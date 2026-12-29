@@ -1,6 +1,9 @@
+#include <clocale>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <locale>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,7 +21,10 @@
 
 #include "temp_dir.hpp"
 
+using loki::SizeType;
+using loki::search::EPSearchConfig;
 using loki::search::EPTomlConfig;
+using loki::search::FFASearchConfig;
 using loki::search::FFATomlConfig;
 
 namespace {
@@ -444,8 +450,6 @@ score_mode = "double_boxcar_glrt"
           ScoreMode::kDoubleBoxcarGlrt);
     CHECK(ffa_cfg.with_nsegments(8).get_score_mode() ==
           ScoreMode::kDoubleBoxcarGlrt);
-    CHECK(ffa_cfg.with_ep_default_nsegments(8).get_score_mode() ==
-          ScoreMode::kDoubleBoxcarGlrt);
     CHECK(ffa_cfg.with_eta_schedule({}).get_score_mode() ==
           ScoreMode::kDoubleBoxcarGlrt);
     CHECK(ffa_cfg.with_score_mode(ScoreMode::kBoxcarGlrt).get_score_mode() ==
@@ -484,7 +488,7 @@ nsegments = 8
           ScoreMode::kDoubleBoxcarGlrt);
     const EPSearchConfig ep_copy(ep_cfg);
     CHECK(ep_copy.get_score_mode() == ScoreMode::kDoubleBoxcarGlrt);
-    CHECK(ep_cfg.with_score_mode(ScoreMode::kBoxcarGlrt).get_score_mode() ==
+    CHECK(ep_cfg.with_ep_score_mode(ScoreMode::kBoxcarGlrt).get_score_mode() ==
           ScoreMode::kBoxcarGlrt);
 
     // Unknown or mistyped score_mode must throw std::invalid_argument
@@ -499,4 +503,62 @@ nsegments = 8
     REQUIRE_THROWS_AS(
         EPTomlConfig::from_string("[search]\nscore_mode = true\n"),
         std::invalid_argument);
+}
+
+TEST_CASE("Configurations do not depend on the decimal point of the locale",
+          "[config][toml]") {
+    struct Comma : std::numpunct<char> {
+        char do_decimal_point() const override { return ','; }
+    };
+    struct Restore {
+        std::locale cxx = std::locale();
+        std::string c   = std::setlocale(LC_NUMERIC, nullptr);
+        ~Restore() {
+            std::locale::global(cxx);
+            std::setlocale(LC_NUMERIC, c.c_str());
+        }
+    } const restore;
+    // The locale owns its facet.
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+    std::locale::global(std::locale(std::locale::classic(), new Comma));
+    for (const auto* name : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8"}) {
+        if (std::setlocale(LC_NUMERIC, name) != nullptr) {
+            break; // not installed everywhere
+        }
+    }
+    EPTomlConfig cfg;
+    cfg.min_pd      = 0.35F;
+    const auto text = cfg.to_toml_string();
+    CHECK(text.find("min_pd = 0.35\n") != std::string::npos);
+    CHECK(EPTomlConfig::from_string(text).min_pd == 0.35F);
+    const loki::test::TempDir dir("loki-locale");
+    std::ofstream(dir / "a.birds") << "50.5 0.25\n";
+    CHECK(loki::io::read_birdies_file(dir / "a.birds").at(0).width == 0.25);
+}
+
+TEST_CASE("Search configurations check their input before using it",
+          "[config]") {
+    const auto make = [](double f_min, double f_max, SizeType max_passing) {
+        const std::vector<loki::ParamLimit> limits{{f_min, f_max}};
+        return FFASearchConfig(16384, 1e-3, 32, 1.0, limits, 0.2, 1.5, true, 1,
+                               8.0, 1.5, 1024, 64, std::nullopt, std::nullopt,
+                               7.0, max_passing);
+    };
+    CHECK_NOTHROW(make(1.0, 5.0, 1));
+    CHECK_THROWS(make(1.0, 5.0, 0));
+    CHECK_THROWS(make(-2.0, -1.0, 1));
+    CHECK_THROWS(make(1.0, 0.0, 1));
+    CHECK_THROWS(loki::detection::generate_box_width_trials(64, 0.2, 0.9));
+    CHECK_THROWS_AS(
+        FFATomlConfig::from_string(
+            "[preprocessing]\nbirdies = [[0.0, 0.1, 0]]\n[search]\n"),
+        std::invalid_argument);
+    // A series too short for the default segments gets fewer.
+    const std::vector<loki::ParamLimit> limits{{-1.0, 1.0}, {10.0, 12.0}};
+    const EPSearchConfig ep(FFASearchConfig(256, 1e-3, 16, 1.0, limits));
+    CHECK(ep.with_ep_default_nsegments().get_nsegments() == 64);
+    // 16 brute segments, and one FFA level.
+    const EPSearchConfig brute(FFASearchConfig(
+        256, 1e-3, 16, 1.0, limits, 0.2, 1.5, true, 1, 8.0, 1.5, 1024, 64, 16));
+    CHECK(brute.with_ep_default_nsegments().get_nsegments() == 8);
 }
