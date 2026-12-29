@@ -761,7 +761,7 @@ resolve_chebyshev_accel(const double* __restrict__ leaves_tree,
     if (tid >= n_leaves) {
         return;
     }
-    if (validation_mask[tid] == 0) {
+    if (validation_mask != nullptr && validation_mask[tid] == 0) {
         return;
     }
 
@@ -818,7 +818,7 @@ resolve_chebyshev_jerk(const double* __restrict__ leaves_tree,
     if (tid >= n_leaves) {
         return;
     }
-    if (validation_mask[tid] == 0) {
+    if (validation_mask != nullptr && validation_mask[tid] == 0) {
         return;
     }
 
@@ -881,7 +881,7 @@ resolve_chebyshev_snap(const double* __restrict__ leaves_tree,
     if (tid >= n_leaves) {
         return;
     }
-    if (validation_mask[tid] == 0) {
+    if (validation_mask != nullptr && validation_mask[tid] == 0) {
         return;
     }
 
@@ -914,178 +914,6 @@ resolve_chebyshev_snap(const double* __restrict__ leaves_tree,
         f_new, param_limits[3].min, param_limits[3].max, n_freq_init);
     param_indices[tid] = (idx_a * n_freq_init) + idx_f;
     phase_shift[tid]   = utils::get_phase_idx_device(dt, f0, nbins, delay_rel);
-}
-
-__device__ __forceinline__ void
-ascend_resolve_chebyshev_accel(const double* __restrict__ leaves_tree,
-                               uint32_t* __restrict__ param_indices,
-                               float* __restrict__ phase_shift,
-                               const ParamLimit* __restrict__ param_limits,
-                               cuda::std::pair<double, double> coord_seg,
-                               cuda::std::pair<double, double> coord_cur,
-                               uint32_t n_accel_init,
-                               uint32_t n_freq_init,
-                               uint32_t nbins,
-                               uint32_t n_leaves,
-                               uint32_t iseg) {
-    constexpr uint32_t kLeavesStride = 8;
-
-    const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
-    if (tid >= n_leaves) {
-        return;
-    }
-
-    // Compute locally
-    const double scale_cur = coord_cur.second;
-    const double dt        = coord_seg.first - coord_cur.first;
-    const double dt2       = dt * dt;
-    const double inv_ts    = 1.0 / scale_cur;
-    const double inv_ts2   = inv_ts * inv_ts;
-
-    const uint32_t lo    = tid * kLeavesStride;
-    const double alpha_2 = leaves_tree[lo + 0];
-    const double alpha_1 = leaves_tree[lo + 2];
-    const double alpha_0 = leaves_tree[lo + 4];
-    const double f0      = leaves_tree[lo + 6];
-
-    const double a_new = 4.0 * alpha_2 * inv_ts2;
-    const double v_new = (alpha_1 * inv_ts) + (4.0 * alpha_2 * inv_ts2 * dt);
-    const double d_new = (alpha_0 - alpha_2) + (alpha_1 * inv_ts * dt) +
-                         (2.0 * alpha_2 * inv_ts2 * dt2);
-    const double f_new = f0 * (1.0 - (v_new * utils::kInvCval));
-    const double delay_rel = d_new * utils::kInvCval;
-
-    const uint32_t idx_a = utils::get_nearest_idx_analytical_device(
-        a_new, param_limits[0].min, param_limits[0].max, n_accel_init);
-    const uint32_t idx_f = utils::get_nearest_idx_analytical_device(
-        f_new, param_limits[1].min, param_limits[1].max, n_freq_init);
-
-    const uint32_t out_idx = (iseg * n_leaves) + tid;
-    param_indices[out_idx] = (idx_a * n_freq_init) + idx_f;
-    phase_shift[out_idx] =
-        utils::get_phase_idx_device(dt, f0, nbins, delay_rel);
-}
-
-__device__ __forceinline__ void
-ascend_resolve_chebyshev_jerk(const double* __restrict__ leaves_tree,
-                              uint32_t* __restrict__ param_indices,
-                              float* __restrict__ phase_shift,
-                              const ParamLimit* __restrict__ param_limits,
-                              cuda::std::pair<double, double> coord_seg,
-                              cuda::std::pair<double, double> coord_cur,
-                              uint32_t n_accel_init,
-                              uint32_t n_freq_init,
-                              uint32_t nbins,
-                              uint32_t n_leaves,
-                              uint32_t iseg) {
-    constexpr uint32_t kLeavesStride = 10;
-
-    const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
-    if (tid >= n_leaves) {
-        return;
-    }
-
-    // Compute locally
-    const double scale_cur = coord_cur.second;
-    const double dt        = coord_seg.first - coord_cur.first;
-    const double dt2       = dt * dt;
-    const double dt3       = dt2 * dt;
-    const double inv_ts    = 1.0 / scale_cur;
-    const double inv_ts2   = inv_ts * inv_ts;
-    const double inv_ts3   = inv_ts2 * inv_ts;
-
-    const uint32_t lo    = tid * kLeavesStride;
-    const double alpha_3 = leaves_tree[lo + 0];
-    const double alpha_2 = leaves_tree[lo + 2];
-    const double alpha_1 = leaves_tree[lo + 4];
-    const double alpha_0 = leaves_tree[lo + 6];
-    const double f0      = leaves_tree[lo + 8];
-
-    const double a_new =
-        (4.0 * alpha_2 * inv_ts2) + (24.0 * alpha_3 * dt * inv_ts3);
-    const double v_new = ((alpha_1 - (3.0 * alpha_3)) * inv_ts) +
-                         (4.0 * alpha_2 * inv_ts2 * dt) +
-                         (12.0 * alpha_3 * inv_ts3 * dt2);
-    const double d_new =
-        (alpha_0 - alpha_2) + ((alpha_1 - (3.0 * alpha_3)) * dt * inv_ts) +
-        (2.0 * alpha_2 * inv_ts2 * dt2) + (4.0 * alpha_3 * inv_ts3 * dt3);
-    const double f_new     = f0 * (1.0 - (v_new * utils::kInvCval));
-    const double delay_rel = d_new * utils::kInvCval;
-
-    const uint32_t idx_a = utils::get_nearest_idx_analytical_device(
-        a_new, param_limits[1].min, param_limits[1].max, n_accel_init);
-    const uint32_t idx_f = utils::get_nearest_idx_analytical_device(
-        f_new, param_limits[2].min, param_limits[2].max, n_freq_init);
-
-    const uint32_t out_idx = (iseg * n_leaves) + tid;
-    param_indices[out_idx] = (idx_a * n_freq_init) + idx_f;
-    phase_shift[out_idx] =
-        utils::get_phase_idx_device(dt, f0, nbins, delay_rel);
-}
-
-__device__ __forceinline__ void
-ascend_resolve_chebyshev_snap(const double* __restrict__ leaves_tree,
-                              uint32_t* __restrict__ param_indices,
-                              float* __restrict__ phase_shift,
-                              const ParamLimit* __restrict__ param_limits,
-                              cuda::std::pair<double, double> coord_seg,
-                              cuda::std::pair<double, double> coord_cur,
-                              uint32_t n_accel_init,
-                              uint32_t n_freq_init,
-                              uint32_t nbins,
-                              uint32_t n_leaves,
-                              uint32_t iseg) {
-    constexpr uint32_t kLeavesStride = 12;
-
-    const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
-    if (tid >= n_leaves) {
-        return;
-    }
-
-    // Compute locally
-    const double scale_cur = coord_cur.second;
-    const double dt        = coord_seg.first - coord_cur.first;
-    const double dt2       = dt * dt;
-    const double dt3       = dt2 * dt;
-    const double dt4       = dt3 * dt;
-    const double inv_ts    = 1.0 / scale_cur;
-    const double inv_ts2   = inv_ts * inv_ts;
-    const double inv_ts3   = inv_ts2 * inv_ts;
-    const double inv_ts4   = inv_ts3 * inv_ts;
-
-    const uint32_t lo    = tid * kLeavesStride;
-    const double alpha_4 = leaves_tree[lo + 0];
-    const double alpha_3 = leaves_tree[lo + 2];
-    const double alpha_2 = leaves_tree[lo + 4];
-    const double alpha_1 = leaves_tree[lo + 6];
-    const double alpha_0 = leaves_tree[lo + 8];
-    const double f0      = leaves_tree[lo + 10];
-
-    const auto a_new = (((4.0 * alpha_2) - (16.0 * alpha_4)) * inv_ts2) +
-                       (24.0 * alpha_3 * dt * inv_ts3) +
-                       (96.0 * alpha_4 * dt2 * inv_ts4);
-    const auto v_new = ((alpha_1 - (3.0 * alpha_3)) * inv_ts) +
-                       (((4.0 * alpha_2) - (16.0 * alpha_4)) * dt * inv_ts2) +
-                       (12.0 * alpha_3 * dt2 * inv_ts3) +
-                       (32.0 * alpha_4 * dt3 * inv_ts4);
-
-    const auto d_new   = (alpha_0 - alpha_2 + alpha_4) +
-                         ((alpha_1 - (3.0 * alpha_3)) * dt * inv_ts) +
-                         (((2.0 * alpha_2) - (8.0 * alpha_4)) * dt2 * inv_ts2) +
-                         (4.0 * alpha_3 * dt3 * inv_ts3) +
-                         (8.0 * alpha_4 * dt4 * inv_ts4);
-    const double f_new = f0 * (1.0 - (v_new * utils::kInvCval));
-    const double delay_rel = d_new * utils::kInvCval;
-
-    const uint32_t idx_a = utils::get_nearest_idx_analytical_device(
-        a_new, param_limits[2].min, param_limits[2].max, n_accel_init);
-    const uint32_t idx_f = utils::get_nearest_idx_analytical_device(
-        f_new, param_limits[3].min, param_limits[3].max, n_freq_init);
-
-    const uint32_t out_idx = (iseg * n_leaves) + tid;
-    param_indices[out_idx] = (idx_a * n_freq_init) + idx_f;
-    phase_shift[out_idx] =
-        utils::get_phase_idx_device(dt, f0, nbins, delay_rel);
 }
 
 __device__ __forceinline__ void
@@ -1351,21 +1179,25 @@ __global__ void kernel_poly_chebyshev_ascend_resolve_batch(
         return;
     }
 
+    // The resolve kernel's phases, relative to the first segment (the anchor).
+    const SizeType offset       = static_cast<SizeType>(iseg) * n_leaves;
+    uint32_t* param_indices_seg = param_indices + offset;
+    float* phase_shift_seg      = phase_shift + offset;
     if constexpr (NPARAMS == 2) {
-        ascend_resolve_chebyshev_accel(
-            leaves_branch, param_indices, phase_shift, param_limits,
-            coord_segments[iseg], coord_cur, n_accel_init, n_freq_init, nbins,
-            n_leaves, iseg);
+        resolve_chebyshev_accel(
+            leaves_branch, nullptr, param_indices_seg, phase_shift_seg,
+            param_limits, coord_segments[iseg], coord_cur, coord_segments[0],
+            n_accel_init, n_freq_init, nbins, n_leaves);
     } else if constexpr (NPARAMS == 3) {
-        ascend_resolve_chebyshev_jerk(leaves_branch, param_indices, phase_shift,
-                                      param_limits, coord_segments[iseg],
-                                      coord_cur, n_accel_init, n_freq_init,
-                                      nbins, n_leaves, iseg);
+        resolve_chebyshev_jerk(
+            leaves_branch, nullptr, param_indices_seg, phase_shift_seg,
+            param_limits, coord_segments[iseg], coord_cur, coord_segments[0],
+            n_accel_init, n_freq_init, nbins, n_leaves);
     } else if constexpr (NPARAMS == 4) {
-        ascend_resolve_chebyshev_snap(leaves_branch, param_indices, phase_shift,
-                                      param_limits, coord_segments[iseg],
-                                      coord_cur, n_accel_init, n_freq_init,
-                                      nbins, n_leaves, iseg);
+        resolve_chebyshev_snap(
+            leaves_branch, nullptr, param_indices_seg, phase_shift_seg,
+            param_limits, coord_segments[iseg], coord_cur, coord_segments[0],
+            n_accel_init, n_freq_init, nbins, n_leaves);
     } else {
         static_assert(NPARAMS >= 2 && NPARAMS <= 4, "Unsupported Taylor order");
     }
