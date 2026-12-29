@@ -21,7 +21,9 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <locale>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -110,7 +112,11 @@ void write_as(toml::table& table, std::string_view key, const T& value) {
     } else if constexpr (std::is_same_v<T, float>) {
         // The shortest text of the float (0.1, not 0.10000000149011612):
         // it reads back as the same float.
-        table.insert(key, std::stod(fmt::format("{}", value)));
+        std::istringstream text(fmt::format("{}", value));
+        text.imbue(std::locale::classic()); // not the program's decimal point
+        double shortest = 0.0;
+        text >> shortest;
+        table.insert(key, shortest);
     } else if constexpr (std::is_same_v<T, std::filesystem::path>) {
         table.insert(key, value.string());
     } else if constexpr (std::is_integral_v<T>) {

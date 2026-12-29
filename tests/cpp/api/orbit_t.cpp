@@ -151,7 +151,7 @@ TEST_CASE("[search.orbit] sets the parameter limits", "[config][orbit]") {
     const double tobs   = 65536.0 * 0.000064;
     const auto expected = circular_param_limits(
         140.0, 142.0, 3,
-        {.p_orb_min = 5.0 * tobs, .m_c_max = 8.0, .m_p_min = 1.2});
+        {.p_orb_min = 5.0 * tobs, .m_c_max = 8.0, .m_p_min = 1.4});
     const auto limits = search.get_param_limits();
     REQUIRE(limits.size() == expected.size());
     for (SizeType i = 0; i < limits.size(); ++i) {

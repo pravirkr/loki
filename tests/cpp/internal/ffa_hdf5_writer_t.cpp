@@ -1,9 +1,14 @@
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <highfive/highfive.hpp>
 
+#include "loki/search/candidates.hpp"
+
+#include "lib/io/candidate_results.hpp"
 #include "lib/search/cands.hpp"
 
 #include "temp_dir.hpp"
@@ -50,4 +55,36 @@ TEST_CASE("FFAResultWriter creates datasets and completes atomically",
     int complete = 0;
     file.getAttribute("complete").read(complete);
     REQUIRE(complete == 1);
+}
+
+TEST_CASE("Widths and bin counts above 65535 survive publication",
+          "[ffa][hdf5]") {
+    const loki::test::TempDir dir("loki-ffa-writer-wide");
+    const std::vector<std::uint32_t> nbins{65535, 65536, 65537};
+    const std::vector<std::uint32_t> widths{65535, 65536, 65536};
+    const std::vector<double> freqs{1.0, 2.0, 3.0};
+    const std::vector<float> scores{12.0F, 11.0F, 10.0F};
+    FFAResultMetadata meta;
+    meta.param_names = {"freq"};
+    meta.backend     = "cpu";
+    meta.tsamp       = 1.0e-4;
+    meta.nsamps      = 1U << 20U;
+    meta.tobs        = 104.8576;
+    {
+        FFAResultWriter writer(dir / "spool.h5", FFAResultWriter::Mode::kWrite);
+        writer.write_metadata(meta);
+        writer.write_results(freqs, scores, widths, nbins, 3, 1);
+        writer.finalize();
+    }
+    loki::search::CandidateOptions options;
+    options.memory_gb = 0.01;
+    loki::io::detail::write_candidate_results(dir / "spool.h5", dir / "out.h5",
+                                              {}, options);
+    const HighFive::File file((dir / "out.h5").string(),
+                              HighFive::File::ReadOnly);
+    CHECK(file.getDataSet("detections/width")
+              .read<std::vector<std::uint32_t>>() == widths);
+    CHECK(file.getDataSet("detections/nbins")
+              .read<std::vector<std::uint32_t>>() == nbins);
+    CHECK(file.getAttribute("backend").read<std::string>() == "cpu");
 }

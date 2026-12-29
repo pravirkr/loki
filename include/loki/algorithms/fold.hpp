@@ -93,9 +93,6 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
-using BruteFoldFloat   = BruteFold<float>;
-using BruteFoldComplex = BruteFold<ComplexType>;
-
 /* Convenience function to fold time series using brute-force method */
 template <SupportedFoldType FoldType>
 std::vector<FoldType> compute_brute_fold(std::span<const float> ts_e,

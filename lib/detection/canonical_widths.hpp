@@ -136,10 +136,6 @@ build_canonical_widths(std::span<const SizeType> widths, SizeType nbins) {
     return plan;
 }
 
-/// Calibration-version tag for WLSE (covers analytic prior formulas, stage
-/// temperature law with 0.5 floor, and score semantics).
-inline constexpr uint32_t kWlseVersion = 1U;
-
 /// Validate WLSE temperature scale multiplier (> 0 and finite).
 inline void validate_wlse_tau_scale(double tau_scale) {
     if (!utils::is_finite(tau_scale) || !(tau_scale > 0.0)) {

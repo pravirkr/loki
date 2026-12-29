@@ -13,6 +13,7 @@
 #include "loki/common/types.hpp"
 
 #include "lib/cpu/simd_utils.hpp"
+#include "lib/cpu/unroll.hpp"
 #include "lib/cpu/xsimd.hpp"
 #include "lib/detail/error_check.hpp"
 
@@ -93,8 +94,8 @@ SizeType score_and_filter_max_kadane_with_cache_impl(
                                          MaxNBINS);
 
         // Step 2: init Kadane state for all biases
-        UNROLL_VECTORIZE // Cannot use UNROLL_VECTORIZE_N(NBiases) for gcc
-                         // < 14.0
+        LOKI_UNROLL_VECTORIZE // Cannot use LOKI_UNROLL_VECTORIZE_N(NBiases) for
+                              // gcc < 14.0
             for (SizeType k = 0; k < NBiases; ++k) {
             max_sum[k] = batch_neg_inf;
             cur_max[k] = batch_zero;
@@ -112,7 +113,7 @@ SizeType score_and_filter_max_kadane_with_cache_impl(
                 BatchType::load_unaligned(&transposed_fn[j * kBatchSize]) -
                 mean_val;
 
-            UNROLL_VECTORIZE
+            LOKI_UNROLL_VECTORIZE
             for (SizeType k = 0; k < NBiases; ++k) {
                 BatchType const val = val_base - BatchType(biases[k]);
 
@@ -140,7 +141,7 @@ SizeType score_and_filter_max_kadane_with_cache_impl(
         // Step 4: compute SNR from Kadane results
         BatchType max_snr = batch_neg_inf;
 
-        UNROLL_VECTORIZE
+        LOKI_UNROLL_VECTORIZE
         for (SizeType k = 0; k < NBiases; ++k) {
             const BatchType bias(biases[k]);
             BatchType best_biased_sum     = max_sum[k];

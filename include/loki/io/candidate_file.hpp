@@ -60,7 +60,7 @@ struct CandidateFileSummary {
     bool complete{false};         ///< false: an interrupted or partial file.
     std::string producer_version; ///< Loki version; empty when not stored.
     std::string writer_version;   ///< ffa_version / ep_sweep_version.
-    /// The execution backend; not recorded by the current writers.
+    /// The execution backend, "cpu" or "cuda"; older files lack it.
     std::optional<std::string> backend;
     std::string source_name; ///< Observation source; may be empty.
     std::string input_path;  ///< Input timeseries; may be empty.

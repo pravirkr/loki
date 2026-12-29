@@ -1,25 +1,23 @@
 #include "loki/pipelines/ffa_freq_sweep.hpp"
 
-#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 
 #include <fmt/format.h>
-#include <spdlog/spdlog.h>
 
 #include "loki/common/backend.hpp"
-#include "loki/common/interrupt.hpp"
+#include "loki/pipelines/result_hooks.hpp"
 #include "loki/search/configs.hpp"
 
 #include "lib/common/dispatch.hpp"
 #include "lib/io/candidate_results.hpp"
 #include "lib/pipelines/ffa_freq_sweep_engine.hpp"
+#include "lib/pipelines/staged_search.hpp"
 #include "lib/pipelines/sweep_input.hpp"
 
 namespace loki::pipelines {
@@ -48,6 +46,7 @@ public:
         : m_engine(std::move(engine)) {}
     std::unique_ptr<detail::FFAFreqSweepEngine> m_engine;
     search::CandidateOptions candidates;
+    ResultHooks hooks;
     Exec exec;
 };
 
@@ -89,12 +88,17 @@ FFAFreqSweep::~FFAFreqSweep()                                        = default;
 FFAFreqSweep::FFAFreqSweep(FFAFreqSweep&& other) noexcept            = default;
 FFAFreqSweep& FFAFreqSweep::operator=(FFAFreqSweep&& other) noexcept = default;
 
+void FFAFreqSweep::set_result_hooks(ResultHooks hooks) {
+    m_impl->hooks = std::move(hooks);
+}
+
 namespace {
 
 /// Searches @p input; with candidates, through a staging spool that is
 /// published, or kept for publish_candidates() when that fails.
 void run_ffa(detail::FFAFreqSweepEngine& engine,
              const search::CandidateOptions& candidates,
+             const ResultHooks& hooks,
              const detail::SweepInput& input,
              const std::filesystem::path& outdir,
              std::string_view file_prefix,
@@ -104,64 +108,22 @@ void run_ffa(detail::FFAFreqSweepEngine& engine,
     if (!candidates.enabled) {
         // The flat detection file of earlier versions, written in place.
         engine.execute(input, outdir, file_prefix, config_toml);
+        if (hooks.product) {
+            hooks.product(outdir /
+                          (std::string(file_prefix) + "_ffa_results.h5"));
+        }
         return;
     }
-    std::filesystem::create_directories(outdir);
-    std::filesystem::path staging;
-    for (unsigned int attempt = 0; attempt < 100; ++attempt) {
-        staging =
-            outdir /
-            (".loki-ffa-" +
-             std::to_string(
-                 std::chrono::steady_clock::now().time_since_epoch().count()) +
-             "-" + std::to_string(attempt));
-        if (std::filesystem::create_directory(staging)) {
-            break;
-        }
-        staging.clear();
-    }
-    if (staging.empty()) {
-        throw std::runtime_error("cannot create FFA staging directory");
-    }
-    const auto discard_staging = [&staging] {
-        std::error_code error;
-        std::filesystem::remove_all(staging, error);
-    };
-    try {
-        engine.execute(input, staging, "spool", config_toml);
-    } catch (...) {
-        // An incomplete search leaves nothing worth keeping.
-        discard_staging();
-        throw;
-    }
-    const auto spool = staging / "spool_ffa_results.h5";
-    try {
-        io::detail::write_candidate_results(
-            spool, outdir / (std::string(file_prefix) + "_ffa_results.h5"),
-            observation, candidates);
-    } catch (...) {
-        // The search finished: keep its detections so post-processing can be
-        // retried without searching again.
-        const std::string_view reason =
-            loki::interrupt_requested() ? "was interrupted" : "failed";
-        const auto kept = outdir / (std::string(file_prefix) + "_ffa_spool.h5");
-        std::error_code error;
-        std::filesystem::rename(spool, kept, error);
-        if (error) {
-            spdlog::error("FFA post-processing {} and the search spool "
-                          "could not be kept ({}); it remains in '{}'",
-                          reason, error.message(), staging.string());
-        } else {
-            discard_staging();
-            spdlog::error(
-                "FFA post-processing {}; the search's detections are kept "
-                "in '{}'. Publish them with `loki publish '{}'` (Python: "
-                "libloki.ffa.FFAFreqSweep.publish_candidates).",
-                reason, kept.string(), kept.string());
-        }
-        throw;
-    }
-    discard_staging();
+    detail::run_staged_search(
+        "ffa", outdir, file_prefix, hooks,
+        [&](const std::filesystem::path& staging) {
+            engine.execute(input, staging, "spool", config_toml);
+        },
+        [&](const std::filesystem::path& spool,
+            const std::filesystem::path& output) {
+            io::detail::write_candidate_results(spool, output, observation,
+                                                candidates, hooks.product);
+        });
 }
 
 } // namespace
@@ -172,7 +134,7 @@ void FFAFreqSweep::execute(std::span<const float> ts_e,
                            std::string_view file_prefix,
                            std::string_view config_toml,
                            const io::ObservationMetadata& observation) {
-    run_ffa(*m_impl->m_engine, m_impl->candidates,
+    run_ffa(*m_impl->m_engine, m_impl->candidates, m_impl->hooks,
             detail::SweepInput::host(ts_e, ts_v), outdir, file_prefix,
             config_toml, observation);
 }
@@ -182,7 +144,7 @@ void FFAFreqSweep::execute(const io::SearchSeries& series,
                            std::string_view file_prefix,
                            std::string_view config_toml,
                            const io::ObservationMetadata& observation) {
-    run_ffa(*m_impl->m_engine, m_impl->candidates,
+    run_ffa(*m_impl->m_engine, m_impl->candidates, m_impl->hooks,
             detail::sweep_input(series, m_impl->exec, "FFAFreqSweep::execute"),
             outdir, file_prefix, config_toml, observation);
 }

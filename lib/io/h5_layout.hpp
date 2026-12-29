@@ -1,7 +1,7 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
-#include <vector>
 
 #include <H5Fpublic.h>
 #include <H5Zpublic.h>
@@ -33,23 +33,26 @@ inline HighFive::File open_result_file(const std::string& path,
     return HighFive::File(path, mode, result_file_access());
 }
 
-/// Creation properties of a small per-run table (for example level_stats):
+/// Creation properties of a small per-run table @p rows (level_stats, say):
 /// one chunk, byte shuffle and deflate. Mostly small integers and zeros, it
-/// compresses about sevenfold. Contiguous when deflate is unavailable or
-/// the table is empty.
-inline HighFive::DataSetCreateProps
-small_table_props(const std::vector<std::size_t>& dims) {
+/// compresses about sevenfold. Contiguous when this HDF5 cannot compress
+/// (some builds only decompress), the table is empty, or it is larger than
+/// a chunk can be (4 GiB).
+template <typename Rows>
+HighFive::DataSetCreateProps small_table_props(const Rows& rows) {
+    constexpr std::size_t kMaxChunkRows =
+        ((std::size_t{1} << 32U) - 1) / sizeof(typename Rows::value_type);
     HighFive::DataSetCreateProps props;
-    for (const auto d : dims) {
-        if (d == 0) {
-            return props;
-        }
-    }
-    if (H5Zfilter_avail(H5Z_FILTER_DEFLATE) <= 0) {
+    if (rows.empty() || rows.size() > kMaxChunkRows) {
         return props;
     }
-    props.add(
-        HighFive::Chunking(std::vector<hsize_t>(dims.begin(), dims.end())));
+    unsigned int filter = 0;
+    if (H5Zfilter_avail(H5Z_FILTER_DEFLATE) <= 0 ||
+        H5Zget_filter_info(H5Z_FILTER_DEFLATE, &filter) < 0 ||
+        (filter & H5Z_FILTER_CONFIG_ENCODE_ENABLED) == 0) {
+        return props;
+    }
+    props.add(HighFive::Chunking({static_cast<hsize_t>(rows.size())}));
     props.add(HighFive::Shuffle());
     props.add(HighFive::Deflate(4));
     return props;

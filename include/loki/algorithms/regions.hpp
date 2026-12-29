@@ -163,6 +163,10 @@ public:
     /**
      * @brief Constructs the FFA region planner from a search configuration.
      * @param cfg The FFA search configuration object.
+     * @param use_gpu Plan for a GPU sweep: chunks as wide as
+     * max_process_memory_gb of device memory allows, with the GPU workspace
+     * model. false plans the CPU sweep. The constructor below takes an Exec
+     * and also considers the device's free memory.
      */
     explicit FFARegionPlanner(const search::FFASearchConfig& cfg,
                               bool use_gpu = false);

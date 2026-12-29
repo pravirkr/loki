@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <numbers>
 #include <numeric>
 #include <span>
@@ -10,6 +11,8 @@
 #include "loki/common/types.hpp"
 
 #include "lib/detail/error_check.hpp"
+#include "lib/detail/keyed_rng.hpp"
+#include "lib/detail/math.hpp"
 
 namespace loki::simulation {
 void generate_folded_profile(std::span<float> profile,
@@ -59,4 +62,21 @@ generate_folded_profile(SizeType nbins, float ducy, float center) {
     generate_folded_profile(profile, nbins, ducy, center);
     return profile;
 }
+std::vector<float> generate_white_noise(SizeType nsamps, std::uint64_t seed) {
+    constexpr std::uint32_t kPurpose = 0x574E; // apart from other streams
+    constexpr SizeType kBlock        = SizeType{1} << 16U;
+    std::vector<float> out(nsamps);
+    for (SizeType start = 0; start < nsamps; start += kBlock) {
+        const SizeType block = start / kBlock;
+        auto rng             = math::make_keyed_pcg32(
+            seed, kPurpose, static_cast<std::uint32_t>(block >> 32U),
+            static_cast<std::uint32_t>(block), 0U, 0U);
+        math::NormalSampler::generate(
+            rng,
+            std::span(out).subspan(start, std::min(kBlock, nsamps - start)),
+            0.0F, 1.0F);
+    }
+    return out;
+}
+
 } // namespace loki::simulation

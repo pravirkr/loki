@@ -2,12 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <locale>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -30,11 +29,10 @@ namespace loki::io {
 namespace {
 
 [[nodiscard]] bool parse_double_token(const std::string& token, double& out) {
-    errno          = 0;
-    char* end      = nullptr;
-    const double v = std::strtod(token.c_str(), &end);
-    if (end != token.c_str() + token.size() || errno == ERANGE ||
-        !utils::is_finite(v)) {
+    std::istringstream text(token);
+    text.imbue(std::locale::classic()); // not the program's decimal point
+    double v = 0.0;
+    if (!(text >> v) || !text.eof() || !utils::is_finite(v)) {
         return false;
     }
     out = v;

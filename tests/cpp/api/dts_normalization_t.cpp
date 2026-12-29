@@ -236,7 +236,7 @@ TEST_CASE("EPRegionPlanner plan cache validates score_mode and records "
         std::string score_mode;
         file.getAttribute("ep_plan_cache_version").read(version);
         file.getAttribute("score_mode").read(score_mode);
-        REQUIRE(version == "1.25.0");
+        REQUIRE(version.ends_with("-r1"));
         REQUIRE(score_mode == "boxcar_glrt");
         const auto chunk0 = file.getGroup("chunks").getGroup("chunk_0000");
         REQUIRE(chunk0.hasAttribute("profile_boxcar_s0"));
@@ -252,7 +252,7 @@ TEST_CASE("EPRegionPlanner plan cache validates score_mode and records "
 
     // Mismatched score_mode is rejected.
     const auto cfg_double =
-        cfg_single.with_score_mode(detection::ScoreMode::kDoubleBoxcarGlrt);
+        cfg_single.with_ep_score_mode(detection::ScoreMode::kDoubleBoxcarGlrt);
     REQUIRE_THROWS_AS(algorithms::EPRegionPlanner<float>(
                           cfg_double, /*min_pd=*/0.1F, "taylor",
                           /*ref_ducy=*/0.1F, cache_file),

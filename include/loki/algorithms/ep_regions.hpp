@@ -321,12 +321,28 @@ public:
     [[nodiscard]] SizeType get_nchunks() const noexcept;
     [[nodiscard]] const EPRegionStats& get_stats() const noexcept;
 
-    void save_cache(const std::filesystem::path& filepath) const;
+    /// Writes the plan to @p filepath, atomically. Throws, before writing,
+    /// if check_ep_plan_cache_owner() does for the same @p replace.
+    void save_cache(const std::filesystem::path& filepath,
+                    bool replace = false) const;
     void load_cache(const std::filesystem::path& filepath);
 
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
+
+/// Throws std::invalid_argument if replacing @p filepath with a plan of
+/// @p cfg on @p exec would destroy a plan made for other resources: another
+/// backend, another `max_process_memory_gb`, or (on the CPU) another thread
+/// count. Also if it is no plan cache: another HDF5 file, or a file that is
+/// not HDF5. A missing or empty file, a damaged cache and a cache that does not
+/// record its resources (written before it did) may be replaced. With
+/// @p replace, for a cache nobody asked to keep, a plan made for other
+/// resources and a file that is not HDF5 may be too.
+void check_ep_plan_cache_owner(const std::filesystem::path& filepath,
+                               const search::PulsarSearchConfig& cfg,
+                               Exec exec    = {},
+                               bool replace = false);
 
 } // namespace loki::algorithms

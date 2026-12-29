@@ -45,6 +45,8 @@ SKIP_ATTRS = frozenset(
     {
         "loki_version",
         "producer_version",
+        "ffa_version",
+        "ep_sweep_version",
         "loki_commit",
         "command_line",
         "publish_command_line",

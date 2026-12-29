@@ -109,6 +109,10 @@ if(CMAKE_CUDA_COMPILER)
   endif()
 endif()
 
+target_compile_definitions(
+  ${LOKI_API_TEST_TARGET} PRIVATE LOKI_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../data"
+)
+
 if(LOKI_BUILD_APPLICATIONS AND TARGET loki_app)
   target_compile_definitions(
     ${LOKI_API_TEST_TARGET} PRIVATE LOKI_APP_PATH="$<TARGET_FILE:loki_app>"

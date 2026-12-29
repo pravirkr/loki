@@ -266,8 +266,9 @@ pruning (CPU or CUDA) or in candidate postprocessing, and removes its staging
 and scratch directories. If the search had already finished, its runs are
 kept as `<prefix>_ep_spool.h5` (`<prefix>_ffa_spool.h5`) for a retry without
 searching again (see [Candidate products](docs/candidates.md)). SIGKILL cannot
-be handled: it can leave a `.loki-ep-*` / `.loki-ffa-*` staging directory in
-the output directory.
+be handled: during the search it can leave a `.loki-ep-*` / `.loki-ffa-*`
+staging directory in the output directory; after it, the spool stays and
+`loki publish` takes it, next to a leftover `loki-candidates-*` directory.
 
 Every search results file records what the run cost in its `/run_stats`
 group: wall time per stage (`timing_load_s`, `timing_preprocess_s`,

@@ -268,10 +268,10 @@ def export_pulsarx(
             if "barycentric" in meta
             else None
         )
-        if known_frame is None and timing_frame is None:
+        frame = timing_frame or known_frame
+        if frame is None:
             msg = "Timing frame is unknown; provide timing_frame/--timing-frame"
             raise ValueError(msg)
-        frame = timing_frame or "topocentric"
         if known_frame is not None and frame != known_frame:
             msg = (
                 "Candidate and folding timing frames differ: the file is "

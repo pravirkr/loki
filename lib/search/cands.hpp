@@ -124,7 +124,7 @@ struct PruneTimerStatsPacked {
     float shift_add{};
     float score{};
     float transform{};
-    float threshold{};
+    float batch_add{};
     float rfi{};
 };
 
@@ -321,10 +321,12 @@ using HarvestBufferComplex = HarvestBuffer<ComplexType>;
 struct FFAResultMetadata {
     FFAResultMetadata() = default;
     explicit FFAResultMetadata(const search::FFASearchConfig& cfg,
-                               std::string_view config_toml = {});
+                               std::string_view config_toml = {},
+                               std::string_view backend     = {});
 
     std::vector<std::string> param_names;
     std::string config_toml;
+    std::string backend; ///< Not written when empty.
     double tsamp{};
     SizeType nsamps{};
     double tobs{};
@@ -368,8 +370,8 @@ public:
 
     void write_results(std::span<const double> param_sets,
                        std::span<const float> scores,
-                       std::span<const std::uint16_t> widths_bins,
-                       std::span<const std::uint16_t> nbins,
+                       std::span<const std::uint32_t> widths_bins,
+                       std::span<const std::uint32_t> nbins,
                        SizeType n_param_sets,
                        SizeType n_params,
                        std::span<const std::uint64_t> detection_ids = {});

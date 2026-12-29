@@ -161,8 +161,9 @@ measured):
 - searching: the final leaves of three runs (the one the engine fills, the
   one the writer writes and one waiting), at most `slice_spill_rows()` each,
   doubled for the growth of the vectors that collect them
-  (`EPCudaHostMemory`, `ep_cuda_host_memory`), then the candidate budget
-  `candidates.memory_gb`, which starts once the writer has drained.
+  (`EPCudaHostMemory`, `ep_cuda_host_memory`), plus the candidate budget
+  `candidates.memory_gb`: the writer reduces each run within it during the
+  sweep.
 
 A 2^26-sample circular search forecasts 0.65 GB loading (0.64 GB measured)
 and 0.88 GB searching without candidates (0.15 GB measured on noise). The
@@ -250,7 +251,7 @@ Differences from the CPU policy:
   `max_sugg` and the seed slices: a conservative-tile search can overload
   where the normal one does not.
   A cached `branch_max` is trusted on load: every input of the forecast is
-  part of the cache key, and a forecast change bumps the memory model
+  part of the cache key, and a forecast change bumps the cache
   version (replaying the forecast on every load cost ~0.4 s). If a
   minimum-width CUDA chunk cannot fit (after the group
   `branch_max` replan in [Width search](#width-search)), planning retries with
@@ -528,7 +529,7 @@ Give either explicit limits (`search.acc_*`, `search.jerk_*`) or a
 order = "jerk"          # "accel" | "jerk" | "snap" | "crackle"
 p_orb_min_tobs = 5.0    # or p_orb_min in seconds
 m_c_max = 10.0
-m_p_min = 1.2
+m_p_min = 1.4
 ```
 
 `f_min` and `f_max` are then intrinsic spin frequencies, widened by `v/c`.
@@ -759,9 +760,18 @@ The CUDA sweep writes owned host snapshots directly into the final HDF5
 chunk/run layout using one writer thread. Successful completion waits for all
 writes and propagates errors; interrupted files are not resumable. The CLI
 caches plans in `<outdir>/<prefix>_ep_plan.h5` by default. Set
-`output.use_plan_cache = false` or pass `--no-plan-cache` to disable automatic
-caching. Explicit cache paths retain strict validation; obsolete implicit
-caches are regenerated.
+`output.use_plan_cache = false` to disable automatic caching, or pass
+`--no-plan-cache` to plan without any cache, `output.plan_cache` included. A
+cache that no longer matches the search, or that another loki version wrote, is
+replanned and replaced. The exception is a cache you name (`--plan-cache` or
+`output.plan_cache`) that holds a plan for other resources: another backend,
+another `max_process_memory_gb` (on the CPU, less the candidate budget) or, on
+the CPU, another `nthreads`. It may serve other runs, so the search stops, names
+both sets and keeps the file; choose another `--plan-cache`, pass
+`--no-plan-cache`, or delete it. A CPU search can still use a CUDA plan that
+fits its memory, and the reverse. A cache that does not record these values is
+replaced. The file is written under a temporary name and renamed, so an
+interrupted run never leaves a partial cache.
 
 ## Choosing the limit and the search
 
@@ -809,8 +819,7 @@ Taylor search without candidates that reduces its runs (`max_per_cell` not
 plan-only runs, cache preparation and execution use this same reservation.
 The legacy diagnostic-only API does not reserve a candidate index. Its CPU
 memory model now additionally covers a uint32 winning-width result per final
-leaf, up to `4 * max_sugg` bytes per worker. Memory-model version 12 invalidates
-older caches so this term cannot be omitted.
+leaf, up to `4 * max_sugg` bytes per worker.
 
 CUDA recovers final widths in batches using existing device index/score
 scratch, so it requires no additional problem-sized device allocation. The

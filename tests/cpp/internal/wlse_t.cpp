@@ -433,7 +433,7 @@ TEST_CASE("WLSE guards reject FFA and non-WLSE parameter overrides",
 
     const auto cfg_wlse = make_ep_cfg(ScoreMode::kBoxcarWlseOup4, 0.78);
     CHECK(cfg_wlse.get_wlse_tau_scale() == 0.78);
-    CHECK_THROWS_AS(cfg_wlse.with_score_mode(ScoreMode::kBoxcarGlrt),
+    CHECK_THROWS_AS(cfg_wlse.with_ep_score_mode(ScoreMode::kBoxcarGlrt),
                     std::invalid_argument);
 
     // FFA TOML rejects WLSE, EP TOML accepts WLSE.

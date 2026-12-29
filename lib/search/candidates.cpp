@@ -744,6 +744,15 @@ CandidateClusterer::needed_memory_gb(double required_bytes) const noexcept {
            utils::kBytesPerGB;
 }
 
+double CandidateClusterer::worst_case_memory_gb(
+    std::size_t detections) const noexcept {
+    const auto bytes = m_options.cluster && m_options.grouping == "transitive"
+                           ? kBytesPerNode
+                           : kBytesPerCluster;
+    return needed_memory_gb(static_cast<double>(detections) *
+                            static_cast<double>(bytes));
+}
+
 std::uint64_t CandidateClusterer::append(const Candidate& c) {
     c.validate();
     ++m_appended;
@@ -781,9 +790,6 @@ std::uint64_t CandidateClusterer::append(const Candidate& c) {
         ++clusters[match].member_count;
         return match;
     }
-    // Includes old + new vector allocations during growth, map nodes, and
-    // harmonic/serialization scratch. The remaining half is reserved for I/O.
-    constexpr std::size_t kBytesPerCluster = 8 * sizeof(CandidateCluster) + 256;
     const double required = static_cast<double>(clusters.size() + 1) *
                             static_cast<double>(kBytesPerCluster);
     if (required > m_memory_gb * utils::kBytesPerGB / 2) {
@@ -840,10 +846,6 @@ std::uint64_t CandidateClusterer::append_transitive(const Candidate& c) {
         // this envelope must discover NEW edges even when the score is weaker.
         m_nodes[node].duty = c.duty_cycle();
     } else {
-        // Both node/cluster vector reallocations, two tree indexes, union-find
-        // remapping and serialization scratch are covered conservatively.
-        constexpr std::size_t kBytesPerNode =
-            8 * sizeof(Node) + 8 * sizeof(CandidateCluster) + 512;
         const double required = static_cast<double>(m_nodes.size() + 1) *
                                 static_cast<double>(kBytesPerNode);
         if (required > m_memory_gb * utils::kBytesPerGB / 2) {

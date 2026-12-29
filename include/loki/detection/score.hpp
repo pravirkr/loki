@@ -60,7 +60,6 @@ struct BoxcarWidthsCache {
     SizeType ntemplates;
     std::vector<float> h_vals;
     std::vector<float> b_vals;
-    std::vector<float> fold_norm_buffer;
     std::vector<float> psum_buffer;
     std::vector<SizeType> canon_widths;
     SizeType canon_wmax{1};
@@ -139,18 +138,6 @@ struct SnrHit {
     float snr{0.0F};
 };
 
-/// Append thresholded boxcar S/N hits for a packed tile of E/V profiles.
-/// `psum` must hold `nbins + max(widths)` floats. Hits are appended in
-/// profile-major, width-minor order.
-void append_snr_boxcar_3d_hits(const float* folds,
-                               SizeType profile_base,
-                               SizeType nprofiles,
-                               SizeType nbins,
-                               std::span<const SizeType> widths,
-                               float threshold,
-                               std::span<float> psum,
-                               std::vector<SnrHit>& hits);
-
 // Compute the Boxcar S/N (for each width) of a batch of E, V folded profiles
 void snr_boxcar_3d(std::span<const float> folds,
                    std::span<const SizeType> widths,
@@ -199,14 +186,5 @@ void snr_boxcar_3d_max_with_cache(std::span<const float> folds,
                                   SizeType nprofiles,
                                   SizeType nbins,
                                   BoxcarWidthsCache& cache);
-
-// Compute the S/N of a batch of folded profiles
-SizeType score_and_filter_max_with_cache(std::span<const float> folds,
-                                         std::span<float> scores,
-                                         std::span<SizeType> indices_filtered,
-                                         float threshold,
-                                         SizeType nprofiles,
-                                         SizeType nbins,
-                                         BoxcarWidthsCache& cache);
 
 } // namespace loki::detection

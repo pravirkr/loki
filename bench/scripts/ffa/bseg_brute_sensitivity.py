@@ -130,8 +130,9 @@ def run_search(
         return None
     chunks = [m.groupdict() for m in CHUNK_RE.finditer(r.stdout + r.stderr)]
     with h5py.File(out / "s_ffa_results.h5", "r") as f:
-        params = f["param_sets"][...]
-        snr = f["snr"][...]
+        table = f["candidates"] if "candidates" in f else f
+        params = table["param_sets"][...]
+        snr = table["snr"][...]
     near = np.abs(params[:, -1] - f_true) < 2e-3 * f_true
     if args.acc > 0:
         near &= np.abs(params[:, 0] - acc) < max(0.15 * args.acc, 5.0)

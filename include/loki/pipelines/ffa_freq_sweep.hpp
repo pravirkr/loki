@@ -9,6 +9,7 @@
 #include "loki/common/types.hpp"
 #include "loki/io/observation.hpp"
 #include "loki/io/search_series.hpp"
+#include "loki/pipelines/result_hooks.hpp"
 #include "loki/search/candidates.hpp"
 #include "loki/search/configs.hpp"
 
@@ -39,10 +40,11 @@ public:
     FFAFreqSweep& operator=(const FFAFreqSweep&) = delete;
 
     /// Runs the search, then groups and publishes the candidates as
-    /// `<outdir>/<file_prefix>_ffa_results.h5`. If the search completes but
-    /// the post-processing fails (candidate memory budget, disk, HDF5), the
-    /// raw spool is kept as `<outdir>/<file_prefix>_ffa_spool.h5` and the
-    /// error is rethrown; publish_candidates() resumes from it.
+    /// `<outdir>/<file_prefix>_ffa_results.h5`. The completed search is
+    /// `<outdir>/<file_prefix>_ffa_spool.h5` until the result is in place. If
+    /// the post-processing fails (candidate memory budget, disk, HDF5) the
+    /// spool stays and the error is rethrown; publish_candidates() resumes
+    /// from it.
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,
                  const std::filesystem::path& outdir        = "./",
@@ -58,6 +60,9 @@ public:
                  std::string_view file_prefix               = "test",
                  std::string_view config_toml               = {},
                  const io::ObservationMetadata& observation = {});
+
+    /// Callbacks of execute() that add metadata to its files.
+    void set_result_hooks(ResultHooks hooks);
 
     /// Groups the detections of a kept @p spool and publishes the product at
     /// @p output, atomically, without searching again. Pass the same

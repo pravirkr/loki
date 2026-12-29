@@ -8,8 +8,10 @@
 #include "loki/algorithms/prune_rfi.hpp"       // IWYU pragma: export
 #include "loki/algorithms/regions.hpp"         // IWYU pragma: export
 #include "loki/common/backend.hpp"             // IWYU pragma: export
+#include "loki/common/build_info.hpp"          // IWYU pragma: export
 #include "loki/common/coord.hpp"               // IWYU pragma: export
 #include "loki/common/interrupt.hpp"           // IWYU pragma: export
+#include "loki/common/plans.hpp"               // IWYU pragma: export
 #include "loki/common/progress.hpp"            // IWYU pragma: export
 #include "loki/common/terminal.hpp"            // IWYU pragma: export
 #include "loki/common/types.hpp"               // IWYU pragma: export
@@ -23,8 +25,10 @@
 #include "loki/io/timeseries.hpp"              // IWYU pragma: export
 #include "loki/pipelines/ep_freq_sweep.hpp"    // IWYU pragma: export
 #include "loki/pipelines/ffa_freq_sweep.hpp"   // IWYU pragma: export
+#include "loki/pipelines/result_hooks.hpp"     // IWYU pragma: export
 #include "loki/search/candidates.hpp"          // IWYU pragma: export
 #include "loki/search/configs.hpp"             // IWYU pragma: export
+#include "loki/search/leaf_basis.hpp"          // IWYU pragma: export
 #include "loki/search/orbit.hpp"               // IWYU pragma: export
 #include "loki/search/provenance.hpp"          // IWYU pragma: export
 #include "loki/search/refold.hpp"              // IWYU pragma: export

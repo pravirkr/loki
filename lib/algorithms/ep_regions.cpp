@@ -12,6 +12,7 @@
 #include <memory>
 #include <numbers>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -20,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include <H5Fpublic.h>
 #include <fmt/format.h>
 #include <highfive/H5File.hpp>
 #include <spdlog/spdlog.h>
@@ -64,7 +66,10 @@ namespace {
     return f;
 }
 
-constexpr std::string_view kCacheVersion = "1.25.0";
+/// The loki release and a revision, compared whole: a plan of any other build
+/// is replanned. Raise the revision with every change between releases to the
+/// file, the thresholds, the forecast or the memory model.
+constexpr std::string_view kCacheVersion = LOKI_PRODUCER_VERSION "-r1";
 
 /// Threshold design of the planner: DynamicThresholdScheme's descent
 /// (docs/dts.md) at the true nbins of every region. The seed is fixed: the
@@ -309,7 +314,7 @@ public:
         } else {
             plan_regions();
             if (plan_cache_file) {
-                save_cache(*plan_cache_file);
+                save_cache(*plan_cache_file, /*replace=*/false);
             }
         }
     }
@@ -325,11 +330,28 @@ public:
         return m_stats;
     }
 
-    void save_cache(const std::filesystem::path& filepath) const {
+    void save_cache(const std::filesystem::path& filepath, bool replace) const {
         if (filepath.has_parent_path()) {
             std::error_code ec;
             std::filesystem::create_directories(filepath.parent_path(), ec);
         }
+        check_ep_plan_cache_owner(filepath, m_base_cfg, m_exec, replace);
+        // Unique, so that jobs which share a cache do not write one file.
+        const auto partial = std::filesystem::path(filepath) +=
+            fmt::format(".{:08x}.partial", std::random_device{}());
+        try {
+            write_cache(partial);
+            std::filesystem::rename(partial, filepath);
+        } catch (...) {
+            std::error_code ec;
+            std::filesystem::remove(partial, ec);
+            throw;
+        }
+        spdlog::info("EPRegionPlanner: saved {} chunks to plan cache '{}'",
+                     m_chunk_cfgs.size(), filepath.string());
+    }
+
+    void write_cache(const std::filesystem::path& filepath) const {
         HighFive::File file(filepath.string(), HighFive::File::Overwrite);
 
         // Header attributes for configuration validation
@@ -367,8 +389,6 @@ public:
                 m_base_cfg.get_nbins(), base_widths, /*multi_stage=*/true);
             file.createAttribute("double_c2", base_c2);
         } else if (detection::is_wlse_score_mode(m_base_cfg.get_score_mode())) {
-            file.createAttribute("wlse_version",
-                                 detection::detail::kWlseVersion);
             file.createAttribute("wlse_tau_scale",
                                  m_base_cfg.get_wlse_tau_scale());
             file.createAttribute("nsegments", m_base_cfg.get_nsegments());
@@ -429,8 +449,6 @@ public:
         file.createAttribute("tree_capacity_factor",
                              m_base_cfg.get_tree_capacity_factor());
         file.createAttribute("nthreads", m_base_cfg.get_nthreads());
-        file.createAttribute("ep_memory_model_version",
-                             detail::kEPMemoryModelVersion);
         file.createAttribute("batch_size", m_memory.batch_size);
         file.createAttribute("n_workers", m_memory.n_workers);
         file.createAttribute("rfi_active",
@@ -524,8 +542,7 @@ public:
             chunk_grp.createDataSet("branching_pattern",
                                     chunk.branching_pattern);
         }
-        spdlog::info("EPRegionPlanner: saved {} chunks to plan cache '{}'",
-                     m_chunk_cfgs.size(), filepath.string());
+        file.flush(); // closing the file does not report a failed write
     }
 
     void load_cache(const std::filesystem::path& filepath) {
@@ -696,8 +713,6 @@ public:
                     name, val, file_val));
             }
         };
-        check_attr_u64("ep_memory_model_version",
-                       detail::kEPMemoryModelVersion);
         // The batch sets the memory of a plan from this backend. A plan from
         // the other backend is rechecked with this backend's batch (see above).
         if (same_backend) {
@@ -763,22 +778,13 @@ public:
                                   static_cast<double>(expected_c2));
             } else if (detection::is_wlse_score_mode(
                            m_base_cfg.get_score_mode())) {
-                if (!file.hasAttribute("wlse_version") ||
-                    !file.hasAttribute("wlse_tau_scale") ||
+                if (!file.hasAttribute("wlse_tau_scale") ||
                     !file.hasAttribute("nsegments") ||
                     !file.hasAttribute("has_custom_wlse_priors")) {
                     throw std::invalid_argument(fmt::format(
                         "EPRegionPlanner: cache file '{}' is missing WLSE "
                         "metadata attributes",
                         filepath.string()));
-                }
-                uint32_t file_wlse_ver{};
-                file.getAttribute("wlse_version").read(file_wlse_ver);
-                if (file_wlse_ver != detection::detail::kWlseVersion) {
-                    throw std::invalid_argument(fmt::format(
-                        "EPRegionPlanner: cache mismatch for 'wlse_version': "
-                        "expected {}, found {}",
-                        detection::detail::kWlseVersion, file_wlse_ver));
                 }
                 double file_tau_scale{};
                 file.getAttribute("wlse_tau_scale").read(file_tau_scale);
@@ -989,7 +995,7 @@ public:
             const plans::FFAPlan<FoldType> plan(chunk_cfg);
             // branch_max is trusted as cached: every input of the branching
             // forecast is part of the cache key, and a forecast change bumps
-            // kEPMemoryModelVersion. Replaying the forecast here cost ~0.4 s
+            // kCacheVersion. Replaying the forecast here cost ~0.4 s
             // per load.
             const SizeType ncoords = plan.get_ncoords().back();
             if (chunk_grp.hasAttribute("ncoords")) {
@@ -1510,14 +1516,74 @@ const EPRegionStats& EPRegionPlanner<FoldType>::get_stats() const noexcept {
 
 template <SupportedFoldType FoldType>
 void EPRegionPlanner<FoldType>::save_cache(
-    const std::filesystem::path& filepath) const {
-    m_impl->save_cache(filepath);
+    const std::filesystem::path& filepath, bool replace) const {
+    m_impl->save_cache(filepath, replace);
 }
 
 template <SupportedFoldType FoldType>
 void EPRegionPlanner<FoldType>::load_cache(
     const std::filesystem::path& filepath) {
     m_impl->load_cache(filepath);
+}
+
+void check_ep_plan_cache_owner(const std::filesystem::path& filepath,
+                               const search::PulsarSearchConfig& cfg,
+                               Exec exec,
+                               bool replace) {
+    if (!std::filesystem::exists(filepath)) {
+        return;
+    }
+    std::string owner;
+    try {
+        const HighFive::SilenceHDF5 silence;
+        // A damaged cache keeps its HDF5 signature; a file without one is not
+        // a cache, say a configuration named by mistake.
+        std::error_code ec;
+        if (!replace && std::filesystem::file_size(filepath, ec) != 0 &&
+            H5Fis_hdf5(filepath.c_str()) <= 0) {
+            throw std::invalid_argument(fmt::format(
+                "EPRegionPlanner: '{}' is not an HDF5 file and is not replaced "
+                "by a plan cache. Use another plan cache path.",
+                filepath.string()));
+        }
+        const HighFive::File file(filepath.string(), HighFive::File::ReadOnly);
+        if (!file.hasAttribute("ep_plan_cache_version")) {
+            owner = "is an HDF5 file but not an EP plan cache";
+        } else if (!replace && file.hasAttribute("ep_backend") &&
+                   file.hasAttribute("max_process_memory_gb") &&
+                   file.hasAttribute("nthreads")) {
+            const auto backend =
+                file.getAttribute("ep_backend").read<std::string>();
+            const auto memory_gb =
+                file.getAttribute("max_process_memory_gb").read<double>();
+            const auto nthreads  = file.getAttribute("nthreads").read<int>();
+            const double want_gb = cfg.get_max_process_memory_gb();
+            const bool same_memory =
+                std::abs(memory_gb - want_gb) <= 1e-6 * std::max(1.0, want_gb);
+            const bool same_threads =
+                exec.backend != Backend::kCPU || nthreads == cfg.get_nthreads();
+            if (backend != to_string(exec.backend) || !same_memory ||
+                !same_threads) {
+                owner = fmt::format(
+                    "holds a plan for backend {}, max_process_memory_gb {:g} "
+                    "(on the CPU, less the candidate budget) and {} threads "
+                    "(this run: {}, {:g}, {})",
+                    backend, memory_gb, nthreads, to_string(exec.backend),
+                    want_gb, cfg.get_nthreads());
+            }
+        }
+    } catch (const HighFive::Exception& e) {
+        spdlog::warn("EPRegionPlanner: '{}' is not readable as a plan cache "
+                     "and can be replaced: {}",
+                     filepath.string(), e.what());
+        return;
+    }
+    if (!owner.empty()) {
+        throw std::invalid_argument(fmt::format(
+            "EPRegionPlanner: '{}' {} and is not replaced. Use another plan "
+            "cache path, run without a plan cache, or delete the file.",
+            filepath.string(), owner));
+    }
 }
 
 // Explicit template instantiations

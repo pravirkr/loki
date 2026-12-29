@@ -49,11 +49,10 @@ set(LOKI_BACKEND_DEFINITIONS
 )
 target_compile_definitions(${LOKI_LIBRARY_NAME} PRIVATE ${LOKI_BACKEND_DEFINITIONS})
 
-# Record the actual producer release in the common candidate product.
-set_property(SOURCE io/candidate_results.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-             LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
-set_property(SOURCE search/provenance.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-             LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
+# The release that writes a result file or a plan cache.
+set_property(SOURCE algorithms/ep_regions.cpp io/candidate_results.cpp
+                    pipelines/ep_sweep_common.cpp search/cands.cpp search/provenance.cpp
+             APPEND PROPERTY COMPILE_DEFINITIONS LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
 
 # The git commit of the build, for loki::git_commit() (lib/common/build_info.cpp,
 # the header's one user): regenerated at every build (written only when it

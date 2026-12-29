@@ -214,10 +214,10 @@ null distribution or wide-pulse coverage.
   `EPMultiPass` runs must pass identical `target_snr`, `wlse_tau_scale`, and
   `wlse_priors` to both the scheme and `PulsarSearchConfig`; `wlse_tau_scale`
   and `wlse_priors` are C++/Python API options and cannot be set in TOML.
-- **Plan cache version `1.25.0`:** `EPRegionPlanner` writes
-  `ep_plan_cache_version = "1.25.0"`, records and validates `score_mode` on
-  cache load, and stores `profile_boxcar_s0` on each chunk group. For WLSE
-  modes, the cache also records and validates `wlse_version`,
+- **Plan cache:** `EPRegionPlanner` writes `ep_plan_cache_version`, the loki
+  release and a revision (`"0.1.0-r1"`), and accepts only its own. It records
+  and validates `score_mode` on cache load, and stores `profile_boxcar_s0` on
+  each chunk group. For WLSE modes, the cache also records and validates
   `wlse_tau_scale`, `nsegments`, `has_custom_wlse_priors`, and per-chunk
   `wlse_widths` / `wlse_priors` datasets.
 

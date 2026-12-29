@@ -133,7 +133,7 @@ Domains are `algorithms`, `common`, `detection`, `io`, `pipelines`, `search`,
   device, and run on that device. In a build without a GPU backend they throw
   `throw_unavailable(..., kCUDA)`.
 - A public free function that is CPU-only by design (no `Exec`, e.g.
-  `MatchedFilter`, `append_snr_boxcar_3d_hits`) may be defined in its facade
+  `MatchedFilter`, `snr_boxcar_1d`) may be defined in its facade
   `.cpp`. Kernels it shares with a CPU engine go in a `lib/cpu/` header (e.g.
   `cpu/boxcar_kernels.hpp`).
 - Name GPU-only checks after `kGPUBackend` or the caller's `exec.backend`,

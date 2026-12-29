@@ -24,7 +24,7 @@ namespace loki::search {
 struct CircularOrbitLimits {
     double p_orb_min{0.0};
     double m_c_max{10.0};
-    double m_p_min{1.2};
+    double m_p_min{1.4};
 };
 
 /**
