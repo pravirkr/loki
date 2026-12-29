@@ -77,7 +77,7 @@ target_link_libraries(
 # These internal tests use Thrust device vectors, so nvcc must compile them, with the
 # library's nvcc options (linked after LOKI_COMPILE_OPTIONS so -Wno-pedantic overrides
 # -Wpedantic for nvcc output).
-if(CMAKE_CUDA_COMPILER)
+if(LOKI_USE_CUDA)
   set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/cuda_index_limits_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/fft_cuda_t.cpp

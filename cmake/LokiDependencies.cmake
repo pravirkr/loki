@@ -3,8 +3,8 @@
 #
 # Design rules:
 #   1. OpenMP and HDF5 are hard system dependencies — never fetched.
-#   2. OpenMP and HDF5 are internal. For a SHARED loki they are linked PRIVATE;
-#      for STATIC loki they are linked PUBLIC so consumers can resolve symbols.
+#   2. OpenMP and HDF5 are internal: a SHARED loki links them itself, a STATIC
+#      loki exports them so that consumers can resolve symbols.
 #   3. fmt and spdlog are CPM-pinned and compiled once, into loki itself
 #      (loki_fmt_spdlog objects), not header-only in every translation unit.
 #      Loki's targets use the loki_fmt / loki_spdlog interfaces; consumers of
@@ -18,7 +18,8 @@
 # 1. System dependencies — must be supplied by the user, never fetched
 # -----------------------------------------------------------------------
 message(STATUS "Searching for required system dependencies...")
-find_package(OpenMP REQUIRED COMPONENTS CXX)
+# GLOBAL: the applications, tests and benchmarks link it too.
+find_package(OpenMP REQUIRED COMPONENTS CXX GLOBAL)
 find_package(HDF5 REQUIRED) # For HighFive
 
 # -----------------------------------------------------------------------
@@ -197,19 +198,22 @@ elseif(NOT TARGET tomlplusplus)
   message(FATAL_ERROR "tomlplusplus is required but was not found or downloaded.")
 endif()
 
-CPMAddPackage(
-  NAME CLI11
-  VERSION 2.7.0
-  URL https://github.com/CLIUtils/CLI11/archive/refs/tags/v2.7.0.tar.gz
-  DOWNLOAD_ONLY YES
-  EXCLUDE_FROM_ALL YES
-  SYSTEM YES
-)
-if(CLI11_ADDED)
-  add_library(CLI11::CLI11 INTERFACE IMPORTED GLOBAL)
-  target_include_directories(CLI11::CLI11 INTERFACE "${CLI11_SOURCE_DIR}/include")
-elseif(NOT TARGET CLI11::CLI11)
-  message(FATAL_ERROR "CLI11 is required but was not found or downloaded.")
+# CLI11 — used by applications/ only.
+if(LOKI_BUILD_APPLICATIONS)
+  CPMAddPackage(
+    NAME CLI11
+    VERSION 2.7.0
+    URL https://github.com/CLIUtils/CLI11/archive/refs/tags/v2.7.0.tar.gz
+    DOWNLOAD_ONLY YES
+    EXCLUDE_FROM_ALL YES
+    SYSTEM YES
+  )
+  if(CLI11_ADDED)
+    add_library(CLI11::CLI11 INTERFACE IMPORTED GLOBAL)
+    target_include_directories(CLI11::CLI11 INTERFACE "${CLI11_SOURCE_DIR}/include")
+  elseif(NOT TARGET CLI11::CLI11)
+    message(FATAL_ERROR "CLI11 is required but was not found or downloaded.")
+  endif()
 endif()
 
 CPMAddPackage(

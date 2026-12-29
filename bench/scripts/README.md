@@ -14,9 +14,10 @@ order) is acceptable when the top-N candidates are identical, the Jaccard
 overlap at the production threshold is at least 99.9%, matched scores agree
 within 1e-5 relative (or within the CPU-GPU spread for Fourier folds), and
 injected S/N moves by under 0.1%. A change that moves chunk widths or accel
-trials needs an injection study at 2^25 samples. Time-domain GPU outputs
-jitter run to run (float atomics in the brute fold), so compare a change
-against the old-vs-old jitter, not against zero.
+trials needs an injection study at 2^25 samples. A CUDA
+circular-orbit search whose tree overflows varies from run to run
+(`docs/architecture.md`), so compare a change there against the old-vs-old
+jitter, not against zero.
 
 ## FFA (`ffa/`)
 
@@ -25,6 +26,7 @@ against the old-vs-old jitter, not against zero.
 | `workloads.py` | The W1-W4 workloads (freq-only / accel, time / Fourier, 2^23 / 2^25, nbins 64.. or 50..): `data` simulates the inputs, `config` writes one TOML per workload from `loki search ffa -g` (`--backend`, `--memgb`, `--nthreads`), `run` times a binary on a list of workloads. |
 | `compare_ffa.py` | Two FFA result files under the contract: Jaccard, matched dS/N, top-N, best candidate. |
 | `injection_study.py` | Random accelerated pulsars searched by two builds; recovered S/N per case and the mean difference. |
+| `sim_ffa.py` | Module with `TestFFASensitivity`: the significance an FFA keeps over duty cycle, `eta` and profile oversampling, on simulated pulses (needs pyloki). |
 
 ```bash
 export LOKI_BENCH_WORK=/scratch/loki-bench

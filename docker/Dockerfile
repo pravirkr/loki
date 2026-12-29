@@ -60,7 +60,6 @@ RUN uv pip install . \
         -C cmake.define.LOKI_ENABLE_NATIVE_ARCH=OFF \
         -C cmake.define.LOKI_BUILD_TESTING=OFF \
         -C cmake.define.LOKI_BUILD_BENCHMARKS=OFF \
-        -C cmake.define.LOKI_BUILD_DOCS=OFF \
     && python -c "import loki; backends = loki.libloki.available_backends(); assert backends == ['cpu'], backends" \
     && command -v loki
 
@@ -78,8 +77,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
-        libhdf5-310 \
-        libhdf5-hl-310 \
+        libhdf5-103-1t64 \
+        libhdf5-hl-100t64 \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -136,7 +135,6 @@ RUN uv pip install . \
         -C cmake.define.CMAKE_CUDA_FLAGS="-Xcompiler=-march=${LOKI_MARCH}" \
         -C cmake.define.LOKI_BUILD_TESTING=OFF \
         -C cmake.define.LOKI_BUILD_BENCHMARKS=OFF \
-        -C cmake.define.LOKI_BUILD_DOCS=OFF \
     && python -c "import loki; backends = loki.libloki.available_backends(); assert 'cuda' in backends, backends" \
     && command -v loki
 
@@ -154,8 +152,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libgomp1 \
-        libhdf5-310 \
-        libhdf5-hl-310 \
+        libhdf5-103-1t64 \
+        libhdf5-hl-100t64 \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 

@@ -95,7 +95,7 @@ function(loki_resolve_cuda_arch_numbers out_list_var)
 endfunction()
 
 #
-# Validate LOKI_CUDA_ARCHITECTURES and set LOKI_NEEDS_CURANDDX / LOKI_MAX_CUDA_ARCH.
+# Validate LOKI_CUDA_ARCHITECTURES and set LOKI_NEEDS_CURANDDX.
 #
 function(loki_validate_cuda_architectures)
   loki_resolve_cuda_arch_numbers(arch_numbers)
@@ -149,16 +149,8 @@ function(loki_validate_cuda_architectures)
     )
   endif()
 
-  set(LOKI_RESOLVED_CUDA_ARCHS
-      "${arch_numbers}"
-      CACHE INTERNAL "Resolved numeric CUDA arch list" FORCE
-  )
   set(LOKI_NEEDS_CURANDDX
       "${needs_curanddx}"
       CACHE INTERNAL "Whether MathDX/cuRANDDx is required" FORCE
-  )
-  set(LOKI_MAX_CUDA_ARCH
-      "${max_arch}"
-      CACHE INTERNAL "Highest resolved CUDA arch number" FORCE
   )
 endfunction()

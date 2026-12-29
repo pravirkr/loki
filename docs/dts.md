@@ -203,8 +203,9 @@ null distribution or wide-pulse coverage.
   `1.0`, and `pi_w` is computed in `double` from the deduplicated width bank
   (`oup4`: tridiagonal `(R^4)^-1 1`; `ush6`: `(sum_j rho^6)^-1`; `K = 1` gives
   `pi_0 = 1.0`), or supplied via `ThresholdProblem::wlse_priors`. Both DTS and
-  live CPU/CUDA EP use exact `std::exp`/`expf` and keep `S_s` strictly for
-  stage pruning while reporting raw `M_max` for final candidate S/N,
+  live EP evaluate the exponential with `std::exp` on the CPU and `expf` on
+  CUDA, where Release builds compile with `-use_fast_math` and so use the
+  hardware approximation (`__expf`). Both keep `S_s` strictly for stage pruning while reporting raw `M_max` for final candidate S/N,
   `harvest_min_snr`, winning widths, and `impulsive_veto`. Standalone FFA
   rejects WLSE modes. `boxcar_wlse_ush6`, and `boxcar_wlse_oup4` with
   `wlse_tau_scale = 0.78` at `nbins = 64`, regress on narrow/impulse pulses;
@@ -419,25 +420,12 @@ does the same for `evaluate()`.
 
 ## History
 
-The scheme started as a grid search over (stage, threshold, Pd bin) cells. All
-its variants are removed; `performance.md` keeps their measurements.
-
-- **`legacy`** (removed 2026-11) was the published algorithm transcribed
-  literally: one Monte Carlo simulation per transition and an analytic beam
-  around the lower of the expected signal S/N and the trials-aware S/N.
-- **`improved`** (removed 2026-12) was the same search with one simulation per
-  parent cell. Each cell kept the candidate whose Pd estimate was high by
-  chance: on the 127-stage production pattern its in-run Pd was 10-25 %
-  optimistic, and the delivered Pd scattered by about 7 % between seeds.
-- **`shared`** (removed 2026-12) counted every path's Pd on the same signal
-  trials, searched a beam guided by a pilot simulation, then lowered and
-  tightened the chosen path on fresh samples.
-- **`robust`** (removed 2026-11) was `shared` with a second search pass, a
-  shortlist of four paths compared on fresh noise and block moves of ±2 grid
-  steps, at about 2.5 times its run time.
-
-The descent replaced them because it is cheaper on long patterns, holds Pd at
-the target and needs no search states, grids or beam settings.
+Before the descent, Loki used dynamic-programming-style grid searches over
+`(stage, threshold, Pd bin)` cells (`legacy`, `improved`, `shared`, `robust`;
+all removed). Those variants appear as yardsticks in
+[performance.md](performance.md); the descent replaced them because it is
+cheaper on long patterns, delivers Pd at the target without winner's-curse
+bias, and needs no grid or beam settings.
 
 ## Limitations
 
@@ -451,13 +439,9 @@ the target and needs no search states, grids or beam settings.
   2^17-trial count) and holds for the simulated signal model: a pulse of the
   reference shape at the design S/N, folded without loss. Mismatch loss of the
   EP search and multi-leaf detection are outside it.
-- `min_pd` is delivered, with no hidden margin. Earlier designs delivered
-  Pd 0.11-0.17 for a target of 0.1 above 128 bins by accident, so they kept
-  pulses below the design S/N more often: at S/N 7 the descent's per-run Pd
-  is 10-25 % lower than theirs. Matching them needs `min_pd` 0.12-0.15, at
-  1.2-1.9 times the cost (see [performance.md](performance.md)). The runs of
-  a search are correlated, so Pd per search is well below
-  1 - (1 - Pd)^nruns.
+- `min_pd` is delivered with no hidden margin: a higher safety margin on pulses
+  below the design S/N requires raising `min_pd` directly. The runs of a search
+  are correlated, so Pd per search is well below `1 - (1 - Pd)^nruns`.
 - The descent minimises the total work C, not the peak population of a
   chunk: on one production plan `max_sugg` rose by 34 % while C fell (see
   [memory.md](memory.md#planning)).

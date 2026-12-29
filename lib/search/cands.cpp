@@ -1355,7 +1355,8 @@ void PruneResultWriter::write_run_group(
         throw std::runtime_error(
             fmt::format("Run name {} already exists.", run_name));
     }
-    HighFive::Group run_group = runs_group.createGroup(std::string(run_name));
+    HighFive::Group run_group = runs_group.createGroup(
+        std::string(run_name), io::detail::run_group_props());
 
     run_group.createAttribute("total_pruning_gflops", total_pruning_gflops);
 

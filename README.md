@@ -32,10 +32,10 @@ These are **never** downloaded by loki and must be discoverable by CMake on your
 | --------- | ----------------- | --------------------- |
 | HDF5 | 1.10 (1.14 tested; 2.x not yet supported) | `mamba install "hdf5=1.14"` |
 | OpenMP | - | `mamba install libomp` *(macOS)* / `libgomp` *(Linux)* |
-| CMake | 3.25 | `mamba install cmake>=3.25` |
+| CMake | 3.25 | `mamba install "cmake>=3.25"` |
 | Ninja | - | `mamba install ninja` |
 | GCC | 11 | system GCC 11+, or `mamba install gxx_linux-64` *(Linux)* |
-| Python | 3.12 | `mamba install python>=3.12` |
+| Python | 3.12 | `mamba install "python>=3.12"` |
 
 C++ dependencies (fmt, spdlog, HighFive, CLI11, xsimd, etc.) are fetched automatically via [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake) unless `LOKI_USE_SYSTEM_DEPS=ON`. fmt and spdlog are compiled into libloki, so an installed loki needs neither.
 
@@ -68,7 +68,7 @@ Best for using loki from Python in a conda environment. Builds one extension, `l
 ```bash
 mamba create -n loki_env python=3.12
 mamba activate loki_env
-mamba install -c conda-forge cmake>=3.25 ninja hdf5 libomp  # macOS
+mamba install -c conda-forge "cmake>=3.25" ninja "hdf5=1.14" libomp  # macOS
 # Linux: system GCC >= 11 works; otherwise also install gxx_linux-64
 
 export CPM_SOURCE_CACHE="$HOME/.cache/CPM"   # optional; avoids re-downloading CPM deps
@@ -99,14 +99,24 @@ uv pip install git+https://github.com/pravirkr/loki.git -C cmake.define.LOKI_CUD
 
 Local `uv pip install` defaults to **`LOKI_ENABLE_NATIVE_ARCH=ON`**, so Release builds use `-march=native` for best performance on **your** machine.
 
-To disable (e.g. when cross-compiling or building a generic binary):
+A module built this way can crash (SIGILL) on another CPU model. To run one
+install on several node types, or to build in a container, turn it off:
 
 ```bash
 uv pip install git+https://github.com/pravirkr/loki.git -C cmake.define.LOKI_ENABLE_NATIVE_ARCH=OFF
 ```
 
-An image or binary that runs on other machines needs it off; the
-[container](#containers) sets an explicit CPU baseline instead.
+`LOKI_CPU_ARCH` (e.g. `x86-64-v3`) sets a faster fixed baseline instead, as
+the [containers](#containers) do.
+
+#### Optional dependencies
+
+`loki-sift-match` corrects for the Earth's Doppler shift when astropy is
+installed; the `sift` extra adds it:
+
+```bash
+uv pip install "loki[sift] @ git+https://github.com/pravirkr/loki.git"
+```
 
 #### Installing without build isolation
 
@@ -145,6 +155,9 @@ find_package(loki CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE loki::loki)
 ```
 
+`find_package(loki 0.1)` accepts any 0.1.x and no other minor version. The
+shared library's soname (`libloki.so.0.1`) follows the same rule.
+
 When loki was built **with CUDA**, the same `loki::loki` target contains the GPU engines. Callers pass `loki::Exec::cpu()` or `loki::Exec::cuda(device)` (Python: `backend="cpu"` / `backend="cuda"`, `device=0`). `loki::available_backends()` reports which backends this build contains. The installed headers are identical in every build and include no CUDA header; the backend macros are private to the library.
 
 Pipelines that run many searches can allocate buffers once and share them:
@@ -171,12 +184,14 @@ Project-specific options use the **`LOKI_`** prefix. Standard CMake options keep
 | **`LOKI_ENABLE_NATIVE_ARCH`** | `ON` | Add `-march=native` in Release builds |
 | **`LOKI_CPU_ARCH`** | *(empty)* | Fixed `-march` value instead of native (`x86-64-v2`, `x86-64-v3`, …), for binaries that run on other machines. The `portable` preset sets `x86-64-v2` and SASS `75;80;86;89;90`. |
 | **`LOKI_CURANDDX_SM`** | *(empty)* | Pin cuRANDDx's `SM<>` value for every architecture slice; empty: each slice uses its own |
+| **`LOKI_FORCE_CURAND_RNG`** | `OFF` | Use cuRAND's Philox generator on every GPU instead of cuRANDDx on sm_70+ |
+| **`LOKI_USE_CCACHE`** | `ON` | Compile through `ccache` when it is found |
 | **`LOKI_USE_SYSTEM_DEPS`** | `OFF` | Prefer system CPM packages over pinned downloads |
 | **`LOKI_BUILD_PYTHON`** | `ON` | Build Python extension modules |
 | **`LOKI_PYTHON_INPLACE`** | `OFF` | Copy the built module into `src/loki/` for `PYTHONPATH=src` (the `release` preset turns it on; ignored under pip) |
+| **`LOKI_BUILD_APPLICATIONS`** | `ON` | Build the `loki` command-line application |
 | **`LOKI_BUILD_TESTING`** | `OFF` | Build C++ Catch2 tests |
-| **`LOKI_BUILD_BENCHMARKS`** | `OFF` | Build Google Benchmark executables |
-| **`LOKI_BUILD_DOCS`** | `OFF` | Build documentation |
+| **`LOKI_BUILD_BENCHMARKS`** | `OFF` | Build Google Benchmark executables (needs `LOKI_BUILD_APPLICATIONS`) |
 | **`LOKI_ENABLE_COVERAGE`** | `OFF` | Compile with `--coverage` |
 | **`LOKI_ENABLE_IPO`** | `OFF` | Link-time optimization (Release) |
 | **`LOKI_WARNINGS_AS_ERRORS`** | `OFF` | `-Werror` on Loki's own C++ sources (the `ci` preset turns it on) |
@@ -218,6 +233,8 @@ export CPM_SOURCE_CACHE="$HOME/.cache/CPM"
 ```
 
 Add to `~/.bashrc` or `~/.zshrc` to cache downloaded dependencies across rebuilds.
+A configure whose dependencies are all in the cache needs no network: fill the
+cache on a machine with access, with the same options, and copy it over.
 
 ---
 
@@ -339,8 +356,9 @@ apptainer build loki.sif docker-daemon://loki:cuda
 apptainer exec --nv loki.sif python -c "import loki; print(loki.libloki.available_backends())"
 ```
 
-Copy the `.sif` to shared storage if compute nodes cannot build images. There
-is no separate Singularity definition file.
+Copy the `.sif` to shared storage if compute nodes cannot build images.
+[`docker/loki.def`](docker/loki.def) builds a `.sif` without Docker, on the
+[floor toolchain](#hpc-clusters-older-drivers-and-compilers).
 
 **Nextflow (typical HPC, Singularity executor):** point `container` at the
 `.sif` path. Use `containerOptions '--nv'` on GPU processes.

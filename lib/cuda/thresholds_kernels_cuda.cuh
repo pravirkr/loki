@@ -293,7 +293,8 @@ double_boxcar_snr_from_prefix(const float* __restrict__ prefix,
 }
 
 // Streaming 2-register WLSE accumulator for CUDA DTS scorers.
-// Uses exact expf/logf and bit-level finite guards (safe under -use_fast_math).
+// Release builds compile with -use_fast_math, so expf and logf are the hardware
+// approximations __expf and __logf. The finite guards test bits and stay valid.
 struct WlseDtsAccum {
     bool has_valid{false};
     bool all_zero{true};

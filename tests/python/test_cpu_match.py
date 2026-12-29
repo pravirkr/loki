@@ -157,8 +157,7 @@ def test_ffa_accel(
     use_fourier: bool,
 ) -> None:
     ts_e, ts_v = mock_data
-    # Asymmetric accel limits: loki keeps odd counts on symmetric zero-centred
-    # ranges, whereas pyloki still uses plain ceil().
+    # Asymmetric accel limits: the grid is not centred on zero.
     param_limits = np.array([[-50.0, 49.0], [143.5, 144.0]], dtype=np.float64)
 
     cfg_py = PulsarSearchConfig(
@@ -199,8 +198,7 @@ def test_ffa_accel_fourier_return_to_time(
     default_params: dict[str, Any],
 ) -> None:
     ts_e, ts_v = mock_data
-    # Asymmetric accel limits: loki keeps odd counts on symmetric zero-centred
-    # ranges, whereas pyloki still uses plain ceil().
+    # Asymmetric accel limits: the grid is not centred on zero.
     param_limits = np.array([[-50.0, 49.0], [143.5, 144.0]], dtype=np.float64)
 
     cfg_py = PulsarSearchConfig(
@@ -246,8 +244,7 @@ def test_ffa_jerk(
         (-1, 1),
         default_params["nsamps"] * default_params["tsamp"],
     )
-    # Asymmetric jerk/accel limits: loki keeps odd counts on symmetric
-    # zero-centred ranges, whereas pyloki still uses plain ceil().
+    # Asymmetric jerk/accel limits: the grids are not centred on zero.
     limits = param_limits.limits.copy()
     limits[0, 1] -= 0.01
     limits[1, 1] -= 1.0
@@ -298,8 +295,7 @@ def test_ffa_jerk_fourier_return_to_time(
         (-1, 1),
         default_params["nsamps"] * default_params["tsamp"],
     )
-    # Asymmetric jerk/accel limits: loki keeps odd counts on symmetric
-    # zero-centred ranges, whereas pyloki still uses plain ceil().
+    # Asymmetric jerk/accel limits: the grids are not centred on zero.
     limits = param_limits.limits.copy()
     limits[0, 1] -= 0.01
     limits[1, 1] -= 1.0

@@ -4,8 +4,8 @@
  * @file double_boxcar.hpp
  * @brief Shared helpers for opt-in double-peak heteroscedastic GLRT scoring:
  * per-width anchored same-width partner stride, offline-calibrated static c2
- * lookup table, exact FP64 exhaustive oracle & anchored reference evaluators,
- * and DTS penalized amplitude inversion. Internal.
+ * lookup table, exact FP64 exhaustive oracle (tests only), anchored FP64
+ * reference evaluator, and DTS penalized amplitude inversion. Internal.
  */
 
 #include <algorithm>
@@ -165,8 +165,8 @@ eval_double_anova_s2_f64(double c1,
 }
 
 /// Exhaustive O(N_b^2 n_w^2) FP64 double-boxcar GLRT oracle over all disjoint
-/// pairs with w1 + w2 <= nbins / 2 (used for unit tests and refold
-/// diagnostics).
+/// pairs with w1 + w2 <= nbins / 2. Used by the tests only; refold uses
+/// double_boxcar_glrt_anchored_f64.
 inline DoubleGlrtResult
 double_boxcar_glrt_oracle_f64(std::span<const double> e,
                               std::span<const double> v,

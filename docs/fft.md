@@ -38,9 +38,8 @@ FFA sweeps work. Read it before changing `lib/cpu/fft_cpu.cpp`,
 | GPU, fused FFA Fourier scorer | `PortableFFT` (`ffa_portable_fft.cuh`) | On chip, inside the final-level kernel. |
 | GPU, whole series (`lib/cuda/fft_long_cuda.cu`) | cuFFT (`LongRealFFT`) | Preprocessing's whole-series transforms on a CUDA `Exec`. |
 
-The search kernels use no vendor FFT library (cuFFT batched rows and FFTW
-were removed in 2026-10): their transforms are short and fuse into device
-code. cuFFT is used only for whole-series transforms; see below.
+The search kernels use no vendor FFT library: their transforms are short and
+fuse into device code. cuFFT is used only for whole-series transforms; see below.
 pocketfft (C++ branch, header-only, BSD-3-Clause) is pinned in
 `cmake/LokiDependencies.cmake` and included by `lib/cpu/fft_cpu.cpp` only;
 the C++ tests also use it as their reference.
@@ -116,8 +115,7 @@ a vertical SIMD operation with no shuffles.
   no `CpuFFT`. Every profile is transformed and scored in its own lane, so
   the fused step equals the unfused chain (`shift_add`, then
   `score_and_filter`) bit for bit for any cut into tiles
-  (`tests/cpp/internal/ep_score_cpu_t.cpp`). Against the earlier paired-row
-  C2R, scores move at float level (relative 1e-6).
+  (`tests/cpp/internal/ep_score_cpu_t.cpp`).
 - **Accuracy:** within `2e-7` (relative to the row's largest value) of a
   double DFT for every `n` from 2 to 256, both directions
   (`tests/cpp/internal/lane_fft_t.cpp`).
@@ -150,10 +148,10 @@ on a GPU `Exec` wraps one.
   points, 32 KiB of shared memory per block, which every supported
   architecture has. Fourier-domain GPU searches with a larger `nbins` are
   rejected when they are built (`check_gpu_fourier_nbins`).
-- **Speed:** memory-bound, on par with cuFFT when it was replaced (L40S,
-  W2L sweep R2C: 52.4 against 52.8 ms).
+- **Speed:** memory-bound, on par with cuFFT (L40S, W2L sweep R2C: 52.4
+  against 52.8 ms).
 - **Accuracy:** float level against the host FFT for every length tested,
-  2 to 2048 (`tests/cpp/internal/fft_t.cpp`; against FFTW before 2026-10).
+  2 to 2048 (`tests/cpp/internal/fft_t.cpp`).
 
 ## Fused Fourier final level (CUDA FFA sweep)
 
@@ -280,7 +278,9 @@ current round's transform. The time-domain kernel has 128 threads; it
 forms the e and v rows of 32 leaves (thread scorer) or of up to 16 leaves
 in 12 KiB (warp scorer) in shared memory.
 
-**Kadane scorer.** `ep_score_kadane_rows` (`ep_score_device.cuh`) runs
+**Kadane scorer.** Compiled and tested, but no search can select it:
+`FFASearchConfig` and `EPSearchConfig` reject `use_boxcar_kadane`.
+`ep_score_kadane_rows` (`ep_score_device.cuh`) runs
 `kadane_group_max_snr` (`kadane_device.cuh`), the scan of
 `score_and_filter_max_cuda_kadane_d`, on the block's rows:
 

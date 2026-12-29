@@ -2,7 +2,7 @@
 # user project would. Run by CI after `cmake --install`:
 #   cmake -S tests/consumer -B build-consumer -DCMAKE_PREFIX_PATH=<prefix>
 #   cmake --build build-consumer && ./build-consumer/loki_consumer
-cmake_minimum_required(VERSION 3.28...4.4)
+cmake_minimum_required(VERSION 3.25...4.4)
 project(loki_consumer LANGUAGES CXX)
 
 # No C++20 modules here; without this, CMake >= 3.28 requires clang-scan-deps

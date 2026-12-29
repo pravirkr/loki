@@ -10,4 +10,4 @@ from . import libloki
 # that pip's metadata also reads: known with no install (PYTHONPATH=src).
 __version__: str = libloki.__version__
 
-__all__ = ["libloki"]
+__all__ = ["__version__", "libloki"]

@@ -308,7 +308,8 @@ void copy_ep_chunks(const HighFive::File& raw,
                 }
                 const auto& reduction = reductions[found->second];
                 const auto src_run    = raw.getGroup(run_path);
-                auto dst_run          = dst_runs.createGroup(run);
+                auto dst_run =
+                    dst_runs.createGroup(run, detail::run_group_props());
                 for (const auto& object : src_run.listObjectNames()) {
                     if (object != "leaf_index" &&
                         std::ranges::find(kLeafDatasets, object) ==

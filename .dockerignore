@@ -19,6 +19,7 @@ papers
 .claude
 .cursor
 *.md.bak
+docs/dev
 tmp_files
 tmp_files2
 src/loki/libloki*.so

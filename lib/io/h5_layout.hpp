@@ -58,4 +58,14 @@ HighFive::DataSetCreateProps small_table_props(const Rows& rows) {
     return props;
 }
 
+/// Creation properties of the group of one EP run, which H5Ocopy copies from
+/// file to file. Its attributes stay in the object header: HDF5 1.10.7 (Ubuntu
+/// 22.04) crashes on copying a group that keeps them in a heap, its default
+/// for more than eight, when one is a variable-length string.
+inline HighFive::GroupCreateProps run_group_props() {
+    HighFive::GroupCreateProps props;
+    props.add(HighFive::AttributePhaseChange(64, 0));
+    return props;
+}
+
 } // namespace loki::io::detail
