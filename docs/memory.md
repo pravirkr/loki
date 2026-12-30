@@ -346,7 +346,7 @@ Python) is the scratch term; the sweep logs it on its "peak memory" line.
   budget, `kCpuConeScratchBytes` = 2 MiB or `LOKI_CONE_SCRATCH_KB`; two
   budgets for bands that start from the time series, whose segment prefix sums
   may be shared), the fused or plain brute fold (prefix sums of `bseg_brute`
-  samples, at most eight segments), and the
+  samples, at most four segments, five in the plain fold), and the
   fused final level (tile and parent rows), plus the boxcar scorer and the
   lane FFT. Its terms mirror the allocations in `kernels_cpu.cpp`,
   `ffa_cpu.cpp`, `boxcar_kernels.hpp` and `lane_fft_cpu.cpp`; change them
@@ -472,8 +472,9 @@ tree. Each run keeps on the host, per CPU worker, the top `k` leaves of each
 level from `nsegments / 2` on: about `k * nsegments / 2` leaves of
 `(nparams + 2) * 16` bytes plus one fold (`2 * nbins` floats in the time
 domain, `2 * (nbins / 2 + 1)` complex values in the Fourier domain). The
-greedy extension at the end of the run holds about as much again, and on
-CUDA the extended leaves are copied to the device to be ascended. With
+greedy extension at the end of the run holds about as much again. On CUDA it
+runs in two device buffers that take turns, of up to 4096 rows, kept from run
+to run: at most about 68 MB per worker at 1024 bins, left to the reserve. With
 `k = 64`, 64 segments and 128 Fourier bins that is about 2.3 MB, inside the
 reserve; with 1024 segments and 1024 bins it is about 270 MB per worker, so
 lower `late_archive_top_k` (0 turns the archive off) for such searches on a

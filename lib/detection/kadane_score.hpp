@@ -34,7 +34,7 @@ struct KadaneScan {
 struct KadanePlan {
     static constexpr uint32_t kMaxScans = 8;
     uint32_t nbins{0};
-    uint32_t nscans{0};            ///< 0: Kadane is not used
+    uint32_t nscans{0};            ///< 0: the boxcars score
     KadaneScan scans[kMaxScans]{}; // NOLINT: read in device code
 };
 
@@ -52,6 +52,13 @@ struct KadanePlan {
  * windows that a scan finds are not wider than max_width.
  * Beyond N/2 the slope is negative: scans of the negated profile look for the
  * off-pulse part instead.
+ *
+ * A window that starts at a weak bump some bins before the pulse can grow past
+ * max_width and hide it, if the sum stays positive in between (a gap in the
+ * data, or a max_width of a few bins). Such a profile may fail at any S/N.
+ *
+ * The slopes need a positive threshold: at or below 0 the plan has no scans,
+ * and the boxcars score the stage.
  */
 inline KadanePlan
 make_kadane_plan(SizeType nbins, SizeType max_width, double threshold) {
@@ -59,6 +66,9 @@ make_kadane_plan(SizeType nbins, SizeType max_width, double threshold) {
     const auto n               = static_cast<uint32_t>(nbins);
     const auto cap             = static_cast<uint32_t>(max_width);
     KadanePlan plan{.nbins = n};
+    if (threshold <= 0.0) {
+        return plan;
+    }
     const auto u = [n](uint32_t w) {
         return 0.5 *
                std::log(static_cast<double>(w) / static_cast<double>(n - w));

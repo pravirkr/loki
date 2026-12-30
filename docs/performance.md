@@ -264,8 +264,8 @@ RTX 6000 Ada.
   buffers in batches), and all buffers are kept from run to run. The host still
   picks the winner of each parent, so ties resolve as before and results are
   bit-identical. RTX 6000 Ada, EPYC 9654, driver 550.54, CUDA 12.4, 16 runs of
-  128 segments, one chunk, `late_archive_top_k = 64`: sweep 0.83 to 0.58 s
-  (2^25 samples, jerk, 64 bins; 0.44 s without the archive) and 0.99 to 0.45 s
+  128 segments, one chunk, `late_archive_top_k = 64`: sweep 0.85 to 0.57 s
+  (2^25 samples, jerk, 64 bins; 0.43 s without the archive) and 0.99 to 0.46 s
   (2^24, acceleration, 256 bins; 0.30 s without). Reusing the buffers alone
   gave 0.74 and 0.89 s. Device allocations fell from about 5000 to 110, and
   host copies from 2.0 and 6.0 GB to 0.2 and 0.3 GB. At 1024 bins the archive
@@ -319,8 +319,9 @@ RTX 6000 Ada.
   largest, near 160 Hz at 4 GB, take 283 instead of 419 s (time) and 514
   instead of 673 s (Fourier), 8 threads. S/N of injected pulsars in the
   searches that move: -0.06 +- 0.08 (these 24), -0.04 +- 0.03 (153 more, of
-  other pulsars; mean S/N 9.5, median change 0; single pulsars move by up to
-  1.4 either way with the trial grid). The peak memory of six searches at their
+  other pulsars; mean S/N 9.5, median change 0; single pulsars move by -1.2
+  to +1.4 with the trial grid). The sweep times were taken with other jobs on
+  other cores. The peak memory of six searches at their
   limit (2^25 and 2^27 samples) is at most 0.02 GB above the plan and at least
   0.5 GB below the limit.
 
@@ -395,6 +396,7 @@ memory within a quarter of `memory_gb`, and otherwise merges sorted files of
 that size. A reduced file with 57,259 leaves went from 3.30 to 0.56 s; a
 24-leaf file from 0.24 to 0.19 s on a network file system and unchanged on a
 local one. Reading and sorting 4.9 million trials went from 25.5 to 1.95 s.
+Other jobs ran on other cores meanwhile.
 
 The dominance test asks how many samples a boxcar must hold, and stops at the
 first width that holds them or that would need more than all of them: 1.64 to
@@ -2124,8 +2126,9 @@ Change of the sweep time against before:
   (256 bins). Acceleration searches with up to 64 bins or in the time domain
   spend little time on scoring and gain 0-4 % at `wtsp = 1.5` (1 thread);
   frequency-only ones gain 9 % at 16 and 13 % at 32 bins.
-- Time per profile for the best score, one core, `wtsp = 1.5`: 168 -> 94 ns at
-  64 bins, 893 -> 403 at 256, 4221 -> 2152 at 1024.
+- Time per profile for the best score, one core, `wtsp = 1.5`, noise that is
+  new in every group: 169 -> 128 ns at 64 bins, 889 -> 433 at 256, 4217 ->
+  1749 at 1024.
 - EP takes the plain scorer below 64 bins, where nearly every width has a
   window that can still win. A width that keeps more than an eighth of its
   start bins is evaluated at all of them, so that many bright profiles do not
@@ -2255,8 +2258,18 @@ segments, 16 runs, medians of 8 interleaved rounds:
   smaller at `wtsp = 1.2`, where the bank is denser: see the real data below.
 - The planner sizes the tree for the leaves of the boxcars. The largest ratio
   of live leaves to its forecast was 1.03 at `wtsp = 1.2` and 1.23 at 1.5 (256
-  bins), with no overload. If a search reports overloads,
-  `tree_capacity_factor = 1.25` covers the worst case seen.
+  bins), with no overload; 512 and 1024 bins were not measured at 1.5 and may
+  need more. If a search reports overloads, `tree_capacity_factor = 1.25`
+  covers the worst case seen.
+- A profile may fail at any S/N if a weak bump comes some bins before the pulse
+  and the sum stays positive in between: the window grows past the widest
+  boxcar and hides the pulse. It takes a gap in the data between the two or a
+  widest boxcar of a few bins. In constructed profiles a 50 sigma pulse behind
+  a gap of 35 % and a 100 sigma pulse at `ducy_max = 0.05` were lost. The
+  injections below, some of them into gapped data, count such losses. A scan
+  that drops the oldest bins instead has to keep a sliding minimum: not tried.
+- At a threshold of 0 or below the biases vanish, so the boxcars score that
+  level. None of 107,000 levels of real searches had one (lowest: 0.86).
 - The scans are made for the threshold of the level, so a source far above it
   gets a window that is too wide. Kadane score over boxcar score of the same
   profiles (median / 5 % quantile of 4000, `wtsp = 1.2`, level 64 of 128,
@@ -2301,8 +2314,8 @@ scorer alone:
   0.81; circular orbits 0.41-0.51 (64) and 0.65-0.68 (32); slow pulsars at 512
   and 1024 bins 0.73 and 0.60.
 - Known pulsars: none above S/N 10 was missed in all runs. In one set both
-  scorers found 274, the boxcars alone two more (S/N 7.4 and 9.0) and Kadane
-  alone one.
+  scorers found the pulsar in 274 pairs of searches, the boxcars alone in two
+  more (S/N 7.4 and 9.0) and Kadane alone in one.
 - Quiet jerk and circular searches report up to about 50 % more noise peaks,
   nearly all below S/N 8. In a jerk search at 16 bins they came from the late
   archive, which keeps leaves on their pruning score.

@@ -288,9 +288,12 @@ public:
         // profile ranges.
         SizeType n_done = ffa_regions_cfgs.size() - redo.size();
         for (const SizeType i : redo) {
+            loki::interrupt::check(stream);
+            timer.start();
             algorithms::FFACudaCore<FoldTypeCUDA> core(
                 m_ffa_workspace, m_fft_manager, ffa_regions_cfgs[i],
                 m_device_id, /*sweep_buffers=*/true);
+            timers["ffa"] += timer.stop();
             execute_ffa_region(core, i, writer, timers, stream);
             bar.set_progress(++n_done);
         }
@@ -489,6 +492,7 @@ private:
             cudaEventRecord(slot.copied.get(), copy_stream),
             "FfaFreqSweep: cudaEventRecord failed");
         if (n_passing > slot.args.capacity) {
+            timers["io"] += timer.stop();
             return;
         }
         if (n_passing > 0) {
@@ -571,15 +575,15 @@ private:
             const SizeType n_passing = m_passing_counter.value_sync(stream);
             timers["ffa"] += timer.stop();
 
-            timer.start();
             if (n_passing <= args.capacity) {
+                timer.start();
                 copy_candidates_to_host(n_passing, region_id, writer, stream);
+                timers["io"] += timer.stop();
             } else {
                 rescore_in_ranges(the_ffa, args, dec.ncoords, n_passing,
-                                  region_id, writer, stream);
+                                  region_id, writer, timers, stream);
             }
             m_total_passing_scores += n_passing;
-            timers["io"] += timer.stop();
             return;
         }
 
@@ -627,7 +631,9 @@ private:
                            SizeType n_passing,
                            SizeType region_id,
                            search::FFAResultWriter& writer,
+                           search::FFATimerStats& timers,
                            cudaStream_t stream) {
+        timing::SimpleTimer timer;
         const SizeType cap = args.capacity;
         const SizeType pieces =
             std::min<SizeType>(ncoords, ((2 * n_passing) + cap - 1) / cap);
@@ -642,9 +648,11 @@ private:
             todo.pop_back();
             args.profile_begin = static_cast<uint32_t>(begin);
             args.profile_end   = static_cast<uint32_t>(end);
+            timer.start();
             m_passing_counter.reset(stream);
             the_ffa.rescore_final(args, stream);
             const SizeType n = m_passing_counter.value_sync(stream);
+            timers["ffa"] += timer.stop();
             if (n > cap) {
                 // One profile has at most kGpuFusedMaxWidths pairs.
                 error_check::check_greater(
@@ -655,7 +663,9 @@ private:
                 todo.emplace_back(begin, mid);
                 continue;
             }
+            timer.start();
             copy_candidates_to_host(n, region_id, writer, stream);
+            timers["io"] += timer.stop();
             total += n;
         }
         error_check::check_equal(total, n_passing,

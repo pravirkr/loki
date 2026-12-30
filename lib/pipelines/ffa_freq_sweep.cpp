@@ -66,7 +66,7 @@ FFAFreqSweep::FFAFreqSweep(const search::FFASearchConfig& cfg,
             "standalone FFA searches");
     }
     if (cfg.get_use_boxcar_kadane()) {
-        spdlog::info("FFAFreqSweep: use_boxcar_kadane selects the pruning "
+        spdlog::warn("FFAFreqSweep: use_boxcar_kadane selects the pruning "
                      "score of EP and has no effect on an FFA search");
     }
     candidates.validate();

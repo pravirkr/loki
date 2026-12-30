@@ -136,6 +136,8 @@ void bind_configs(py::module_& m) {
         .def_property_readonly("nsegments", &FFASearchConfig::get_nsegments)
         .def_property_readonly("bseg_ffa", &FFASearchConfig::get_bseg_ffa)
         .def_property_readonly("use_fourier", &FFASearchConfig::get_use_fourier)
+        .def_property_readonly("use_boxcar_kadane",
+                               &FFASearchConfig::get_use_boxcar_kadane)
         .def_property_readonly("score_mode", &FFASearchConfig::get_score_mode,
                                "Scoring statistic (ScoreMode).")
         .def_property_readonly("use_conservative_tile",

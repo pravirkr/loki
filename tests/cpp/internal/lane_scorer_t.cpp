@@ -46,13 +46,15 @@ struct Group {
                     var += 0.4F * normal(rng); // uneven
                 } else if (pattern == 2 && j < nbins / 4) {
                     var = 0.0F; // a gap
+                } else if (pattern == 3) {
+                    var = j < nbins / 4 ? -0.4F : 4.0F; // and its ringing
                 }
                 const bool on = (l % 2 == 1) && (j + nbins - first) % nbins < w;
                 const float pulse =
                     on ? 7.0F / std::sqrt(static_cast<float>(w)) : 0.0F;
                 const SizeType i = (j * kLaneGroup) + l;
                 v[i]             = var;
-                e[i]             = (std::sqrt(var) * normal(rng)) +
+                e[i]             = (std::sqrt(std::abs(var)) * normal(rng)) +
                                    (var * ((0.5F * pulse) + (0.5F * base)));
             }
         }
@@ -66,7 +68,7 @@ TEST_CASE("The lane scorer gives the scores of the boxcar bank bit for bit",
     const SizeType nbins = GENERATE(SizeType{16}, SizeType{64}, SizeType{70});
     const double ducy    = GENERATE(0.3, 0.8);
     const float base     = GENERATE(0.0F, 1.0e3F);
-    const int pattern    = GENERATE(0, 1, 2);
+    const int pattern    = GENERATE(0, 1, 2, 3);
     CAPTURE(nbins, ducy, base, pattern);
     const auto widths  = generate_box_width_trials_impl(nbins, ducy, 1.5);
     const SizeType cap = widths.back();
@@ -107,6 +109,7 @@ TEST_CASE("The Kadane lanes give the reference score", "[kadane]") {
     const auto cap  = static_cast<SizeType>(ducy * static_cast<double>(nbins));
     const auto plan = make_kadane_plan(nbins, cap, 5.0);
     const KadaneScorer scorer(nbins, cap, 5.0);
+    CHECK_FALSE(KadaneScorer(nbins, cap, 0.0).active());
     std::vector<float> x(nbins);
     for (unsigned seed = 0; seed < 20; ++seed) {
         const Group g(nbins, cap, 0.0F, 0, seed);

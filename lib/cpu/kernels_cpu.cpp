@@ -1411,7 +1411,7 @@ namespace {
 [[nodiscard]] constexpr SizeType
 prefix_unit([[maybe_unused]] SizeType nseg) noexcept {
 #if defined(__AVX2__)
-    return nseg >= 4 ? 4 : 1;
+    return nseg >= 4 && nseg % 4 == 0 ? 4 : 1;
 #else
     return 1;
 #endif

@@ -136,10 +136,13 @@ double compute_total_prune_gflops(const search::PulsarSearchConfig& cfg,
     const auto nbins_f  = static_cast<double>(cfg.get_nbins_f());
     const auto n_widths = static_cast<double>(cfg.get_n_scoring_widths());
     // The number of scans does not depend on the threshold.
-    const auto n_scans = static_cast<double>(
-        detection::detail::make_kadane_plan(
-            cfg.get_nbins(), cfg.get_scoring_widths().back(), 1.0)
-            .nscans);
+    const auto n_scans =
+        cfg.get_use_boxcar_kadane()
+            ? static_cast<double>(
+                  detection::detail::make_kadane_plan(
+                      cfg.get_nbins(), cfg.get_scoring_widths().back(), 1.0)
+                      .nscans)
+            : 0.0;
     const auto conservative_tile =
         static_cast<double>(cfg.get_use_conservative_tile());
 

@@ -1777,12 +1777,12 @@ inline GateParams gate_params(const FFAFinalScoreArgs& args,
                               uint32_t nbins,
                               float eta_floor) {
     // The bound needs a positive threshold; near zero it rejects nothing.
-    return {.on = args.first_pass && args.threshold >= 1.0F,
-            .threshold =
-                static_cast<float>(static_cast<double>(args.threshold) /
-                                   std::sqrt(static_cast<double>(scale))),
-            .eta  = eta_floor,
-            .wmax = args.wmax > 0 ? args.wmax : nbins - 1U};
+    return {
+        .on = args.first_pass && args.threshold >= 1.0F && args.wmax < nbins,
+        .threshold = static_cast<float>(static_cast<double>(args.threshold) /
+                                        std::sqrt(static_cast<double>(scale))),
+        .eta       = eta_floor,
+        .wmax      = args.wmax > 0 ? args.wmax : nbins - 1U};
 }
 
 } // namespace loki::core::detail

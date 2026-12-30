@@ -67,7 +67,7 @@ lane_prep(const float* e, const float* v, SizeType n, LanePrep& p) noexcept {
         const __m512d eps = _mm512_set1_pd(static_cast<double>(kGlrtEpsAbs32));
         const __m512d dn  = _mm512_set1_pd(static_cast<double>(n));
         const auto half   = [&](__m512d es, __m512d vs, SizeType o) {
-            const __mmask8 ok = _mm512_cmp_pd_mask(vs, eps, _CMP_NLE_UQ);
+            const __mmask8 ok = _mm512_cmp_pd_mask(vs, eps, _CMP_GT_OQ);
             _mm256_store_ps(p.mu.data() + o,
                             _mm512_cvtpd_ps(_mm512_maskz_div_pd(ok, es, vs)));
             _mm256_store_ps(p.vb.data() + o,

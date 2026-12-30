@@ -330,6 +330,9 @@ public:
         }
     }
 
+    /// False: no scans for this threshold, the boxcars score the stage.
+    [[nodiscard]] bool active() const noexcept { return !m_biases.empty(); }
+
     /// S/N and winning width of 16 profiles in lane layout.
     void score(const float* e,
                const float* v,

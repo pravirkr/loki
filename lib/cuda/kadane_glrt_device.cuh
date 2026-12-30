@@ -61,11 +61,15 @@ __device__ __forceinline__ KadaneProfile kadane_profile(float e_tot,
             .v_empty = 1.0e-2F * v_tot / static_cast<float>(n)};
 }
 
-/// Bias per unit of variance from a bias b in S/N per bin (V_j = 1):
-/// beta = b / sqrt(v_tot / n).
+/// Bias per unit of variance of scan @p k, whose bias b is in S/N per bin
+/// (V_j = 1): beta = b / sqrt(v_tot / n), as left by the rounding of mu + sign
+/// beta. The scan takes off that sum, so this is what the S/N must add back
+/// where mu is large.
 __device__ __forceinline__ float
-kadane_beta(const KadaneProfile& p, float bias, float sqrt_n) {
-    return bias * sqrt_n * p.rsqrt_v;
+kadane_beta(const KadaneProfile& p, const KadaneScan& k, float sqrt_n) {
+    const float beta  = k.sign * k.bias * sqrt_n * p.rsqrt_v;
+    const float shift = p.mu + beta;
+    return k.sign * (shift - p.mu);
 }
 
 /// Best window of a scan: biased sum, exposure above the floor
@@ -143,8 +147,8 @@ __device__ __forceinline__ KadaneWindow kadane_scan(const float* e,
  * One scan over @p S lanes of a warp: lane @p seg (0 .. S - 1) scans the bins
  * [seg m, seg m + m) of the n + w_max - 1 of the scan. Every lane of the warp
  * calls it (groups of S consecutive lanes, first lane @p lane - @p seg; lanes
- * of no group pass active = false and any seg). Returns the best window on
- * every lane of the group.
+ * of no group pass active = false and any seg). Returns the best window of
+ * the scan on lane seg = 0; on the others an equal sum may win a tie.
  */
 template <uint32_t S>
 __device__ __forceinline__ KadaneWindow kadane_scan_runs(const float* e,

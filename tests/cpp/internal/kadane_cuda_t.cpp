@@ -1,4 +1,6 @@
 #ifdef LOKI_ENABLE_CUDA
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <random>
 #include <vector>
@@ -51,7 +53,54 @@ kernel_scan_runs(const float* folds, int n, kd::KadaneScan scan, float* out) {
     }
 }
 
+/// S/N of thread p: noise of 64 bins with a zero sum, and the same on a
+/// baseline of 2^13 per bin, which holds only 10 more bits.
+__global__ void kernel_baseline(const float* noise, float* out) {
+    constexpr int n = 64;
+    float e[n], v[n];
+    for (int k = 0; k < 2; ++k) {
+        const float base = k == 0 ? 0.0F : 8192.0F;
+        for (int j = 0; j < n; ++j) {
+            e[j] = noise[(threadIdx.x * n) + j] + base;
+            v[j] = 1.0F;
+        }
+        const auto p = kd::kadane_profile(base * n, n, n, 0.1F);
+        const kd::KadaneScan scan{
+            .bias = 0.3001F, .sign = 1.0F, .w_min = 1, .w_max = 32};
+        const float beta           = kd::kadane_beta(p, scan, 8.0F);
+        const auto win             = kd::kadane_scan(e, v, n, scan, p, beta);
+        out[(2 * threadIdx.x) + k] = kd::kadane_window_snr(p, win, beta);
+    }
+}
+
 } // namespace
+
+TEST_CASE("A baseline does not move the Kadane score",
+          "[kadane][cuda][score]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("CUDA backend not available");
+    }
+    const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
+    std::mt19937 rng(5);
+    std::vector<float> h(SizeType{128} * 64);
+    for (SizeType j = 0; j < h.size(); j += 2) {
+        // Multiples of 2^-8: exact on the baseline. Pairs of zero sum.
+        h[j] =
+            static_cast<float>(static_cast<int>(rng() % 1024U) - 512) / 256.0F;
+        h[j + 1] = -h[j];
+    }
+    const thrust::device_vector<float> noise(h.begin(), h.end());
+    thrust::device_vector<float> out(256);
+    kernel_baseline<<<1, 128>>>(thrust::raw_pointer_cast(noise.data()),
+                                thrust::raw_pointer_cast(out.data()));
+    loki::cuda_utils::check_last_cuda_error("kernel_baseline failed");
+    const thrust::host_vector<float> o = out;
+    float most                         = 0.0F;
+    for (SizeType p = 0; p < 128; ++p) {
+        most = std::max(most, std::abs(o[2 * p] - o[(2 * p) + 1]));
+    }
+    CHECK(most < 1.0e-4F);
+}
 
 TEST_CASE("A Kadane scan split into runs finds the window of one lane",
           "[kadane][cuda][score]") {

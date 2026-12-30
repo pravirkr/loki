@@ -120,17 +120,15 @@ __global__ void kernel_v_total(const float* __restrict__ fold,
         for (uint32_t u = 0; u < R; ++u) {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
+                // Every lane gets the result: lane u writes row u.
                 tot[u] += __shfl_xor_sync(0xFFFFFFFFU, tot[u], o);
-                if constexpr (kFourier) {
-                    hi[u] += __shfl_xor_sync(0xFFFFFFFFU, hi[u], o);
-                }
+                const float h = __shfl_xor_sync(0xFFFFFFFFU, hi[u], o);
+                hi[u]         = kFourier ? hi[u] + h : fmaxf(hi[u], h);
+                lo[u] = fminf(lo[u], __shfl_xor_sync(0xFFFFFFFFU, lo[u], o));
             }
             if constexpr (kFourier) {
                 lo[u] = (tot[u] - hi[u]) / n_f;
                 hi[u] = (tot[u] + hi[u]) / n_f;
-            } else {
-                lo[u] = warp_reduce_min(lo[u]);
-                hi[u] = warp_reduce_max(hi[u]);
             }
             // Rounding of the merges, the transforms and these sums.
             constexpr float kErr = 1.0e-5F;
@@ -208,8 +206,11 @@ __global__ void kernel_bound_consts(uint32_t nbins,
         }
         least -= (leak * sqrt(w2)) + (32.0 * n * n * u * kappa);
         c->kappa[i] = static_cast<float>(kappa);
-        c->half[i]  = v0 > 2.0 * ev ? static_cast<float>(0.5 * least) : -kKeep;
-        c->dev[i]   = static_cast<float>(3.003 * r * w2 / n);
+        // t_lo > t_hi: a segment without an even row.
+        c->half[i] = t_lo <= t_hi && v0 > 2.0 * ev
+                         ? static_cast<float>(0.5 * least)
+                         : -kKeep;
+        c->dev[i]  = static_cast<float>(3.003 * r * w2 / n);
     }
 }
 
@@ -305,8 +306,10 @@ __device__ __forceinline__ ParentRows load_parent(const ParentPlan& pl,
     r.th = AccelParentsC{pl.coords}.get(id);
     r.th.i_tail += 2 * seg * pl.nsrc;
     r.th.i_head += ((2 * seg) + 1) * pl.nsrc;
-    r.out   = listed ? s : (seg * pl.nprev) + id;
-    r.total = pl.totals[r.th.i_tail] + pl.totals[r.th.i_head];
+    r.out            = listed ? s : (seg * pl.nprev) + id;
+    const float tail = pl.totals[r.th.i_tail];
+    const float head = pl.totals[r.th.i_head];
+    r.total          = fminf(tail, head) > 0.0F ? tail + head : -kKeep;
     return r;
 }
 
@@ -722,8 +725,11 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
       m_stream(stream) {
     const uint32_t nbins = levels.nbins;
     // The bound holds for the boxcar GLRT, for windows of 1 to nbins - 1 bins,
-    // and only above the score of a profile without a valid window (0).
-    if (args.score_mode != detection::ScoreMode::kBoxcarGlrt ||
+    // only above the score of a profile without a valid window (0), and for
+    // rows in the units of the source folds.
+    const float unit = levels.fourier ? 1.0F / static_cast<float>(nbins) : 1.0F;
+    if (args.fold_scale != unit ||
+        args.score_mode != detection::ScoreMode::kBoxcarGlrt ||
         args.threshold < 4.0F || args.wmax == 0 || args.wmax >= nbins ||
         nbins > 1024 ||
         (levels.fourier && (nbins < 16 || !std::has_single_bit(nbins)))) {

@@ -167,8 +167,9 @@ The scheme simulates the configured scoring statistic (`ScoreMode`:
 `(0, 1]`, `wtsp`). It does the same for an EP search with
 `use_boxcar_kadane`: there is no design for the Kadane score, which prunes on
 the thresholds of the configured boxcars and takes its scans from them. At
-equal thresholds it keeps more noise leaves and more pulsars than the boxcars
-(see [performance.md](performance.md)).
+equal thresholds it keeps more noise leaves than the boxcars, and more pulsars
+from 64 bins on; with 16 or 32 bins at `wtsp = 1.2` it loses a few (see
+[performance.md](performance.md)).
 
 - **Boxcar S/N normalization (`snr_final` / `target_snr`):** `snr_final` is
   expressed in calibrated boxcar S/N units rather than raw L2 profile norm. At

@@ -307,7 +307,7 @@ ep_score_kadane_rows(EPBlock<kMaxPB>& b,
         const bool on     = valid && is < a.kadane.nscans;
         const auto& scan  = a.kadane.scans[on ? is : 0U];
         const float beta =
-            kd::kadane_beta(prof, scan.bias, sqrtf(static_cast<float>(n)));
+            kd::kadane_beta(prof, scan, sqrtf(static_cast<float>(n)));
         kd::KadaneWindow win;
         if constexpr (kRuns == 1) {
             if (on) {

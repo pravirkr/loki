@@ -799,6 +799,9 @@ private:
                     m_use_gpu ? min_stats.get_device_extra_memory_usage()
                               : (min_stats.get_extra_memory_usage() +
                                  min_stats.get_scratch_memory_usage());
+                // On the GPU the input is not part of the chunk.
+                const double input_gb =
+                    m_use_gpu ? 0.0 : min_stats.get_input_memory_usage();
                 throw std::runtime_error(fmt::format(
                     "FFARegionPlanner: Cannot fit minimum viable chunk at "
                     "the top of [{:08.3f}, {:08.3f}] Hz.\n"
@@ -806,14 +809,14 @@ private:
                     "Hz\n"
                     "  Required memory: {:.2f} GB (buffers {:.2f} GB + coords "
                     "{:.2f} GB + brutefold {:.2f} GB + extra/scratch {:.2f} "
-                    "GB), Available: {:.2f} GB{}\n"
+                    "GB + input {:.2f} GB), Available: {:.2f} GB{}\n"
                     "  Suggestion: Increase max_memory_gb or reduce "
                     "parameter search ranges.",
                     f_start, f_end, min_width, drift_span,
                     min_eval.chunk_only_memory_gb,
                     min_stats.get_buffer_memory_usage(),
                     min_stats.get_coord_memory_usage(),
-                    min_stats.get_brutefold_memory_usage(), extra_gb,
+                    min_stats.get_brutefold_memory_usage(), extra_gb, input_gb,
                     chunk_limit_gb,
                     index_bound ? "\n  The chunk also exceeds the 32-bit "
                                   "candidate index (ncoords * nwidths)."

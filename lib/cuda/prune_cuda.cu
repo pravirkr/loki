@@ -487,7 +487,8 @@ public:
             m_branch_max, m_device_id, m_stream);
     }
 
-    ~PruneCUDAImpl()                               = default;
+    // Queued kernels may still use the buffers when an exception unwinds.
+    ~PruneCUDAImpl() { (void)cudaStreamSynchronize(m_stream); }
     PruneCUDAImpl(const PruneCUDAImpl&)            = delete;
     PruneCUDAImpl& operator=(const PruneCUDAImpl&) = delete;
     PruneCUDAImpl(PruneCUDAImpl&&)                 = delete;
@@ -756,6 +757,7 @@ private:
                 if (rows == 1) {
                     throw;
                 }
+                (void)cudaGetLastError();
                 cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
                                             "late archive buffer sync failed");
                 m_late = {};
@@ -1757,7 +1759,8 @@ private:
     /// With use_boxcar_kadane: the scans for the threshold of @p level (from
     /// 1), for the batches scored next.
     void set_kadane_scans(SizeType level) {
-        if (m_cfg.get_use_boxcar_kadane()) {
+        if (m_cfg.get_use_boxcar_kadane() &&
+            level <= m_threshold_scheme.size()) {
             m_prune_funcs->set_kadane_plan(detection::detail::make_kadane_plan(
                 m_cfg.get_nbins(), m_cfg.get_scoring_widths().back(),
                 m_threshold_scheme[level - 1]));
@@ -1898,7 +1901,7 @@ private:
             return select_on_host();
         }
         std::vector<uint32_t> top_idx(keep);
-        if (score_max <= score_min + 1e-6F) {
+        if (score_max <= score_min) { // all tied
             std::iota(top_idx.begin(), top_idx.end(), 0U);
             return top_idx;
         }
@@ -2142,6 +2145,9 @@ private:
         std::vector<uint32_t> origins_h;
         std::vector<float> scores_h;
         std::vector<uint8_t> valid_h;
+        // Sources of queued uploads: they must outlive the next wait.
+        std::vector<uint32_t> win_u32;
+        std::vector<uint32_t> uniq_u32;
 
         for (SizeType lvl = archive.start_level + 1; lvl < nsegments; ++lvl) {
             loki::interrupt::check(stream);
@@ -2162,9 +2168,6 @@ private:
                 front_ep_scores.insert(front_ep_scores.end(), bucket.count,
                                        0.0F);
                 front_count += bucket.count;
-                std::vector<double>().swap(bucket.leaves);
-                std::vector<HostFoldT>().swap(bucket.folds);
-                std::vector<float>().swap(bucket.scores);
                 bucket.count = 0;
             }
             if (front_count == 0) {
@@ -2275,7 +2278,7 @@ private:
                     continue;
                 }
                 const SizeType n_win = winners.size();
-                std::vector<uint32_t> win_u32(n_win);
+                win_u32.resize(n_win);
                 for (SizeType i = 0; i < n_win; ++i) {
                     win_u32[i] = static_cast<uint32_t>(winners[i]);
                     next_ep_scores.push_back(scores_h[winners[i]]);
@@ -2335,6 +2338,8 @@ private:
             front_folds.swap(next_folds);
             front_ep_scores.swap(next_ep_scores);
             front_count = next_count;
+            // Uploaded: every batch waits for the device.
+            bucket = {};
         }
         archive.clear();
         if (front_count == 0) {
@@ -2364,8 +2369,8 @@ private:
             }
             front_count = uniq.size();
             if (on_device) {
-                gather_frontier(
-                    std::vector<uint32_t>(uniq.begin(), uniq.end()));
+                uniq_u32.assign(uniq.begin(), uniq.end());
+                gather_frontier(uniq_u32);
             }
         }
 
@@ -2505,8 +2510,8 @@ private:
             staged += world_tree.append_ascended(leaf_rows(cur, 0, n),
                                                  fold_rows(cur, 0, n), scores,
                                                  scores_ep, n, stream);
+            sync(); // the sources of the uploads die here
         }
-        sync();
 
         RunResults rescued_reported;
         collect_survivors(rescued_reported);
@@ -3361,6 +3366,7 @@ private:
     // Validate the RFI configuration and rasterise the static pulsar mask
     // onto the (accel, freq) grid that resolve() snaps to (as on CPU).
     void setup_rfi_control(PruneRFIConfig rfi_config, SizeType nsegments) {
+        rfi_config.validate(nsegments);
         if (!rfi_config.is_active()) {
             return;
         }
@@ -3368,7 +3374,6 @@ private:
                            "EPMultiPassCudaCore: the impulsive veto is CPU "
                            "only; disable [ep.rfi] impulsive_veto or use the "
                            "CPU backend");
-        rfi_config.validate(nsegments);
         m_rfi_config = rfi_config.expand_harvest(m_threshold_scheme);
         m_rfi_config.validate(nsegments);
         const auto n_params = m_cfg.get_nparams();

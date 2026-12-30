@@ -76,7 +76,9 @@ inline SizeType gate_nranges(SizeType n, float thresh) {
  *   * (1 + 2 (n + L) (n / L + 2) u),
  * with L = wmax, m = max(cut, 0), c the upper end of the range, A the sum of
  * |E_j| over sigma, B = min(2 A, min over the ranges of
- * [(n / L + 2) m + 2 n b]), and ev the error of a window's exposure.
+ * [(n / L + 2) m + 2 n b]), and ev the error of a window's exposure. A
+ * negative V (ringing at the edge of a gap) makes sum |V| larger than V, by a
+ * factor of at most k = 1 + 2 max(-min(V), 0) / vb, which multiplies delta.
  */
 template <SizeType K>
 [[gnu::noinline]] unsigned gate_scan(const float* e,
@@ -113,6 +115,8 @@ template <SizeType K>
         const F mu    = T::load(p.mu.data() + o);
         const F rlo   = T::mul(T::load(range.lo.data() + o), ivb);
         const F rhi   = T::mul(T::load(range.hi.data() + o), ivb);
+        const F ringing =
+            T::fma(T::set(2.0F), T::max(T::sub(zero, rlo), zero), one);
         // Exposure of the windows that pass the floors, in units of vb.
         const F ev =
             T::mul(T::set(sw),
@@ -168,8 +172,8 @@ template <SizeType K>
             const F y = T::load(v + (j * kLaneGroup) + o);
 #pragma GCC unroll 4
             for (SizeType k = 0; k < K; ++k) {
-                c[k] = T::imax(T::add(c[k], T::fnma(beta[k], y, x)), zero);
-                m[k] = T::imax(m[k], c[k]);
+                c[k] = T::max(T::add(c[k], T::fnma(beta[k], y, x)), zero);
+                m[k] = T::max(m[k], c[k]);
             }
         }
         // The wrap: until every run that crossed it has restarted. A later
@@ -185,8 +189,8 @@ template <SizeType K>
                 const F y = T::load(v + (j * kLaneGroup) + o);
 #pragma GCC unroll 4
                 for (SizeType k = 0; k < K; ++k) {
-                    c[k] = T::imax(T::add(c[k], T::fnma(beta[k], y, x)), zero);
-                    m[k] = T::imax(m[k], c[k]);
+                    c[k] = T::max(T::add(c[k], T::fnma(beta[k], y, x)), zero);
+                    m[k] = T::max(m[k], c[k]);
                     alive[k] = T::min(alive[k], c[k]);
                 }
             }
@@ -213,8 +217,11 @@ template <SizeType K>
                 T::fma(edge[k + 1], inv_n, T::set(2 * wmax > n ? 1.0F : 0.0F)),
                 delta);
             delta = T::mul(delta, T::set(1.0F + (sw * ((fn / fl) + 2.0F))));
-            pass |= T::bits(T::ge(T::mul(m[k], isig), T::sub(cut[k], delta)))
-                    << o;
+            delta = T::mul(delta, ringing);
+            // A NaN passes.
+            const unsigned below =
+                T::bits(T::gt(T::sub(cut[k], delta), T::mul(m[k], isig)));
+            pass |= (~below & ((1U << T::W) - 1U)) << o;
         }
     }
     return pass & p.valid;

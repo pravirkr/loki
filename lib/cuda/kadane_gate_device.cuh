@@ -66,7 +66,9 @@ struct GateRange {
  *   (2 h + 8) u (c / n) A                      the mean of the scan
  *   (h + 2) u (min(2 A, 2 n m) + n b)          the additions of the scan
  *   8 u A, if L > n / 2                        complements in the scorer
- * It holds only if each step of the scan is one fused operation.
+ * It holds only if each step of the scan is one fused operation. A negative V
+ * (ringing at the edge of a gap) makes sum |V| larger than V, by a factor of
+ * at most k = 1 + 2 max(-min(V), 0) / vb: so are the errors relative to V.
  */
 __device__ __forceinline__ GateRange gate_range(const GateSums& s,
                                                 const GateParams& p,
@@ -78,13 +80,15 @@ __device__ __forceinline__ GateRange gate_range(const GateSums& s,
     const float wmax   = static_cast<float>(p.wmax);
     const float inv_vb = n / s.v;
     const float rsigma = sqrtf(inv_vb);
+    const float rmin   = s.vmin * inv_vb;
+    const float k      = 1.0F + (2.0F * fmaxf(-rmin, 0.0F));
+    adds *= k;
     const float t =
         p.threshold *
         (1.0F - (u * fmaxf(128.0F, 16.0F + ((adds + 10.0F) * n / (n - wmax)))));
     // Exposure of an admissible window. ev: rounding of the scorer's V_W.
-    const float rmin = s.vmin * inv_vb;
-    const float ev   = 2.0F * (n + wmax) * u * (n * (1.0F - rmin) + 4.0F);
-    const float vlo  = fmaxf(p.eta * (1.0F - (4.0F * adds * u)), rmin - ev);
+    const float ev  = 2.0F * (n + wmax) * u * (n * (1.0F - rmin) + 4.0F);
+    const float vlo = fmaxf(p.eta * (1.0F - (4.0F * adds * u)), rmin - ev);
     const float vhi =
         fmaxf(vlo, fminf(n - (p.eta * (n - wmax)) + (2.0F * adds * u * n),
                          (wmax * s.vmax * inv_vb) + ev));
@@ -108,10 +112,11 @@ __device__ __forceinline__ GateRange gate_range(const GateSums& s,
     if (2.0F * wmax > n) {
         margin += u * 8.0F * ae;
     }
-    margin *= 1.0F + (2.0F * (n + wmax) * ((n / wmax) + 2.0F) * u);
-    return {.shift     = (s.e / s.v) + (b * rsigma),
-            .rsigma    = rsigma,
-            .threshold = cut - margin};
+    margin *= k * (1.0F + (2.0F * (n + wmax) * ((n / wmax) + 2.0F) * u));
+    return {.shift  = (s.e / s.v) + (b * rsigma),
+            .rsigma = rsigma,
+            // No bound for a V that is not positive or mostly ringing.
+            .threshold = s.v > 0.0F && k < 3.0F ? cut - margin : -3.0e38F};
 }
 
 /// Largest biased sum, best sum of a prefix, of a suffix, and total of a run.
@@ -188,9 +193,9 @@ __device__ __forceinline__ bool gate_warp(const float* e,
     }
     // A window that wraps is a suffix and a prefix; where they overlap the
     // sum is no window, but only ever adds profiles to the second pass.
-    float over = (fmaxf(a.best, a.suf + a.pre) * g.rsigma) - g.threshold;
-    over       = fmaxf(over, __shfl_xor_sync(kMask, over, S));
-    return !(over < 0.0F);
+    // A NaN passes.
+    const bool below = fmaxf(a.best, a.suf + a.pre) * g.rsigma < g.threshold;
+    return __ballot_sync(kMask, !below) != 0U;
 }
 
 /// One dense profile in one lane, the wrap by scanning wmax - 1 more bins.

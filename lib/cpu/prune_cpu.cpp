@@ -298,7 +298,7 @@ private:
 
     /// Kadane scans for the threshold of stage @p istage.
     void set_kadane_stage(SizeType istage) {
-        if (!m_threshold_scheme.empty()) {
+        if (istage < m_threshold_scheme.size()) {
             m_prune_funcs->set_kadane_threshold(m_threshold_scheme[istage]);
         }
     }

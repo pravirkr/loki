@@ -566,8 +566,10 @@ class SortedRun {
 public:
     explicit SortedRun(std::vector<Candidate> block)
         : m_block(std::move(block)) {}
-    SortedRun(const std::filesystem::path& path, std::size_t batch)
-        : m_file(std::make_unique<std::ifstream>(path, std::ios::binary)),
+    /// Removes the file once it is read.
+    SortedRun(std::filesystem::path path, std::size_t batch)
+        : m_path(std::move(path)),
+          m_file(std::make_unique<std::ifstream>(m_path, std::ios::binary)),
           m_batch(batch) {
         refill();
     }
@@ -590,14 +592,21 @@ private:
         m_file->read(reinterpret_cast<char*>(m_block.data()),
                      static_cast<std::streamsize>(m_batch * sizeof(Candidate)));
         const auto bytes = static_cast<std::size_t>(m_file->gcount());
-        if ((!*m_file && !m_file->eof()) || bytes % sizeof(Candidate) != 0) {
+        if (m_file->bad() || (!*m_file && !m_file->eof()) ||
+            bytes % sizeof(Candidate) != 0) {
             throw std::runtime_error(
                 "truncated or unreadable candidate sort run");
         }
         m_block.resize(bytes / sizeof(Candidate));
+        if (bytes == 0) {
+            m_block = {};
+            m_file.reset();
+            std::filesystem::remove(m_path);
+        }
     }
     std::vector<Candidate> m_block;
     std::size_t m_next{};
+    std::filesystem::path m_path;
     std::unique_ptr<std::ifstream> m_file; ///< Null for a block in memory.
     std::size_t m_batch{};                 ///< Trials per read.
 };
@@ -676,7 +685,8 @@ public:
     /// Ends the input: next() then returns the trials, brightest first.
     void finish() {
         while (m_files.size() > kFanIn) {
-            merge_files(kFanIn);
+            // First so many that every later merge is a full one.
+            merge_files(((m_files.size() - 2) % (kFanIn - 1)) + 2);
         }
         auto runs = std::exchange(m_blocks, {});
         for (const auto& path : m_files) {
@@ -709,9 +719,6 @@ private:
             runs.push_back(open(path));
         }
         write(MergedRuns(std::move(runs)));
-        for (const auto& path : inputs) {
-            std::filesystem::remove(path);
-        }
     }
     /// Writes @p runs, merged, to a new file.
     void write(MergedRuns runs) {

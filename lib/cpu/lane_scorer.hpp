@@ -30,7 +30,7 @@ public:
                std::span<const SizeType> widths,
                float eta = kGlrtDefaultEtaFloor)
         : m_nbins(nbins),
-          m_wmax(*std::ranges::max_element(widths)),
+          m_wmax(widths.empty() ? 1 : std::ranges::max(widths)),
           m_eta(eta),
           m_bank(nbins, widths, eta),
           m_e(nbins * kLaneGroup),
@@ -51,8 +51,9 @@ public:
         if (kScreenedBankExact && thresh >= 1.0F) {
             LanePrep prep;
             if (gate) {
-                if (gate_pass(e, v, m_nbins, m_wmax, prep, thresh, m_eta) ==
-                    0U) {
+                prep.valid =
+                    gate_pass(e, v, m_nbins, m_wmax, prep, thresh, m_eta);
+                if (prep.valid == 0U) {
                     return;
                 }
             } else {

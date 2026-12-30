@@ -386,9 +386,11 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   anchored same-width double-boxcar pass with decimated partner stride at
   `nbins >= 256` and static `c2(nbins)` lookup tables
   (`lib/detection/double_boxcar.hpp`). `use_boxcar_kadane` (opt-in, only with
-  `kBoxcarGlrt`) changes the score of the EP pruning levels and nothing else:
-  both backends take the score defined in `lib/detection/kadane_score.hpp` on
-  the thresholds of the boxcars. FFA searches ignore it.
+  `kBoxcarGlrt`) changes the score of the EP pruning levels, which the early
+  harvest, the impulsive veto and the late archive read as well: both backends
+  take the score defined in `lib/detection/kadane_score.hpp` on the thresholds
+  of the boxcars. Seeds, final S/N and widths stay those of the boxcars, and
+  FFA searches ignore it.
 - Thread counts. The caller's `nthreads` is never capped from above:
   library code clamps only from below, `nthreads = std::max(nthreads, 1)`,
   before using it in `num_threads(...)`. `omp_get_max_threads()` would let

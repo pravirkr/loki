@@ -159,7 +159,7 @@ public:
                float* scores,
                float wlse_tau       = 0.0F,
                float* report_scores = nullptr) {
-        if (!m_use_kadane) {
+        if (!m_use_kadane || !m_kadane.active()) {
             if (detection::is_wlse_score_mode(m_score_mode) &&
                 wlse_tau > 0.0F) {
                 score_wlse(folds, m, wlse_tau, scores, report_scores);

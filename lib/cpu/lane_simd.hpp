@@ -41,7 +41,6 @@ struct LaneSimd {
     }
     static F max(F a, F b) { return xsimd::max(a, b); }
     static F min(F a, F b) { return xsimd::min(a, b); }
-    static F imax(F a, F b) { return xsimd::max(a, b); }
     static F abs(F a) { return xsimd::abs(a); }
     static M gt(F a, F b) { return a > b; }
     static M ge(F a, F b) { return a >= b; }

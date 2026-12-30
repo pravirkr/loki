@@ -714,6 +714,12 @@ template <typename FoldT> void check_parent_bound(SizeType nbins) {
                 e[k] = kSigma * normal(rng) + (k == 5 ? pulse : 0.0F);
                 v[k] =
                     kSigma * kSigma * (1.0F + (k % 2 == 0 ? uneven : -uneven));
+                // A gap of one bin with a pulse in it, in rows and bins that
+                // different lanes of a warp read.
+                if (p % 40 == 3 && k < 2) {
+                    v[k] = k == 0 ? 0.0F : 2.0F * kSigma * kSigma;
+                    e[k] += k == 0 ? kSigma * static_cast<float>(p % 13) : 0.0F;
+                }
             }
         }
     }
