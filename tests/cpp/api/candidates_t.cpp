@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <numbers>
 #include <random>
 #include <utility>
 #include <vector>
@@ -443,5 +444,94 @@ TEST_CASE("Higher derivatives can link tracks far apart in frequency",
         REQUIRE(loki::search::cluster_candidates(std::vector{a, plain}, kTobs,
                                                  options)
                     .clusters.size() == 2);
+    }
+}
+
+TEST_CASE("Circular trials group by orbit and two close pulsars stay two",
+          "[candidates]") {
+    // Two orbits per observation: the fifth-order tracks of the first two
+    // trials are more than a cycle apart, their orbits 0.03 cycles.
+    constexpr double kTobs = 1000;
+    const auto orbit       = [](std::uint64_t id, float snr, double p_orb,
+                                double cycles) {
+        auto c             = trial(id, 100 + (cycles / kTobs), snr);
+        const double omega = 2 * std::numbers::pi / p_orb;
+        c.p_orb            = static_cast<float>(p_orb);
+        c.derivatives[1]   = 5 * omega * omega;
+        c.derivatives[3]   = -omega * omega * c.derivatives[1];
+        return c;
+    };
+    std::vector input{orbit(0, 100, 500, 0), orbit(1, 60, 500.5, 0),
+                      orbit(2, 90, 500, 1.5)};
+    // Weak trials that the first pulsar explains, linked up to the second.
+    for (std::uint64_t i = 1; i < 30; ++i) {
+        input.push_back(orbit(2 + i, 10, 500, 0.05 * static_cast<double>(i)));
+    }
+    loki::search::CandidateOptions options;
+    options.dominance_kappa = 1.5;
+    const auto out = loki::search::cluster_candidates(input, kTobs, options);
+    REQUIRE(out.clusters.size() == 2);
+    REQUIRE(out.membership[1] == out.membership[0]);
+    REQUIRE(out.membership[2] != out.membership[0]);
+    for (auto& c : input) {
+        c.p_orb = 0;
+    }
+    REQUIRE(loki::search::phase_track_distance(input[0], input[1], kTobs) > 10);
+}
+
+TEST_CASE("Candidates on many short orbits per observation", "[candidates]") {
+    constexpr double kTobs = 8192;
+    // A track of @p f0 with an orbit that moves the phase by @p cycles.
+    const auto orbit = [](std::uint64_t id, float snr, double f0, double p_orb,
+                          double cycles, double phase) {
+        const double omega = 2 * std::numbers::pi / p_orb;
+        auto c  = trial(id, f0 + (cycles * omega * std::cos(phase)), snr);
+        c.p_orb = static_cast<float>(p_orb);
+        c.derivatives[1] = -cycles * omega * omega * std::sin(phase);
+        c.derivatives[2] = -cycles * omega * omega * omega * std::cos(phase);
+        return c;
+    };
+    loki::search::CandidateOptions options;
+
+    SECTION("Two pulsars stay two where the orbit is a multiple of a sample") {
+        options.dominance_kappa = 1.5;
+        const double p_orb      = kTobs / 64;
+        std::vector input{orbit(0, 100, 100, p_orb, 2, 0.3),
+                          orbit(1, 50, 100, p_orb, 2, 2.0)};
+        // Weak trials that link one to the other.
+        for (std::uint64_t i = 1; i < 150; ++i) {
+            input.push_back(orbit(1 + i, 10, 100, p_orb, 2,
+                                  0.3 + (1.7 * static_cast<double>(i) / 150)));
+        }
+        const auto out =
+            loki::search::cluster_candidates(input, kTobs, options);
+        REQUIRE(out.membership[1] != out.membership[0]);
+    }
+
+    SECTION("A harmonic is found with its frequency off by an orbital term") {
+        options.flag_harmonics = true;
+        const double p_orb     = kTobs / 100;
+        // Off by 0.9 of the phase limit, all of it in the orbital motion.
+        const double off  = 0.45 * options.harmonic_phase_distance *
+                            trial(0, 1, 1).duty_cycle();
+        const auto parent = orbit(0, 100, 100, p_orb, 50, 0);
+        const auto child  = orbit(1, 50, 200, p_orb, 100 + off, 0);
+        const auto out    = loki::search::cluster_candidates(
+            std::vector{parent, child}, kTobs, options);
+        REQUIRE(out.clusters.size() == 2);
+        REQUIRE(out.clusters[1].parent_cluster_id == 0);
+        REQUIRE(out.clusters[1].harmonic_numerator == 2);
+    }
+
+    SECTION("Derivatives that overflow the phase are an error") {
+        auto a           = trial(0, 10, 10);
+        a.p_orb          = 1;
+        a.derivatives[1] = 1e308;
+        auto b           = a;
+        b.id             = 1;
+        b.snr            = 9;
+        REQUIRE_THROWS_AS(
+            loki::search::cluster_candidates(std::vector{a, b}, kTobs, options),
+            std::invalid_argument);
     }
 }

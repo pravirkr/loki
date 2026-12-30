@@ -31,9 +31,8 @@ the FFA and EP workloads and the comparison tools).
   study at 2^25 samples.
 - CUDA FFA folds, scores, and candidate sets are bit-reproducible run to run
   (within-chunk candidate row order in `FFAFreqSweep` uses atomic slot
-  claiming); so is the CUDA EP search, except a circular-orbit
-  search whose tree overflows (`docs/architecture.md`): compare that one
-  against the old-vs-old jitter, not against zero.
+  claiming); so is the CUDA EP search, also when its tree overflows
+  (`docs/architecture.md`).
 - Kernel math, RNG streams and output formats never change as a side effect
   of a layout or API change.
 
@@ -416,6 +415,21 @@ acceleration trials went from 339 to 0.33 s, 100,000 jerk trials from 384 to
 Cells of frequency and its first derivative stay quadratic from jerk up: 77 s
 against 1.2 s for 200,000 trials. The charge per distinct track went from 3,968
 to 1,680 bytes (measured peak 1,136).
+
+Harmonic parents are looked up by the phase a track gains over the observation.
+It differs by no more than the phase limit, whatever the shape of the tracks: a
+window in frequency had to be 36 times wider and missed harmonics on more than
+25 orbits per observation. The flags of 33,406 clusters around one bright source
+take 0.6 s with the grouping, before 11.5 s, and are the same.
+
+Circular candidates are compared along their orbits, not along the fifth-order
+polynomial of their derivatives. A simulated S/N 60 pulsar with an orbit of 0.36
+of the observation goes from 91 clusters to 1, two such pulsars from 154 to 2.
+With an orbit of 1 to 2 observations the gain is small (5,685 to 5,280
+clusters in a real search): the remaining trials follow the pulse for part of the orbit only.
+Taking the phase difference modulo one turn in the dominance test explains only
+3 % of them. Grouping 2.5 million circular trials takes 51 instead of 44 s, and
+the per-run reduction of that search 0.37-0.48 instead of 0.14 s.
 
 ### Per-run reduction of EP final leaves
 
@@ -923,9 +937,9 @@ One chunk of a circular Fourier search on CUDA (L40, 2^26 samples, nbins 16,
   median run shrinks 36-fold, the worst only 16-fold.
 - The final leaves were bit-identical for K = 1, 2 and 8. Intermediate
   level counts differed by single leaves at a threshold (one survivor in
-  1.3 M), which then died: the CUDA Fourier pruning is not bit-reproducible
-  near thresholds (see the numerics in docs/architecture.md), and slicing,
-  which changes how leaves share batches, makes that more visible.
+  1.3 M), which then died: slicing changes how leaves share batches, and with
+  it the rounding of Fourier scores near thresholds (see the numerics in
+  docs/architecture.md).
 
 The planner now chooses slices (docs/memory.md, "Seed slices"): a chunk that
 does not fit takes the fewest slices that fit, before the width search

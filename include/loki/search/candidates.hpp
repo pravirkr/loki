@@ -71,7 +71,9 @@ struct CandidateOptions {
     /// suppression radius of it, or whose S/N is at most dominance_kappa
     /// times what the stronger trial's pulse would give along its track.
     /// Zero disables it. It runs only within the cell cap: with max_per_cell
-    /// zero it has no effect.
+    /// zero it absorbs nothing. Transitive grouping also uses it for tracks
+    /// with an orbit, which join only a cluster whose representative explains
+    /// them.
     double dominance_kappa{0};
     std::uint64_t max_candidates{0}; ///< Zero means unlimited.
     double memory_gb{1.0};           ///< Additional host memory, GB (2^30).

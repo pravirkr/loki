@@ -8,6 +8,7 @@
 #include <map>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "loki/search/candidates.hpp"
@@ -91,8 +92,6 @@ public:
     std::uint64_t reduce(std::vector<Candidate>& trials) const;
 
 private:
-    [[nodiscard]] bool explains(const Candidate& strong,
-                                const Candidate& weak) const;
     double m_tobs;
     CandidateOptions m_options;
     bool m_bins;
@@ -215,7 +214,8 @@ private:
     std::size_t m_appended{0};
     /// Anchored: representatives by the phase their track advances.
     std::multimap<double, std::uint64_t> m_index;
-    std::map<std::array<double, 6>, std::uint64_t> m_tracks;
+    /// Tracks by derivatives and orbital period, 0 for a polynomial.
+    std::map<std::pair<std::array<double, 6>, float>, std::uint64_t> m_tracks;
     std::vector<Node> m_nodes;
 };
 
