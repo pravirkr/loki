@@ -3,7 +3,6 @@
 #include <filesystem>
 #include <memory>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -71,12 +70,6 @@ public:
                                 plans::FFAPlan<FoldType>(chunk_cfg)));
         }
         m_ffa_workspace.ensure_phase_steps(step_bytes);
-
-        if (m_base_cfg.get_use_boxcar_kadane()) {
-            throw std::invalid_argument(
-                "use_boxcar_kadane is not supported for FFA frequency sweep "
-                "(multi-width boxcar decoding is required)");
-        }
 
         // The planner's peak for the sweep. Fold buffers are the two
         // ping-pong buffers of the largest chunk. Scratch is the per-thread

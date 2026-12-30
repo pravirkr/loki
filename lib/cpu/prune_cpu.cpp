@@ -40,6 +40,7 @@
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/canonical_widths.hpp"
+#include "lib/detection/kadane_score.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
@@ -294,6 +295,13 @@ private:
 
     [[nodiscard]] bool veto_enabled_at_level(SizeType level) const noexcept {
         return m_rfi->impulsive_veto && level >= m_rfi->impulsive_min_level;
+    }
+
+    /// Kadane scans for the threshold of stage @p istage.
+    void set_kadane_stage(SizeType istage) {
+        if (!m_threshold_scheme.empty()) {
+            m_prune_funcs->set_kadane_threshold(m_threshold_scheme[istage]);
+        }
     }
 
     [[nodiscard]] float get_harvest_threshold(SizeType level) const noexcept {
@@ -776,8 +784,11 @@ private:
         const auto nbins    = static_cast<double>(m_cfg.get_nbins());
         const auto nbins_f  = static_cast<double>(m_cfg.get_nbins_f());
         const auto n_widths = static_cast<double>(m_cfg.get_n_scoring_widths());
-        const auto n_biases =
-            static_cast<double>(m_cfg.get_n_boxcar_kadane_biases());
+        // The number of scans does not depend on the threshold.
+        const auto n_scans = static_cast<double>(
+            detection::detail::make_kadane_plan(
+                m_cfg.get_nbins(), m_cfg.get_scoring_widths().back(), 1.0)
+                .nscans);
         const auto conservative_tile =
             static_cast<double>(m_cfg.get_use_conservative_tile());
 
@@ -787,8 +798,8 @@ private:
                     (n_widths * ((2.0 * nbins) + (nbins / 4) + 11.0)));
         };
         auto const score_flops_kadane = [&](double n_leaves) {
-            return n_leaves * (((3.0 * nbins) + 1.0) +
-                               (n_biases * ((4.0 * nbins) + 11.0)));
+            return n_leaves *
+                   (((3.0 * nbins) + 1.0) + (n_scans * ((4.0 * nbins) + 11.0)));
         };
         auto const irfft_flops = [&](double n_leaves) {
             if constexpr (std::is_same_v<FoldType, ComplexType>) {
@@ -1012,6 +1023,7 @@ private:
                           m_cfg.get_target_snr(), m_prune_level - 1,
                           m_threshold_scheme.size(), m_cfg.get_wlse_tau_scale())
                     : 0.0F;
+        set_kadane_stage(m_prune_level - 1);
         // Carry raw M_max alongside S_wlse whenever harvest or impulsive veto
         // can inspect scores (impulsive veto needs parent M_max at all levels).
         const bool veto_configured = m_rfi != nullptr && m_rfi->impulsive_veto;
@@ -1522,6 +1534,7 @@ private:
                               m_threshold_scheme.size(),
                               m_cfg.get_wlse_tau_scale())
                         : 0.0F;
+                set_kadane_stage(lvl - 1);
                 (void)m_prune_funcs->score_and_filter(
                     prune_ws.branched_folds, prune_ws.branched_scores, pass_idx,
                     -1e30F, n_act, lvl_wlse_tau);
@@ -1621,11 +1634,17 @@ private:
             m_prune_funcs->score_folds_wlse(front_folds, front_wlse,
                                             front_count, final_tau);
         }
+        // Kadane thresholds hold for the last pruning score, which ascend()
+        // left in front_scores_ep, not for the boxcar score it reports.
+        const bool is_kadane_final =
+            m_cfg.get_use_boxcar_kadane() && !m_threshold_scheme.empty();
+        const auto& gate_scores = is_wlse_final     ? front_wlse
+                                  : is_kadane_final ? front_scores_ep
+                                                    : front_scores;
         std::vector<SizeType> kept;
         kept.reserve(front_count);
         for (SizeType i = 0; i < front_count; ++i) {
-            const float gate_score =
-                is_wlse_final ? front_wlse[i] : front_scores[i];
+            const float gate_score = gate_scores[i];
             if (gate_score >= final_thresh) {
                 kept.push_back(i);
             }

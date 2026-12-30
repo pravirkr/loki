@@ -111,6 +111,9 @@ public:
                     float wlse_tau                     = 0.0F,
                     std::span<float> report_scores_out = {}) = 0;
 
+    /// S/N threshold of the stage scored next: sets the Kadane scans (CPU).
+    virtual void set_kadane_threshold(double /*threshold*/) {}
+
     /// Stage-tempered WLSE score of @p n_leaves folds (for terminal rescued
     /// archive filtering in WLSE mode).
     virtual void score_folds_wlse(std::span<const FoldType> folds,
@@ -248,6 +251,7 @@ public:
                           std::span<float> scores,
                           SizeType n_leaves,
                           float wlse_tau) override;
+    void set_kadane_threshold(double threshold) override;
 
     std::vector<double>
     get_transform_matrix(std::pair<double, double> coord_cur,

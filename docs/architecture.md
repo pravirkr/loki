@@ -385,8 +385,10 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   complement `w <-> nbins - w`). Both CPU and CUDA backends implement the same
   anchored same-width double-boxcar pass with decimated partner stride at
   `nbins >= 256` and static `c2(nbins)` lookup tables
-  (`lib/detection/double_boxcar.hpp`). `use_boxcar_kadane` is rejected by
-  `FFASearchConfig` and `EPSearchConfig`.
+  (`lib/detection/double_boxcar.hpp`). `use_boxcar_kadane` (opt-in, only with
+  `kBoxcarGlrt`) changes the score of the EP pruning levels and nothing else:
+  both backends take the score defined in `lib/detection/kadane_score.hpp` on
+  the thresholds of the boxcars. FFA searches ignore it.
 - Thread counts. The caller's `nthreads` is never capped from above:
   library code clamps only from below, `nthreads = std::max(nthreads, 1)`,
   before using it in `num_threads(...)`. `omp_get_max_threads()` would let
@@ -485,7 +487,6 @@ The script checks that:
   `infinity()` or `std::bit_cast` beyond the reviewed ones in
   `scripts/fast_math_allowlist.txt` ("Numerics"; `FAST_MATH_REPORT=1` prints
   the current uses);
-- the Kadane kernels are still there;
 - every public header compiles on its own.
 
 A new rule should come with a new check in the script.

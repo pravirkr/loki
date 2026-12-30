@@ -185,13 +185,7 @@ TEST_CASE("FFASearchConfig validation throws on invalid arguments",
                           1, 8.0, 2.0, 1024, 64, loki::SizeType{513}),
                       std::invalid_argument);
 
-    // Kadane is rejected unconditionally in FFASearchConfig and EPSearchConfig.
-    REQUIRE_THROWS_AS(
-        loki::search::FFASearchConfig(1024, 0.0001, 64, 1.0, valid_limits, 0.2,
-                                      1.5, true, 1, 8.0, 2.0, 1024, 64,
-                                      std::nullopt, std::nullopt, 5.0, 1000,
-                                      /*use_boxcar_kadane=*/true),
-        std::invalid_argument);
+    // Kadane goes with the single boxcar only.
     REQUIRE_THROWS_AS(loki::search::FFASearchConfig(
                           1024, 0.0001, 64, 1.0, valid_limits, 0.2, 1.5, true,
                           1, 8.0, 2.0, 1024, 64, std::nullopt, std::nullopt,
@@ -203,7 +197,8 @@ TEST_CASE("FFASearchConfig validation throws on invalid arguments",
                           1024, 0.0001, 64, 1.0, valid_limits, 0.2, 1.5, true,
                           1, 8.0, 2.0, 1024, 64, std::nullopt, std::nullopt,
                           5.0, 1000, 2, 1e-5, 10.0, 1.4, 2.0, 5.0, false,
-                          /*use_boxcar_kadane=*/true),
+                          /*use_boxcar_kadane=*/true, std::nullopt, 0.5,
+                          loki::detection::ScoreMode::kBoxcarWlseOup4),
                       std::invalid_argument);
 }
 

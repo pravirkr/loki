@@ -1957,7 +1957,7 @@ Do not retry:
 | `centred_alpha` (`(E_b - mu_hat V_b) / sqrt(V_b)` into homoscedastic boxcar) as default single-pulse scorer | Saves only `4–9 %` CUDA wall time vs full GLRT while breaking variance calibration on gapped/skewed `V` (`std = 0.715` on gap edges). |
 | Even-$N$ `K^2` Fourier multiplier on `V` to suppress Gibbs ringing | Unnecessary: real survey data (`> 10^6` profiles across 14 observations with up to 39 % gapped tails) had `0.0000 %` negative `V`, and `eta_floor = 0.1` eliminates 100 % of synthetic sharp-gap spikes at zero FFT cost. |
 | `round` stepping in mirrored log-odds width generator | Fails the `rho >= 0.90` nearest-template correlation gate (`0.8819` at `nbins = 16, 32`); `floor` stepping holds `0.9042`. |
-| `use_boxcar_kadane` in calibrated searches | Inflates `H0` `p99` by `+0.438` (`4.30x` FAP at `nbins = 32, ducy_max = 0.05`) and `+0.210` (`2.18x` at `nbins = 64`), and collapses wide-pulse `Pd` at `D = 0.8` from `90.6 %` to `3.0 %` (`nbins = 256`). Rejected unconditionally in `FFASearchConfig` / `EPSearchConfig`. |
+| The earlier Kadane scorer (three fixed biases, no width limit, one variance per profile) in calibrated searches | Inflates `H0` `p99` by `+0.438` (`4.30x` FAP at `nbins = 32, ducy_max = 0.05`) and `+0.210` (`2.18x` at `nbins = 64`), and collapses wide-pulse `Pd` at `D = 0.8` from `90.6 %` to `3.0 %` (`nbins = 256`). The present `use_boxcar_kadane` has none of the three faults ("Kadane as the EP pruning score"). |
 | Asymmetric-width `anc_free` partner scan in `double_boxcar_glrt` | Costs `1.94–3.38x` on CUDA (vs `1.19–2.08x` for `anc_sw`) and loses to `anc_sw` on E2E 128-stage EP `L_run` across every tested morphology. |
 | Unpenalized `c2 = 0` in multi-stage EP `double_boxcar_glrt` | Inflates DTS complexity by `+53 %` and real-survey final leaves by `+21–65 %` (vs `+11 %` for the `FAP = 1e-1` EP `c2` table). |
 
@@ -2168,6 +2168,96 @@ Seconds of the sweep, medians of 6 interleaved rounds, rows identical:
   below the score.
 - The CPU has had its own, simpler bound for longer.
 
+#### Kadane as the EP pruning score (`use_boxcar_kadane`)
+
+An option of EP, off by default. The pruning levels take the best of four
+Kadane scans per leaf (`lib/detection/kadane_score.hpp`) instead of the boxcar
+bank; the biases follow from the threshold of the level, so that a leaf with a
+window slightly above the threshold passes at any width up to `ducy_max`. The
+thresholds, and with them the plan and the plan cache, are those of the
+configured boxcars. Seeds, the final ascend, the reported S/N and the widths
+stay with the boxcars as well; the late archive replays each level with the
+scans of that level and compares the last pruning score with the last
+threshold.
+
+Sweep time and pruned leaves against the boxcars of the same `wtsp`, CUDA, 128
+segments, 16 runs, medians of 8 interleaved rounds:
+
+| search | sweep time | leaves |
+|---|---|---|
+| 64 bins, `wtsp = 1.2`, wide band | -27.1 % | +0.8 % |
+| 256 bins, `wtsp = 1.2`, wide band | -25.6 % | +8.4 % |
+| 64 bins, `wtsp = 1.2`, production band | -19.7 % | +0.1 % |
+| 256 bins, `wtsp = 1.2`, production band | -22.7 % | +8.9 % |
+| 16 / 32 bins, `wtsp = 1.5` | -4.7 / -6.8 % | -1.7 / +3.0 % |
+| 64 bins, `wtsp = 1.5` | -15.8 % | +17.2 % |
+| 128 bins, `wtsp = 1.5` | -17.3 % | +24.5 % |
+| 256 bins, `wtsp = 1.5` | -11.6 % | +29.0 % |
+
+- CPU, against the boxcars with fewer windows, 1 thread: -6.8 % (64 bins) and
+  -13.1 % (256 bins) at `wtsp = 1.2`; -0.4 and +4.2 % at 1.5, where the time
+  goes into the extra leaves.
+- Detections at `wtsp = 1.5`, 960 injected pulsars per bin count, pulses of 1
+  bin to 0.456 turns (FWTM), found by any of 16 runs: +3.0 points (95 %
+  interval 1.6 to 4.5) at 64 bins, +4.9 (3.5 to 6.2) at 128, +2.3 (1.2 to 3.4)
+  at 256; 104 pulsars found by Kadane only, 6 by the boxcars only. The gain is
+  smaller at `wtsp = 1.2`, where the bank is denser: see the real data below.
+- The planner sizes the tree for the leaves of the boxcars. The largest ratio
+  of live leaves to its forecast was 1.03 at `wtsp = 1.2` and 1.23 at 1.5 (256
+  bins), with no overload. If a search reports overloads,
+  `tree_capacity_factor = 1.25` covers the worst case seen.
+- The scans are made for the threshold of the level, so a source far above it
+  gets a window that is too wide. Kadane score over boxcar score of the same
+  profiles (median / 5 % quantile of 4000, `wtsp = 1.2`, level 64 of 128,
+  Gaussian pulses of the given FWTM):
+
+  | bins, FWTM | 1.5 times the threshold | 2 | 4 | 10 |
+  |---|---|---|---|---|
+  | 64, 0.05 | 1.000 / 0.986 | 1.000 / 0.943 | 0.891 / 0.839 | 0.848 / 0.827 |
+  | 64, 0.2 | 1.000 / 1.000 | 1.000 / 1.000 | 0.998 / 0.981 | 0.967 / 0.942 |
+  | 256, 0.05 | 1.000 / 0.993 | 1.000 / 0.994 | 0.984 / 0.955 | 0.933 / 0.900 |
+  | 256, 0.2 | 1.007 / 1.000 | 1.005 / 0.998 | 1.002 / 0.997 | 0.989 / 0.975 |
+
+  Levels 10 and 120 agree within 0.03. The threshold is not at risk, but the
+  harvest and the impulsive veto see this score: a simulated pulsar of S/N 80
+  was harvested 2 to 7 of 128 levels later than with the boxcars, in all 8
+  runs.
+- Kernel cost per leaf at 200k leaves, boxcars at `wtsp = 1.2` / 1.5 / Kadane:
+  5.89 / 3.96 / 0.72 ns at 64 bins, 14.7 / 10.3 / 4.3 ns at 256.
+- CPU and CUDA agree in final leaves, widths and parameters, and in S/N to
+  5e-6. The leaves differ in 2e-7 to 3e-6, by rounding at the thresholds.
+- Not measured: injected pulsars at 512 and 1024 bins or with circular orbits,
+  and the harvest and the CPU on real data.
+
+Real data, `wtsp = 1.2`, 128 segments, `ducy_max = 0.5`, CUDA, Fourier folds,
+both scorers on one plan. Pulsars injected into real noise, found by either
+scorer alone:
+
+| bins | injected | boxcars only | Kadane only | net, points |
+|---|---|---|---|---|
+| 16, acceleration | 936 | 4 | 0 | -0.4 |
+| 16, jerk | 936 | 8 | 0 | -0.9 |
+| 32, acceleration | 936 | 4 | 0 | -0.4 |
+| 64 | 6000 | 16 | 35 | +0.3 |
+| 128 | 504 | 1 | 19 | +3.6 |
+| 256 | 1488 | 5 | 44 | +2.6 |
+
+- Use it from 64 bins. At 16 and 32 bins the bank at `wtsp = 1.2` already
+  holds every width, so Kadane has nothing to add; at 32 bins it can still be
+  worth the time it saves, at 16 bins stay with the boxcars.
+- Sweep time against the boxcars, wide-band searches: acceleration 0.55 (64
+  bins), 0.56 (32) and 0.79 (16); jerk 0.33 (64, narrow bands only), 0.58 and
+  0.81; circular orbits 0.41-0.51 (64) and 0.65-0.68 (32); slow pulsars at 512
+  and 1024 bins 0.73 and 0.60.
+- Known pulsars: none above S/N 10 was missed in all runs. In one set both
+  scorers found 274, the boxcars alone two more (S/N 7.4 and 9.0) and Kadane
+  alone one.
+- Quiet jerk and circular searches report up to about 50 % more noise peaks,
+  nearly all below S/N 8. In a jerk search at 16 bins they came from the late
+  archive, which keeps leaves on their pruning score.
+- Overloads are about as frequent, slightly more so at 1024 bins (100 against
+  89). Peak memory is the same.
+
 Do not retry (scoring):
 
 | Idea | Why not |
@@ -2180,3 +2270,8 @@ Do not retry (scoring):
 | Boxcar form of the CUDA parent bound | Slower than the Kadane form in every case but one tie (256 Fourier bins: 3.62 against 2.09 s). |
 | Two slopes instead of three in that bound | 2.64 against 2.40 s at threshold 7, 3.94 against 2.90 at 6 (256 Fourier bins). |
 | Storing the parents instead of merging them twice | 2.2-5.3 GB per chunk against buffers of 0.2-1.7 GB, for the second merge of a few per cent of the profiles. |
+| Every thread scores boxcars in large CUDA EP batches | Bit-identical, 7 and 11 % faster on a wide 64-bin search at `wtsp` 1.5 and 1.2, 0-2.5 % elsewhere, for 95 more lines. Declined. |
+| Half-size boxcar sums in the CUDA EP kernel | 5-20 times less accurate with uneven variance and a baseline (2.9e-3 against 3.1e-4 in S/N at 64 bins). |
+| A first pass before the EP scorer | 68-84 % of the leaves pass a pruning threshold. A free, perfect pass would save 1.7-7.5 % of a CUDA sweep; on the CPU at most 8.5 %. |
+| Thresholds designed for the Kadane score, or for a boxcar of every width | The detections depend on the draw of the design (-4.4 to +0.4 points at 64 bins) and 1-bin pulses pay for it (-8.3 points in one design). |
+| Three Kadane scans instead of four | Loses 11 and 17 of 960 pulsars to a boxcar of every width at 64 and 256 bins, against 2 and 4 with four; the CUDA kernels lay out four either way. |

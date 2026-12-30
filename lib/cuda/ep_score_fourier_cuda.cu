@@ -22,6 +22,15 @@ namespace loki::core {
 
 namespace {
 
+// Leaves per block of the Kadane scorer, a power of two: up to 64 bins one
+// lane per scan, above as many as the row budget of the warp scorer holds.
+template <uint32_t N, uint32_t F> constexpr uint32_t kadane_profiles() {
+    uint32_t p =
+        N <= 64 ? 32
+                : std::bit_floor(detail::RowLayout<N, false, 1>::kProfiles);
+    return std::max(p, F);
+}
+
 using detail::align_up;
 using detail::cmul;
 using detail::EPBlock;
@@ -68,7 +77,8 @@ load_leaf_harmonics(LeafHarmonics (&h)[kMaxIter],
  * shared half spectra, run the inverse DFT on chip (direct or Bluestein, as
  * kernel_final_score_c2c) and write the real profile rows. Then the rows are
  * scored with the thread or warp scorer of score_and_filter_max_cuda_d, or
- * (kKadane) with the Kadane scorer, on one normalized row per leaf.
+ * (kKadane) with the Kadane scorer: every e row, then every v row, so that the
+ * lanes of a warp, on different leaves, read different banks.
  */
 template <class FFT,
           uint32_t M,
@@ -78,17 +88,22 @@ template <class FFT,
           uint32_t NW,
           bool kDouble = false,
           bool kWlse   = false>
-__global__
-__launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c(
-    EPFourierScoreArgs a, float eta_floor) {
+// The Kadane kernel above 32 points spills if the compiler aims for
+// occupancy: with one block per SM as the bound it takes the registers.
+__global__ __launch_bounds__(
+    FFT::max_threads_per_block,
+    (kKadane && (M > 32))
+        ? 1
+        : 0) void kernel_ep_shift_add_score_c2c(EPFourierScoreArgs a,
+                                                float eta_floor) {
     constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
     constexpr uint32_t kNFMax = (kNMax / 2) + 1;
     constexpr uint32_t F      = FFT::ffts_per_block;
     constexpr uint32_t kEpt   = FFT::elements_per_thread;
-    constexpr bool kTwoRows   = !kKadane;
-    using Layout              = RowLayout<kNMax, kSerial, F, kKadane, kTwoRows>;
+    using Layout              = RowLayout<kNMax, kSerial, F>;
     using complex_type        = typename FFT::value_type;
-    constexpr uint32_t kPB    = Layout::kProfiles;
+    constexpr uint32_t kPB =
+        kKadane ? kadane_profiles<kNMax, F>() : Layout::kProfiles;
     constexpr uint32_t kMaxIter = (kNFMax + FFT::stride - 1) / FFT::stride;
     static_assert(kPB % F == 0, "rounds must tile the profiles");
     static_assert(FFT::max_threads_per_block % kWarpSize == 0,
@@ -99,6 +114,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
 
     extern __shared__ __align__(16) unsigned char smem_raw[]; // NOLINT
     __shared__ EPBlock<kPB, kWlse> b;
+    __shared__ detail::EPKadaneSums<kKadane ? kPB : 1U> sums;
     auto* fft_smem = reinterpret_cast<complex_type*>(smem_raw);
     auto* s_half   = reinterpret_cast<ComplexTypeCUDA*>(
         smem_raw + align_up(FFT::shared_memory_size, 16U));
@@ -171,6 +187,12 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
                     }
                     half_e[k] = me;
                     half_v[k] = mv;
+                    if constexpr (kKadane) {
+                        if (k == 0) { // the sums of the two rows
+                            sums.e[q] = me.real();
+                            sums.v[q] = mv.real();
+                        }
+                    }
                     if (!direct && !rows_mode && out != nullptr) {
                         out[k]      = me;
                         out[nf + k] = mv;
@@ -219,10 +241,8 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
                         z = cmul(z, chirp[j]);
                     }
                     if constexpr (kKadane) {
-                        // As kernel_kadane_*: e * rsqrt(v) of the normalized
-                        // profile, with no guard.
-                        rows[(q * pitch) + j] =
-                            (z.real() * s) * rsqrtf(z.imag() * s);
+                        rows[(q * pitch) + j]         = z.real() * s;
+                        rows[((kPB + q) * pitch) + j] = z.imag() * s;
                     } else {
                         rows[(((q * 2) + 0) * pitch) + j] = z.real();
                         rows[(((q * 2) + 1) * pitch) + j] = z.imag();
@@ -238,9 +258,14 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_ep_shift_add_score_c2c
 
     uint32_t npass = 0;
     if constexpr (kKadane) {
-        (void)eta_floor;
-        detail::ep_score_kadane_rows(b, a, rows, pitch, n, p0, nprof, tid,
-                                     nthreads, npass);
+        constexpr uint32_t kRuns =
+            FFT::max_threads_per_block / (detail::kKadaneScans * kPB);
+        static_assert(kRuns * detail::kKadaneScans * kPB ==
+                          FFT::max_threads_per_block,
+                      "every thread scans");
+        detail::ep_score_kadane_rows<kRuns>(b, sums, a, rows,
+                                            rows + (kPB * pitch), pitch, kPB,
+                                            eta_floor, p0, nprof, tid, npass);
     } else if constexpr (kDouble) {
         const float s = 1.0F / static_cast<float>(n);
         if constexpr (kSerial) {
@@ -441,19 +466,19 @@ void launch_cfg(const EPFourierScoreArgs& args,
     constexpr uint32_t F      = FFT::ffts_per_block;
     constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
     constexpr uint32_t kNFMax = (kNMax / 2) + 1;
-    constexpr bool kTwoRows   = !kKadane;
-    using Layout              = RowLayout<kNMax, kSerial, F, kKadane, kTwoRows>;
+    using Layout              = RowLayout<kNMax, kSerial, F>;
+    constexpr uint32_t kPB =
+        kKadane ? kadane_profiles<kNMax, F>() : Layout::kProfiles;
     const auto kernel =
         kernel_ep_shift_add_score_c2c<FFT, M, kChirp, kSerial, kKadane, NW,
                                       kDouble, kWlse>;
     const SizeType smem = align_up(FFT::shared_memory_size, 16U) +
                           (F * 2 * kNFMax * sizeof(ComplexTypeCUDA)) +
-                          Layout::kRowBytes +
+                          (kPB * 2 * Layout::kPitch * sizeof(float)) +
                           (kKadane ? 0U : width_consts_bytes(args.nwidths));
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
     const SizeType nblocks =
-        (static_cast<SizeType>(args.n_leaves) + Layout::kProfiles - 1) /
-        Layout::kProfiles;
+        (static_cast<SizeType>(args.n_leaves) + kPB - 1) / kPB;
     const dim3 grid(static_cast<uint32_t>(nblocks));
     kernel<<<grid, FFT::block_dim, smem, stream>>>(args, eta_floor);
     cuda_utils::check_last_cuda_error(
@@ -464,16 +489,15 @@ template <class FFT, uint32_t M, bool kChirp>
 void launch_m(const EPFourierScoreArgs& args,
               cudaStream_t stream,
               SizeType* profiles_per_block) {
-    constexpr uint32_t kNMax = kChirp ? M / 2 : M;
-    if (args.kadane_biases != nullptr) {
+    constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
+    if (args.kadane.nscans != 0) {
         if (profiles_per_block != nullptr) {
-            *profiles_per_block = RowLayout<kNMax, false, FFT::ffts_per_block,
-                                            true, false>::kProfiles;
+            *profiles_per_block = kadane_profiles<kNMax, FFT::ffts_per_block>();
             return;
         }
-        // The widths are not used: one instantiation.
         launch_cfg<FFT, M, kChirp, false, true, detail::kEPWidthGroup>(
-            args, 0.0F, stream);
+            args, kEtaFloor, stream);
         return;
     }
     const bool is_double =
@@ -481,11 +505,10 @@ void launch_m(const EPFourierScoreArgs& args,
     const bool is_wlse =
         loki::detection::detail::wlse_prunes(args.score_mode, args.wlse_tau) &&
         args.wlse_priors != nullptr;
-    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
-    const auto launch         = [&]<bool kSerial>() {
+    const auto launch = [&]<bool kSerial>() {
         if (profiles_per_block != nullptr) {
-            *profiles_per_block = RowLayout<kNMax, kSerial, FFT::ffts_per_block,
-                                            false, true>::kProfiles;
+            *profiles_per_block =
+                RowLayout<kNMax, kSerial, FFT::ffts_per_block>::kProfiles;
             return;
         }
         if (is_double) {
@@ -528,14 +551,15 @@ void dispatch(const EPFourierScoreArgs& args,
               cudaStream_t stream,
               SizeType* profiles_per_block) {
     const SizeType nbins = args.nbins;
-    const bool kadane    = args.kadane_biases != nullptr;
+    const bool kadane    = args.kadane.nscans != 0;
     error_check::check(ep_shift_add_score_supported<ComplexTypeCUDA>(
                            nbins, kadane ? 1 : args.nwidths),
                        "ep_shift_add_score_fourier_cuda: unsupported nbins or "
                        "number of widths");
-    error_check::check(!kadane || args.nbiases == 2 || args.nbiases == 3,
-                       "ep_shift_add_score_fourier_cuda: Kadane takes 2 or 3 "
-                       "biases");
+    error_check::check(!kadane || (args.indices_tree != nullptr ||
+                                   profiles_per_block != nullptr),
+                       "ep_shift_add_score_fourier_cuda: Kadane has no rows "
+                       "mode");
     const bool direct = !ffa_fourier_needs_bluestein(nbins);
     if (!direct && profiles_per_block == nullptr) {
         error_check::check(args.bluestein != nullptr,
@@ -580,13 +604,11 @@ template <>
 SizeType ep_shift_add_score_tile_words<ComplexTypeCUDA>(SizeType nbins,
                                                         SizeType n_leaves,
                                                         bool kadane) {
-    static constexpr float kQueryBias = 0.0F;
     EPFourierScoreArgs query{};
     query.nbins         = static_cast<uint32_t>(nbins);
     query.n_leaves      = static_cast<uint32_t>(n_leaves);
     query.nwidths       = 1;
-    query.kadane_biases = kadane ? &kQueryBias : nullptr;
-    query.nbiases       = kadane ? 3 : 0;
+    query.kadane.nscans = kadane ? 1 : 0;
     SizeType per_block  = 1;
     dispatch(query, nullptr, &per_block);
     return ((n_leaves + per_block - 1) / per_block) + 1;

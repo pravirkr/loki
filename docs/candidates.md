@@ -103,7 +103,9 @@ order). It is 0 for FFA rows and for spools written before `param_limits`.
 The candidate score is the existing run `scores` value: maximum boxcar S/N of
 the final reintegrated fold under the configured `score_mode` (raw `M_max`
 single-boxcar GLRT for both `boxcar_glrt` and the EP-only `boxcar_wlse_*`
-modes). `scores_ep` remains the pruning-score diagnostic. Candidate options
+modes). `scores_ep` remains the pruning-score diagnostic: the score that the
+thresholds saw, which is the Kadane score with `use_boxcar_kadane`, while
+`scores` and `width` are the boxcar bank's either way. Candidate options
 and S/N selection do not change pruning thresholds, survivor decisions or RNG
 streams. Width identity is recovered from the final folds using the same
 backend scorer; the first configured width wins an exact tie. In
@@ -322,7 +324,10 @@ weakest source you want to keep as a candidate. A source's partial S/N grows
 about as the square root of the fraction of the data seen, so with the default
 floor of 40 a source of final S/N below 40 is never harvested and a source of
 S/N 80 is harvested about a quarter of the way through the levels
-([performance](performance.md)). The chunk records the threshold scheme in
+([performance](performance.md)). With `use_boxcar_kadane` the harvest and the
+impulsive veto see the Kadane score of the level. For a source far above the
+pruning threshold it can be 15 % and more below the boxcar's, so bright sources
+are harvested a few levels later. The chunk records the threshold scheme in
 `/chunks/<chunk>/rfi_config/harvest_scheme`, with the other settings as
 attributes and the mask as `pulsar_mask` (`f_lo, f_hi, a_lo, a_hi` rows). A
 harvested leaf is removed from the tree and its neighbourhood (the leaf's tile

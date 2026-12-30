@@ -610,7 +610,9 @@ their seeds) to keep the limit. This is how to give a search more room per
 coordinate, for example to rerun one whose trees overflowed. Raising
 `max_process_memory_gb` does not do it: the limit does not enter the capacity,
 so a larger limit widens the chunks and leaves the room per coordinate about
-where it was. The plan cache records the factor, and a cache written before the
+where it was. A search with `use_boxcar_kadane` uses the same forecast and
+keeps more leaves (0-9 % at `wtsp = 1.2`, up to 30 % at 1.5): set the factor to
+1.25 if its trees overflow. The plan cache records the factor, and a cache written before the
 setting existed counts as 1.
 
 ### Width search

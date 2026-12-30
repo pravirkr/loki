@@ -76,8 +76,9 @@ struct FFATomlConfig {
     /// EP output keeps every final leaf. EP threshold design does not use it.
     double snr_min{7.0};
     bool use_fourier{true};
-    /// Rejected under calibrated GLRT scoring; kept false for schema
-    /// compatibility.
+    /// EP prunes with the Kadane score instead of the boxcar bank, on the
+    /// thresholds of the bank. Seeds, final S/N and widths stay the bank's.
+    /// Needs ScoreMode::kBoxcarGlrt. No effect on FFA searches.
     bool use_boxcar_kadane{false};
     /// Scoring statistic used by FFA, EP, DTS, and refold:
     /// "boxcar_glrt" (default heteroscedastic GLRT with relative exposure floor
@@ -213,8 +214,8 @@ public:
     /// design does not use it.
     double get_snr_min() const noexcept;
     SizeType get_max_passing_candidates() const noexcept;
-    /// Deprecated flag; always false. Passing true throws
-    /// std::invalid_argument under calibrated GLRT scoring.
+    /// EP prunes with the Kadane score (see FFATomlConfig). Only with
+    /// ScoreMode::kBoxcarGlrt; no effect on FFA searches.
     bool get_use_boxcar_kadane() const noexcept;
     /// Scoring statistic used by FFA, EP, DTS, and refold ("boxcar_glrt" or
     /// "double_boxcar_glrt").
@@ -229,8 +230,6 @@ public:
     double get_f_max() const noexcept;
     [[nodiscard]] std::vector<SizeType> get_scoring_widths() const;
     SizeType get_n_scoring_widths() const noexcept;
-    [[nodiscard]] std::vector<float> get_boxcar_kadane_biases() const;
-    SizeType get_n_boxcar_kadane_biases() const noexcept;
 
     // --- Setters ---
     void set_max_process_memory_gb(double max_process_memory_gb);

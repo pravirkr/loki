@@ -14,7 +14,8 @@
 
 #include "lib/cuda/ep_score_cuda.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
-#include "lib/cuda/kadane_device.cuh"
+#include "lib/cuda/kadane_glrt_device.cuh"
+#include "lib/detection/glrt_constants.hpp"
 
 namespace loki::core::detail {
 
@@ -258,45 +259,79 @@ __device__ __forceinline__ void ep_block_record(EPBlock<kMaxPB, true>& b,
     }
 }
 
+/// Scans of a leaf that run side by side. All threads of a block work:
+/// kKadaneScans * runs * leaves, with 1 to 32 lanes (runs) per scan.
+inline constexpr uint32_t kKadaneScans = 4;
+
+/// Sums of the rows of a block's leaves, and their scores as bits (>= 0).
+template <uint32_t kMaxPB> struct EPKadaneSums {
+    float e[kMaxPB];
+    float v[kMaxPB];
+    int score[kMaxPB];
+};
+
 /**
- * The Kadane scorer (score_and_filter_max_cuda_kadane_d's) over the block's
- * normalized rows (pitch @p pitch, @p n bins): each warp takes groups of
- * 32 / nbiases leaves, one lane per bias. Valid leaves are recorded, invalid
- * ones masked out. Called by every thread, after a barrier.
+ * The Kadane score (kadane_glrt_device.cuh) of the block's leaves from their
+ * rows and sums. Valid leaves are recorded, invalid ones masked out. Called
+ * by all kKadaneScans * kRuns * @p kpb threads, after a barrier.
  */
-template <uint32_t kMaxPB, class FoldT>
+template <uint32_t kRuns, uint32_t kMaxPB, class FoldT>
 __device__ __forceinline__ void
 ep_score_kadane_rows(EPBlock<kMaxPB>& b,
+                     EPKadaneSums<kMaxPB>& sums,
                      const EPScoreArgs<FoldT>& a,
-                     const float* rows,
+                     const float* e_rows,
+                     const float* v_rows,
                      uint32_t pitch,
-                     uint32_t n,
+                     uint32_t kpb,
+                     float eta_floor,
                      uint32_t p0,
                      uint32_t nprof,
                      uint32_t tid,
-                     uint32_t nthreads,
                      uint32_t& npass) {
-    namespace kd       = loki::detection::detail;
-    const auto nbiases = static_cast<int>(a.nbiases);
-    const auto lanes =
-        kd::kadane_lanes(static_cast<int>(tid % kWarpSize), nbiases);
-    const float bias = lanes.in_group ? a.kadane_biases[lanes.bias] : 0.0F;
-    const auto per_warp =
-        static_cast<uint32_t>(kd::kadane_profiles_per_warp(nbiases));
-    const uint32_t nwarps = nthreads / kWarpSize;
-    for (uint32_t first = (tid / kWarpSize) * per_warp; first < nprof;
-         first += nwarps * per_warp) {
-        const uint32_t p = first + static_cast<uint32_t>(lanes.profile);
-        const bool in    = lanes.in_group && p < nprof;
-        const bool valid = in && b.valid[p] != 0;
-        if (in && !valid && lanes.bias == 0) {
-            a.filtered_mask[p0 + p] = 0;
+    namespace kd = loki::detection::detail;
+    if (tid < nprof) {
+        sums.score[tid] = 0;
+    }
+    __syncthreads();
+    const auto n         = static_cast<int>(a.nbins);
+    const uint32_t group = tid / kRuns;
+    const uint32_t p     = group % kpb;
+    const bool valid =
+        p < nprof && b.valid[p] != 0 && sums.v[p] > kd::kGlrtEpsAbs32;
+    const uint32_t row = valid ? p * pitch : 0U;
+    const auto prof    = kd::kadane_profile(
+        valid ? sums.e[p] : 0.0F, valid ? sums.v[p] : 1.0F, n, eta_floor);
+    for (uint32_t first = 0; first < a.kadane.nscans; first += kKadaneScans) {
+        const uint32_t is = first + (group / kpb);
+        const bool on     = valid && is < a.kadane.nscans;
+        const auto& scan  = a.kadane.scans[on ? is : 0U];
+        const float beta =
+            kd::kadane_beta(prof, scan.bias, sqrtf(static_cast<float>(n)));
+        kd::KadaneWindow win;
+        if constexpr (kRuns == 1) {
+            if (on) {
+                win = kd::kadane_scan(e_rows + row, v_rows + row, n, scan, prof,
+                                      beta);
+            }
+        } else {
+            win = kd::kadane_scan_runs<kRuns>(e_rows + row, v_rows + row, n,
+                                              scan, prof, beta, tid % kRuns,
+                                              tid % kWarpSize, on);
         }
-        const float best =
-            kd::kadane_group_max_snr(rows + ((in ? p : 0U) * pitch), valid,
-                                     static_cast<int>(n), bias, nbiases, lanes);
-        if (valid && lanes.bias == 0) {
-            ep_block_record(b, a, p, p0, best, npass);
+        if (on && tid % kRuns == 0) {
+            // As a signed integer, -0.0 loses against the empty score.
+            const float z = kd::kadane_window_snr(prof, win, beta);
+            atomicMax(&sums.score[p], __float_as_int(fmaxf(z, 0.0F)));
+        }
+    }
+    __syncthreads();
+    if (tid < nprof) {
+        if (b.valid[tid] != 0) {
+            ep_block_record(b, a, tid, p0, __int_as_float(sums.score[tid]),
+                            npass);
+        } else {
+            a.filtered_mask[p0 + tid] = 0;
         }
     }
 }

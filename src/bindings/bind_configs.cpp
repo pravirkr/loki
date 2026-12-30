@@ -155,13 +155,6 @@ void bind_configs(py::module_& m) {
                                })
         .def_property_readonly("n_scoring_widths",
                                &FFASearchConfig::get_n_scoring_widths)
-        .def_property_readonly("boxcar_kadane_biases",
-                               [](const FFASearchConfig& self) {
-                                   return as_pyarray_ref(
-                                       self.get_boxcar_kadane_biases());
-                               })
-        .def_property_readonly("n_boxcar_kadane_biases",
-                               &FFASearchConfig::get_n_boxcar_kadane_biases)
         .def("dparams_f", &FFASearchConfig::get_dparams_f, py::arg("tseg_cur"))
         .def("dparams", &FFASearchConfig::get_dparams, py::arg("tseg_cur"))
         .def("dparams_actual", &FFASearchConfig::get_dparams_actual,

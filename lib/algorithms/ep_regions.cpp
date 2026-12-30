@@ -396,6 +396,8 @@ public:
                 "has_custom_wlse_priors",
                 static_cast<uint8_t>(!m_base_cfg.get_wlse_priors().empty()));
         }
+        // use_boxcar_kadane is not recorded: the thresholds are those of the
+        // boxcars and the plan is the same with either pruning score.
         file.createAttribute("ring_margin_z", detail::kEPRingMarginZ);
         const plans::FFAPlan<FoldType> run_plan(m_base_cfg);
         file.createDataSet(

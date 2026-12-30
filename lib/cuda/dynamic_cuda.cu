@@ -15,7 +15,6 @@
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ep_score_cuda.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
-#include "lib/cuda/kadane_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/cuda/score_cuda.cuh"
 #include "lib/cuda/taylor_cuda.cuh"
@@ -58,8 +57,7 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
     (void)device_id;
     search::detail::check_ep_supported(m_cfg, "CUDA EP");
     search::detail::check_ep_seed_grid(param_grid_count_init, "CUDA EP");
-    m_boxcar_widths_d        = m_cfg.get_scoring_widths();
-    m_boxcar_kadane_biases_d = m_cfg.get_boxcar_kadane_biases();
+    m_boxcar_widths_d = m_cfg.get_scoring_widths();
     if (detection::is_wlse_score_mode(m_cfg.get_score_mode())) {
         const auto priors = detection::detail::compute_wlse_priors(
             m_cfg.get_nbins(), m_cfg.get_scoring_widths(),
@@ -311,7 +309,7 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
     SizeType words = kStatsWords;
     if (direct != nullptr) {
         words += ep_shift_add_score_tile_words<FoldTypeCUDA>(
-            m_cfg.get_nbins(), n_leaves, m_cfg.get_use_boxcar_kadane());
+            m_cfg.get_nbins(), n_leaves, m_kadane_plan.nscans != 0);
         error_check::check_less_equal(
             words, m_tile_state_d.size(),
             "shift_add_score: batch larger than the tile states");
@@ -359,12 +357,8 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
         .wlse_tau       = wlse_active ? wlse_tau : 0.0F,
         .report_scores  = track_report ? report_scores.data() : nullptr,
         .report_max_key = report_key_d,
+        .kadane         = m_kadane_plan,
     };
-    if (m_cfg.get_use_boxcar_kadane()) {
-        args.kadane_biases =
-            thrust::raw_pointer_cast(m_boxcar_kadane_biases_d.data());
-        args.nbiases = static_cast<uint32_t>(m_boxcar_kadane_biases_d.size());
-    }
     if (direct != nullptr) {
         args.leaves_batch    = direct->leaves_batch.data();
         args.leaves_stride   = static_cast<uint32_t>(direct->leaves_stride);

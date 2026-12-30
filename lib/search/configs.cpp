@@ -748,7 +748,7 @@ snr_min = 7.0
 # Folding domain: true for Fourier-domain FFA (recommended), false for Time-domain FFA
 use_fourier = true
 
-# Peak detection must be the multi-width boxcar; Kadane is not supported
+# EP pruning only; an FFA search gives the same output with either value
 use_boxcar_kadane = false
 
 # Scoring statistic: "boxcar_glrt" (default) or "double_boxcar_glrt"
@@ -1325,7 +1325,6 @@ public:
         m_tseg_ffa   = static_cast<double>(m_bseg_ffa) * m_tsamp;
         m_scoring_widths =
             detection::generate_box_width_trials(m_nbins, m_ducy_max, m_wtsp);
-        m_boxcar_kadane_biases = {1.42F, 0.76F, 0.41F};
 
         spdlog::trace(
             "FFASearchConfig: nsamps={}, tsamp={}, nbins={}, eta={}, "
@@ -1380,12 +1379,6 @@ public:
         return m_scoring_widths;
     }
     SizeType get_n_scoring_widths() const { return m_scoring_widths.size(); }
-    std::vector<float> get_boxcar_kadane_biases() const {
-        return m_boxcar_kadane_biases;
-    }
-    SizeType get_n_boxcar_kadane_biases() const {
-        return m_boxcar_kadane_biases.size();
-    }
 
     void set_max_process_memory_gb(double max_process_memory_gb) {
         error_check::check_greater(max_process_memory_gb, 0,
@@ -1673,7 +1666,6 @@ private:
     double m_f_min{};
     double m_f_max{};
     std::vector<SizeType> m_scoring_widths;
-    std::vector<float> m_boxcar_kadane_biases;
 
     void validate() const {
         error_check::check_greater_equal(m_nsamps, 4, "nsamps must be >= 4");
@@ -1718,10 +1710,11 @@ private:
                     "param_limits[{}] must be increasing (got [{}, {}])",
                     iparam, param_limit.min, param_limit.max));
         }
-        if (m_use_boxcar_kadane) {
-            throw std::invalid_argument(
-                "use_boxcar_kadane is not supported with calibrated GLRT "
-                "scoring");
+        if (m_use_boxcar_kadane &&
+            m_score_mode != detection::ScoreMode::kBoxcarGlrt) {
+            throw std::invalid_argument(fmt::format(
+                "use_boxcar_kadane needs score_mode 'boxcar_glrt' (got '{}')",
+                detection::to_string(m_score_mode)));
         }
     }
 
@@ -2254,12 +2247,6 @@ std::vector<SizeType> FFASearchConfig::get_scoring_widths() const {
 }
 SizeType FFASearchConfig::get_n_scoring_widths() const noexcept {
     return m_impl->get_n_scoring_widths();
-}
-std::vector<float> FFASearchConfig::get_boxcar_kadane_biases() const {
-    return m_impl->get_boxcar_kadane_biases();
-}
-SizeType FFASearchConfig::get_n_boxcar_kadane_biases() const noexcept {
-    return m_impl->get_n_boxcar_kadane_biases();
 }
 void FFASearchConfig::set_max_process_memory_gb(double max_process_memory_gb) {
     m_impl->set_max_process_memory_gb(max_process_memory_gb);
@@ -2904,7 +2891,11 @@ snr_min = 7.0
 # Folding domain: true for Fourier-domain FFA (recommended), false for Time-domain FFA
 use_fourier = true
 
-# Peak detection must be the multi-width boxcar; Kadane is not supported
+# Prune with the Kadane score instead of the boxcar bank, on the same
+# thresholds: faster, and it keeps more leaves. Reported S/N and widths stay
+# those of the boxcars. The harvest and the impulsive veto of [ep.rfi] see this
+# score; it is lower for sources far above the threshold, so these are
+# harvested later. Needs score_mode = "boxcar_glrt".
 use_boxcar_kadane = false
 
 # Scoring statistic: "boxcar_glrt" (default), "double_boxcar_glrt",

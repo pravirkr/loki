@@ -164,9 +164,11 @@ the pruning schedule (see [memory.md](memory.md#planning)).
 The scheme simulates the configured scoring statistic (`ScoreMode`:
 `boxcar_glrt` by default, or opt-in `double_boxcar_glrt`, `boxcar_wlse_oup4`,
 `boxcar_wlse_ush6`) over the mirrored log-odds boxcar widths (`ducy_max` in
-`(0, 1]`, `wtsp`). `use_boxcar_kadane` is rejected by `FFASearchConfig` and
-`EPSearchConfig` because Kadane scoring does not match the calibrated GLRT
-null distribution or wide-pulse coverage.
+`(0, 1]`, `wtsp`). It does the same for an EP search with
+`use_boxcar_kadane`: there is no design for the Kadane score, which prunes on
+the thresholds of the configured boxcars and takes its scans from them. At
+equal thresholds it keeps more noise leaves and more pulsars than the boxcars
+(see [performance.md](performance.md)).
 
 - **Boxcar S/N normalization (`snr_final` / `target_snr`):** `snr_final` is
   expressed in calibrated boxcar S/N units rather than raw L2 profile norm. At

@@ -54,10 +54,6 @@ public:
               m_region_planner.get_cfgs())),
           m_cands(m_region_planner.get_stats().get_max_candidates()),
           m_fft_manager(device_id) {
-        if (m_base_cfg.get_use_boxcar_kadane()) {
-            throw std::invalid_argument(
-                "use_boxcar_kadane is not supported for FFA frequency sweep");
-        }
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         const auto& planner_stats = m_region_planner.get_stats();
         // Allocate buffers once, sized for the largest chunk

@@ -34,22 +34,15 @@ constexpr uint32_t align_up(uint32_t x, uint32_t a) {
 // kPairs profiles are transformed per round, so kProfiles is a multiple.
 // The rows are kept small (kMaxRowBytes) so that several blocks share an
 // SM: the transforms are latency bound.
-// Kadane (kKadane, the EP's Kadane scorer) keeps one normalized row per
-// profile; GLRT and double-boxcar GLRT keep two rows (e and v).
-template <uint32_t N,
-          bool kSerial,
-          uint32_t kPairs,
-          bool kKadane  = false,
-          bool kTwoRows = !kKadane>
-struct RowLayout {
-    // 1 normalized row (Kadane), or 2 rows (e and v). An odd pitch keeps the
-    // rows written by one warp on distinct banks.
+template <uint32_t N, bool kSerial, uint32_t kPairs> struct RowLayout {
+    // Two rows (e and v). An odd pitch keeps the rows written by one warp on
+    // distinct banks.
     static constexpr uint32_t kPitch          = N + 1;
-    static constexpr uint32_t kRowsPerProfile = kTwoRows ? 2 : 1;
+    static constexpr uint32_t kRowsPerProfile = 2;
     static constexpr uint32_t kMaxRowBytes    = 12U * 1024U;
     static constexpr uint32_t kFit =
         kMaxRowBytes / (kRowsPerProfile * (N + 1) * 4U);
-    static constexpr uint32_t kMaxWant = kKadane ? 32U : 16U;
+    static constexpr uint32_t kMaxWant = 16U;
     static constexpr uint32_t kWant =
         kSerial ? 32U : (kFit < 1U ? 1U : (kFit > kMaxWant ? kMaxWant : kFit));
     static constexpr uint32_t kProfiles =
@@ -164,7 +157,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
     constexpr uint32_t kNFMax   = (kNMax / 2) + 1;
     constexpr uint32_t F        = FFT::ffts_per_block;
     constexpr uint32_t kEpt     = FFT::elements_per_thread;
-    using Layout                = RowLayout<kNMax, kSerial, F, false, true>;
+    using Layout                = RowLayout<kNMax, kSerial, F>;
     using complex_type          = typename FFT::value_type;
     constexpr uint32_t kPB      = Layout::kProfiles;
     constexpr uint32_t kMaxIter = (kNFMax + FFT::stride - 1) / FFT::stride;
@@ -394,7 +387,7 @@ void launch_c2c_cfg(const ComplexTypeCUDA* fold_in,
     constexpr uint32_t F      = FFT::ffts_per_block;
     constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
     constexpr uint32_t kNFMax = (kNMax / 2) + 1;
-    using Layout              = RowLayout<kNMax, kSerial, F, false, true>;
+    using Layout              = RowLayout<kNMax, kSerial, F>;
     const auto kernel =
         kernel_final_score_c2c<FinalParents, PrevParents, FFT, M, kChirp,
                                kSerial, NW, kDepth, kDouble>;

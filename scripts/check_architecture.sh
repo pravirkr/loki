@@ -146,13 +146,6 @@ while IFS= read -r line; do fail "$line"; done < <(
              printf "%s: %d use(s) of %s, %d allowed\n", $1, $3, $2, allowed[$1 " " $2]
          }' scripts/fast_math_allowlist.txt <(fast_math_uses))
 
-# 3f. The Kadane kernels have no production caller, but they are kept.
-section "the Kadane kernels are present"
-for f in lib/cpu/kadane_cpu.cpp lib/cuda/kadane_cuda.cu lib/cuda/kadane_cuda.cuh \
-    lib/cuda/kadane_device.cuh lib/detection/kadane.hpp; do
-    [[ -s $f ]] || fail "$f: missing"
-done
-
 # 4. Public headers open only the namespaces rule 7 allows: no other name, and
 #    no inline, nested (indented) or anonymous namespace.
 section "public namespaces follow the directory"

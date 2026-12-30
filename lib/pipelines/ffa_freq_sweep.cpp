@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include <spdlog/spdlog.h>
 
 #include "loki/common/backend.hpp"
 #include "loki/pipelines/result_hooks.hpp"
@@ -63,6 +64,10 @@ FFAFreqSweep::FFAFreqSweep(const search::FFASearchConfig& cfg,
         throw std::invalid_argument(
             "FFAFreqSweep: WLSE score modes are EP-only and not supported for "
             "standalone FFA searches");
+    }
+    if (cfg.get_use_boxcar_kadane()) {
+        spdlog::info("FFAFreqSweep: use_boxcar_kadane selects the pruning "
+                     "score of EP and has no effect on an FFA search");
     }
     candidates.validate();
     // On CPU both the persistent engine workspace and postprocessing are

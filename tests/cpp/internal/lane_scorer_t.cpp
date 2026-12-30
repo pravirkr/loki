@@ -9,10 +9,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "loki/common/types.hpp"
 
 #include "lib/cpu/boxcar_kernels.hpp"
+#include "lib/cpu/kadane_kernels.hpp"
+#include "lib/detection/kadane_score.hpp"
+
+using Catch::Matchers::WithinAbs;
 
 namespace loki {
 namespace {
@@ -92,6 +97,30 @@ TEST_CASE("The lane scorer gives the scores of the boxcar bank bit for bit",
                             });
                 CHECK(hits == expected);
             }
+        }
+    }
+}
+
+TEST_CASE("The Kadane lanes give the reference score", "[kadane]") {
+    const SizeType nbins = GENERATE(SizeType{16}, SizeType{50}, SizeType{64});
+    const double ducy    = GENERATE(0.3, 0.8);
+    const auto cap  = static_cast<SizeType>(ducy * static_cast<double>(nbins));
+    const auto plan = make_kadane_plan(nbins, cap, 5.0);
+    const KadaneScorer scorer(nbins, cap, 5.0);
+    std::vector<float> x(nbins);
+    for (unsigned seed = 0; seed < 20; ++seed) {
+        const Group g(nbins, cap, 0.0F, 0, seed);
+        alignas(64) std::array<float, kLaneGroup> snr{};
+        alignas(64) std::array<float, kLaneGroup> width{};
+        scorer.score(g.e.data(), g.v.data(), snr, width);
+        for (SizeType l = 0; l < kLaneGroup; ++l) {
+            for (SizeType j = 0; j < nbins; ++j) {
+                x[j] = g.e[(j * kLaneGroup) + l];
+            }
+            CHECK_THAT(snr[l],
+                       WithinAbs(kadane_snr(x.data(), plan, 0.5F), 1.0e-4));
+            CHECK(width[l] >= 1.0F);
+            CHECK(width[l] <= static_cast<float>(cap));
         }
     }
 }

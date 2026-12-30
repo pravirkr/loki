@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 
 #include <cuda/std/limits>
@@ -40,19 +41,19 @@ bool serial_regime(SizeType nbins, SizeType n_leaves) {
     return nbins <= 64 && n_leaves >= (SizeType{1} << 16U);
 }
 
-// Kadane: one normalized row per leaf, at most kMaxBlockProfiles leaves.
+// Kadane: a power of two, and up to 64 bins kMaxBlockProfiles (one lane per
+// scan).
 uint32_t profiles_per_block(SizeType nbins, bool serial, bool kadane) {
     if (serial) {
         return kSerialProfiles;
     }
-    if (kadane) {
-        const SizeType fit = kMaxRowBytes / ((nbins | 1U) * sizeof(float));
-        return static_cast<uint32_t>(
-            std::clamp<SizeType>(fit, 1, kMaxBlockProfiles));
+    if (kadane && nbins <= 64) {
+        return kMaxBlockProfiles;
     }
     const SizeType fit = kMaxRowBytes / (2 * ((nbins | 1U)) * sizeof(float));
-    return static_cast<uint32_t>(
-        std::clamp<SizeType>(fit, 1, kMaxWarpProfiles));
+    const auto kpb =
+        static_cast<uint32_t>(std::clamp<SizeType>(fit, 1, kMaxWarpProfiles));
+    return kadane ? std::bit_floor(kpb) : kpb;
 }
 
 // Shift of a leaf in whole bins, as kernel_shift_add_linear rounds it.
@@ -62,26 +63,71 @@ __device__ __forceinline__ uint32_t whole_shift(float phase_shift,
     return shift == nbins ? 0U : shift;
 }
 
+// Sums of the rows of every leaf, in an order that does not depend on timing:
+// the threads of scan slot s take the bins j = s mod kKadaneScans, a run each.
+template <uint32_t kRuns, uint32_t kMaxPB>
+__device__ __forceinline__ void
+kadane_row_sums(const float* e_rows,
+                const float* v_rows,
+                uint32_t pitch,
+                uint32_t n,
+                uint32_t kpb,
+                uint32_t nprof,
+                uint32_t tid,
+                detail::EPKadaneSums<kMaxPB>& sums) {
+    constexpr uint32_t kSlots = detail::kKadaneScans;
+    __shared__ float part[kSlots][kMaxPB][2];
+    const uint32_t group = tid / kRuns;
+    const uint32_t p     = group % kpb;
+    const uint32_t slot  = group / kpb;
+    const uint32_t bins  = p < nprof ? n : 0U;
+    float e              = 0.0F;
+    float v              = 0.0F;
+    for (uint32_t j = slot + (kSlots * (tid % kRuns)); j < bins;
+         j += kSlots * kRuns) {
+        e += e_rows[(p * pitch) + j];
+        v += v_rows[(p * pitch) + j];
+    }
+#pragma unroll
+    for (uint32_t o = 1; o < kRuns; o <<= 1U) {
+        e += __shfl_xor_sync(0xFFFFFFFF, e, o);
+        v += __shfl_xor_sync(0xFFFFFFFF, v, o);
+    }
+    if (tid % kRuns == 0) {
+        part[slot][p][0] = e;
+        part[slot][p][1] = v;
+    }
+    __syncthreads();
+    if (tid < nprof) {
+        const auto& t = part;
+        sums.e[tid] =
+            (t[0][tid][0] + t[1][tid][0]) + (t[2][tid][0] + t[3][tid][0]);
+        sums.v[tid] =
+            (t[0][tid][1] + t[1][tid][1]) + (t[2][tid][1] + t[3][tid][1]);
+    }
+}
+
 /**
  * One pruning batch, fused, time domain: each block takes kpb leaves. The
  * threads form each leaf's e and v (tree + FFA rotated by the whole-bin
  * shift, kernel_shift_add_linear's arithmetic) into shared-memory rows, and
  * score them with the thread or warp scorer of score_and_filter_max_cuda_d,
- * or (kKadane) with the Kadane scorer on one normalized row per leaf.
+ * or (kRuns > 0) with the Kadane scorer, kRuns lanes per scan.
  */
 template <bool kSerial,
-          bool kKadane,
+          uint32_t kRuns,
           uint32_t NW,
           bool kDouble = false,
           bool kWlse   = false>
 __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
     EPTimeScoreArgs a, uint32_t kpb, float eta_floor) {
-    constexpr bool kTwoRows = !kKadane;
+    constexpr bool kKadane = kRuns != 0;
     extern __shared__ __align__(16) unsigned char smem_raw[]; // NOLINT
     __shared__ EPBlock<kMaxBlockProfiles, kWlse> b;
+    __shared__ detail::EPKadaneSums<kKadane ? kMaxBlockProfiles : 1U> sums;
     auto* rows = reinterpret_cast<float*>(smem_raw);
     // Width constants (any count) after the rows.
-    const uint32_t row_floats = kpb * (kTwoRows ? 2U : 1U) * (a.nbins | 1U);
+    const uint32_t row_floats             = kpb * 2U * (a.nbins | 1U);
     [[maybe_unused]] WidthConstsView s_wc = detail::width_consts_at(
         reinterpret_cast<unsigned char*>(rows + row_floats), a.nwidths);
 
@@ -129,8 +175,9 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
         float v;
         merge(q, j, e, v);
         if constexpr (kKadane) {
-            // As kernel_kadane_*: e * rsqrt(v), with no guard.
-            rows[(q * pitch) + j] = e * rsqrtf(v);
+            // Every e row, then every v row, as in the Fourier kernel.
+            rows[(q * pitch) + j]         = e;
+            rows[((kpb + q) * pitch) + j] = v;
         } else {
             rows[(((q * 2) + 0) * pitch) + j] = e;
             rows[(((q * 2) + 1) * pitch) + j] = v;
@@ -146,9 +193,11 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
 
     uint32_t npass = 0;
     if constexpr (kKadane) {
-        (void)eta_floor;
-        detail::ep_score_kadane_rows(b, a, rows, pitch, n, p0, nprof, tid,
-                                     nthreads, npass);
+        const float* v_rows = rows + (kpb * pitch);
+        kadane_row_sums<kRuns>(rows, v_rows, pitch, n, kpb, nprof, tid, sums);
+        detail::ep_score_kadane_rows<kRuns>(b, sums, a, rows, v_rows, pitch,
+                                            kpb, eta_floor, p0, nprof, tid,
+                                            npass);
     } else if constexpr (kDouble) {
         if constexpr (kSerial) {
             if (tid < nprof) {
@@ -322,22 +371,21 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_time(
 }
 
 template <bool kSerial,
-          bool kKadane,
+          uint32_t kRuns,
           uint32_t NW,
           bool kDouble = false,
           bool kWlse   = false>
 void launch_cfg(const EPTimeScoreArgs& args,
                 float eta_floor,
                 cudaStream_t stream) {
-    constexpr bool kTwoRows = !kKadane;
-    const uint32_t kpb      = profiles_per_block(args.nbins, kSerial, kKadane);
+    constexpr bool kKadane = kRuns != 0;
+    const uint32_t kpb     = profiles_per_block(args.nbins, kSerial, kKadane);
     const SizeType smem =
-        (static_cast<SizeType>(kpb) * (kTwoRows ? 2U : 1U) * (args.nbins | 1U) *
-         sizeof(float)) +
+        (static_cast<SizeType>(kpb) * 2U * (args.nbins | 1U) * sizeof(float)) +
         (kKadane ? SizeType{0}
                  : SizeType{detail::width_consts_bytes(args.nwidths)});
     const auto kernel =
-        kernel_ep_shift_add_score_time<kSerial, kKadane, NW, kDouble, kWlse>;
+        kernel_ep_shift_add_score_time<kSerial, kRuns, NW, kDouble, kWlse>;
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
     const SizeType nblocks =
         (static_cast<SizeType>(args.n_leaves) + kpb - 1) / kpb;
@@ -351,18 +399,33 @@ template <bool kSerial>
 void launch_regime(const EPTimeScoreArgs& args, cudaStream_t stream) {
     constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     if (args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt) {
-        launch_cfg<kSerial, false, detail::kEPWidthGroup, true, false>(
+        launch_cfg<kSerial, 0, detail::kEPWidthGroup, true, false>(
             args, kEtaFloor, stream);
         return;
     }
     if (loki::detection::detail::wlse_prunes(args.score_mode, args.wlse_tau) &&
         args.wlse_priors != nullptr) {
-        launch_cfg<kSerial, false, detail::kEPWidthGroup, false, true>(
+        launch_cfg<kSerial, 0, detail::kEPWidthGroup, false, true>(
             args, kEtaFloor, stream);
         return;
     }
-    launch_cfg<kSerial, false, detail::kEPWidthGroup, false, false>(
-        args, kEtaFloor, stream);
+    launch_cfg<kSerial, 0, detail::kEPWidthGroup, false, false>(args, kEtaFloor,
+                                                                stream);
+}
+
+// All threads of the block scan: kRuns lanes per scan and leaf.
+template <uint32_t kRuns>
+void launch_kadane(const EPTimeScoreArgs& args, cudaStream_t stream) {
+    if (kRuns * detail::kKadaneScans *
+            profiles_per_block(args.nbins, false, true) ==
+        kThreads) {
+        launch_cfg<false, kRuns, detail::kEPWidthGroup>(
+            args, loki::detection::detail::kGlrtDefaultEtaFloor, stream);
+        return;
+    }
+    if constexpr (kRuns < kWarpSize) {
+        launch_kadane<2 * kRuns>(args, stream);
+    }
 }
 
 } // namespace
@@ -392,16 +455,15 @@ void ep_shift_add_score_cuda<float>(const EPTimeScoreArgs& args,
     if (args.n_leaves == 0) {
         return;
     }
-    const bool kadane = args.kadane_biases != nullptr;
+    const bool kadane = args.kadane.nscans != 0;
     error_check::check(
         ep_shift_add_score_supported<float>(args.nbins,
                                             kadane ? 1 : args.nwidths),
         "ep_shift_add_score_cuda: unsupported nbins or number of widths");
     if (kadane) {
-        error_check::check(args.nbiases == 2 || args.nbiases == 3,
-                           "ep_shift_add_score_cuda: Kadane takes 2 or 3 "
-                           "biases");
-        launch_cfg<false, true, detail::kEPWidthGroup>(args, 0.0F, stream);
+        error_check::check(args.indices_tree != nullptr,
+                           "ep_shift_add_score_cuda: Kadane has no rows mode");
+        launch_kadane<1>(args, stream);
         return;
     }
     if (serial_regime(args.nbins, args.n_leaves)) {

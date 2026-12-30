@@ -273,8 +273,8 @@ time-domain folds. Their block bookkeeping is shared
    width constants live in dynamic shared memory, and after one prefix sum
    the widths are scored in register groups of `kEPWidthGroup` = 8 (the
    fastest of 4, 8, 16 and 32 at every nbins; the maximum is order-free).
-   With `use_boxcar_kadane` the Kadane scorer (`kadane_device.cuh`) replaces
-   the boxcar: see below;
+   With `use_boxcar_kadane` the Kadane scorer (`kadane_glrt_device.cuh`)
+   replaces the boxcar: see below;
 4. count the passing leaves and the min/max score of the valid ones
    (block atomics; the min/max use an order-preserving key, so they are
    exact).
@@ -285,31 +285,21 @@ current round's transform. The time-domain kernel has 128 threads; it
 forms the e and v rows of 32 leaves (thread scorer) or of up to 16 leaves
 in 12 KiB (warp scorer) in shared memory.
 
-**Kadane scorer.** Compiled and tested, but no search can select it:
-`FFASearchConfig` and `EPSearchConfig` reject `use_boxcar_kadane`.
-`ep_score_kadane_rows` (`ep_score_device.cuh`) runs
-`kadane_group_max_snr` (`kadane_device.cuh`), the scan of
-`score_and_filter_max_cuda_kadane_d`, on the block's rows:
+**Kadane scorer.** With `use_boxcar_kadane` the pruning levels take the score
+of `lib/detection/kadane_score.hpp` (`ep_score_kadane_rows`,
+`ep_score_device.cuh`): the best window of four scans per leaf, eight when
+`ducy_max` is above one half. The host makes the scans for the threshold of
+each level (`make_kadane_plan`, passed by value in `EPScoreArgs::kadane`).
 
-- both fused kernels keep one normalized row per leaf, `e * rsqrt(v)` as the
-  Kadane kernels compute it (Fourier: `(z.re / n) * rsqrt(z.im / n)` after
-  the on-chip inverse, the normalized C2R's arithmetic), so a block holds up
-  to 32 leaves in 12 KiB (`RowLayout`'s Kadane layout);
-- a warp scores `32 / nbiases` leaves at once, one lane per bias, each lane
-  running one sequential scan (maximum and minimum subarray, for the wrapped
-  candidate) and the biases combined by shuffles. `nbiases` is 2 or 3 and is
-  read from the device pointer `EPScoreArgs::kadane_biases`, so a future
-  table of biases per nbins is just another pointer;
-- the standalone kernels use the same device functions
-  (`kernel_kadane_warp_multiprofile`, and `kernel_kadane_segment_parallel`
-  for nbins above 256), and their outputs are unchanged bit for bit.
-
-The scan is not the cost of the fused kernel: skipping it entirely saves 16%
-of the kernel at nbins 64 and nothing measurable from nbins 256. The
-standalone kernels are at the DRAM bandwidth of the GPU for nbins from about
-100 (the 134 MB of 2^17 profiles of 128 bins takes 212 us), so the gain of
-the fused path is the removed round trip through the irfft scratch (2.4x on
-the 2^25 jerk benchmark).
+- A block keeps the e rows of its leaves, then their v rows, unnormalized. It
+  holds 32 leaves up to 64 bins and a power of two that fits the row budget
+  above.
+- All threads scan: one lane per scan and leaf up to 64 bins
+  (`kadane_scan`), 2 to 32 lanes per scan above (`kadane_scan_runs`), which
+  find the same window.
+- The scans use the variance of every bin, the width limit and the exposure
+  floors of the boxcars, and give no winning widths. Seeds and ascend always
+  use the boxcars.
 
 **Direct writes.** When even an all-passing batch fits the tree's free
 slots (`add_batch_scattered`'s fast path), the kernel also writes the
@@ -337,9 +327,7 @@ count EP accepts. The CUDA pruning therefore has no irfft scratch.
 
 **Numerics.** The fused and unfused paths merge identical folds, so the tree
 contents and survivor order do not depend on which one ran. Time-domain
-boxcar scores are bit-identical between them, and so are the Kadane scores
-up to nbins 256; above that the unfused Kadane kernel sums 10 segments of
-each profile in another order (S/N within 1e-4). Fourier scores agree to
+boxcar scores are bit-identical between them. Fourier scores agree to
 about 1e-6 in S/N. A fractional shift makes the Nyquist harmonic's imaginary
 part nonzero; the on-chip C2R always drops it, as `numpy.fft.irfft` does, so
 the result does not depend on the batch size. Against the CPU, matched EP

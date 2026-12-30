@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <span>
 #include <type_traits>
@@ -25,11 +26,12 @@
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/fft_cuda.cuh"
-#include "lib/cuda/kadane_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/cuda/score_cuda.cuh"
 #include "lib/cuda/workspace_cuda.cuh"
 #include "lib/detection/double_boxcar.hpp"
+#include "lib/detection/glrt_constants.hpp"
+#include "lib/detection/kadane_score.hpp"
 
 using loki::Backend;
 using loki::ComplexTypeCUDA;
@@ -160,19 +162,80 @@ template <typename FoldT> struct Reference {
     std::vector<float> scores;
 };
 
-// Biases of the Kadane scorer: the first nbiases of these.
-constexpr float kKadaneBiases[3] = {1.42F, 0.76F, 0.41F};
+using loki::detection::detail::KadanePlan;
 
-// nbiases 0: the boxcar scorer; 2 or 3: the Kadane scorer.
+// The Kadane score (the statistic of kadane_glrt_device.cuh) of e and v rows,
+// one lane in double precision.
+float kadane_reference(const float* e, const float* v, const KadanePlan& plan) {
+    const auto n       = static_cast<int>(plan.nbins);
+    const double v_tot = std::accumulate(v, v + n, 0.0);
+    const double mu    = std::accumulate(e, e + n, 0.0) / v_tot;
+    const double v_bar = v_tot / n;
+    const double eta   = loki::detection::detail::kGlrtDefaultEtaFloor;
+    double snr         = 0.0;
+    for (uint32_t is = 0; is < plan.nscans; ++is) {
+        const auto& scan  = plan.scans[is];
+        const auto w_min  = static_cast<int>(scan.w_min);
+        const auto w_max  = static_cast<int>(scan.w_max);
+        const double beta = scan.bias / std::sqrt(v_bar);
+        double c          = 0.0;
+        double v_w        = 0.0;
+        int w             = 0;
+        double best       = std::numeric_limits<double>::lowest();
+        double v_best     = 0.0;
+        for (int j = 0; j < n + w_max - 1; ++j) {
+            const double vj = v[j % n];
+            const bool full = vj > 1.0e-2 * v_bar;
+            if (w == 0 && !full) {
+                continue;
+            }
+            c += (scan.sign * (e[j % n] - (mu * vj))) - (beta * vj);
+            v_w += vj;
+            ++w;
+            if (full && c > best && w >= w_min && w <= w_max &&
+                v_w > eta * w * v_bar && v_tot - v_w > eta * (n - w) * v_bar) {
+                best   = c;
+                v_best = v_w;
+            }
+            if (c < 0.0) {
+                c   = 0.0;
+                v_w = 0.0;
+                w   = 0;
+            }
+        }
+        if (v_best > 0.0) {
+            snr =
+                std::max(snr, (best + (beta * v_best)) /
+                                  std::sqrt(v_best * (v_tot - v_best) / v_tot));
+        }
+    }
+    return static_cast<float>(snr);
+}
+
+// The scans for a duty cycle of up to ducy_max, and S/N 7.
+KadanePlan kadane_plan(SizeType nbins, double ducy_max) {
+    const auto widest =
+        static_cast<SizeType>(ducy_max * static_cast<double>(nbins));
+    return loki::detection::detail::make_kadane_plan(
+        nbins, std::max<SizeType>(1, widest), 7.0);
+}
+
+// Without scans in the plan: the boxcar scorer.
 template <typename FoldT>
 Reference<FoldT> reference(const Batch<FoldT>& b,
-                           SizeType nbiases                = 0,
+                           const KadanePlan& plan          = {},
                            loki::detection::ScoreMode mode = {},
                            float double_c2                 = 0.0F) {
     using loki::cuda_utils::as_span;
-    const thrust::device_vector<float> kadane_biases(kKadaneBiases,
-                                                     kKadaneBiases + nbiases);
     thrust::device_vector<FoldT> folds(b.n_leaves * b.stride);
+    const auto kadane = [&](const std::vector<float>& rows) {
+        std::vector<float> scores(b.n_leaves);
+        for (SizeType i = 0; i < b.n_leaves; ++i) {
+            const float* e = rows.data() + (i * 2 * b.nbins);
+            scores[i]      = kadane_reference(e, e + b.nbins, plan);
+        }
+        return scores;
+    };
     thrust::device_vector<float> scores(b.n_leaves);
     thrust::device_vector<uint8_t> filt(b.n_leaves);
     loki::memory::CUBScratchArena scratch(b.n_leaves, 1, nullptr);
@@ -190,17 +253,13 @@ Reference<FoldT> reference(const Batch<FoldT>& b,
         thrust::device_vector<float> real(b.n_leaves * 2 * b.nbins);
         loki::math::irfft_batch_cuda(as_span(work), as_span(real),
                                      b.n_leaves * 2, b.nbins, nullptr, 0);
-        if (nbiases != 0) {
-            (void)loki::detection::score_and_filter_max_cuda_kadane_d(
-                as_span(real), as_span(kadane_biases), as_span(scores),
-                as_span(b.valid), as_span(filt), 0.0F, b.n_leaves, b.nbins,
-                scratch, nullptr);
-        } else {
-            (void)loki::detection::score_and_filter_max_cuda_d(
-                as_span(real), as_span(b.widths), as_span(scores),
-                as_span(b.valid), as_span(filt), 0.0F, b.n_leaves, b.nbins,
-                scratch, nullptr, 1.0F, mode, double_c2);
+        if (plan.nscans != 0) {
+            return {to_host(folds), kadane(to_host(real))};
         }
+        (void)loki::detection::score_and_filter_max_cuda_d(
+            as_span(real), as_span(b.widths), as_span(scores), as_span(b.valid),
+            as_span(filt), 0.0F, b.n_leaves, b.nbins, scratch, nullptr, 1.0F,
+            mode, double_c2);
     } else {
         loki::core::shift_add_linear_batch_cuda(
             thrust::raw_pointer_cast(b.tree.data()),
@@ -211,17 +270,13 @@ Reference<FoldT> reference(const Batch<FoldT>& b,
             thrust::raw_pointer_cast(b.shift.data()),
             thrust::raw_pointer_cast(folds.data()), b.nbins, b.n_leaves,
             b.physical_start, b.capacity, nullptr);
-        if (nbiases != 0) {
-            (void)loki::detection::score_and_filter_max_cuda_kadane_d(
-                as_span(folds), as_span(kadane_biases), as_span(scores),
-                as_span(b.valid), as_span(filt), 0.0F, b.n_leaves, b.nbins,
-                scratch, nullptr);
-        } else {
-            (void)loki::detection::score_and_filter_max_cuda_d(
-                as_span(folds), as_span(b.widths), as_span(scores),
-                as_span(b.valid), as_span(filt), 0.0F, b.n_leaves, b.nbins,
-                scratch, nullptr, 1.0F, mode, double_c2);
+        if (plan.nscans != 0) {
+            return {to_host(folds), kadane(to_host(folds))};
         }
+        (void)loki::detection::score_and_filter_max_cuda_d(
+            as_span(folds), as_span(b.widths), as_span(scores),
+            as_span(b.valid), as_span(filt), 0.0F, b.n_leaves, b.nbins, scratch,
+            nullptr, 1.0F, mode, double_c2);
     }
     return {to_host(folds), to_host(scores)};
 }
@@ -241,7 +296,7 @@ template <typename FoldT>
 Fused<FoldT> run_fused(const Batch<FoldT>& b,
                        float threshold,
                        bool direct,
-                       SizeType nbiases,
+                       const KadanePlan& plan,
                        std::vector<double>* tree_leaves_out = nullptr,
                        std::vector<float>* tree_scores_out  = nullptr,
                        SizeType write_head                  = 0,
@@ -260,9 +315,7 @@ Fused<FoldT> run_fused(const Batch<FoldT>& b,
     thrust::device_vector<float> scores(b.n_leaves);
     thrust::device_vector<uint8_t> mask(b.n_leaves);
     const SizeType words = 3 + loki::core::ep_shift_add_score_tile_words<FoldT>(
-                                   b.nbins, b.n_leaves, nbiases != 0);
-    const thrust::device_vector<float> kadane_biases(kKadaneBiases,
-                                                     kKadaneBiases + nbiases);
+                                   b.nbins, b.n_leaves, plan.nscans != 0);
     thrust::device_vector<unsigned long long> state(words, 0ULL);
     thrust::device_vector<ComplexTypeCUDA> bluestein;
     if (Batch<FoldT>::kComplex &&
@@ -298,10 +351,7 @@ Fused<FoldT> run_fused(const Batch<FoldT>& b,
                                   ? nullptr
                                   : thrust::raw_pointer_cast(bluestein.data()),
     };
-    if (nbiases != 0) {
-        args.kadane_biases = thrust::raw_pointer_cast(kadane_biases.data());
-        args.nbiases       = static_cast<uint32_t>(nbiases);
-    }
+    args.kadane     = plan;
     args.score_mode = mode;
     args.double_c2  = double_c2;
     if (winners_out != nullptr) {
@@ -353,14 +403,14 @@ template <typename FoldT>
 void check_batch(SizeType nbins,
                  SizeType n_leaves,
                  std::uint32_t seed,
-                 SizeType nwidths = 12,
-                 SizeType nbiases = 0) {
+                 SizeType nwidths       = 12,
+                 const KadanePlan& plan = {}) {
     constexpr bool kComplex = Batch<FoldT>::kComplex;
     const Batch<FoldT> b(nbins, n_leaves, seed, nwidths);
     INFO("complex " << kComplex << " nbins " << nbins << " n_leaves "
-                    << n_leaves << " nwidths " << b.widths.size() << " nbiases "
-                    << nbiases);
-    const auto ref   = reference(b, nbiases);
+                    << n_leaves << " nwidths " << b.widths.size() << " scans "
+                    << plan.nscans);
+    const auto ref   = reference(b, plan);
     const auto valid = to_host(b.valid);
 
     // Threshold at the median of the valid reference scores.
@@ -373,19 +423,18 @@ void check_batch(SizeType nbins,
     std::ranges::nth_element(vs, vs.begin() + static_cast<long>(vs.size() / 2));
     const float threshold = vs[vs.size() / 2];
 
-    // The Kadane scorer's best width can change on a near-tie, so a few
-    // leaves may differ by more than the rounding. Its sequential scan sums
-    // in another order than the segment-parallel kernel (nbins > 256).
+    // The Kadane scorer may take another window on a near-tie of the biased
+    // sums, so a few leaves may differ by more than the rounding.
     SizeType allowed_flips = 0;
     float tol              = kComplex ? 1.0e-5F : 0.0F;
-    if (nbiases != 0) {
-        allowed_flips = (n_leaves / 50) + 1;
-        tol           = (kComplex || nbins > 256) ? 5.0e-4F : 0.0F;
+    if (plan.nscans != 0) {
+        allowed_flips = (n_leaves / 1000) + 1;
+        tol           = 2.0e-4F;
     }
 
-    const auto staged = run_fused(b, threshold, false, nbiases);
+    const auto staged = run_fused(b, threshold, false, plan);
     const auto score_only =
-        run_fused(b, threshold, false, nbiases, nullptr, nullptr, 0, 0, true);
+        run_fused(b, threshold, false, plan, nullptr, nullptr, 0, 0, true);
     CHECK(score_only.scores == staged.scores);
     CHECK(score_only.mask == staged.mask);
     CHECK(score_only.count == staged.count);
@@ -433,7 +482,7 @@ void check_batch(SizeType nbins,
     const SizeType write_head   = dst_capacity - 3;
     std::vector<double> dst_leaves;
     std::vector<float> dst_scores;
-    const auto dir = run_fused(b, threshold, true, nbiases, &dst_leaves,
+    const auto dir = run_fused(b, threshold, true, plan, &dst_leaves,
                                &dst_scores, write_head, dst_capacity);
     CHECK(dir.count == staged.count);
     CHECK(dir.mask == staged.mask);
@@ -473,9 +522,9 @@ void check_batch_double(SizeType nbins, SizeType n_leaves, std::uint32_t seed) {
         nbins, widths, /*multi_stage=*/true);
     INFO("complex " << kComplex << " nbins " << nbins << " n_leaves "
                     << n_leaves << " c2 " << c2);
-    const auto ref   = reference(b, 0, kDouble, c2);
+    const auto ref   = reference(b, {}, kDouble, c2);
     const auto valid = to_host(b.valid);
-    const auto fused = run_fused(b, /*threshold=*/0.0F, false, 0, nullptr,
+    const auto fused = run_fused(b, /*threshold=*/0.0F, false, {}, nullptr,
                                  nullptr, 0, 0, false, kDouble, c2);
     float max_diff   = 0.0F;
     bool within      = true;
@@ -712,7 +761,7 @@ TEST_CASE("Fused EP time-domain scorers report the winning width",
             CAPTURE(static_cast<int>(mode));
             const bool wlse = mode == ScoreMode::kBoxcarWlseOup4;
             std::vector<uint32_t> winners;
-            (void)run_fused(b, 0.0F, false, 0, nullptr, nullptr, 0, 0, true,
+            (void)run_fused(b, 0.0F, false, {}, nullptr, nullptr, 0, 0, true,
                             mode, 0.0F, &winners,
                             wlse ? std::span<const float>(priors)
                                  : std::span<const float>{},
@@ -786,38 +835,29 @@ TEST_CASE("Fused EP time-domain shift-add + score matches bit for bit",
     check_batch<float>(1024, 60, 12, 70);
 }
 
-TEST_CASE("Fused EP Kadane (Fourier) matches the unfused chain",
+TEST_CASE("Fused EP Kadane matches the scan in double precision",
           "[ep][cuda][score][kadane]") {
     if (!loki::is_available(Backend::kCUDA)) {
         SKIP("CUDA backend not available");
     }
     const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
-    for (SizeType nbins = 2; nbins <= 1024; ++nbins) {
-        check_batch<ComplexTypeCUDA>(nbins, 53,
-                                     static_cast<std::uint32_t>(nbins), 12, 3);
-    }
-    for (SizeType nbins = 2; nbins <= 1024; nbins += 7) {
-        check_batch<ComplexTypeCUDA>(nbins, 53,
-                                     static_cast<std::uint32_t>(nbins), 12, 2);
+    const auto check = [](SizeType nbins, SizeType n_leaves, double ducy_max) {
+        const auto seed = static_cast<std::uint32_t>(nbins);
+        const auto plan = kadane_plan(nbins, ducy_max);
+        check_batch<ComplexTypeCUDA>(nbins, n_leaves, seed, 12, plan);
+        check_batch<float>(nbins, n_leaves, seed, 12, plan);
+    };
+    // Three scans, four, and seven with the negated profile.
+    for (const double ducy_max : {0.3, 0.45, 0.8}) {
+        for (SizeType nbins = 4; nbins <= 1024;
+             nbins += (nbins < 70 ? 3 : 53)) {
+            check(nbins, 53, ducy_max);
+        }
+        check(1024, 53, ducy_max);
     }
     // Many tiles, with the direct write.
-    check_batch<ComplexTypeCUDA>(64, 70001, 7, 12, 3);
-    check_batch<ComplexTypeCUDA>(50, 70001, 8, 12, 2);
-    check_batch<ComplexTypeCUDA>(256, 3000, 9, 12, 3);
-}
-
-TEST_CASE("Fused EP Kadane (time domain) matches the unfused chain",
-          "[ep][cuda][score][kadane]") {
-    if (!loki::is_available(Backend::kCUDA)) {
-        SKIP("CUDA backend not available");
-    }
-    const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
-    for (SizeType nbins = 2; nbins <= 1024; nbins += (nbins < 130 ? 1 : 37)) {
-        check_batch<float>(nbins, 53, static_cast<std::uint32_t>(nbins), 12, 3);
-        check_batch<float>(nbins, 53, static_cast<std::uint32_t>(nbins), 12, 2);
-    }
-    check_batch<float>(64, 70001, 7, 12, 3);
-    check_batch<float>(200, 20000, 8, 12, 2);
-    check_batch<float>(1024, 60, 12, 12, 3);
+    check(64, 70001, 0.3);
+    check(50, 70001, 0.8);
+    check(256, 3000, 0.3);
 }
 #endif // LOKI_ENABLE_CUDA

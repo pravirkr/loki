@@ -47,6 +47,7 @@
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/canonical_widths.hpp"
+#include "lib/detection/kadane_score.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
@@ -1834,6 +1835,16 @@ private:
         return total_flops * 1.0e-9;
     }
 
+    /// With use_boxcar_kadane: the scans for the threshold of @p level (from
+    /// 1), for the batches scored next.
+    void set_kadane_scans(SizeType level) {
+        if (m_cfg.get_use_boxcar_kadane()) {
+            m_prune_funcs->set_kadane_plan(detection::detail::make_kadane_plan(
+                m_cfg.get_nbins(), m_cfg.get_scoring_widths().back(),
+                m_threshold_scheme[level - 1]));
+        }
+    }
+
     void execute_iteration(cuda::std::span<const FoldTypeCUDA> ffa_fold,
                            cudaStream_t stream) {
         if (m_prune_complete) {
@@ -1870,6 +1881,7 @@ private:
                 thrust::raw_pointer_cast(m_basis_counts_d.data()) +
                 (2 * m_prune_level));
         }
+        set_kadane_scans(m_prune_level);
         execute_iteration_batched(ffa_fold, seg_idx_cur, threshold, stats,
                                   stream);
         m_prune_funcs->set_basis_counts(nullptr);
@@ -2243,6 +2255,7 @@ private:
             const auto coord_add  = m_snail_scheme.get_segment_coord(lvl);
             const auto seg_idx    = m_snail_scheme.get_segment_idx(lvl);
             const auto ffa_seg = m_prune_funcs->load_segment(ffa_fold, seg_idx);
+            set_kadane_scans(lvl);
 
             next_leaves.clear();
             next_folds.clear();
@@ -2509,8 +2522,12 @@ private:
         std::vector<SizeType> kept;
         kept.reserve(front_count);
         for (SizeType i = 0; i < front_count; ++i) {
-            const float gate_score =
-                is_wlse_final ? front_wlse[i] : front_scores[i];
+            // The score that the threshold was designed for: the last pruning
+            // score of the Kadane scorer, else that of the ascended fold.
+            const float gate_score = is_wlse_final ? front_wlse[i]
+                                     : m_cfg.get_use_boxcar_kadane()
+                                         ? front_scores_ep[i]
+                                         : front_scores[i];
             if (gate_score >= final_thresh) {
                 kept.push_back(i);
             }
