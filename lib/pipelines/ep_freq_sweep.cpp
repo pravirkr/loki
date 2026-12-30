@@ -51,9 +51,9 @@ std::unique_ptr<detail::EPFreqSweepEngine> make_ep_freq_sweep_engine(
             loki::detail::throw_unimplemented(
                 "EPFreqSweep (rfi_config.impulsive_veto)", exec.backend);
         }
-        return detail::make_ep_freq_sweep_gpu(cfg, min_pd, poly_basis, ref_ducy,
-                                              plan_cache_file, n_runs, ref_segs,
-                                              exec.device, rfi_config);
+        return detail::make_ep_freq_sweep_gpu(
+            cfg, show_progress, min_pd, poly_basis, ref_ducy, plan_cache_file,
+            n_runs, ref_segs, exec.device, rfi_config);
     }
 #endif
     loki::detail::throw_unavailable("EPFreqSweep", exec.backend);

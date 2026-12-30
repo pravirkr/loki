@@ -32,6 +32,7 @@
 #include "lib/cuda/workspace_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/nvtx.hpp"
+#include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detection/double_boxcar.hpp"
 #include "lib/pipelines/ffa_freq_sweep_engine.hpp"
@@ -46,9 +47,12 @@ public:
     using HostFoldT   = HostFoldType<FoldTypeCUDA>;
     using DeviceFoldT = DeviceFoldType<FoldTypeCUDA>;
 
-    FFAFreqSweepCudaEngine(search::FFASearchConfig cfg, int device_id)
+    FFAFreqSweepCudaEngine(search::FFASearchConfig cfg,
+                           int device_id,
+                           bool show_progress)
         : m_base_cfg(std::move(cfg)),
           m_device_id(device_id),
+          m_show_progress(show_progress),
           m_region_planner(create_region_planner(m_base_cfg, m_device_id)),
           m_region_decode(build_region_decode_table<HostFoldT>(
               m_region_planner.get_cfgs())),
@@ -158,13 +162,15 @@ public:
         timing::SimpleTimer sweep_timer;
         sweep_timer.start();
         timing::SimpleTimer timer;
-        search::FFATimerStats ffa_timer_stats_pipeline;
+        // The host's time: "ffa" is what it spends queueing the GPU's work and
+        // waiting for it (folds, merges and scores; no stage has a time of its
+        // own), "io" the rest.
+        search::FFATimerStats timers;
         timer.start();
         // Reset accumulated state so repeated execute() calls are independent
         m_ffa_stats = std::make_unique<search::FFAStatsCollection>();
         m_cands.clear();
         m_total_passing_scores = 0;
-        m_io_time              = 0.0F;
         // An earlier call that threw may have left a slot selected.
         m_ffa_workspace.select_staging_slot(-1);
 
@@ -211,7 +217,7 @@ public:
             m_in_v = {thrust::raw_pointer_cast(m_ts_v_d.data()),
                       m_ts_v_d.size()};
         }
-        ffa_timer_stats_pipeline["io"] += timer.stop();
+        timers["io"] += timer.stop();
 
         double accumulated_flops     = 0.0;
         const auto& ffa_regions_cfgs = m_region_planner.get_cfgs();
@@ -233,6 +239,14 @@ public:
             }
         } stream_drain_guard{m_copy_stream.get(), stream};
         std::vector<SizeType> redo;
+        // One bar over the chunks: the merge levels of a chunk are only
+        // queued, so they have no progress to show.
+        progress::ProgressTracker bar("Computing FFA", ffa_regions_cfgs.size(),
+                                      m_show_progress);
+        const auto finish = [&](InFlight& f) {
+            finish_in_flight(f, writer, timers, redo);
+            bar.set_progress(f.region + 1 - redo.size());
+        };
         for (SizeType i = 0; i < ffa_regions_cfgs.size(); ++i) {
             loki::interrupt::check(stream);
             const search::FFASearchConfig& cfg_cur = ffa_regions_cfgs[i];
@@ -248,55 +262,53 @@ public:
             if (!algorithms::detail::gpu_fused_score_applies(
                     core->get_plan())) {
                 // Unfused chunk: drain the pipeline and run it in order.
+                timers["ffa"] += timer.stop();
                 if (prev) {
-                    finish_in_flight(*prev, writer, redo);
+                    finish(*prev);
                     prev.reset();
                 }
-                search::FFATimerStats ffa_timer_stats;
-                execute_ffa_region(*core, i, writer, ffa_timer_stats, stream);
-                m_ffa_stats->update_stats(ffa_timer_stats);
+                execute_ffa_region(*core, i, writer, timers, stream);
+                bar.set_progress(i + 1 - redo.size());
                 continue;
             }
             const int slot = prev ? 1 - prev->slot : 0;
             InFlight cur{.region = i, .core = std::move(core), .slot = slot};
             launch_in_flight(cur, stream);
-            ffa_timer_stats_pipeline["ffa"] += timer.stop();
+            timers["ffa"] += timer.stop();
             if (prev) {
-                finish_in_flight(*prev, writer, redo);
+                finish(*prev);
             }
             prev = std::move(cur);
         }
         if (prev) {
-            finish_in_flight(*prev, writer, redo);
+            finish(*prev);
             prev.reset();
         }
         // Chunks whose candidates overflowed the scratch, scored again in
         // profile ranges.
+        SizeType n_done = ffa_regions_cfgs.size() - redo.size();
         for (const SizeType i : redo) {
             algorithms::FFACudaCore<FoldTypeCUDA> core(
                 m_ffa_workspace, m_fft_manager, ffa_regions_cfgs[i],
                 m_device_id, /*sweep_buffers=*/true);
-            search::FFATimerStats ffa_timer_stats;
-            execute_ffa_region(core, i, writer, ffa_timer_stats, stream);
-            m_ffa_stats->update_stats(ffa_timer_stats);
+            execute_ffa_region(core, i, writer, timers, stream);
+            bar.set_progress(++n_done);
         }
 
-        ffa_timer_stats_pipeline["io"] += m_io_time;
+        bar.mark_as_completed();
         // Drain whatever is still in RAM
         timer.start();
         search::flush_candidates(m_cands, m_region_decode, writer,
                                  m_write_param_sets_batch, m_width_batch,
                                  m_nbins_batch, m_base_cfg.get_nparams());
-        ffa_timer_stats_pipeline["io"] += timer.stop();
-        m_ffa_stats->update_stats(ffa_timer_stats_pipeline,
+        timers["io"] += timer.stop();
+        m_ffa_stats->update_stats(timers,
                                   static_cast<float>(accumulated_flops));
         const float total_runtime = sweep_timer.stop();
         writer.write_ffa_stats(*m_ffa_stats, total_runtime);
         writer.finalize();
         spdlog::info("FFA Freq Sweep complete: {} candidates above S/N {:.2f}",
                      m_total_passing_scores, m_base_cfg.get_snr_min());
-        // The stage timers do not cover every wait (GPU kernels overlap the
-        // host), so the wall-clock is logged next to them.
         spdlog::info("FFA Freq Sweep: wall {:.1f} s; timer: {}", total_runtime,
                      m_ffa_stats->get_concise_timer_summary());
     }
@@ -304,6 +316,7 @@ public:
 private:
     search::FFASearchConfig m_base_cfg;
     int m_device_id;
+    bool m_show_progress;
     algorithms::FFARegionPlanner<HostFoldT> m_region_planner;
     std::vector<search::RegionDecode> m_region_decode;
     // Fixed-capacity accumulator; drained to disk whenever it fills up.
@@ -346,7 +359,6 @@ private:
                                      ScoreSlot(m_device_id)};
     std::vector<std::vector<uint32_t>> m_widths_u32;
     cuda_utils::ScopedStream m_copy_stream;
-    float m_io_time{0.0F};
 
     memory::DeviceCounter m_passing_counter{m_device_id};
 
@@ -367,7 +379,9 @@ private:
         int slot{};
     };
 
-    /// Queue a fused chunk on `stream`; nothing here waits for the GPU.
+    /// Queue a fused chunk on `stream`. Only frequency-only plans wait for the
+    /// GPU here: they read back which merge levels fuse
+    /// (check_fuse_levels_freq), after everything queued before.
     void launch_in_flight(InFlight& f, cudaStream_t stream) {
         const auto& dec = m_region_decode[f.region];
         const auto& cfg = m_region_planner.get_cfgs()[f.region];
@@ -437,13 +451,18 @@ private:
     /// writing the buffer out once it holds kFlushRows candidates.
     void finish_in_flight(InFlight& f,
                           search::FFAResultWriter& writer,
+                          search::FFATimerStats& timers,
                           std::vector<SizeType>& redo) {
         const nvtx::Range range("ffa sweep: collect candidates");
         auto& slot                     = m_slots[static_cast<size_t>(f.slot)];
         const cudaStream_t copy_stream = m_copy_stream.get();
+        timing::SimpleTimer timer;
+        timer.start();
         cuda_utils::check_cuda_call(
             cudaEventSynchronize(slot.done.get()),
             "FfaFreqSweep: cudaEventSynchronize failed");
+        timers["ffa"] += timer.stop();
+        timer.start();
         const SizeType n_passing = *slot.counter.h_ptr;
         cuda_utils::check_cuda_call(
             cudaStreamWaitEvent(copy_stream, slot.done.get(), 0),
@@ -480,8 +499,6 @@ private:
                 cudaStreamSynchronize(copy_stream),
                 "FfaFreqSweep: copy stream synchronize failed");
         }
-        timing::SimpleTimer timer;
-        timer.start();
         stage_candidates(n_passing, f.region, writer);
         m_total_passing_scores += n_passing;
         if (m_cands.get_size() >= kFlushRows) {
@@ -489,13 +506,13 @@ private:
                                      m_write_param_sets_batch, m_width_batch,
                                      m_nbins_batch, m_base_cfg.get_nparams());
         }
-        m_io_time += timer.stop();
+        timers["io"] += timer.stop();
     }
 
     void execute_ffa_region(algorithms::FFACudaCore<FoldTypeCUDA>& the_ffa,
                             SizeType region_id,
                             search::FFAResultWriter& writer,
-                            search::FFATimerStats& ffa_timer_stats,
+                            search::FFATimerStats& timers,
                             cudaStream_t stream) {
         timing::SimpleTimer timer;
         timer.start();
@@ -551,10 +568,8 @@ private:
                 algorithms::detail::gpu_sweep_buffer_size(ffa_plan));
             m_passing_counter.reset(stream);
             the_ffa.execute_score(m_in_e, m_in_v, work, args, stream);
-            const SizeType n_passing  = m_passing_counter.value_sync(stream);
-            const auto brutefold_time = the_ffa.get_brute_fold_timing();
-            ffa_timer_stats["brutefold"] += brutefold_time;
-            ffa_timer_stats["ffa"] += timer.stop() - brutefold_time;
+            const SizeType n_passing = m_passing_counter.value_sync(stream);
+            timers["ffa"] += timer.stop();
 
             timer.start();
             if (n_passing <= args.capacity) {
@@ -564,7 +579,7 @@ private:
                                   region_id, writer, stream);
             }
             m_total_passing_scores += n_passing;
-            ffa_timer_stats["io"] += timer.stop();
+            timers["io"] += timer.stop();
             return;
         }
 
@@ -586,11 +601,6 @@ private:
                 cuda_utils::as_span(m_fold_time_d, ffa_plan.get_buffer_size()),
                 stream);
         }
-        const auto brutefold_time = the_ffa.get_brute_fold_timing();
-        ffa_timer_stats["brutefold"] += brutefold_time;
-        ffa_timer_stats["ffa"] += timer.stop() - brutefold_time;
-
-        timer.start();
         const SizeType n_passing = detection::score_and_filter_cuda_d(
             cuda_utils::as_span(m_fold_time_d, fold_size_time),
             cuda_utils::as_span(m_widths_d),
@@ -598,12 +608,12 @@ private:
             cuda_utils::as_span(m_slots[0].indices_d, n_scores), threshold,
             dec.ncoords, dec.nbins, stream, m_passing_counter, fold_scale,
             score_mode, double_c2);
-        ffa_timer_stats["score"] += timer.stop();
+        timers["ffa"] += timer.stop();
 
         timer.start();
         copy_candidates_to_host(n_passing, region_id, writer, stream);
         m_total_passing_scores += n_passing;
-        ffa_timer_stats["io"] += timer.stop();
+        timers["io"] += timer.stop();
     }
 
     /**
@@ -714,12 +724,12 @@ private:
 namespace detail {
 std::unique_ptr<FFAFreqSweepEngine> make_ffa_freq_sweep_gpu(
     const search::FFASearchConfig& cfg, int device_id, bool show_progress) {
-    (void)show_progress;
     if (cfg.get_use_fourier()) {
         return std::make_unique<FFAFreqSweepCudaEngine<ComplexTypeCUDA>>(
-            cfg, device_id);
+            cfg, device_id, show_progress);
     }
-    return std::make_unique<FFAFreqSweepCudaEngine<float>>(cfg, device_id);
+    return std::make_unique<FFAFreqSweepCudaEngine<float>>(cfg, device_id,
+                                                           show_progress);
 }
 } // namespace detail
 

@@ -365,8 +365,7 @@ void PruneStatsCollection::update_stats(const PruneStats& stats,
 void PruneStatsCollection::update_stats(const PruneStats& stats) {
     m_stats_list.push_back(stats);
 }
-void PruneStatsCollection::merge_slice(const PruneStatsCollection& other,
-                                       bool sum_resolved) {
+void PruneStatsCollection::merge_slice(const PruneStatsCollection& other) {
     for (const auto& row : other.m_stats_list) {
         const auto it =
             std::ranges::find_if(m_stats_list, [&row](const auto& s) {
@@ -387,7 +386,7 @@ void PruneStatsCollection::merge_slice(const PruneStatsCollection& other,
         }
         it->n_branches += row.n_branches;
         it->n_leaves += row.n_leaves;
-        if (sum_resolved && row.level > 0) {
+        if (row.level > 0) {
             it->n_leaves_resolved += row.n_leaves_resolved;
         }
         it->n_leaves_phy += row.n_leaves_phy;

@@ -134,8 +134,6 @@ public:
         return std::move(m_ffa_plan);
     }
 
-    float get_brute_fold_timing() const noexcept { return m_brutefold_time; }
-
     void execute_h(std::span<const float> ts_e,
                    std::span<const float> ts_v,
                    std::span<HostFoldT> fold) {
@@ -395,7 +393,7 @@ public:
         DeviceFoldT* out_ptr = work_d.data();
         {
             const nvtx::Range range("ffa: brute fold");
-            initialize_device(ts_e_d, ts_v_d, in_ptr, out_ptr, stream);
+            sweep_brute_fold(ts_e_d, ts_v_d, in_ptr, out_ptr, stream);
         }
         const nvtx::Range merge_range("ffa: merges + final score");
 
@@ -582,8 +580,6 @@ private:
                    : m_ffa_plan.get_buffer_size();
     }
 
-    float m_brutefold_time{0.0F};
-
     // Persistent input/output buffers
     thrust::device_vector<float> m_ts_e_d;
     thrust::device_vector<float> m_ts_v_d;
@@ -708,17 +704,6 @@ private:
                                                  nfft * ((nbins / 2) + 1)),
                 nfft, nbins, stream);
         }
-    }
-
-    void initialize_device(cuda::std::span<const float> ts_e_d,
-                           cuda::std::span<const float> ts_v_d,
-                           DeviceFoldT* init_buffer_d,
-                           DeviceFoldT* temp_buffer_d,
-                           cudaStream_t stream) {
-        timing::SimpleTimer timer;
-        timer.start();
-        sweep_brute_fold(ts_e_d, ts_v_d, init_buffer_d, temp_buffer_d, stream);
-        m_brutefold_time += timer.stop();
     }
 
     // Fused-merge groups (frequency-only folds) for levels 1 .. n_keep - 1:
@@ -873,8 +858,8 @@ private:
         }
 
         // Initialize in the current buffer
-        initialize_device(ts_e_d, ts_v_d, current_in_ptr, current_out_ptr,
-                          stream);
+        sweep_brute_fold(ts_e_d, ts_v_d, current_in_ptr, current_out_ptr,
+                         stream);
 
         // FFA iterations: the sweep's merge kernels (fused frequency-only
         // groups; FP32 phasors for complex folds).
@@ -1007,10 +992,6 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 auto FFACudaCore<FoldTypeCUDA>::extract_plan() && noexcept
     -> plans::FFAPlan<HostFoldT> {
     return std::move(*m_impl).extract_plan();
-}
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float FFACudaCore<FoldTypeCUDA>::get_brute_fold_timing() const noexcept {
-    return m_impl->get_brute_fold_timing();
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -1190,9 +1171,6 @@ public:
     }
     plans::FFAPlan<FoldType> extract_plan() && noexcept override {
         return std::move(m_impl).extract_plan();
-    }
-    float get_brute_fold_timing() const noexcept override {
-        return m_impl.get_brute_fold_timing();
     }
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,

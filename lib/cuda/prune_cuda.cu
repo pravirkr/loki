@@ -43,6 +43,7 @@
 #include "lib/cuda/world_tree_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/nvtx.hpp"
+#include "lib/detail/progress.hpp"
 #include "lib/detail/psr_utils.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
@@ -515,7 +516,8 @@ public:
                  const std::filesystem::path& outdir,
                  const std::optional<std::filesystem::path>& log_file,
                  const std::optional<std::filesystem::path>& result_file,
-                 int task_id) {
+                 int task_id,
+                 bool show_progress) {
         timing::SimpleTimer timer;
         timer.start();
         const std::string run_name =
@@ -539,8 +541,13 @@ public:
         std::filesystem::path actual_result_file = result_file.value_or(
             outdir / fmt::format("tmp_{}_results.h5", run_name));
 
-        initialize_run(ffa_fold, ref_seg, m_stream);
         const auto n_slices = get_n_seed_slices();
+        const auto n_levels = m_ffa_plan.get_nsegments_active() - 1;
+        progress::ProgressTracker bar(
+            fmt::format("Pruning segment {:03d}", ref_seg), n_levels * n_slices,
+            show_progress, progress::ProgressBar::Kind::kPruning);
+
+        initialize_run(ffa_fold, ref_seg, m_stream);
         // The tree restarts with every slice: its largest live count and its
         // overload trims over the run.
         const auto& world_tree       = get_workspace().world_tree;
@@ -550,7 +557,7 @@ public:
         if (n_slices == 1) {
             initialize(ffa_fold, ref_seg, m_stream, std::nullopt);
             spdlog::debug("Pruning run {:03d}: initialized", ref_seg);
-            prune_seeds(ffa_fold, ascend_levels);
+            prune_seeds(ffa_fold, ascend_levels, bar, /*progress_offset=*/0);
             peak_live   = world_tree.peak_live();
             n_overloads = world_tree.overload_count();
             // Write results (after transforming to middle of the data)
@@ -576,7 +583,7 @@ public:
                 initialize(ffa_fold, ref_seg, m_stream,
                            search::SeedSlice{.f_begin = m_seed_edges[s],
                                              .f_end   = m_seed_edges[s + 1]});
-                prune_seeds(ffa_fold, ascend_levels);
+                prune_seeds(ffa_fold, ascend_levels, bar, s * n_levels);
                 if (archive_top_k > 0 && !m_late_archive.empty()) {
                     run_archive.merge_slice(m_late_archive, archive_top_k);
                     m_late_archive.clear();
@@ -584,8 +591,7 @@ public:
                 peak_live = std::max(peak_live, world_tree.peak_live());
                 n_overloads += world_tree.overload_count();
                 collect_slice(results, actual_result_file, run_name);
-                // Resolved leaves are not counted on the GPU.
-                results.stats.merge_slice(m_pstats, /*sum_resolved=*/false);
+                results.stats.merge_slice(m_pstats);
                 prune_level = std::max(prune_level, m_prune_level);
             }
             // The run's stats and depth, as one prune of all seeds has them.
@@ -1280,7 +1286,9 @@ private:
 
     /// Prunes the seeded tree through every level, then the final ascend.
     void prune_seeds(cuda::std::span<const FoldTypeCUDA> ffa_fold,
-                     std::span<const SizeType> ascend_levels) {
+                     std::span<const SizeType> ascend_levels,
+                     progress::ProgressTracker& bar,
+                     SizeType progress_offset) {
         const auto nsegments          = m_ffa_plan.get_nsegments_active();
         SizeType iterations_completed = 0;
         for (SizeType iter = 0; iter < nsegments - 1; ++iter) {
@@ -1297,6 +1305,12 @@ private:
                     ascend_levels.end()) {
                 ascend_survivors_batched(ffa_fold, m_stream);
             }
+            // From the host's counts: nothing here waits for the GPU.
+            bar.set_score(m_pstats.get_stats(m_prune_level)
+                              .value_or(search::PruneStats{})
+                              .score_max);
+            bar.set_leaves(get_workspace().world_tree.get_size_lb());
+            bar.set_progress(progress_offset + iter + 1);
         }
 
         // Log early exit ONCE after loop if needed
@@ -1687,7 +1701,6 @@ private:
         auto& scores_report_h    = results.scores;
         auto& scores_ep_report_h = results.scores_ep;
         auto& widths_report_h    = results.widths;
-        const auto n_leaves      = scores_report_h.size();
 
         if (m_result_sink) {
             pipelines::detail::EPResultPayload payload{
@@ -1711,128 +1724,34 @@ private:
             m_result_sink(std::move(payload));
             return;
         }
-        error_check::check(m_rfi == nullptr,
-                           "PruneCUDAImpl: RFI control needs the sweep writer");
+        auto result_writer = search::PruneResultWriter(
+            actual_result_file, search::PruneResultWriter::Mode::kAppend);
         if (results.scratch) {
             search::detail::log_scratch_volume(*results.scratch, run_name);
-            auto result_writer = search::PruneResultWriter(
-                actual_result_file, search::PruneResultWriter::Mode::kAppend);
             result_writer.write_run_results(
                 run_name, m_snail_scheme.get_data(), *results.scratch,
                 compute_total_prune_gflops(), m_cfg.get_nparams(), m_pstats);
-            return;
+        } else {
+            result_writer.write_run_results(
+                run_name, m_snail_scheme.get_data(),
+                {std::span<double>(leaves_report_h), {}},
+                {std::span<float>(scores_report_h), {}},
+                {std::span<float>(scores_ep_report_h), {}},
+                compute_total_prune_gflops(), scores_report_h.size(),
+                m_cfg.get_nparams(), m_pstats, widths_report_h);
         }
-        // Both host vectors are now contiguous — wrap as single-span views
-        memory::CircularView<double> leaves_report_view{
-            std::span<double>(leaves_report_h), std::span<double>{}};
-        memory::CircularView<float> scores_report_view{
-            std::span<float>(scores_report_h), std::span<float>{}};
-        memory::CircularView<float> scores_ep_report_view{
-            std::span<float>(scores_ep_report_h), std::span<float>{}};
-
-        const auto total_pruning_gflops = compute_total_prune_gflops();
-        // Write results
-        auto result_writer = search::PruneResultWriter(
-            actual_result_file, search::PruneResultWriter::Mode::kAppend);
-        result_writer.write_run_results(
-            run_name, m_snail_scheme.get_data(), leaves_report_view,
-            scores_report_view, scores_ep_report_view, total_pruning_gflops,
-            n_leaves, m_cfg.get_nparams(), m_pstats, widths_report_h);
+        if (m_rfi != nullptr && m_rfi->has_harvest()) {
+            result_writer.write_run_harvest(
+                run_name, m_harvest, m_cfg.get_nparams(), m_n_harvested_total);
+        }
     }
 
     [[nodiscard]] double compute_total_prune_gflops() const {
-        const auto packed_stats = m_pstats.get_packed_data();
-        const auto& level_stats = packed_stats.first;
-        if (level_stats.empty()) {
-            return 0.0;
-        }
-
-        const auto n_params = static_cast<double>(m_cfg.get_nparams());
-        const auto nbins    = static_cast<double>(m_cfg.get_nbins());
-        const auto nbins_f  = static_cast<double>(m_cfg.get_nbins_f());
-        const auto n_widths = static_cast<double>(m_cfg.get_n_scoring_widths());
-        const auto conservative_tile =
-            static_cast<double>(m_cfg.get_use_conservative_tile());
-
-        auto score_flops = [&](double n_leaves) {
-            return (n_leaves * 2.0) * (n_widths * 2.0 * nbins);
-        };
-        auto irfft_flops = [&](double n_leaves) {
-            if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-                return (2.0 * n_leaves) * nbins * std::log2(nbins);
-            } else {
-                return 0.0;
-            }
-        };
-        auto shift_add_flops = [&](double n_leaves) {
-            if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-                return n_leaves * 2.0 * nbins_f * 8.0;
-            } else {
-                return n_leaves * 2.0 * nbins;
-            }
-        };
-
-        auto branch_flops = [&](double n_branches, double n_leaves) {
-            // Dominant Taylor branch arithmetic: per-parameter step/shift work
-            // over input branches plus child-center generation over outputs.
-            return (n_branches * n_params * 10.0) + (n_leaves * n_params * 2.0);
-        };
-        auto resolve_flops = [&](double n_leaves) {
-            // Polynomial propagation to acceleration/frequency plus phase and
-            // nearest-grid arithmetic. The order-dependent part scales with
-            // the number of Taylor parameters.
-            return n_leaves * ((6.0 * n_params) + 16.0);
-        };
-        auto transform_flops = [&](double n_leaves) {
-            // Value propagation is triangular in the Taylor order; conservative
-            // tiles also propagate uncertainty with squared terms and sqrt.
-            const auto value_flops = n_params * (n_params + 1.0);
-            const auto error_flops =
-                conservative_tile * n_params * ((2.0 * n_params) + 1.0);
-            return n_leaves * (value_flops + error_flops);
-        };
-        auto report_flops = [&](double n_leaves) {
-            // Gauge transform and error propagation for all non-frequency
-            // parameters, plus final frequency/error conversion.
-            return n_leaves * (((n_params - 1.0) * 12.0) + 4.0);
-        };
-
-        double total_flops = 0.0;
-        for (const auto& stats : level_stats) {
-            const auto n_branches    = static_cast<double>(stats.n_branches);
-            const auto n_leaves      = static_cast<double>(stats.n_leaves);
-            const auto n_leaves_phy  = static_cast<double>(stats.n_leaves_phy);
-            const auto n_leaves_surv = static_cast<double>(stats.n_leaves_surv);
-
-            if (stats.level == 0) {
-                total_flops += irfft_flops(n_leaves_surv);
-                total_flops += score_flops(n_leaves_surv);
-                continue;
-            }
-
-            total_flops += branch_flops(n_branches, n_leaves);
-            total_flops += resolve_flops(n_leaves_phy);
-            total_flops += shift_add_flops(n_leaves_phy);
-            total_flops += irfft_flops(n_leaves_phy);
-            total_flops += score_flops(n_leaves_phy);
-            total_flops += transform_flops(n_leaves_surv);
-        }
-
-        const auto& final_stats = level_stats.back();
-        const auto n_final_survivors =
-            static_cast<double>(final_stats.n_leaves_surv);
-        const auto segment_coords =
-            m_snail_scheme.get_segment_coords_so_far(m_prune_level);
-        const auto n_segments =
-            static_cast<double>(segment_coords.first.size());
-
-        total_flops += n_segments * resolve_flops(n_final_survivors);
-        total_flops += n_segments * shift_add_flops(n_final_survivors);
-        total_flops += irfft_flops(n_final_survivors);
-        total_flops += score_flops(n_final_survivors);
-        total_flops += report_flops(n_final_survivors);
-
-        return total_flops * 1.0e-9;
+        return detail::compute_total_prune_gflops(
+            m_cfg, m_pstats,
+            m_snail_scheme.get_segment_coords_so_far(m_prune_level)
+                .first.size(),
+            std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>);
     }
 
     /// With use_boxcar_kadane: the scans for the threshold of @p level (from
@@ -1910,18 +1829,20 @@ private:
         // Update statistics
         stats.norm_scores(world_tree.get_size());
         const search::PruneStats pstats_cur{
-            .level           = m_prune_level,
-            .seg_idx         = seg_idx_cur,
-            .threshold       = threshold,
-            .score_min       = stats.score_min,
-            .score_max       = stats.score_max,
-            .n_branches      = n_branches,
-            .n_leaves        = stats.n_leaves,
-            .n_leaves_phy    = stats.n_leaves_phy,
-            .n_leaves_surv   = world_tree.get_size(),
-            .n_leaves_masked = stats.n_leaves_masked,
-            .n_harvested     = stats.n_harvested,
-            .n_overloads     = world_tree.overload_count() - n_overloads,
+            .level      = m_prune_level,
+            .seg_idx    = seg_idx_cur,
+            .threshold  = threshold,
+            .score_min  = stats.score_min,
+            .score_max  = stats.score_max,
+            .n_branches = n_branches,
+            .n_leaves   = stats.n_leaves,
+            // Every resolved leaf is either masked or scored.
+            .n_leaves_resolved = stats.n_leaves_phy + stats.n_leaves_masked,
+            .n_leaves_phy      = stats.n_leaves_phy,
+            .n_leaves_surv     = world_tree.get_size(),
+            .n_leaves_masked   = stats.n_leaves_masked,
+            .n_harvested       = stats.n_harvested,
+            .n_overloads       = world_tree.overload_count() - n_overloads,
         };
         m_pstats.update_stats(pstats_cur);
         record_injection_trace(m_prune_level, seg_idx_cur, threshold, stream);
@@ -2671,7 +2592,7 @@ private:
                     m_cfg.get_nparams(), l_stride, final_lvl,
                     m_snail_scheme.get_segment_idx(final_lvl),
                     m_snail_scheme.get_coord(final_lvl).first, final_thresh));
-            m_pstats.merge_slice(rescued_stats, /*sum_resolved=*/false);
+            m_pstats.merge_slice(rescued_stats);
         }
     }
 
@@ -3179,7 +3100,9 @@ public:
          SizeType max_sugg,
          SizeType batch_size,
          std::string_view poly_basis,
-         int device_id)
+         int device_id,
+         PruneRFIConfig rfi_config,
+         bool show_progress)
         : m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
                                              : cfg.with_ep_default_nsegments()),
           m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
@@ -3190,6 +3113,7 @@ public:
           m_batch_size(batch_size),
           m_poly_basis(poly_basis),
           m_device_id(device_id),
+          m_show_progress(show_progress),
           m_execution_stream(cuda_utils::ScopedStream::create(
               device_id,
               cudaStreamDefault,
@@ -3211,6 +3135,7 @@ public:
         const auto& ws = get_workspace();
         ws.validate(m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
                     m_cfg.get_nparams(), nbins, nsegments);
+        setup_rfi_control(std::move(rfi_config), nsegments);
     }
 
     Impl(memory::EPWorkspaceCUDA<FoldTypeCUDA>& workspace,
@@ -3223,7 +3148,9 @@ public:
          SizeType max_sugg,
          SizeType batch_size,
          std::string_view poly_basis,
-         int device_id)
+         int device_id,
+         PruneRFIConfig rfi_config,
+         bool show_progress)
         : m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
                                              : cfg.with_ep_default_nsegments()),
           m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
@@ -3234,6 +3161,7 @@ public:
           m_batch_size(batch_size),
           m_poly_basis(poly_basis),
           m_device_id(device_id),
+          m_show_progress(show_progress),
           m_execution_stream(cuda_utils::ScopedStream::borrow(
               execution_stream,
               "EPMultiPassCudaCore: execution_stream must be non-null when "
@@ -3253,6 +3181,7 @@ public:
                                      : m_cfg.get_nbins();
         ws.validate(m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
                     m_cfg.get_nparams(), nbins, nsegments);
+        setup_rfi_control(std::move(rfi_config), nsegments);
     }
 
     /// Shared-pipeline constructor: the sweep owns the workspaces, the device
@@ -3268,7 +3197,8 @@ public:
          SizeType batch_size,
          std::string_view poly_basis,
          int device_id,
-         PruneRFIConfig rfi_config)
+         PruneRFIConfig rfi_config,
+         bool show_progress)
         : m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
                                              : cfg.with_ep_default_nsegments()),
           m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
@@ -3279,6 +3209,7 @@ public:
           m_batch_size(batch_size),
           m_poly_basis(poly_basis),
           m_device_id(device_id),
+          m_show_progress(show_progress),
           m_execution_stream(cuda_utils::ScopedStream::borrow(
               pipeline.stream,
               "EPMultiPassCudaCore: execution_stream must be non-null when "
@@ -3417,6 +3348,7 @@ private:
     SizeType m_batch_size;
     std::string m_poly_basis;
     int m_device_id;
+    bool m_show_progress;
 
     plans::FFAPlan<HostFoldT> m_ffa_plan;
     SizeType m_branch_max{0};
@@ -3524,7 +3456,7 @@ private:
             auto writer = search::PruneResultWriter(
                 result_file, search::PruneResultWriter::Mode::kWrite);
             writer.write_metadata(m_cfg.get_param_names(), nsegments,
-                                  m_max_sugg, m_threshold_scheme);
+                                  m_max_sugg, m_threshold_scheme, m_rfi_config);
         }
         auto& ws   = get_workspace();
         auto prune = PruneCUDAImpl<FoldTypeCUDA>(
@@ -3537,7 +3469,7 @@ private:
             loki::interrupt::check(m_execution_stream.get());
             prune.execute(ffa_fold, ref_seg, m_ascend_levels, outdir, log_file,
                           result_file,
-                          /*task_id=*/0);
+                          /*task_id=*/0, m_show_progress);
         }
         const auto ep_time = timer.stop();
         // Write final runtime to result file
@@ -3555,52 +3487,6 @@ private:
 // --- Definitions for EPMultiPassCudaCore ---
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 EPMultiPassCudaCore<FoldTypeCUDA>::EPMultiPassCudaCore(
-    search::PulsarSearchConfig cfg,
-    std::span<const float> threshold_scheme,
-    std::optional<SizeType> n_runs,
-    std::optional<std::vector<SizeType>> ref_segs,
-    std::span<const SizeType> ascend_levels,
-    SizeType max_sugg,
-    SizeType batch_size,
-    std::string_view poly_basis,
-    int device_id)
-    : m_impl(std::make_unique<Impl>(std::move(cfg),
-                                    threshold_scheme,
-                                    n_runs,
-                                    std::move(ref_segs),
-                                    ascend_levels,
-                                    max_sugg,
-                                    batch_size,
-                                    poly_basis,
-                                    device_id)) {}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-EPMultiPassCudaCore<FoldTypeCUDA>::EPMultiPassCudaCore(
-    memory::EPWorkspaceCUDA<FoldTypeCUDA>& workspace,
-    cudaStream_t execution_stream,
-    search::PulsarSearchConfig cfg,
-    std::span<const float> threshold_scheme,
-    std::optional<SizeType> n_runs,
-    std::optional<std::vector<SizeType>> ref_segs,
-    std::span<const SizeType> ascend_levels,
-    SizeType max_sugg,
-    SizeType batch_size,
-    std::string_view poly_basis,
-    int device_id)
-    : m_impl(std::make_unique<Impl>(workspace,
-                                    execution_stream,
-                                    std::move(cfg),
-                                    threshold_scheme,
-                                    n_runs,
-                                    std::move(ref_segs),
-                                    ascend_levels,
-                                    max_sugg,
-                                    batch_size,
-                                    poly_basis,
-                                    device_id)) {}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-EPMultiPassCudaCore<FoldTypeCUDA>::EPMultiPassCudaCore(
     const EPCudaSharedPipeline<FoldTypeCUDA>& pipeline,
     search::PulsarSearchConfig cfg,
     std::span<const float> threshold_scheme,
@@ -3611,7 +3497,8 @@ EPMultiPassCudaCore<FoldTypeCUDA>::EPMultiPassCudaCore(
     SizeType batch_size,
     std::string_view poly_basis,
     int device_id,
-    PruneRFIConfig rfi_config)
+    PruneRFIConfig rfi_config,
+    bool show_progress)
     : m_impl(std::make_unique<Impl>(pipeline,
                                     std::move(cfg),
                                     threshold_scheme,
@@ -3622,7 +3509,8 @@ EPMultiPassCudaCore<FoldTypeCUDA>::EPMultiPassCudaCore(
                                     batch_size,
                                     poly_basis,
                                     device_id,
-                                    std::move(rfi_config))) {}
+                                    std::move(rfi_config),
+                                    show_progress)) {}
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 EPMultiPassCudaCore<FoldTypeCUDA>::~EPMultiPassCudaCore() = default;
@@ -3632,15 +3520,6 @@ EPMultiPassCudaCore<FoldTypeCUDA>::EPMultiPassCudaCore(
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 EPMultiPassCudaCore<FoldTypeCUDA>& EPMultiPassCudaCore<FoldTypeCUDA>::operator=(
     EPMultiPassCudaCore<FoldTypeCUDA>&& other) noexcept = default;
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void EPMultiPassCudaCore<FoldTypeCUDA>::execute(
-    std::span<const float> ts_e,
-    std::span<const float> ts_v,
-    const std::filesystem::path& outdir,
-    std::string_view file_prefix) {
-    m_impl->execute(ts_e, ts_v, outdir, file_prefix);
-}
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void EPMultiPassCudaCore<FoldTypeCUDA>::set_seed_slices(
@@ -3681,7 +3560,9 @@ public:
                           SizeType max_sugg,
                           SizeType batch_size,
                           std::string_view poly_basis,
-                          int device_id)
+                          int device_id,
+                          PruneRFIConfig rfi_config,
+                          bool show_progress)
         : m_stream(cuda_utils::ScopedStream::create(
               device_id,
               cudaStreamDefault,
@@ -3696,7 +3577,9 @@ public:
                  max_sugg,
                  batch_size,
                  poly_basis,
-                 device_id) {}
+                 device_id,
+                 std::move(rfi_config),
+                 show_progress) {}
 
     EPMultiPassCudaEngine(search::PulsarSearchConfig cfg,
                           std::span<const float> threshold_scheme,
@@ -3706,7 +3589,9 @@ public:
                           SizeType max_sugg,
                           SizeType batch_size,
                           std::string_view poly_basis,
-                          int device_id)
+                          int device_id,
+                          PruneRFIConfig rfi_config,
+                          bool show_progress)
         : m_impl(std::move(cfg),
                  threshold_scheme,
                  n_runs,
@@ -3715,7 +3600,9 @@ public:
                  max_sugg,
                  batch_size,
                  poly_basis,
-                 device_id) {}
+                 device_id,
+                 std::move(rfi_config),
+                 show_progress) {}
 
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,
@@ -3751,10 +3638,13 @@ make_ep_gpu(search::PulsarSearchConfig cfg,
             SizeType max_sugg,
             SizeType batch_size,
             std::string_view poly_basis,
-            int device_id) {
+            int device_id,
+            PruneRFIConfig rfi_config,
+            bool show_progress) {
     return std::make_unique<EPMultiPassCudaEngine<FoldType>>(
         std::move(cfg), threshold_scheme, n_runs, std::move(ref_segs),
-        ascend_levels, max_sugg, batch_size, poly_basis, device_id);
+        ascend_levels, max_sugg, batch_size, poly_basis, device_id,
+        std::move(rfi_config), show_progress);
 }
 
 template <SupportedFoldType FoldType>
@@ -3768,11 +3658,14 @@ make_ep_gpu(memory::EPWorkspace<FoldType>& workspace,
             SizeType max_sugg,
             SizeType batch_size,
             std::string_view poly_basis,
-            int device_id) {
+            int device_id,
+            PruneRFIConfig rfi_config,
+            bool show_progress) {
     return std::make_unique<EPMultiPassCudaEngine<FoldType>>(
         memory::detail::cuda_workspace(workspace, "EPMultiPass"),
         std::move(cfg), threshold_scheme, n_runs, std::move(ref_segs),
-        ascend_levels, max_sugg, batch_size, poly_basis, device_id);
+        ascend_levels, max_sugg, batch_size, poly_basis, device_id,
+        std::move(rfi_config), show_progress);
 }
 
 template std::unique_ptr<EPMultiPassEngine<float>>
@@ -3785,7 +3678,9 @@ make_ep_gpu<float>(memory::EPWorkspace<float>&,
                    SizeType,
                    SizeType,
                    std::string_view,
-                   int);
+                   int,
+                   PruneRFIConfig,
+                   bool);
 
 template std::unique_ptr<EPMultiPassEngine<ComplexType>>
 make_ep_gpu<ComplexType>(memory::EPWorkspace<ComplexType>&,
@@ -3797,7 +3692,9 @@ make_ep_gpu<ComplexType>(memory::EPWorkspace<ComplexType>&,
                          SizeType,
                          SizeType,
                          std::string_view,
-                         int);
+                         int,
+                         PruneRFIConfig,
+                         bool);
 
 template std::unique_ptr<EPMultiPassEngine<float>>
 make_ep_gpu<float>(search::PulsarSearchConfig,
@@ -3808,7 +3705,9 @@ make_ep_gpu<float>(search::PulsarSearchConfig,
                    SizeType,
                    SizeType,
                    std::string_view,
-                   int);
+                   int,
+                   PruneRFIConfig,
+                   bool);
 
 template std::unique_ptr<EPMultiPassEngine<ComplexType>>
 make_ep_gpu<ComplexType>(search::PulsarSearchConfig,
@@ -3819,7 +3718,9 @@ make_ep_gpu<ComplexType>(search::PulsarSearchConfig,
                          SizeType,
                          SizeType,
                          std::string_view,
-                         int);
+                         int,
+                         PruneRFIConfig,
+                         bool);
 
 } // namespace detail
 

@@ -40,7 +40,6 @@
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/canonical_widths.hpp"
-#include "lib/detection/kadane_score.hpp"
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
@@ -774,116 +773,11 @@ private:
     }
 
     [[nodiscard]] double compute_total_prune_gflops() const {
-        const auto packed_stats = m_pstats.get_packed_data();
-        const auto& level_stats = packed_stats.first;
-        if (level_stats.empty()) {
-            return 0.0;
-        }
-
-        const auto n_params = static_cast<double>(m_cfg.get_nparams());
-        const auto nbins    = static_cast<double>(m_cfg.get_nbins());
-        const auto nbins_f  = static_cast<double>(m_cfg.get_nbins_f());
-        const auto n_widths = static_cast<double>(m_cfg.get_n_scoring_widths());
-        // The number of scans does not depend on the threshold.
-        const auto n_scans = static_cast<double>(
-            detection::detail::make_kadane_plan(
-                m_cfg.get_nbins(), m_cfg.get_scoring_widths().back(), 1.0)
-                .nscans);
-        const auto conservative_tile =
-            static_cast<double>(m_cfg.get_use_conservative_tile());
-
-        auto const score_flops = [&](double n_leaves) {
-            return n_leaves *
-                   ((3.0 * nbins) +
-                    (n_widths * ((2.0 * nbins) + (nbins / 4) + 11.0)));
-        };
-        auto const score_flops_kadane = [&](double n_leaves) {
-            return n_leaves *
-                   (((3.0 * nbins) + 1.0) + (n_scans * ((4.0 * nbins) + 11.0)));
-        };
-        auto const irfft_flops = [&](double n_leaves) {
-            if constexpr (std::is_same_v<FoldType, ComplexType>) {
-                return (2.0 * n_leaves) * nbins * std::log2(nbins);
-            } else {
-                return 0.0;
-            }
-        };
-        auto const shift_add_flops = [&](double n_leaves) {
-            if constexpr (std::is_same_v<FoldType, ComplexType>) {
-                return n_leaves * 2.0 * nbins_f * 8.0;
-            } else {
-                return n_leaves * 2.0 * nbins;
-            }
-        };
-
-        auto const branch_flops = [&](double n_branches, double n_leaves) {
-            // Dominant Taylor branch arithmetic: per-parameter step/shift work
-            // over input branches plus child-center generation over outputs.
-            return (n_branches * n_params * 10.0) + (n_leaves * n_params * 2.0);
-        };
-        auto const resolve_flops = [&](double n_leaves) {
-            // Polynomial propagation to acceleration/frequency plus phase and
-            // nearest-grid arithmetic. The order-dependent part scales with
-            // the number of Taylor parameters.
-            return n_leaves * ((6.0 * n_params) + 16.0);
-        };
-        auto const transform_flops = [&](double n_leaves) {
-            // Value propagation is triangular in the Taylor order; conservative
-            // tiles also propagate uncertainty with squared terms and sqrt.
-            const auto value_flops = n_params * (n_params + 1.0);
-            const auto error_flops =
-                conservative_tile * n_params * ((2.0 * n_params) + 1.0);
-            return n_leaves * (value_flops + error_flops);
-        };
-        auto const report_flops = [&](double n_leaves) {
-            // Gauge transform and error propagation for all non-frequency
-            // parameters, plus final frequency/error conversion.
-            return n_leaves * (((n_params - 1.0) * 12.0) + 4.0);
-        };
-
-        double total_flops = 0.0;
-        for (const auto& stats : level_stats) {
-            const auto n_branches    = static_cast<double>(stats.n_branches);
-            const auto n_leaves      = static_cast<double>(stats.n_leaves);
-            const auto n_leaves_phy  = static_cast<double>(stats.n_leaves_phy);
-            const auto n_leaves_surv = static_cast<double>(stats.n_leaves_surv);
-
-            if (stats.level == 0) {
-                total_flops += irfft_flops(n_leaves_surv);
-                total_flops += score_flops(n_leaves_surv);
-                continue;
-            }
-
-            // n_leaves_phy is the post-mask count: masked leaves are resolved
-            // but never shift-added or scored.
-            total_flops += branch_flops(n_branches, n_leaves);
-            total_flops +=
-                resolve_flops(static_cast<double>(stats.n_leaves_resolved));
-            total_flops += shift_add_flops(n_leaves_phy);
-            total_flops += irfft_flops(n_leaves_phy);
-            if (m_cfg.get_use_boxcar_kadane()) {
-                total_flops += score_flops_kadane(n_leaves_phy);
-            } else {
-                total_flops += score_flops(n_leaves_phy);
-            }
-            total_flops += transform_flops(n_leaves_surv);
-        }
-
-        const auto& final_stats = level_stats.back();
-        const auto n_final_survivors =
-            static_cast<double>(final_stats.n_leaves_surv);
-        const auto segment_coords =
-            m_snail_scheme.get_segment_coords_so_far(m_prune_level);
-        const auto n_segments =
-            static_cast<double>(segment_coords.first.size());
-
-        total_flops += n_segments * resolve_flops(n_final_survivors);
-        total_flops += n_segments * shift_add_flops(n_final_survivors);
-        total_flops += irfft_flops(n_final_survivors);
-        total_flops += score_flops(n_final_survivors);
-        total_flops += report_flops(n_final_survivors);
-
-        return total_flops * 1.0e-9;
+        return detail::compute_total_prune_gflops(
+            m_cfg, m_pstats,
+            m_snail_scheme.get_segment_coords_so_far(m_prune_level)
+                .first.size(),
+            std::is_same_v<FoldType, ComplexType>);
     }
 
     void execute_iteration(std::span<const FoldType> ffa_fold,
@@ -1742,7 +1636,7 @@ private:
                         m_snail_scheme.get_segment_idx(final_lvl),
                         m_snail_scheme.get_coord(final_lvl).first,
                         final_thresh));
-                m_pstats.merge_slice(rescued_stats, /*sum_resolved=*/false);
+                m_pstats.merge_slice(rescued_stats);
             }
         }
     }
@@ -1854,7 +1748,7 @@ private:
                     m_cfg.get_nparams(), l_stride, final_lvl,
                     m_snail_scheme.get_segment_idx(final_lvl),
                     m_snail_scheme.get_coord(final_lvl).first, final_thresh));
-            merged.stats.merge_slice(rescued_stats, /*sum_resolved=*/false);
+            merged.stats.merge_slice(rescued_stats);
         }
     }
 }; // End Prune::Impl definition

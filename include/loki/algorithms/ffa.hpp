@@ -66,7 +66,8 @@ public:
     // Transfer ownership of the plan
     [[nodiscard]] plans::FFAPlan<FoldType> extract_plan() && noexcept;
 
-    /// Total brute-fold time (table build + execute), in seconds.
+    /// Total brute-fold time (table build + execute), in seconds. 0 on the
+    /// GPU, where the fold is only queued and has no time of its own.
     float get_brute_fold_timing() const noexcept;
     /// Brute-fold table-build time only (included in the total), in seconds.
     float get_brute_fold_init_timing() const noexcept;

@@ -53,36 +53,9 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct EPCudaSharedPipeline {
     std::function<void(pipelines::detail::EPResultPayload)> result_sink;
 };
 
+/// EPMultiPass of one chunk of a sweep. The EPMultiPass facade uses Impl.
 template <SupportedFoldTypeCUDA FoldTypeCUDA> class EPMultiPassCudaCore {
 public:
-    EPMultiPassCudaCore(
-        search::PulsarSearchConfig cfg,
-        std::span<const float> threshold_scheme,
-        std::optional<SizeType> n_runs                = std::nullopt,
-        std::optional<std::vector<SizeType>> ref_segs = std::nullopt,
-        std::span<const SizeType> ascend_levels       = {},
-        SizeType max_sugg                             = 1U << 20U,
-        SizeType batch_size                           = 4096U,
-        std::string_view poly_basis                   = "taylor",
-        int device_id                                 = 0);
-
-    /// Upstream owns the workspace. @p execution_stream must be non-null and
-    /// ordered after the stream the workspace was allocated on: the same
-    /// stream, or a blocking stream when the workspace was allocated on the
-    /// legacy default stream (as public EPWorkspace handles are).
-    EPMultiPassCudaCore(
-        memory::EPWorkspaceCUDA<FoldTypeCUDA>& workspace,
-        cudaStream_t execution_stream,
-        search::PulsarSearchConfig cfg,
-        std::span<const float> threshold_scheme,
-        std::optional<SizeType> n_runs                = std::nullopt,
-        std::optional<std::vector<SizeType>> ref_segs = std::nullopt,
-        std::span<const SizeType> ascend_levels       = {},
-        SizeType max_sugg                             = 1U << 20U,
-        SizeType batch_size                           = 4096U,
-        std::string_view poly_basis                   = "taylor",
-        int device_id                                 = 0);
-
     /// Shared-pipeline form: runs on the sweep's buffers (see
     /// EPCudaSharedPipeline). @p max_sugg is this chunk's, for the result file;
     /// the workspace capacity is @p pipeline.ws_max_sugg. Use execute_device().
@@ -100,18 +73,14 @@ public:
         SizeType batch_size                           = 4096U,
         std::string_view poly_basis                   = "taylor",
         int device_id                                 = 0,
-        PruneRFIConfig rfi_config                     = {});
+        PruneRFIConfig rfi_config                     = {},
+        bool show_progress                            = false);
 
     ~EPMultiPassCudaCore();
     EPMultiPassCudaCore(EPMultiPassCudaCore&&) noexcept;
     EPMultiPassCudaCore& operator=(EPMultiPassCudaCore&&) noexcept;
     EPMultiPassCudaCore(const EPMultiPassCudaCore&)            = delete;
     EPMultiPassCudaCore& operator=(const EPMultiPassCudaCore&) = delete;
-
-    void execute(std::span<const float> ts_e,
-                 std::span<const float> ts_v,
-                 const std::filesystem::path& outdir = "./",
-                 std::string_view file_prefix        = "test");
 
     /// Prune each run's seeds in the frequency slices between @p f_edges
     /// (see EPMultiPassEngine::set_seed_slices); empty by default (one slice).
@@ -122,7 +91,6 @@ public:
     void set_injection_truth(const InjectionTruth* truth);
 
     /// Runs the FFA of the chunk on the shared device inputs and prunes it.
-    /// Only for the shared-pipeline constructor.
     void execute_device(const std::filesystem::path& outdir,
                         std::string_view file_prefix);
 

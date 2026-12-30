@@ -1,5 +1,6 @@
 #include "loki/algorithms/prune_rfi.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <limits>
@@ -12,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 #include <highfive/highfive.hpp>
@@ -25,6 +27,7 @@
 #include "lib/search/cands.hpp"
 #include "lib/utils/world_tree.hpp"
 
+#include "ep_seed_slices.hpp"
 #include "temp_dir.hpp"
 
 using loki::Exec;
@@ -390,6 +393,54 @@ TEST_CASE("EPMultiPass backend dispatch", "[prune][backend]") {
                                 "taylor", /*show_progress=*/false, {},
                                 Exec::cuda(0)),
                 std::invalid_argument);
+        }
+    }
+}
+
+TEST_CASE("EPMultiPass masks and harvests on CUDA as on the CPU",
+          "[prune_rfi][cuda]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("CUDA backend not built");
+    }
+    using loki::algorithms::EPMultiPassFourier;
+    // A pulsar near 143 Hz: harvested from level 4, under a mask elsewhere.
+    const auto cfg          = loki::test::seed_slice_config(/*nparams=*/2,
+                                                            /*fourier=*/true,
+                                                            /*nthreads=*/1);
+    const auto [ts_e, ts_v] = loki::test::seed_slice_series(cfg);
+    const auto thresholds   = loki::test::seed_slice_thresholds(cfg);
+    PruneRFIConfig rfi;
+    rfi.pulsar_mask = {ParamWindow{.f_lo = 150.0, .f_hi = 151.0}};
+    rfi.harvest_scheme.assign(thresholds.size(), 14.0F);
+    std::fill_n(rfi.harvest_scheme.begin(), 3, 1.0e6F);
+
+    const auto run = [&](Exec exec) {
+        const TempDir outdir("loki-ep-rfi-multipass");
+        EPMultiPassFourier ep(cfg, thresholds, /*n_runs=*/2, std::nullopt, {},
+                              /*max_sugg=*/1U << 16U, /*batch_size=*/64,
+                              "taylor", /*show_progress=*/false, rfi, exec);
+        ep.execute(ts_e, ts_v, outdir.path(), "rfi");
+        return loki::test::read_run_results(outdir.path());
+    };
+    const auto cpu = run(Exec::cpu(1));
+    const auto gpu = run(Exec::cuda(0));
+    REQUIRE(cpu.size() == 2);
+    REQUIRE(gpu.size() == cpu.size());
+    for (SizeType r = 0; r < cpu.size(); ++r) {
+        CHECK(cpu[r].total_masked() > 0);
+        CHECK(cpu[r].n_harvested_total > 0);
+        CHECK(gpu[r].n_harvested_total == cpu[r].n_harvested_total);
+        CHECK(gpu[r].n_leaves() == cpu[r].n_leaves());
+        REQUIRE(gpu[r].stats.size() == cpu[r].stats.size());
+        for (SizeType i = 0; i < cpu[r].stats.size(); ++i) {
+            const auto& c = cpu[r].stats[i];
+            const auto& g = gpu[r].stats[i];
+            CAPTURE(r, c.level);
+            CHECK(g.n_leaves_resolved == c.n_leaves_resolved);
+            CHECK(g.n_leaves_masked == c.n_leaves_masked);
+            CHECK(g.n_harvested == c.n_harvested);
+            CHECK(g.n_leaves_surv == c.n_leaves_surv);
+            CHECK(g.score_max == Catch::Approx(c.score_max).epsilon(1e-4));
         }
     }
 }

@@ -44,7 +44,7 @@ public:
     virtual const plans::FFAPlan<FoldType>& get_plan() const noexcept = 0;
     virtual plans::FFAPlan<FoldType> extract_plan() && noexcept       = 0;
 
-    virtual float get_brute_fold_timing() const noexcept = 0;
+    virtual float get_brute_fold_timing() const noexcept { return 0.0F; }
     virtual float get_brute_fold_init_timing() const noexcept { return 0.0F; }
 
     virtual void

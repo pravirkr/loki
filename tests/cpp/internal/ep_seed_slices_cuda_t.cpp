@@ -61,7 +61,7 @@ std::vector<RunResults> run_engine(const loki::search::PulsarSearchConfig& cfg,
     auto engine = loki::algorithms::detail::make_ep_gpu<ComplexType>(
         cfg, loki::test::seed_slice_thresholds(cfg), /*n_runs=*/2,
         /*ref_segs=*/std::nullopt, /*ascend_levels=*/{}, max_sugg, batch,
-        "taylor", /*device_id=*/0);
+        "taylor", /*device_id=*/0, /*rfi_config=*/{}, /*show_progress=*/false);
     engine->set_seed_slices(loki::search::even_seed_slice_edges(
         n_slices, loki::plans::FFAPlan<ComplexType>(cfg)
                       .get_param_counts()

@@ -21,6 +21,7 @@
 #include "loki/utils/workspace.hpp"
 
 #include "lib/search/candidate_processing.hpp"
+#include "lib/search/cands.hpp"
 #include "lib/utils/workspace_impl.hpp"
 
 namespace loki::algorithms::detail {
@@ -68,6 +69,18 @@ compute_ep_n_workers(int nthreads,
     }
     return std::clamp<SizeType>(nruns, 1, max_workers);
 }
+
+/**
+ * @brief Floating-point work of a pruning run (GFLOP), from its level counts;
+ * the same on every backend.
+ * @param n_segments_final Segments of the final leaves, added again by the
+ * final ascend.
+ */
+[[nodiscard]] double
+compute_total_prune_gflops(const search::PulsarSearchConfig& cfg,
+                           const search::PruneStatsCollection& stats,
+                           SizeType n_segments_final,
+                           bool is_fourier);
 
 template <SupportedFoldType FoldType> class EPMultiPassEngine {
 protected:
@@ -163,7 +176,9 @@ make_ep_gpu(search::PulsarSearchConfig cfg,
             SizeType max_sugg,
             SizeType batch_size,
             std::string_view poly_basis,
-            int device_id);
+            int device_id,
+            PruneRFIConfig rfi_config,
+            bool show_progress);
 
 /// Runs on the caller's GPU workspace (a GPU handle on @p device_id; the
 /// facade checks). The GPU engine is single-stream: one workspace per run.
@@ -178,6 +193,8 @@ make_ep_gpu(memory::EPWorkspace<FoldType>& workspace,
             SizeType max_sugg,
             SizeType batch_size,
             std::string_view poly_basis,
-            int device_id);
+            int device_id,
+            PruneRFIConfig rfi_config,
+            bool show_progress);
 
 } // namespace loki::algorithms::detail
