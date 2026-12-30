@@ -36,7 +36,8 @@ namespace loki::plans {
 namespace {
 
 /// The exact branching simulation of @p poly_basis for @p n_params
-/// parameters on the last FFA level's grid @p param_arr.
+/// parameters on the last FFA level's grid @p param_arr: over runs of equal
+/// cells, or cell by cell where that cannot be exact.
 BranchingForecast
 dispatch_branching(std::string_view poly_basis,
                    SizeType n_params,
@@ -48,22 +49,17 @@ dispatch_branching(std::string_view poly_basis,
                    double eta,
                    SizeType ref_seg,
                    bool use_conservative_tile,
-                   const core::BranchingStageFn& on_stage) {
+                   const core::BranchingRunFn& on_stage) {
+    auto basis = core::BranchingBasis::kPolyTaylor;
     if (poly_basis == "taylor") {
-        if (n_params <= 4) {
-            return core::generate_bp_poly_taylor(
-                param_arr, dparams, tseg_ffa, n_segs_active, nbins, eta,
-                ref_seg, use_conservative_tile, on_stage);
+        if (n_params > 5) {
+            throw std::invalid_argument("nparams > 5 not supported for "
+                                        "branching pattern generation");
         }
         if (n_params == 5) {
-            return core::generate_bp_circ_taylor(
-                param_arr, dparams, tseg_ffa, n_segs_active, nbins, eta,
-                ref_seg, use_conservative_tile, on_stage);
+            basis = core::BranchingBasis::kCircTaylor;
         }
-        throw std::invalid_argument("nparams > 5 not supported for "
-                                    "branching pattern generation");
-    }
-    if (poly_basis == "chebyshev") {
+    } else if (poly_basis == "chebyshev") {
         if (use_conservative_tile) {
             throw std::invalid_argument(
                 "Conservative tile is not supported for chebyshev "
@@ -74,13 +70,43 @@ dispatch_branching(std::string_view poly_basis,
                                         "branching pattern for chebyshev "
                                         "basis");
         }
+        basis = core::BranchingBasis::kPolyChebyshev;
+    } else {
+        throw std::invalid_argument(fmt::format(
+            "Invalid poly_basis ({}) for branching pattern generation",
+            poly_basis));
+    }
+
+    if (auto forecast = core::simulate_branching_runs(
+            basis, param_arr.back(), dparams, tseg_ffa, n_segs_active, nbins,
+            eta, ref_seg, use_conservative_tile, on_stage)) {
+        return std::move(*forecast);
+    }
+    // Every cell is a run of its own.
+    std::vector<SizeType> edges;
+    core::BranchingStageFn on_cells;
+    if (on_stage) {
+        edges.resize(param_arr.back().size() + 1);
+        std::iota(edges.begin(), edges.end(), SizeType{0});
+        on_cells = [&](SizeType s, std::span<const double> leaves) {
+            on_stage(s, edges, leaves);
+        };
+    }
+    switch (basis) {
+    case core::BranchingBasis::kCircTaylor:
+        return core::generate_bp_circ_taylor(param_arr, dparams, tseg_ffa,
+                                             n_segs_active, nbins, eta, ref_seg,
+                                             use_conservative_tile, on_cells);
+    case core::BranchingBasis::kPolyChebyshev:
         return core::generate_bp_poly_chebyshev(param_arr, dparams, tseg_ffa,
                                                 n_segs_active, nbins, eta,
-                                                ref_seg, on_stage);
+                                                ref_seg, on_cells);
+    case core::BranchingBasis::kPolyTaylor:
+        break;
     }
-    throw std::invalid_argument(
-        fmt::format("Invalid poly_basis ({}) for branching pattern generation",
-                    poly_basis));
+    return core::generate_bp_poly_taylor(param_arr, dparams, tseg_ffa,
+                                         n_segs_active, nbins, eta, ref_seg,
+                                         use_conservative_tile, on_cells);
 }
 
 } // namespace
@@ -540,7 +566,7 @@ BranchingForecast FFAPlanBase::forecast_branching(std::string_view poly_basis,
 BranchingForecast
 detail::simulate_branching_stages(const FFAPlanBase& plan,
                                   std::string_view poly_basis,
-                                  const core::BranchingStageFn& on_stage) {
+                                  const core::BranchingRunFn& on_stage) {
     const auto n_levels = plan.get_n_levels();
     const auto& cfg     = plan.get_config();
     return dispatch_branching(

@@ -69,6 +69,9 @@ the FFA and EP workloads and the comparison tools).
 | Sub-octave chunk splitting, cost-model driven | Each EP chunk pays a fixed FFA initialisation, threshold and tree setup, and `2 · max_drift · f` of frequency overlap at every boundary. Filling one chunk to `max_process_memory_gb` beats splitting octaves. Seed slices are a different lever: they split a chunk's tree, not its FFA, and add no overlap ("Seed slices of a run"). |
 | Padding a non-power-of-two `nsamps` to a power-of-two segment count | Up to 2× FFA cost (2^23 + 1 samples became 2^24). Replaced by equal-length segments (`docs/segments.md`). |
 | An uneven last EP segment (longer or shorter tail) | Breaks the equal-signal assumption the calibrated thresholds rest on. EP truncates to whole segments instead (fewer than 1 / `bseg_brute` of the series; S/N cost about half that). |
+| Sharing one FFA plan between a trial chunk's geometry and its seed-slice forecast, or fusing their two branching simulations | The second simulation was 1.3 % of planning and an FFA plan takes 7 us to build. With the simulation over runs of cells ("Planning under a tight memory limit") both are 3 ms of an 84 ms plan. |
+| Evaluating the planner's trial chunks in parallel | A trial's simulation takes about 0.1 ms (5 ms for a crackle search with very large leaf counts), and GPU jobs plan on one core. |
+| Loading the plan cache once instead of two or three times per command, or building fewer FFA plans per chunk in the CUDA sweep | 2 ms per load, 7 us per plan. |
 
 ### EP on CUDA
 
@@ -87,6 +90,7 @@ the FFA and EP workloads and the comparison tools).
 | Occupancy tuning | Rejected by the portability rule |
 | Writing 3-D `folds_out` for non-direct batches | At production scale (2^25, jerk, 16 runs) all 2219 batches were direct and none non-direct |
 | Hoisting `PruneCUDAImpl` across chunks | Constructor 0.4–1.4 ms per chunk against 90–330 ms of pruning; it also depends on the chunk's grid and steps, so a hoist needs a re-initialise API |
+| Clamping the late archive's score histogram to the level threshold | No use: the first pass already collected in all 527 histogram selections of two searches |
 | Per-chunk CUDA batch ladder (halve only the batch of a chunk whose minimum width does not fit; the planner halves one batch cap for every chunk) | Plans that fit were unchanged, and a circular search that the global ladder took to batch 8 kept 51 of 54 chunks at their default batch. But a lowered chunk stops at the first batch at which its minimum width fits, so it is barely wider than the minimum: a full-band jerk search (2^26 samples, 1.5 GB) planned 191 chunks at batches 4096-32768 against 98 at 4096, and pruned in 37.6 s against 30.0 s (wall 46.1 against 35.8 s); a tighter circular plan had 531 chunks against 110 and planned in 1297 s against 297 s. Narrow chunks repeat the per-chunk setup and the `2 · max_drift · f` overlap. A fix needs the batch and the width chosen together from the search cost (deferred) |
 
 ### EP on CPU
@@ -238,6 +242,36 @@ the FFA and EP workloads and the comparison tools).
   s), 128 against 33,000 in the time domain (0.30 s in both).
   `std::max({a, b, c})` instead of two pairwise calls in the innermost loop
   cost 25%.
+- Late archive of a CUDA EP run, replayed on the device: the replay kept its
+  frontier on the host and copied all leaves and folds both ways at every
+  level, and the recording and the replay allocated their device buffers per
+  level. The frontier now stays in two device buffers that take turns (at most
+  4096 rows; longer replays, or a device without room, pass through the same
+  buffers in batches), and all buffers are kept from run to run. The host still
+  picks the winner of each parent, so ties resolve as before and results are
+  bit-identical. RTX 6000 Ada, EPYC 9654, driver 550.54, CUDA 12.4, 16 runs of
+  128 segments, one chunk, `late_archive_top_k = 64`: sweep 0.83 to 0.58 s
+  (2^25 samples, jerk, 64 bins; 0.44 s without the archive) and 0.99 to 0.45 s
+  (2^24, acceleration, 256 bins; 0.30 s without). Reusing the buffers alone
+  gave 0.74 and 0.89 s. Device allocations fell from about 5000 to 110, and
+  host copies from 2.0 and 6.0 GB to 0.2 and 0.3 GB. At 1024 bins the archive
+  adds 65 MB to the peak instead of 86 MB. The memory model does not count
+  these buffers (at most about 68 MB per worker at 1024 bins): they are left to
+  the reserve.
+- Planning under a tight memory limit: a sweep that has to be replanned to fit
+  evaluates thousands of trial chunks, and 98 % of that time was the branching
+  simulation of each trial, cell by cell over up to 128,000 frequency cells and
+  127 stages. Building the FFA plan took 0.02 %. A branching factor is a
+  non-decreasing step function of frequency, so the simulation now follows runs
+  of cells that branch alike and searches only for the steps. Leaf counts are
+  integers with exact sums; a stage whose sums are too large to be exact is
+  added cell by cell, and a factor within rounding of its next step sends the
+  forecast back to the cell-by-cell simulation, so plans are identical to the
+  last bit. EPYC 9654, one thread, the whole `--plan-only` command: an
+  acceleration search of 85.5M samples at 5-300 Hz under 16 GB (147 chunks)
+  1105 to 5.6 s; a jerk search under 8 GB 10.2 to 0.66 s; a crackle search
+  under 3 GB (945 chunks, up to 22 seed slices) 254 to 7.0 s. A plan that fits
+  at once is unchanged (0.42 s).
 
 ## Deferred, with the reason
 
@@ -301,6 +335,25 @@ synthetic unrelated representatives over 5-720 Hz (T = 5000 s, orders up to
 (6.2 s with the span's early rejection, 3.9 s with the Markov bound before
 it); the index takes 0.19 s for 10^4 and 4.2 s for 10^5, with the same
 flags.
+
+Publishing on one core, measured 2026-12-29 (EPYC 9654; files from an RTX 6000
+Ada, driver 550.54, CUDA 12.4). `loki publish` no longer reduces runs that the
+search already reduced with the same options, when its own cell cap drops
+nothing: the second pass compared every pair and absorbed none. It sorts in
+memory within a quarter of `memory_gb`, and otherwise merges sorted files of
+that size. A reduced file with 57,259 leaves went from 3.30 to 0.56 s; a
+24-leaf file from 0.24 to 0.19 s on a network file system and unchanged on a
+local one. Reading and sorting 4.9 million trials went from 25.5 to 1.95 s.
+
+The dominance test asks how many samples a boxcar must hold, and stops at the
+first width that holds them or that would need more than all of them: 1.64 to
+0.32 us per pair of noise trials, with the same decision on 32 million random
+and near-threshold pairs. A search with 1.7 million final leaves went from 27.7
+to 21.4 s. Vectorizing the evaluation of the samples gained nothing (316 against
+327 ns per pair): the sort and the width loop were the cost.
+
+Transitive grouping is still quadratic for a bright source without a cell cap:
+315,000 of 4.9 million detections took 470 s.
 
 ### Per-run reduction of EP final leaves
 
@@ -1147,8 +1200,19 @@ What keeps it fast:
   signal samples are 1.7 (64 bins) to 1.9 times (256, 1024 bins) faster. A
   whole CPU design (one seed, 4 threads) went from 6.8 to 6.1 s at 64 bins and
   from 18.4 to 14.9 s at 256, and did not gain at 16 (2.5 and 2.6 s).
-- **CPU signal trials in tiles** of 64 per thread (about 3 MB at 1024 bins
-  instead of 3.2 GB of folds).
+- **CPU trials in tiles.** Signal and noise trials are simulated and scored in
+  tiles of 64 per thread, more below 256 bins (2^14 / nbins), so that setting up
+  the scorer does not show. The signal trials need about 3 MB at 1024 bins
+  instead of 3.2 GB of folds. The noise evaluation cannot tile across stages,
+  because the resampling reads the whole previous stage: it runs one parallel
+  region per stage, keeps the survivors as row numbers instead of copying their
+  folds, and each thread touches first the pages it writes. At 8 threads
+  `evaluate()` takes 0.131 s instead of 0.170 at 16 bins, 0.146 instead of 0.182
+  at 64, 0.51 instead of 0.85 at 256 and 0.49 instead of 0.73 at 1024. A whole
+  design takes 0.61 / 1.32 / 2.93 s instead of 0.83 / 1.64 / 3.52 at 16 / 64 /
+  256 bins. On 1 thread `evaluate()` is unchanged within 3 %, and a design takes
+  3.3 s instead of 4.0 at 16 bins and 9.2 instead of 9.8 at 64. Same bits for
+  any thread count (EPYC 9654).
 - **Register scorer.** At 32, 64 and 128 bins one thread scores a `boxcar_glrt`
   trial, fully unrolled, with the prefix sum in registers
   (`RegScorer<128, *>` at 128 bins).
@@ -1164,11 +1228,6 @@ What keeps it fast:
 - **Host bookkeeping.** A 64 × 32 cache-blocked transpose of the signal sample
   avoids set aliasing at 2^15 trials, `pin_shift` scans only the trials above
   the pass's reference, and OpenMP is used only for sets of several blocks.
-
-Open: the CPU `evaluate()` is not tiled. For the same `ntrials` it takes 12 /
-7.2 / 7.7 / 3.7 times as long as the tiled signal simulation at 16 / 64 / 256 /
-1024 bins (2^14 trials, 4 threads), although it simulates only twice as many
-trials (noise and signal).
 
 #### Accuracy
 
@@ -1672,6 +1731,9 @@ at 16-1024 bins, synthetic ones at other S/N, bin counts and targets
 | `__launch_bounds__(256, 1)` on the one-thread scorers | The compiler then doubles their registers (96 to 226 at 64 bins): the timings on an L40 were mixed, and the doubled register use makes the speed depend on the GPU generation. |
 | Passing the noise into the function that loads the fold | The noise is then generated before the loads, whose latency it no longer hides: about 30 % slower on resampled rows. The difference does not show when every trial survives. |
 | A faster prefix sum in the warp scorer | Unrolling it by 8 (kept) gives 6 % at 128 bins, 3 % at 256 and nothing above. Leaving the sum out altogether, which gives wrong scores, saves only 10-20 %. |
+| Keeping the CUDA simulation buffers and their stream for a whole design, with one signal bank for the pin and its challenger at 128 bins and below | A design takes 0.112 / 0.137 / 0.233 / 0.225 / 0.617 s instead of 0.120 / 0.149 / 0.245 / 0.243 / 0.637 at 16 / 64 / 128 / 256 / 1024 bins (3-8 %), bit-identical, with 24-27 allocations instead of 108-115. Not taken: 8-20 ms per design for about 200 more lines and up to 9 MB more peak memory. |
+| Tiles of 64 trials at every bin count in the CPU noise evaluation | Setting up the scorer costs about 1.3 us per tile: `evaluate()` on 1 thread was 22 % slower at 16 bins and 5 % at 64. |
+| Software prefetch of the scattered survivor rows in the CPU noise evaluation | No gain within the scatter on 1 thread (16, 64 and 256 bins). |
 
 ### Circular crackle–jerk validation and greedy late archive
 

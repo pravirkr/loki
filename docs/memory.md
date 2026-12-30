@@ -825,8 +825,8 @@ cap remains a device limit, and this candidate budget applies separately to
 host memory. The raw writer also stages uint64 detection identities (8 bytes
 per write-batch row), included in the host sweep memory estimate.
 
-Postprocessing sorts bounded candidate runs on disk and merges two runs at a
-time. Transitive grouping keeps a union-find node and ordered neighbor indexes
+Postprocessing sorts candidates in memory within a quarter of `memory_gb`, and
+beyond that in files of that size, merged up to 64 at a time. Transitive grouping keeps a union-find node and ordered neighbor indexes
 for each distinct full Taylor track, including nonrepresentatives that may
 bridge components. Exact-track width duplicates share a node; its widest
 recorded duty cycle preserves all possible graph edges. Nodes, both index
@@ -837,6 +837,7 @@ The raw membership column is remapped in bounded batches after transitive
 components are complete, so later bridges cannot leave stale cluster IDs. Exhaustion is an
 explicit error, never a silent candidate cap. HDF5/runtime/allocator overhead
 is additional to accounted buffers. Temporary disk use can exceed the final
-HDF5 size even when raw retention is disabled: the sort keeps 184 bytes per
-detection in two runs at its peak, about 37 GB for 10^8 detections (see
-[Candidate products](candidates.md) for the estimate).
+HDF5 size even when raw retention is disabled: a sort that does not fit in
+memory writes 184 bytes per detection, up to twice that at its peak, about 18
+to 37 GB for 10^8 detections (see [Candidate products](candidates.md) for the
+estimate).

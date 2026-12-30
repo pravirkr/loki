@@ -4,7 +4,6 @@
 #include <bit>
 #include <cmath>
 #include <memory>
-#include <numeric>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -27,6 +26,10 @@
 
 #include "lib/algorithms/ep_memory.hpp"
 #include "lib/common/plans_detail.hpp"
+#include "lib/core/branching.hpp"
+#include "lib/core/chebyshev.hpp"
+#include "lib/core/circular.hpp"
+#include "lib/core/taylor.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/search/prune_mask.hpp"
 
@@ -724,10 +727,18 @@ TEST_CASE("Branching stages per frequency cell give the branching mean",
     const auto mean = plan.forecast_branching("taylor").mean;
     std::vector<double> sums;
     const auto forecast = loki::plans::detail::simulate_branching_stages(
-        plan, "taylor", [&](SizeType s, std::span<const double> w) {
+        plan, "taylor",
+        [&](SizeType s, std::span<const SizeType> edges,
+            std::span<const double> w) {
             CHECK(s == sums.size());
-            CHECK(w.size() == plan.get_param_counts().back().back());
-            sums.push_back(std::accumulate(w.begin(), w.end(), 0.0));
+            REQUIRE(edges.size() == w.size() + 1);
+            CHECK(edges.front() == 0);
+            CHECK(edges.back() == plan.get_param_counts().back().back());
+            double sum = 0.0;
+            for (SizeType r = 0; r < w.size(); ++r) {
+                sum += static_cast<double>(edges[r + 1] - edges[r]) * w[r];
+            }
+            sums.push_back(sum);
         });
     CHECK(forecast.mean == mean);
     REQUIRE(sums.size() == mean.size());
@@ -736,6 +747,66 @@ TEST_CASE("Branching stages per frequency cell give the branching mean",
         CHECK(sums[s] / prev == Catch::Approx(mean[s]).epsilon(1e-12));
         prev = sums[s];
     }
+}
+
+TEST_CASE("Branching over runs of cells equals the cell-by-cell simulation",
+          "[ep_chunking]") {
+    using loki::core::BranchingBasis;
+    constexpr SizeType kSegments = 32;
+    constexpr SizeType kNbins    = 32;
+    constexpr double kTseg       = 4.0;
+    std::vector<double> freqs(400);
+    for (SizeType i = 0; i < freqs.size(); ++i) {
+        freqs[i] = 100.0 + (0.1 * static_cast<double>(i));
+    }
+    const auto check = [&](BranchingBasis basis, std::vector<double> dparams,
+                           bool conservative) {
+        std::vector<std::vector<double>> grid(dparams.size(), {0.0});
+        grid.back() = freqs;
+        std::vector<std::vector<double>> stages;
+        const loki::core::BranchingStageFn on_cells =
+            [&](SizeType, std::span<const double> w) {
+                stages.emplace_back(w.begin(), w.end());
+            };
+        const auto cells =
+            basis == BranchingBasis::kCircTaylor
+                ? loki::core::generate_bp_circ_taylor(grid, dparams, kTseg,
+                                                      kSegments, kNbins, 1.0, 0,
+                                                      conservative, on_cells)
+            : basis == BranchingBasis::kPolyChebyshev
+                ? loki::core::generate_bp_poly_chebyshev(
+                      grid, dparams, kTseg, kSegments, kNbins, 1.0, 0, on_cells)
+                : loki::core::generate_bp_poly_taylor(grid, dparams, kTseg,
+                                                      kSegments, kNbins, 1.0, 0,
+                                                      conservative, on_cells);
+        SizeType n_equal = 0;
+        SizeType n_runs  = 0;
+        const auto runs  = loki::core::simulate_branching_runs(
+            basis, freqs, dparams, kTseg, kSegments, kNbins, 1.0, 0,
+            conservative,
+            [&](SizeType s, std::span<const SizeType> edges,
+                std::span<const double> w) {
+                n_runs = w.size();
+                for (SizeType r = 0; r < w.size(); ++r) {
+                    for (SizeType i = edges[r]; i < edges[r + 1]; ++i) {
+                        n_equal += stages.at(s).at(i) == w[r] ? 1 : 0;
+                    }
+                }
+            });
+        REQUIRE(runs.has_value());
+        CHECK(runs->mean == cells.mean);
+        CHECK(runs->max_children == cells.max_children);
+        CHECK(n_equal == (kSegments - 1) * freqs.size());
+        CHECK(n_runs > 1);
+        CHECK(n_runs < freqs.size());
+    };
+    for (const bool conservative : {false, true}) {
+        check(BranchingBasis::kPolyTaylor, {900.0, 0.01}, conservative);
+        check(BranchingBasis::kPolyTaylor, {400.0, 900.0, 0.01}, conservative);
+        check(BranchingBasis::kCircTaylor, {90.0, 200.0, 400.0, 900.0, 0.01},
+              conservative);
+    }
+    check(BranchingBasis::kPolyChebyshev, {400.0, 900.0, 0.01}, false);
 }
 
 namespace {

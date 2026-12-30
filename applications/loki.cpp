@@ -1299,6 +1299,8 @@ void print_ep_summary(const std::filesystem::path& result_file) {
         std::string top_chunk;
         std::string top_run;
         SizeType top_leaf = 0;
+        // The best leaf is printed only where no candidate table exists.
+        const bool has_table = h5.exist("candidates/snr");
         if (h5.exist("chunks")) {
             const auto chunks = h5.getGroup("chunks");
             for (const auto& chunk_name : chunks.listObjectNames()) {
@@ -1313,15 +1315,24 @@ void print_ep_summary(const std::filesystem::path& result_file) {
                         continue;
                     }
                     ++n_runs;
+                    const auto dset      = run.getDataSet("scores");
+                    const SizeType count = dset.getDimensions().at(0);
+                    n_leaves += count;
+                    if (has_table) {
+                        continue;
+                    }
+                    constexpr SizeType kBatch = 65536;
                     std::vector<float> scores;
-                    run.getDataSet("scores").read(scores);
-                    n_leaves += scores.size();
-                    for (SizeType leaf = 0; leaf < scores.size(); ++leaf) {
-                        if (scores[leaf] > top_score) {
-                            top_score = scores[leaf];
+                    for (SizeType start = 0; start < count; start += kBatch) {
+                        dset.select({start}, {std::min(kBatch, count - start)})
+                            .read(scores);
+                        const auto best = std::ranges::max_element(scores);
+                        if (*best > top_score) {
+                            top_score = *best;
                             top_chunk = chunk_name;
                             top_run   = run_name;
-                            top_leaf  = leaf;
+                            top_leaf  = start + static_cast<SizeType>(
+                                                    best - scores.begin());
                             found     = true;
                         }
                     }
@@ -1331,7 +1342,7 @@ void print_ep_summary(const std::filesystem::path& result_file) {
                               fmt::format("{} ({} leaves)", n_runs, n_leaves));
         }
 
-        if (h5.exist("candidates/snr")) {
+        if (has_table) {
             const auto snr_dset  = h5.getDataSet("candidates/snr");
             const auto dims      = snr_dset.getDimensions();
             const size_t n_cands = dims.empty() ? 0UL : dims[0];

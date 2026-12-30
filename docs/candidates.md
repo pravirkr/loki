@@ -756,14 +756,13 @@ libloki.ffa.FFAFreqSweep.publish_candidates(
 (C++: `pipelines::FFAFreqSweep::publish_candidates`.) A search that fails
 part-way leaves nothing behind.
 
-External S/N sorting uses bounded batches and two-way merging, including when
-raw retention is disabled. Each sorted record is a full 184-byte `Candidate`,
-and the two-way merge rewrites every record about log2(N / 65536) times for N
-detections. Plan the scratch disk (`temporary_directory`, by default beside
-the output) for a peak of roughly the raw spool + 2 x 184 B x N + the final
-file: about 37 GB for 10^8 detections, with several hundred GB written over
-the run. The graph index (or representative index in anchored mode) has an explicit
-memory limit;
+Trials are sorted in memory while they fit a quarter of `memory_gb` (184 bytes
+each, about 1.4 million at 1 GB). Beyond that, sorted files of that size go to
+`temporary_directory` (by default beside the output) and are merged up to 64 at
+a time. Plan that disk for the raw spool, 184 B for each of the N detections
+(up to twice that when there are more than 64 files) and the final file: about
+18 to 37 GB of sort files for 10^8 detections. The graph index (or
+representative index in anchored mode) has an explicit memory limit;
 exhaustion fails without dropping detections or replacing an existing final
 result. The candidate host budget is reserved within the CPU search cap, so it
 must be smaller than `max_process_memory_gb`. CUDA planning still treats the

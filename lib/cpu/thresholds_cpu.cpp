@@ -20,6 +20,7 @@
 #include "loki/detection/score.hpp"
 
 #include "lib/detail/math.hpp"
+#include "lib/detail/utils.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/score_engine.hpp"
 #include "lib/detection/thresholds_engine.hpp"
@@ -119,92 +120,37 @@ public:
                                "ThresholdsCpu::paired_union_audit");
         detail::PairedAuditAccumulator acc(model().branching_pattern, r,
                                            w_terminal, ntrials);
-        const auto n_u       = static_cast<uint32_t>(ntrials);
-        const SizeType nbins = model().nbins;
-        const int nthreads   = m_nthreads;
-        std::vector<float> folds(ntrials * nbins, 0.0F);
-        std::vector<float> generated(ntrials * nbins, 0.0F);
-        std::vector<float> noise(ntrials * nbins, 0.0F);
-        std::vector<float> scores(ntrials, 0.0F);
-
+        Population noise = start_population(seed, 1, ntrials);
+        // Bit 0: alive under base, bit 1: under trial. Both schedules follow
+        // the survivors of either, so the draws are those of evaluate().
         std::vector<uint8_t> alive(ntrials, 3U);
         std::vector<uint32_t> root(ntrials);
         std::iota(root.begin(), root.end(), 0U);
+        std::vector<uint8_t> next_alive(ntrials);
+        std::vector<uint32_t> next_root(ntrials);
+        std::vector<uint32_t> parent(ntrials);
 
-        std::vector<float> next_folds(ntrials * nbins, 0.0F);
-        std::vector<uint8_t> next_alive(ntrials, 0U);
-        std::vector<uint32_t> next_root(ntrials, 0U);
-        std::vector<uint32_t> surv_idx(ntrials, 0U);
-
-        const auto n_items = static_cast<std::int64_t>(ntrials);
-        // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
-#pragma omp parallel for num_threads(nthreads)
-        for (std::int64_t item = 0; item < n_items; ++item) {
-            init_eval_fold(seed, 0U, static_cast<uint32_t>(item),
-                           folds.data() +
-                               (static_cast<SizeType>(item) * nbins));
-        }
-
-        float var_in = 1.0F;
         for (SizeType istage = 0; istage < model().nstages; ++istage) {
-            loki::check_interrupt();
-            const auto stage = static_cast<uint32_t>(istage);
-            // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
-#pragma omp parallel for num_threads(nthreads)
-            for (std::int64_t item = 0; item < n_items; ++item) {
-                const auto trial_u = static_cast<uint32_t>(item);
-                advance_eval_fold(
-                    seed, stage, 0U, trial_u,
-                    folds.data() + (static_cast<SizeType>(item) * nbins),
-                    noise.data() + (static_cast<SizeType>(item) * nbins),
-                    generated.data() + (static_cast<SizeType>(item) * nbins));
-            }
-            const float stdnoise = std::sqrt(var_in + 1.0F);
-            score_folds(generated, scores, ntrials, stdnoise, istage, nthreads);
-
+            advance_population(noise, seed, istage, parent.data());
             const float th0 = base[istage];
             const float th1 = trial[istage];
-            uint32_t k_u    = 0;
+            uint32_t n      = 0;
             for (SizeType i = 0; i < ntrials; ++i) {
-                const float sc     = scores[i];
+                const float sc     = noise.scores[i];
                 const uint8_t pass = static_cast<uint8_t>((sc > th0 ? 1U : 0U) |
                                                           (sc > th1 ? 2U : 0U));
-                const uint8_t bits = static_cast<uint8_t>(alive[i] & pass);
-                alive[i]           = bits;
-                if (bits != 0U) {
-                    surv_idx[k_u++] = static_cast<uint32_t>(i);
+                next_alive[i] = static_cast<uint8_t>(alive[parent[i]] & pass);
+                next_root[i]  = root[parent[i]];
+                if (next_alive[i] != 0U) {
+                    noise.survivors[n++] = static_cast<uint32_t>(i);
                 }
             }
-            const SizeType k = acc.add_stage(istage, alive, root);
-            if (k == 0 || istage + 1 == model().nstages) {
-                break;
-            }
-
-            // Keep one copy of every union survivor in [0, k), refill [k, N)
-            // i.i.d. with keyed streams matching evaluate_impl().
-            for (uint32_t j = 0; j < k_u; ++j) {
-                const uint32_t src = surv_idx[j];
-                std::copy_n(
-                    generated.data() + (static_cast<SizeType>(src) * nbins),
-                    nbins,
-                    next_folds.data() + (static_cast<SizeType>(j) * nbins));
-                next_alive[j] = alive[src];
-                next_root[j]  = root[src];
-            }
-            for (uint32_t j = k_u; j < n_u; ++j) {
-                const uint32_t src =
-                    surv_idx[resampled_slot(seed, stage + 1U, 0U, j, k_u)];
-                std::copy_n(
-                    generated.data() + (static_cast<SizeType>(src) * nbins),
-                    nbins,
-                    next_folds.data() + (static_cast<SizeType>(j) * nbins));
-                next_alive[j] = alive[src];
-                next_root[j]  = root[src];
-            }
-            folds.swap(next_folds);
             alive.swap(next_alive);
             root.swap(next_root);
-            var_in += 1.0F;
+            noise.nsurvivors[0] = n;
+            if (acc.add_stage(istage, alive, root) == 0) {
+                break;
+            }
         }
         return acc.finish();
     }
@@ -216,6 +162,132 @@ public:
     }
 
 private:
+    /// Trials a thread simulates and scores together: few, so that their folds
+    /// stay in its cache, but enough to repay the set-up of the scorer.
+    SizeType tile_trials() const {
+        return std::max<SizeType>(64, (SizeType{1} << 14U) / model().nbins);
+    }
+
+    /// The trials of evaluate(): those of the noise branch, then those of the
+    /// signal branch.
+    struct Population {
+        SizeType ntrials;
+        uint32_t nbranches;
+        utils::UninitVector<float> folds; ///< after the last stage
+        utils::UninitVector<float> next;  ///< written by the stage in progress
+        std::vector<float> scores;
+        /// The trials of every branch that go on, first in its row, and their
+        /// number.
+        std::vector<uint32_t> survivors;
+        std::array<uint32_t, 2> nsurvivors;
+    };
+
+    /// Splits the trials of @p pop over the threads, always in the same way,
+    /// and each share into tiles of one branch. Every thread calls
+    /// @p make_body() once and the result with (branch, first trial, trials)
+    /// for its tiles.
+    template <typename MakeBody>
+    void for_each_tile(const Population& pop, MakeBody&& make_body) const {
+        const SizeType nrows = pop.nbranches * pop.ntrials;
+        const SizeType tile  = tile_trials();
+        // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
+#pragma omp parallel num_threads(m_nthreads)
+        {
+            auto body       = make_body();
+            const auto tid  = static_cast<SizeType>(omp_get_thread_num());
+            const auto nthr = static_cast<SizeType>(omp_get_num_threads());
+            const auto end  = (nrows * (tid + 1)) / nthr;
+            SizeType row    = (nrows * tid) / nthr;
+            while (row < end && !loki::interrupt_requested()) {
+                const SizeType first = row % pop.ntrials;
+                const SizeType n =
+                    std::min({tile, end - row, pop.ntrials - first});
+                body(static_cast<uint32_t>(row / pop.ntrials), first, n);
+                row += n;
+            }
+        }
+        loki::check_interrupt();
+    }
+
+    /// @p ntrials trials per branch before the first stage: all go on.
+    Population start_population(uint64_t eval_seed,
+                                uint32_t nbranches,
+                                SizeType ntrials) const {
+        const SizeType nbins = model().nbins;
+        const SizeType nrows = nbranches * ntrials;
+        const auto ntrials_u = static_cast<uint32_t>(ntrials);
+        Population pop{.ntrials    = ntrials,
+                       .nbranches  = nbranches,
+                       .folds      = utils::UninitVector<float>(nrows * nbins),
+                       .next       = utils::UninitVector<float>(nrows * nbins),
+                       .scores     = std::vector<float>(nrows),
+                       .survivors  = std::vector<uint32_t>(nrows),
+                       .nsurvivors = {ntrials_u, ntrials_u}};
+        for (SizeType row = 0; row < nrows; ++row) {
+            pop.survivors[row] = static_cast<uint32_t>(row % ntrials);
+        }
+        // Every thread touches first the pages it writes in every stage.
+        for_each_tile(pop, [&] {
+            return [&](uint32_t branch, SizeType first, SizeType n) {
+                float* folds =
+                    pop.folds.data() + (((branch * ntrials) + first) * nbins);
+                for (SizeType k = 0; k < n; ++k) {
+                    init_eval_fold(eval_seed, branch,
+                                   static_cast<uint32_t>(first + k),
+                                   folds + (k * nbins));
+                }
+            };
+        });
+        return pop;
+    }
+
+    /// Adds segment @p istage to every trial and scores it. The first trials
+    /// of a branch continue its survivors in order, the others a random one;
+    /// @p parent, unless null, receives the trial that every noise trial
+    /// continues. Every draw comes from a stream keyed on (purpose, stage,
+    /// branch, trial) and every row has one writer, so the result does not
+    /// depend on the threads.
+    void advance_population(Population& pop,
+                            uint64_t eval_seed,
+                            SizeType istage,
+                            uint32_t* parent) const {
+        const SizeType nbins = model().nbins;
+        const SizeType tile  = tile_trials();
+        const auto stage     = static_cast<uint32_t>(istage);
+        const float stdnoise = std::sqrt(static_cast<float>(istage + 2));
+        for_each_tile(pop, [&] {
+            return [&, noise = std::vector<float>(nbins),
+                    trials = std::vector<uint32_t>(tile),
+                    rows   = std::vector<uint32_t>(tile)](
+                       uint32_t branch, SizeType first, SizeType n) mutable {
+                const SizeType base       = branch * pop.ntrials;
+                const uint32_t nsurv      = pop.nsurvivors[branch];
+                const uint32_t* survivors = pop.survivors.data() + base;
+                for (SizeType k = 0; k < n; ++k) {
+                    const auto trial = static_cast<uint32_t>(first + k);
+                    const uint32_t slot =
+                        trial < nsurv ? trial
+                                      : resampled_slot(eval_seed, stage, branch,
+                                                       trial, nsurv);
+                    trials[k] = trial;
+                    rows[k]   = survivors[slot];
+                }
+                if (parent != nullptr && branch == 0) {
+                    std::copy_n(rows.data(), n, parent + first);
+                }
+                const std::span<float> out(
+                    pop.next.data() + ((base + first) * nbins), n * nbins);
+                advance_tile(
+                    eval_seed, stage, branch, std::span(trials).first(n),
+                    std::span(rows).first(n), pop.folds.data() + (base * nbins),
+                    noise.data(), out.data());
+                score_folds(out, std::span(pop.scores).subspan(base + first, n),
+                            n, stdnoise, istage);
+            };
+        });
+        pop.folds.swap(pop.next);
+    }
+
     /// Initial fold for one evaluation trial (shared by evaluate_impl and
     /// run_h1_trials so RNG stream keys and signal bias live in one place).
     void init_eval_fold(uint64_t eval_seed,
@@ -232,42 +304,50 @@ private:
         }
     }
 
-    /// One evaluation stage update for one trial (shared by evaluate_impl and
-    /// run_h1_trials).
-    void advance_eval_fold(uint64_t eval_seed,
-                           uint32_t stage,
-                           uint32_t branch,
-                           uint32_t trial,
-                           const float* in,
-                           float* noise_buf,
-                           float* out) const {
-        auto rng =
-            math::make_keyed_pcg32(eval_seed, 2U, stage, 0U, branch, trial);
-        math::NormalSampler::generate(rng, std::span(noise_buf, model().nbins),
-                                      0.0F, 1.0F);
-        const float scale = (branch == 1U) ? model().bias_snr : 0.0F;
-        for (SizeType j = 0; j < model().nbins; ++j) {
-            out[j] = in[j] + noise_buf[j] + (scale * model().profile[j]);
+    /// Adds segment @p stage to a tile: row k of @p out is trial @p trials[k],
+    /// which continues row @p rows[k] of @p folds. Shared by evaluate_impl and
+    /// run_h1_trials and compiled once, so that both get the same bits.
+    [[gnu::noinline]] void advance_tile(uint64_t eval_seed,
+                                        uint32_t stage,
+                                        uint32_t branch,
+                                        std::span<const uint32_t> trials,
+                                        std::span<const uint32_t> rows,
+                                        const float* folds,
+                                        float* noise,
+                                        float* out) const {
+        const SizeType nbins = model().nbins;
+        const float* profile = model().profile.data();
+        const float scale    = (branch == 1U) ? model().bias_snr : 0.0F;
+        for (SizeType k = 0; k < trials.size(); ++k) {
+            auto rng = math::make_keyed_pcg32(eval_seed, 2U, stage, 0U, branch,
+                                              trials[k]);
+            math::NormalSampler::generate(rng, std::span(noise, nbins), 0.0F,
+                                          1.0F);
+            const float* in = folds + (rows[k] * nbins);
+            float* dst      = out + (k * nbins);
+            for (SizeType j = 0; j < nbins; ++j) {
+                dst[j] = in[j] + noise[j] + (scale * profile[j]);
+            }
         }
     }
 
-    /// Scores @p ntrials folds of stage @p istage.
+    /// Scores @p ntrials folds of stage @p istage on the calling thread.
     void score_folds(std::span<const float> folds,
                      std::span<float> scores,
                      SizeType ntrials,
                      float stdnoise,
-                     SizeType istage,
-                     int nthreads) const {
+                     SizeType istage) const {
         const auto& m = model();
         if (m.score_mode == ScoreMode::kDoubleBoxcarGlrt) {
             m_double_scorer.score_batch(folds, scores, ntrials, stdnoise,
-                                        nthreads);
+                                        /*nthreads=*/1);
         } else if (is_wlse_score_mode(m.score_mode)) {
             m_wlse_scorer.score_batch(folds, scores, ntrials, stdnoise,
-                                      m.stage_tau(istage), nthreads);
+                                      m.stage_tau(istage), /*nthreads=*/1);
         } else {
             detail::snr_boxcar_2d_max_cpu(folds, m.box_score_widths, scores,
-                                          ntrials, m.nbins, stdnoise, nthreads);
+                                          ntrials, m.nbins, stdnoise,
+                                          /*nthreads=*/1);
         }
     }
 
@@ -282,31 +362,34 @@ private:
                            float min_margin,
                            std::vector<float>* margins) const {
         loki::check_interrupt();
-        constexpr SizeType kTile = 64;
-        const SizeType nbins     = model().nbins;
-        const SizeType nstages   = model().nstages;
-        const bool prune         = !thresholds.empty();
-        SizeType survivors       = 0;
-        const SizeType ntiles    = (ntrials + kTile - 1) / kTile;
-        const auto ntiles_s      = static_cast<std::int64_t>(ntiles);
+        const SizeType nbins   = model().nbins;
+        const SizeType nstages = model().nstages;
+        const bool prune       = !thresholds.empty();
+        SizeType survivors     = 0;
+        const SizeType tile    = tile_trials();
+        const SizeType ntiles  = (ntrials + tile - 1) / tile;
+        const auto ntiles_s    = static_cast<std::int64_t>(ntiles);
 
         // NOLINTNEXTLINE(openmp-use-default-none): spans and members captured
 #pragma omp parallel num_threads(m_nthreads) reduction(+ : survivors)
         {
-            std::vector<float> folds(kTile * nbins);
-            std::vector<float> generated(kTile * nbins);
-            std::vector<float> noise(kTile * nbins);
-            std::vector<float> scores(kTile);
-            std::array<uint32_t, kTile> active_trial{};
-            std::array<float, kTile> run_margin{};
+            std::vector<float> folds(tile * nbins);
+            std::vector<float> generated(tile * nbins);
+            std::vector<float> noise(nbins);
+            std::vector<float> scores(tile);
+            std::vector<uint32_t> active_trial(tile);
+            std::vector<float> run_margin(tile);
+            // Trial k of the tile continues in row k.
+            std::vector<uint32_t> rows(tile);
+            std::iota(rows.begin(), rows.end(), 0U);
 
 #pragma omp for schedule(dynamic)
             for (std::int64_t tile_idx = 0; tile_idx < ntiles_s; ++tile_idx) {
                 if (loki::interrupt_requested()) {
                     continue;
                 }
-                const SizeType base = static_cast<SizeType>(tile_idx) * kTile;
-                SizeType n_act      = std::min(kTile, ntrials - base);
+                const SizeType base = static_cast<SizeType>(tile_idx) * tile;
+                SizeType n_act      = std::min(tile, ntrials - base);
                 for (SizeType k = 0; k < n_act; ++k) {
                     const auto trial_u = static_cast<uint32_t>(base + k);
                     active_trial[k]    = trial_u;
@@ -322,17 +405,14 @@ private:
                         break;
                     }
                     const auto stage = static_cast<uint32_t>(istage);
-                    for (SizeType k = 0; k < n_act; ++k) {
-                        advance_eval_fold(eval_seed, stage, 1U, active_trial[k],
-                                          folds.data() + (k * nbins),
-                                          noise.data() + (k * nbins),
-                                          generated.data() + (k * nbins));
-                    }
+                    advance_tile(eval_seed, stage, 1U,
+                                 std::span(active_trial).first(n_act), rows,
+                                 folds.data(), noise.data(), generated.data());
                     const float stdnoise = std::sqrt(var_in + 1.0F);
                     score_folds(
                         std::span<const float>(generated).first(n_act * nbins),
                         std::span<float>(scores).first(n_act), n_act, stdnoise,
-                        istage, /*nthreads=*/1);
+                        istage);
 
                     if (h1_scores != nullptr) {
                         for (SizeType k = 0; k < n_act; ++k) {
@@ -394,109 +474,43 @@ private:
                   detail::NoiseGenealogy* genealogy = nullptr) const {
         detail::check_schedule(thresholds, model().nstages, ntrials,
                                "DynamicThresholdScheme::evaluate");
-        const auto ntrials_u     = static_cast<uint32_t>(ntrials);
-        const SizeType nbins     = model().nbins;
-        const uint32_t branch_hi = h0_only ? 1U : 2U;
-        std::vector<float> folds(branch_hi * ntrials * nbins, 0.0F);
-        std::vector<float> generated(branch_hi * ntrials * nbins, 0.0F);
-        std::vector<float> noise(branch_hi * ntrials * nbins, 0.0F);
-        std::vector<float> scores(branch_hi * ntrials, 0.0F);
-        std::array<uint32_t, 2> n_in = {ntrials_u, ntrials_u};
-        // Slot (of its stage) of every compacted H0 survivor.
-        std::vector<uint32_t> order(genealogy != nullptr ? ntrials : 0);
-        // Every draw comes from a stream keyed on (purpose, stage, branch,
-        // trial), and the survivor compaction below stays serial, so the
-        // states are identical for any thread count.
-        const int nthreads = m_nthreads;
-        const auto n_items = static_cast<std::int64_t>(branch_hi * ntrials);
-
-        // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
-#pragma omp parallel for num_threads(nthreads)
-        for (std::int64_t item = 0; item < n_items; ++item) {
-            const auto branch = static_cast<uint32_t>(item / ntrials_u);
-            const auto trial  = static_cast<uint32_t>(item % ntrials_u);
-            init_eval_fold(eval_seed, branch, trial,
-                           folds.data() +
-                               (static_cast<SizeType>(item) * nbins));
-        }
+        const auto ntrials_u = static_cast<uint32_t>(ntrials);
+        Population pop =
+            start_population(eval_seed, h0_only ? 1U : 2U, ntrials);
 
         std::vector<State> states(model().nstages);
-        State prev   = State::initial();
-        float var_in = 1.0F;
+        State prev = State::initial();
         for (SizeType istage = 0; istage < model().nstages; ++istage) {
-            loki::check_interrupt();
-            const auto stage = static_cast<uint32_t>(istage);
-            // NOLINTNEXTLINE(openmp-use-default-none): clauses cannot name members
-#pragma omp parallel for num_threads(nthreads)
-            for (std::int64_t item = 0; item < n_items; ++item) {
-                const auto branch    = static_cast<uint32_t>(item / ntrials_u);
-                const auto trial     = static_cast<uint32_t>(item % ntrials_u);
-                const uint32_t nsurv = n_in[branch];
-                uint32_t src         = trial;
-                if (trial >= nsurv) {
-                    src =
-                        resampled_slot(eval_seed, stage, branch, trial, nsurv);
-                }
-                if (genealogy != nullptr && istage > 0) {
-                    genealogy->parent[((istage - 1) * ntrials) + trial] =
-                        order[src];
-                }
-                advance_eval_fold(
-                    eval_seed, stage, branch, trial,
-                    folds.data() + (((branch * ntrials) + src) * nbins),
-                    noise.data() + (static_cast<SizeType>(item) * nbins),
-                    generated.data() + (static_cast<SizeType>(item) * nbins));
-            }
-            const float stdnoise = std::sqrt(var_in + 1.0F);
-            for (uint32_t branch = 0; branch < branch_hi; ++branch) {
-                const auto branch_folds = std::span<const float>(
-                    generated.data() + (branch * ntrials * nbins),
-                    ntrials * nbins);
-                const auto branch_scores = std::span<float>(
-                    scores.data() + (branch * ntrials), ntrials);
-                score_folds(branch_folds, branch_scores, ntrials, stdnoise,
-                            istage, nthreads);
-            }
+            advance_population(pop, eval_seed, istage,
+                               genealogy != nullptr && istage > 0
+                                   ? genealogy->parent.data() +
+                                         ((istage - 1) * ntrials)
+                                   : nullptr);
             if (genealogy != nullptr) {
-                std::copy_n(scores.data(), ntrials,
+                std::copy_n(pop.scores.data(), ntrials,
                             genealogy->scores.data() + (istage * ntrials));
             }
-            std::array<uint32_t, 2> counts = {0, h0_only ? ntrials_u : 0U};
-            for (uint32_t branch = 0; branch < branch_hi; ++branch) {
-                const float* branch_scores = scores.data() + (branch * ntrials);
-                uint32_t n                 = 0;
+            for (uint32_t branch = 0; branch < pop.nbranches; ++branch) {
+                const float* scores = pop.scores.data() + (branch * ntrials);
+                uint32_t* survivors = pop.survivors.data() + (branch * ntrials);
+                uint32_t n          = 0;
                 for (uint32_t trial = 0; trial < ntrials_u; ++trial) {
-                    if (branch_scores[trial] > thresholds[istage]) {
-                        const float* src =
-                            generated.data() +
-                            (((branch * ntrials) + trial) * nbins);
-                        float* dst =
-                            folds.data() + (((branch * ntrials) + n) * nbins);
-                        std::copy_n(src, nbins, dst);
-                        if (genealogy != nullptr) {
-                            order[n] = trial;
-                        }
-                        ++n;
+                    if (scores[trial] > thresholds[istage]) {
+                        survivors[n++] = trial;
                     }
                 }
                 // No H0 survivor: keep the best noise trial, counted as one
                 if (branch == 0 && n == 0) {
-                    const auto best = static_cast<uint32_t>(
-                        std::max_element(branch_scores,
-                                         branch_scores + ntrials) -
-                        branch_scores);
-                    std::copy_n(generated.data() + (best * nbins), nbins,
-                                folds.data());
-                    if (genealogy != nullptr) {
-                        order[0] = best;
-                    }
+                    survivors[0] = static_cast<uint32_t>(
+                        std::max_element(scores, scores + ntrials) - scores);
                     n = 1;
                 }
-                counts[branch] = n;
-                n_in[branch]   = n;
+                pop.nsurvivors[branch] = n;
             }
-            const auto ntrials_f = static_cast<float>(ntrials);
-            State const next     = prev.gen_next(
+            // Without the H1 branch its count stays ntrials.
+            const std::array<uint32_t, 2> counts = pop.nsurvivors;
+            const auto ntrials_f                 = static_cast<float>(ntrials);
+            State const next                     = prev.gen_next(
                 thresholds[istage], static_cast<float>(counts[0]) / ntrials_f,
                 static_cast<float>(counts[1]) / ntrials_f,
                 model().branching_pattern[istage]);
@@ -506,7 +520,6 @@ private:
             }
             states[istage] = next;
             prev           = next;
-            var_in += 1.0F;
             if (counts[1] == 0) {
                 break;
             }
