@@ -19,6 +19,7 @@
 #include "lib/cuda/coord_cuda.cuh"
 #include "lib/cuda/ffa_resolve_device.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
+#include "lib/cuda/kadane_gate_device.cuh"
 #include "lib/cuda/types_cuda.cuh"
 #include "lib/detection/glrt_constants.hpp"
 
@@ -225,6 +226,9 @@ struct FreqParents {
 // Final coordinate of traversal position s (see FFAFinalScoreArgs).
 __device__ __forceinline__ uint32_t tile_order(uint32_t s,
                                                const FFAFinalScoreArgs& args) {
+    if (args.survivors != nullptr) {
+        return args.survivors[s];
+    }
     if (args.grid_rows <= 1 || args.tile_rows <= 1) {
         return s;
     }
@@ -1765,6 +1769,20 @@ __device__ __forceinline__ ComplexTypeCUDA merge_c(const ComplexTypeCUDA& tail,
     } else {
         return {tail.real() + real_head, tail.imag() + imag_head};
     }
+}
+
+/// First-pass constants for rows that the scorer multiplies by @p scale.
+inline GateParams gate_params(const FFAFinalScoreArgs& args,
+                              float scale,
+                              uint32_t nbins,
+                              float eta_floor) {
+    // The bound needs a positive threshold; near zero it rejects nothing.
+    return {.on = args.first_pass && args.threshold >= 1.0F,
+            .threshold =
+                static_cast<float>(static_cast<double>(args.threshold) /
+                                   std::sqrt(static_cast<double>(scale))),
+            .eta  = eta_floor,
+            .wmax = args.wmax > 0 ? args.wmax : nbins - 1U};
 }
 
 } // namespace loki::core::detail

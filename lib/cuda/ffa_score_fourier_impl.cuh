@@ -156,7 +156,8 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
     uint32_t ncoords_src,
     uint32_t nbins,
     FFAFinalScoreArgs args,
-    float eta_floor) {
+    float eta_floor,
+    GateParams gate) {
     using Rows                  = FourierRows<kDepth>;
     constexpr bool kTailShift   = FinalParents::kTailShift;
     constexpr uint32_t kNMax    = kChirp ? M / 2 : M;
@@ -344,7 +345,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
                     e_row, e_row + pitch, args.fold_scale, static_cast<int>(n),
                     s_wc, tile_order(p0 + tid, args) * args.nwidths, args,
                     eta_floor);
-            } else {
+            } else if (!gate.on || gate_lane(e_row, e_row + pitch, n, gate)) {
                 score_ev_serial<NW>(e_row, e_row + pitch, args.fold_scale,
                                     static_cast<int>(n), s_wc,
                                     tile_order(p0 + tid, args) * args.nwidths,
@@ -362,7 +363,8 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
                     e_row, e_row + pitch, args.fold_scale, static_cast<int>(n),
                     s_wc, tile_order(p0 + p, args) * args.nwidths, args,
                     lane_id, eta_floor);
-            } else {
+            } else if (!gate.on ||
+                       gate_warp(e_row, e_row + pitch, n, lane_id, gate)) {
                 score_ev_warp<NW>(e_row, e_row + pitch, args.fold_scale,
                                   static_cast<int>(n), s_wc,
                                   tile_order(p0 + p, args) * args.nwidths, args,
@@ -400,13 +402,16 @@ void launch_c2c_cfg(const ComplexTypeCUDA* fold_in,
                           (F * 2 * kNFMax * sizeof(ComplexTypeCUDA)) +
                           Layout::kRowBytes;
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     const SizeType end    = std::min<SizeType>(ncoords_cur, args.profile_end);
     const SizeType nrange = end - args.profile_begin;
     const dim3 grid((nrange + Layout::kProfiles - 1) / Layout::kProfiles);
     kernel<<<grid, FFT::block_dim, smem, stream>>>(
         fold_in, parents, prev_parents, static_cast<uint32_t>(end),
         static_cast<uint32_t>(ncoords_src), static_cast<uint32_t>(nbins), args,
-        loki::detection::detail::kGlrtDefaultEtaFloor);
+        kEtaFloor,
+        gate_params(args, args.fold_scale, static_cast<uint32_t>(nbins),
+                    kEtaFloor));
     cuda_utils::check_last_cuda_error("kernel_final_score_c2c launch failed");
 }
 

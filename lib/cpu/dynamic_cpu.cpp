@@ -27,6 +27,7 @@
 #include "lib/core/taylor.hpp"
 #include "lib/cpu/boxcar_kernels.hpp"
 #include "lib/cpu/lane_fft.hpp"
+#include "lib/cpu/lane_scorer.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/kadane.hpp"
@@ -63,10 +64,15 @@ public:
                    /*multi_stage=*/true,
                    detection::detail::kGlrtDefaultEtaFloor,
                    cfg.get_wlse_priors()),
+          m_lane_scorer(m_nbins, m_widths),
           m_use_kadane(cfg.get_use_boxcar_kadane()),
           m_kadane(cfg.get_boxcar_kadane_biases(), m_nbins),
           m_tile(kEPScoreTile * m_stride),
           m_kadane_idx(kEPScoreTile) {
+        if constexpr (!kComplex) {
+            m_e.resize(m_nbins * kEPScoreTile);
+            m_v.resize(m_nbins * kEPScoreTile);
+        }
         if constexpr (kComplex) {
             m_transform.emplace(m_nbins);
             if (m_use_kadane) {
@@ -80,6 +86,11 @@ public:
 
     /// Boxcar max S/N of m <= kEPScoreTile folds [m][stride].
     void boxcar(const FoldType* folds, SizeType m, float* scores) {
+        if (m_score_mode == detection::ScoreMode::kBoxcarGlrt) {
+            const auto [e, v] = lanes(folds, m);
+            m_lane_scorer.maxima(e, v, m, m_boxcar, scores);
+            return;
+        }
         if constexpr (kComplex) {
             m_transform->inverse(folds, m);
             m_boxcar.score_lanes_max(m_transform->e_lanes(),
@@ -177,11 +188,28 @@ public:
     }
 
 private:
+    /// The (e, v) profiles of m <= kEPScoreTile folds in lane layout.
+    std::pair<const float*, const float*> lanes(const FoldType* folds,
+                                                SizeType m) {
+        if constexpr (kComplex) {
+            m_transform->inverse(folds, m);
+            return {m_transform->e_lanes(), m_transform->v_lanes()};
+        } else {
+            detection::detail::rows_to_lanes(folds, m_nbins, m, m_e.data(),
+                                             m_v.data());
+            return {m_e.data(), m_v.data()};
+        }
+    }
+
     SizeType m_nbins;
     SizeType m_stride;
     std::vector<SizeType> m_widths;
     detection::ScoreMode m_score_mode;
     detection::detail::BoxcarScorer3D m_boxcar;
+    detection::detail::LaneScorer m_lane_scorer; ///< kBoxcarGlrt only
+    // Lane layout of time-domain folds.
+    utils::UninitVector<float> m_e;
+    utils::UninitVector<float> m_v;
     bool m_use_kadane;
     detection::BoxcarKadaneCache m_kadane;
     std::optional<lane_fft::EVTransform> m_transform;

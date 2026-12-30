@@ -31,6 +31,13 @@ namespace loki::core {
 struct FFAFinalScoreArgs {
     const uint32_t* widths{nullptr};
     uint32_t nwidths{0};
+    // Lossless first pass (kadane_gate_device.cuh) in front of the boxcar
+    // scorer: the same output, faster where few profiles pass. Not used for
+    // the double boxcar and for thresholds below 1.
+    bool first_pass{false};
+    // Largest entry of widths, for the first pass; 0: unknown (it then
+    // assumes nbins - 1, which is safe but rejects fewer profiles).
+    uint32_t wmax{0};
     float threshold{0.0F};
     // Multiplies every e and v value before scoring (deferred IRFFT 1/nbins).
     float fold_scale{1.0F};
@@ -59,6 +66,9 @@ struct FFAFinalScoreArgs {
     const ComplexTypeCUDA* bluestein{nullptr};
     detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
     float double_c2{0.0F};
+    // Final profiles to score (FFAParentBound), or null for all of them in
+    // traversal order; the profile range counts entries of this list.
+    const uint32_t* survivors{nullptr};
 };
 
 /**

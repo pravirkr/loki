@@ -2039,3 +2039,144 @@ Do not retry:
     - **Survey sweep 2 (`218–232 Hz`, `N = 64`, clean, `0` overloads, `1.67B` leaves):** the known pulsar stays rank 1 at identical `M_max = 9.72` across all 5 rules (`52 -> 25` clusters for `oup4`/`tuned-0.78`); leaves drop `−7.7 %` (`oup4`), `−10.4 %` (`tuned-0.78`), `−15.2 %` (`ush6`), but exact `expf()` adds `+0.434 ns/leaf` (`3.877 -> 4.311 ns/leaf`, **`+11.2 %`** at `85.4 %` GPU busy), cancelling the `N = 64` leaf cut (`sweep_s` `9.04 -> 9.14 s` `oup4`, `8.89 s` `tuned-0.78` `−1.6 %`, `8.49 s` `ush6` `−6.1 %`).
     - **Overloaded bright-source / unzapped-birdie bands (survey sweep 3, `N = 32`, with a 71–89σ birdie, `222–285` overloads; survey sweep 4, `N = 64`, with a 21.7σ pulsar, `61–81` overloads):** early-stage noise leaves drop `20–30 %`, but once bright-source sidelobes hit the world-tree cap (`rate = 1.0` at late stages), total leaves are cap-dominated (`tuned-0.78`: `+1.4 %` on sweep 4, `+12.6 %` on raw sweep 3; on cleaned sweep 3, `oup4-0.78` increases leaves `+10.5 %` / sweep `+11.8 %` and `ush6` `+13.7 %` / `+16.8 %`, while `tuned-0.78` is `−0.2 %` / `+3.1 %`).
   - **Verdict:** Keep **opt-in only** (not default); beneficial on clean/whitened `nbins >= 256` searches (`−12–18 %` GPU `sweep_s`), neutral at `nbins <= 64`, where the log-sum-exp costs `~0.44 ns/leaf`. Release builds already use the hardware `__expf` (`-use_fast_math`), so a faster exponential is not available there.
+
+### Scoring with fewer evaluations
+
+Measured 2026-12-29 on an EPYC 9654 (CPU rows; AVX-512, 8 threads unless
+stated) and an RTX 6000 Ada (CUDA rows; CUDA 12.4), GCC 12, `Release`,
+simulated series, `ducy_max = 0.3`, threshold 7. "Before" is the release
+without any of the steps of this section. Production searches use
+`wtsp = 1.2`, so it comes first; the default is 1.5.
+
+#### Fewer boxcar windows on the CPU
+
+`ScreenedBank` (`lib/cpu/screened_bank.hpp`) takes, for each width, only the
+largest window sum over all start bins, and evaluates the S/N only for windows
+that can still win (EP) or reach the threshold (FFA). The scores are those of
+`BoxcarScorer3D` bit for bit; the FFA rows of 160 configurations and 24 EP
+result files were identical. Builds without AVX2 and FMA keep the plain
+scorer.
+
+Change of the sweep time against before:
+
+| search | `wtsp = 1.2` | `wtsp = 1.5` |
+|---|---|---|
+| FFA, frequency only, Fourier, 64 bins | -20.5 % | -11.7 % |
+| FFA, frequency only, Fourier, 256 bins | -24.9 % | -14.7 % |
+| FFA, frequency only, time domain, 64 bins | -26.3 % | -13.5 % |
+| FFA, acceleration, Fourier, 256 bins | -37.6 % | -27.4 % |
+| EP, 128 segments, 64 bins (1 thread / 8 threads) | -14.1 / -12.7 % | -8.8 / -8.1 % |
+| EP, 128 segments, 128 bins | -28.0 / -22.5 % | -12.8 / -14.5 % |
+| EP, 128 segments, 256 bins | -41.1 / -37.3 % | -30.6 / -25.4 % |
+
+- At `wtsp = 1.0` the frequency-only FFA sweeps gain 49 % (64 bins) and 61 %
+  (256 bins). Acceleration searches with up to 64 bins or in the time domain
+  spend little time on scoring and gain 0-4 % at `wtsp = 1.5` (1 thread);
+  frequency-only ones gain 9 % at 16 and 13 % at 32 bins.
+- Time per profile for the best score, one core, `wtsp = 1.5`: 168 -> 94 ns at
+  64 bins, 893 -> 403 at 256, 4221 -> 2152 at 1024.
+- EP takes the plain scorer below 64 bins, where nearly every width has a
+  window that can still win. A width that keeps more than an eighth of its
+  start bins is evaluated at all of them, so that many bright profiles do not
+  cost more than with the plain scorer. The sweep times above were measured
+  before these two rules.
+- Both scorers keep parts of the S/N formula behind a compiler barrier
+  (`fixed()`): under `-ffast-math` GCC may otherwise group the same product
+  differently in the two, and the last bit differs.
+
+#### A lossless first pass before the last FFA level is scored
+
+Every profile of the last FFA level first gets a value-only Kadane scan for
+two ranges of the window exposure (`lib/cpu/score_gate.hpp`,
+`lib/cuda/kadane_gate_device.cuh`). A window at the threshold bounds the
+largest biased sum from below, so a profile under that bound, less a proven
+rounding margin, holds none and is dropped; the boxcars score the others. The
+output does not change by a bit, which is why there is no switch: the pass
+runs in every FFA search but those with a threshold below 1 or with the double
+boxcar. On CUDA it also needs the fused kernels (at most 64 widths and 1024
+bins).
+
+CUDA, seconds of the sweep (medians of 6 interleaved rounds, 2^24 samples,
+acceleration, rows identical):
+
+| search | `wtsp = 1.2` | `wtsp = 1.5` |
+|---|---|---|
+| Fourier, 32 bins | 2.064 -> 1.048 | 1.736 -> 1.027 |
+| Fourier, 64 bins | 4.210 -> 0.956 | 2.697 -> 0.963 |
+| Fourier, 256 bins | 12.85 -> 4.614 | 7.377 -> 3.753 |
+| time domain, 64 bins | 3.099 -> 0.504 | 2.046 -> 0.494 |
+
+- At `wtsp = 1.5` also: 16 bins 0.764 -> 0.627 s, 128 bins 4.344 -> 2.388 s,
+  time domain at 256 bins 5.635 -> 2.059 s, jerk 1.006 -> 0.352 s, frequency
+  only 5.060 -> 4.167 s.
+- Up to 64 bins the sweep takes the same time at every `wtsp`. At 256 bins it
+  does not (+23 % at 1.2 against 1.5); the reason was not looked for.
+- Worst case, every profile passes: 0.91-1.01 of the speed before. Real
+  inputs stay far from it: of about 6e8 profiles 269 pass in noise at 64 bins,
+  5.8e5 with a pulse of S/N 200, 1.6e6 with strong RFI; at 256 bins 5.9e7 (9 %)
+  in red noise, where the kernel is still 2.1 times faster.
+- No loss in 27 cells of 7.2e5 to 4.8e7 profiles (16-1024 bins), each with the
+  threshold equal to the profile's own score, half of them with baselines up
+  to 1e4 sigma. The margin assumes FP64 totals in the boxcar scorer: do not
+  replace them by plain FP32 sums.
+
+CPU, change of the sweep time against before, fewer windows alone / with the
+first pass:
+
+| search | `wtsp = 1.2` | `wtsp = 1.5` |
+|---|---|---|
+| frequency only, Fourier, 64 bins | -20.5 / -25.1 % | -11.7 / -14.6 % |
+| frequency only, Fourier, 256 bins | -24.9 / -30.1 % | -14.7 / -17.9 % |
+| frequency only, time domain, 64 bins | -26.3 / -32.1 % | -13.5 / -17.6 % |
+| acceleration, Fourier, 256 bins | -37.6 / -45.2 % | -27.4 / -32.9 % |
+
+#### A bound from the two parents before the last merge (CUDA)
+
+A final profile is the sum of two profiles of the level below, and in
+acceleration and jerk searches 4 to 21 final profiles share a parent.
+`FFAParentBound` (`lib/cuda/ffa_parent_bound_cuda.cuh`) gives each parent one
+float for each of three width ranges; a final profile whose two floats cannot
+reach the threshold is never merged. The others are listed and go through the
+first pass and the boxcars, so the output is unchanged. It needs no memory of
+its own (it uses the free fold buffer) and samples 4096 profiles of every
+chunk to choose its grid, or to leave the bound out where it does not pay. It
+does not run for frequency-only searches (one final profile per parent),
+two-level plans, chunks under 65,536 final profiles, thresholds below 4 or
+Fourier folds that are not a power of two of at least 16 bins.
+
+Seconds of the sweep, medians of 6 interleaved rounds, rows identical:
+
+| search | before | first pass | with the bound |
+|---|---|---|---|
+| Fourier, 64 bins, `wtsp = 1.2` | 4.216 | 0.919 | 0.495 |
+| Fourier, 256 bins, `wtsp = 1.2` | 13.451 | 4.803 | 2.165 |
+| time domain, 64 bins, `wtsp = 1.2` | 3.143 | 0.506 | 0.246 |
+| Fourier, 16 bins, `wtsp = 1.5` | 0.752 | 0.609 | 0.257 |
+| Fourier, 32 bins, `wtsp = 1.5` | 1.784 | 1.002 | 0.516 |
+| Fourier, 64 bins, `wtsp = 1.5` | 2.726 | 0.940 | 0.501 |
+| Fourier, 256 bins, `wtsp = 1.5` | 7.662 | 3.794 | 2.126 |
+| time domain, 64 bins, `wtsp = 1.5` | 2.018 | 0.491 | 0.241 |
+| time domain, 256 bins, `wtsp = 1.5` | 5.633 | 2.042 | 0.755 |
+| Fourier jerk, 64 bins, `wtsp = 1.5` | 1.988 | 0.653 | 0.231 |
+
+- It gains less at low thresholds: at 256 Fourier bins 2.72 s at 6 and 4.00 s
+  at 5 (first pass alone 3.81 and 3.91 s). That last case, 2.2 % slower than
+  the first pass alone, is the worst seen.
+- With a bright pulse, gaps, RFI, red noise or few turns per segment it is 1.07
+  to 2.1 times faster than the first pass alone.
+- No loss in 4.8e8 scores of 24 cases, each against a threshold at most 0.02
+  below the score.
+- The CPU has had its own, simpler bound for longer.
+
+Do not retry (scoring):
+
+| Idea | Why not |
+|---|---|
+| Parent bound of the last FFA level on the CPU with a term per width, or per range of harmonics | Scores 2.49 M instead of 6.82 M profiles at 256 bins and takes 18 % off that sweep, but costs 5.5 % at 64 and 6.4 % at 16 bins. One term below 128 bins still costs 1.6-2.0 %. With quarter-bin shifts: slower than without. Open for a form that is free at few bins. |
+| Faster arc sums in the CPU's time-domain parent bound | -1.5 % (256 bins) and -15.5 % (64) in lane form; -6.0 % to +5.6 % in row form. Memory bound. |
+| The windows-that-can-win boxcar of the CPU in the fused CUDA FFA kernels | 1.39 times faster at 64 bins, 0.98-1.02 at 32, 128 and 256, 0.87 at 16, and not bit-identical. The first pass is faster in every case. |
+| One exposure range instead of two in the first pass from 64 bins | 1.2e4 to 1.1e7 profiles pass instead of about 2e2 to 1.3e3, at about the same time. |
+| Compiling the time-domain CUDA kernels with and without the first pass | Cures +2.4 % at 64 bins with the pass off, which no search uses, for twice the kernels and device code. |
+| Boxcar form of the CUDA parent bound | Slower than the Kadane form in every case but one tie (256 Fourier bins: 3.62 against 2.09 s). |
+| Two slopes instead of three in that bound | 2.64 against 2.40 s at threshold 7, 3.94 against 2.90 at 6 (256 Fourier bins). |
+| Storing the parents instead of merging them twice | 2.2-5.3 GB per chunk against buffers of 0.2-1.7 GB, for the second merge of a few per cent of the profiles. |

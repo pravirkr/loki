@@ -27,6 +27,7 @@
 #include "lib/algorithms/ffa_engine.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/cuda/cuda_utils.cuh"
+#include "lib/cuda/ffa_parent_bound_cuda.cuh"
 #include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/cuda/score_cuda.cuh"
@@ -428,6 +429,7 @@ public:
         }
 
         m_score_parent = in_ptr;
+        m_score_free   = out_ptr;
         m_score_depth  = depth;
         score_final(args, stream);
     }
@@ -462,6 +464,58 @@ public:
         const auto ncoords_prev   = ncoords[last - 1];
         const auto ncoords_src    = ncoords[last - depth];
         const auto nbins          = m_cfg.get_nbins();
+        // Final profiles that their two parents rule out are never merged. A
+        // frequency-only level has as many parents as profiles: no gain.
+        if (args.first_pass && !m_is_freq_only && depth == 2 &&
+            args.profile_begin == 0 && args.profile_end >= ncoords_cur) {
+            const auto base = ws.coords_d.get_raw_ptrs();
+            core::FFAAccelResolveLevel final_level{};
+            if (m_final_computed) {
+                final_level = ws.accel_resolve_level(m_ffa_plan, last);
+            }
+            const core::FFAParentLevels levels{
+                .fold_in      = in_ptr,
+                .fourier      = std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>,
+                .final_level  = m_final_computed ? &final_level : nullptr,
+                .coords_final = base.offset(offsets[last]),
+                .coords_prev  = base.offset(offsets[last - 1]),
+                .ncoords_cur  = static_cast<uint32_t>(ncoords_cur),
+                .ncoords_prev = static_cast<uint32_t>(ncoords_prev),
+                .ncoords_src  = static_cast<uint32_t>(ncoords_src),
+                .nbins        = static_cast<uint32_t>(nbins),
+                .prev_cols    = static_cast<uint32_t>(
+                    m_ffa_plan.get_param_counts()[last - 1].back())};
+            const SizeType free_bytes =
+                required_buffer_size() * sizeof(DeviceFoldT);
+            core::FFAParentBound bound(levels, args, m_score_free, free_bytes,
+                                       stream);
+            if (bound.active()) {
+                for (SizeType i = 0; i < ncoords_cur; i += bound.piece()) {
+                    args.survivors   = bound.list();
+                    args.profile_end = bound.select(static_cast<uint32_t>(i));
+                    launch_final(args, stream);
+                }
+                return;
+            }
+        }
+        launch_final(args, stream);
+    }
+
+    void launch_final(const core::FFAFinalScoreArgs& args,
+                      cudaStream_t stream) {
+        if (args.profile_end == 0) {
+            return;
+        }
+        auto& ws                  = get_workspace();
+        const DeviceFoldT* in_ptr = m_score_parent;
+        const SizeType last       = m_ffa_plan.get_n_levels() - 1;
+        const auto ncoords        = m_ffa_plan.get_ncoords();
+        const auto offsets        = m_ffa_plan.get_ncoords_offsets();
+        const auto ncoords_cur    = ncoords[last];
+        const auto ncoords_prev   = ncoords[last - 1];
+        const auto ncoords_src =
+            ncoords[last - static_cast<SizeType>(m_score_depth)];
+        const auto nbins = m_cfg.get_nbins();
         if constexpr (std::is_same_v<FoldTypeCUDA, float>) {
             if (m_is_freq_only) {
                 const auto base = ws.coords_freq_d.get_raw_ptrs();
@@ -516,6 +570,8 @@ private:
     // Source level of the fused final kernel and its depth, left by the
     // last execute_score.
     const DeviceFoldT* m_score_parent{nullptr};
+    // The other fold buffer: free while the final level is scored.
+    DeviceFoldT* m_score_free{nullptr};
     int m_score_depth{1};
     // Accel: the final level's coordinates were not stored.
     bool m_final_computed{false};

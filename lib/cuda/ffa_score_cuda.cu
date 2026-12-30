@@ -176,7 +176,8 @@ __global__ __launch_bounds__(kSerialProfiles) void kernel_final_score_serial(
     uint32_t ncoords_cur,
     uint32_t nbins,
     FFAFinalScoreArgs args,
-    float eta_floor) {
+    float eta_floor,
+    GateParams gate) {
     extern __shared__ float smem[]; // NOLINT
     __shared__ WidthConsts s_wc;
     const uint32_t pitch = nbins | 1U;
@@ -237,7 +238,9 @@ __global__ __launch_bounds__(kSerialProfiles) void kernel_final_score_serial(
             s_warp + (lane_id * pitch), s_v_warp + (lane_id * pitch), 1.0F,
             static_cast<int>(nbins), s_wc, my_coord * args.nwidths, args,
             eta_floor);
-    } else {
+    } else if (!gate.on ||
+               gate_lane(s_warp + (lane_id * pitch),
+                         s_v_warp + (lane_id * pitch), nbins, gate)) {
         score_ev_serial<NW>(s_warp + (lane_id * pitch),
                             s_v_warp + (lane_id * pitch), 1.0F,
                             static_cast<int>(nbins), s_wc,
@@ -253,7 +256,8 @@ __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
                                         uint32_t ncoords_cur,
                                         uint32_t nbins,
                                         FFAFinalScoreArgs args,
-                                        float eta_floor) {
+                                        float eta_floor,
+                                        GateParams gate) {
     extern __shared__ float smem[]; // NOLINT
     __shared__ WidthConsts s_wc;
     const uint32_t nwarps = blockDim.x / kWarpSize;
@@ -278,7 +282,9 @@ __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
             static_cast<int>(nbins), s_wc,
             tile_order(p0 + warp_id, args) * args.nwidths, args, lane_id,
             eta_floor);
-    } else {
+    } else if (!gate.on ||
+               gate_warp(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
+                         nbins, lane_id, gate)) {
         score_ev_warp<NW>(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
                           args.fold_scale, static_cast<int>(nbins), s_wc,
                           tile_order(p0 + warp_id, args) * args.nwidths, args,
@@ -313,8 +319,9 @@ void launch_final_score_nw(const float* fold_in,
         cuda_utils::prefer_max_shared_carveout(
             kernel_final_score_serial<Src, NW, kDouble>);
         kernel_final_score_serial<Src, NW, kDouble>
-            <<<grid, block, smem, stream>>>(fold_in, src, ncur, nb, args,
-                                            eta_floor);
+            <<<grid, block, smem, stream>>>(
+                fold_in, src, ncur, nb, args, eta_floor,
+                gate_params(args, 1.0F, nb, eta_floor));
         cuda_utils::check_last_cuda_error(
             "kernel_final_score_serial launch failed");
         return;
@@ -331,7 +338,8 @@ void launch_final_score_nw(const float* fold_in,
     cuda_utils::prefer_max_shared_carveout(
         kernel_final_score_warp<Src, NW, kDouble>);
     kernel_final_score_warp<Src, NW, kDouble><<<grid, block, smem, stream>>>(
-        fold_in, src, ncur, nb, args, eta_floor);
+        fold_in, src, ncur, nb, args, eta_floor,
+        gate_params(args, args.fold_scale, nb, eta_floor));
     cuda_utils::check_last_cuda_error("kernel_final_score_warp launch failed");
 }
 

@@ -164,7 +164,14 @@ steps:
 2. inverts each final profile on chip;
 3. writes the real `e` and `v` rows to shared memory;
 4. scores them with the same boxcar scorers as the time-domain path
-   (`ffa_score_device.cuh`).
+   (`ffa_score_device.cuh`), after a lossless first pass that drops the
+   profiles without a window at the threshold (`kadane_gate_device.cuh`).
+
+In acceleration and jerk searches a final profile whose two parents rule out a
+window at the threshold is not even merged: `FFAParentBound`
+(`ffa_parent_bound_cuda.cuh`) lists the others for the kernel. The output is
+the same bit for bit (`docs/performance.md`, "Scoring with fewer
+evaluations").
 
 The host entry points are in `ffa_score_fourier_{,computed_,freq_}cuda.cu`:
 one translation unit per coordinate source, so the template instantiations

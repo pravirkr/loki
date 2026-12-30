@@ -412,6 +412,8 @@ private:
         slot.args = core::FFAFinalScoreArgs{
             .widths     = thrust::raw_pointer_cast(slot.widths_d.data()),
             .nwidths    = static_cast<uint32_t>(dec.widths.size()),
+            .first_pass = true,
+            .wmax       = std::ranges::max(widths_u32),
             .threshold  = static_cast<float>(cfg.get_snr_min()),
             .fold_scale = fold_scale,
             .scores     = thrust::raw_pointer_cast(slot.scores_d.data()),
@@ -535,6 +537,8 @@ private:
             core::FFAFinalScoreArgs args{
                 .widths     = thrust::raw_pointer_cast(m_widths_d.data()),
                 .nwidths    = static_cast<uint32_t>(m_widths_d.size()),
+                .first_pass = true,
+                .wmax       = std::ranges::max(m_widths_u32[region_id]),
                 .threshold  = threshold,
                 .fold_scale = fold_scale,
                 .scores = thrust::raw_pointer_cast(m_slots[0].scores_d.data()),
