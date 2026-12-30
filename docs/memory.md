@@ -830,13 +830,14 @@ host memory. The raw writer also stages uint64 detection identities (8 bytes
 per write-batch row), included in the host sweep memory estimate.
 
 Postprocessing sorts candidates in memory within a quarter of `memory_gb`, and
-beyond that in files of that size, merged up to 64 at a time. Transitive grouping keeps a union-find node and ordered neighbor indexes
-for each distinct full Taylor track, including nonrepresentatives that may
-bridge components. Exact-track width duplicates share a node; its widest
-recorded duty cycle preserves all possible graph edges. Nodes, both index
-trees, final membership remapping and representative vectors have a conservative
-memory charge including allocation growth. No dense pairwise matrix is built.
-Anchored mode charges its representative vector and frequency index instead.
+beyond that in files of that size, merged up to 64 at a time. Transitive
+grouping keeps one node for each distinct full Taylor track, including
+nonrepresentatives that may bridge components, and, once all are known, its
+phases at six times and an ordered index of cells. Exact-track width duplicates
+share a node; its widest recorded duty cycle preserves all possible graph edges.
+Nodes, the index trees and representative vectors have a conservative memory
+charge including allocation growth. No dense pairwise matrix is built.
+Anchored mode charges its representative vector and its index instead.
 The raw membership column is remapped in bounded batches after transitive
 components are complete, so later bridges cannot leave stale cluster IDs. Exhaustion is an
 explicit error, never a silent candidate cap. HDF5/runtime/allocator overhead

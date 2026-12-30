@@ -390,7 +390,7 @@ def test_export_retains_unsigned_ids_and_rejects_malformed_columns(
 
 def test_failed_postprocessing_keeps_the_spool(tmp_path: Path, backend: str) -> None:
     rng = np.random.default_rng(45)
-    n = 8192
+    n = 32768
     samples = rng.normal(size=n).astype(np.float32)
     samples[np.arange(n) % 100 < 5] += 2
     cfg = libloki.configs.FFASearchConfig(

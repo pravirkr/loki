@@ -501,8 +501,8 @@ separate identical derivative tracks differing only in pulse phase.
 Exact derivative-track duplicates are compressed in the neighbor index, while
 all their raw detections and membership counts are preserved. The strongest
 trial supplies the representative; the widest recorded duty cycle supplies
-the union of that track's possible neighbor edges. A later weaker, wider trial
-therefore triggers another neighbor query. This compression exactly preserves
+the union of that track's possible neighbor edges. The graph is built once
+every trial is known. This compression exactly preserves
 the full per-width graph; it does not discard weaker widths before clustering.
 EP inputs that already retain only the winning width use the same interface.
 

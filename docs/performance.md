@@ -405,8 +405,18 @@ and near-threshold pairs. A search with 1.7 million final leaves went from 27.7
 to 21.4 s. Vectorizing the evaluation of the samples gained nothing (316 against
 327 ns per pair): the sort and the width loop were the cost.
 
-Transitive grouping is still quadratic for a bright source without a cell cap:
-315,000 of 4.9 million detections took 470 s.
+Transitive grouping builds its graph once all tracks are known (2026-12-30, EPYC
+9654, one core; lists of an S/N 80 pulsar from an RTX 6000 Ada). The phase
+difference of a linked pair spans at most the link limit, so the phases that the
+two tracks gain from the start of the observation to any later time differ by no
+more. In cells of that phase at six times, the neighbors of a track are in its
+own cell or an adjacent one, for every search order. Without a cell cap, 150,000
+acceleration trials went from 339 to 0.33 s, 100,000 jerk trials from 384 to
+0.42 s and 200,000 crackle trials from 1452 to 2.2 s, with the same clusters;
+4.9 million acceleration trials take 22 s. Ordinary lists take as long as before.
+Cells of frequency and its first derivative stay quadratic from jerk up: 77 s
+against 1.2 s for 200,000 trials. The charge per distinct track went from 3,968
+to 1,680 bytes (measured peak 1,136).
 
 ### Per-run reduction of EP final leaves
 

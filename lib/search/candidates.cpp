@@ -242,13 +242,37 @@ bool within_dominance(std::span<double> dphi,
     return snr <= scale * dominance_ratio(dphi, w);
 }
 
-/// Frequency reach of a link of phase span @p span over @p tobs. The phase
-/// difference on [-1, 1] has p'(0) = delta_f * Tobs / 2, and Bernstein's
-/// inequality at the midpoint bounds |p'(0)| by degree * span / 2, so every
-/// linkable track lies within |delta_f| <= degree * span / Tobs, even when
-/// higher derivatives cancel the endpoint phase. 1 % slack covers rounding.
-double link_reach(double span, double tobs) {
-    return 1.01 * static_cast<double>(kPhaseDegree) * span / tobs;
+using TrackPhases = std::array<double, kPhaseDegree>;
+/// Times at which tracks are sampled, in units of tobs / 2 from the midpoint of
+/// the observation. With its start at -1 they bound every term of a track.
+constexpr TrackPhases kTrackTimes{1, 0, -0.5, 0.5, -0.875, 0.875};
+
+/// Phase, in cycles, that the track of @p c gains from the midpoint of the
+/// observation to time @p t after it.
+double phase_at(const Candidate& c, double t) {
+    double phase = 0;
+    for (std::size_t k = c.derivatives.size(); k > 0; --k) {
+        phase = (phase + c.derivatives[k - 1]) * t / static_cast<double>(k);
+    }
+    return phase;
+}
+
+/// Phase that the track of @p c gains from the start of the observation to
+/// each of kTrackTimes; the first is the end. The difference of two tracks
+/// gains no more than its span, whatever the shape of the tracks.
+TrackPhases phase_advances(const Candidate& c, double tobs) {
+    auto advances = kTrackTimes;
+    for (double& x : advances) {
+        x = phase_at(c, x * tobs / 2) - phase_at(c, -tobs / 2);
+    }
+    return advances;
+}
+
+/// Largest difference in phase advance, for advances up to @p largest, of
+/// tracks whose phase difference spans at most @p span, with room for the
+/// rounding of both.
+double advance_reach(double span, double largest) {
+    return (1.01 * span) + (1e-12 * std::abs(largest));
 }
 
 /// Span (max - min) over [-1, 1] of the phase difference between the tracks
@@ -814,13 +838,13 @@ std::uint64_t CandidateClusterer::append(const Candidate& c) {
     std::uint64_t match = std::numeric_limits<std::uint64_t>::max();
     if (m_options.cluster) {
         // min(duty_a,duty_b) <= duty_c, including the phase-cycle floor,
-        // making this a conservative prefilter for every Taylor order.
-        const double reach = link_reach(
+        // making this a conservative prefilter.
+        const double advance = phase_advances(c, m_tobs)[0];
+        const double reach   = advance_reach(
             std::max(m_options.radius * c.duty_cycle(), m_options.phase_radius),
-            m_tobs);
-        const auto end = m_index.upper_bound(c.derivatives[0] + reach);
-        for (auto it = m_index.lower_bound(c.derivatives[0] - reach); it != end;
-             ++it) {
+            advance);
+        const auto end = m_index.upper_bound(advance + reach);
+        for (auto it = m_index.lower_bound(advance - reach); it != end; ++it) {
             if (it->second >= match) {
                 continue;
             }
@@ -871,33 +895,14 @@ std::uint64_t CandidateClusterer::append(const Candidate& c) {
     const auto id = static_cast<std::uint64_t>(clusters.size());
     clusters.push_back(CandidateCluster{.representative = c});
     if (m_options.cluster) {
-        m_index.emplace(c.derivatives[0], id);
+        m_index.emplace(phase_advances(c, m_tobs)[0], id);
     }
     return id;
 }
 
-std::uint64_t CandidateClusterer::root(std::uint64_t node) {
-    while (m_nodes[node].parent != node) {
-        m_nodes[node].parent = m_nodes[m_nodes[node].parent].parent;
-        node                 = m_nodes[node].parent;
-    }
-    return node;
-}
-
 std::uint64_t CandidateClusterer::append_transitive(const Candidate& c) {
-    const auto found   = m_tracks.find(c.derivatives);
-    std::uint64_t node = 0;
-    if (found != m_tracks.end()) {
-        node = found->second;
-        ++m_nodes[root(node)].member_count;
-        if (c.duty_cycle() <= m_nodes[node].duty) {
-            return node;
-        }
-        // Identical tracks are a clique. Their widest trial covers the union
-        // of their neighbor sets under the narrower-duty link rule. Expanding
-        // this envelope must discover NEW edges even when the score is weaker.
-        m_nodes[node].duty = c.duty_cycle();
-    } else {
+    const auto found = m_tracks.find(c.derivatives);
+    if (found == m_tracks.end()) {
         const double required = static_cast<double>(m_nodes.size() + 1) *
                                 static_cast<double>(kBytesPerNode);
         if (required > m_memory_gb * utils::kBytesPerGB / 2) {
@@ -924,67 +929,139 @@ std::uint64_t CandidateClusterer::append_transitive(const Candidate& c) {
                 m_options.memory_gb, m_nodes.size() + 1,
                 format_memory_gb(need_now)));
         }
-        node = static_cast<std::uint64_t>(m_nodes.size());
-        m_nodes.push_back(
-            Node{.representative = c, .duty = c.duty_cycle(), .parent = node});
+        const auto node = static_cast<std::uint64_t>(m_nodes.size());
+        m_nodes.push_back(Node{.representative = c, .duty = c.duty_cycle()});
         m_tracks.emplace(c.derivatives, node);
-        m_index.emplace(c.derivatives[0], node);
+        return node;
     }
-    // Every matching track is within this frequency interval (link_reach).
-    const double reach = link_reach(
-        std::max(m_options.phase_radius, m_options.radius * m_nodes[node].duty),
-        m_tobs);
-    const auto end = m_index.upper_bound(c.derivatives[0] + reach);
-    for (auto it = m_index.lower_bound(c.derivatives[0] - reach); it != end;
-         ++it) {
-        const auto other = it->second;
-        auto a           = root(node);
-        auto b           = root(other);
-        if (a == b) {
-            continue;
-        }
-        const double limit =
-            std::max(m_options.phase_radius,
-                     m_options.radius *
-                         std::min(m_nodes[node].duty, m_nodes[other].duty));
-        if (phase_span(c, m_nodes[other].representative, m_tobs, 1.0, limit) >
-            limit) {
-            continue;
-        }
-        // Inputs are globally sorted. The earliest root is the strongest
-        // ORIGINAL physical trial, including deterministic tie breakers.
-        if (a > b) {
-            std::swap(a, b);
-        }
-        m_nodes[b].parent = a;
-        m_nodes[a].member_count += m_nodes[b].member_count;
-    }
-    return node;
+    // Identical tracks are a clique. Their widest trial covers the union of
+    // their neighbor sets under the narrower-duty link rule.
+    auto& node = m_nodes[found->second];
+    ++node.member_count;
+    node.duty = std::max(node.duty, c.duty_cycle());
+    return found->second;
 }
 
 void CandidateClusterer::finish_transitive() {
-    m_remap.resize(m_nodes.size());
+    m_tracks.clear();
+    // In cells as wide as the phase advances of linked tracks can differ, the
+    // neighbors of a track are in its own cell or an adjacent one.
+    std::vector<TrackPhases> phases(m_nodes.size());
+    double duty    = 0;
+    double largest = 0; // phase advance, in cycles
     for (std::size_t i = 0; i < m_nodes.size(); ++i) {
-        if (root(i) == i) {
-            m_remap[i] = clusters.size();
-            clusters.push_back(
-                CandidateCluster{.representative = m_nodes[i].representative,
-                                 .member_count   = m_nodes[i].member_count});
+        phases[i] = phase_advances(m_nodes[i].representative, m_tobs);
+        duty      = std::max(duty, m_nodes[i].duty);
+        for (const double advance : phases[i]) {
+            largest = std::max(largest, std::abs(advance));
         }
     }
+    const double width = advance_reach(
+        std::max(m_options.phase_radius, m_options.radius * duty), largest);
+    if (!utils::is_finite(width)) {
+        throw std::invalid_argument("phase-track coefficients overflow");
+    }
+    using Cell         = TrackPhases; // in whole widths
+    const auto cell_of = [&](std::size_t node) {
+        Cell cell = phases[node];
+        for (double& x : cell) {
+            x = std::floor(x / width);
+        }
+        return cell;
+    };
+    std::map<Cell, std::vector<std::uint64_t>> cells;
     for (std::size_t i = 0; i < m_nodes.size(); ++i) {
-        m_remap[i]    = m_remap[root(i)];
-        auto& cluster = clusters[m_remap[i]];
-        cluster.phase_extent =
-            std::max(cluster.phase_extent,
-                     phase_span(cluster.representative,
-                                m_nodes[i].representative, m_tobs));
+        cells[cell_of(i)].push_back(i);
+    }
+    // Flood fill from each track not yet in a cluster. Inputs are globally
+    // sorted, so that track is the strongest original trial of its cluster,
+    // including deterministic tie breakers. Tracks leave their cell as they
+    // join, so none is compared again.
+    std::vector<std::uint64_t> pending;
+    std::size_t visited = 0;
+    for (std::size_t first = 0; first < m_nodes.size(); ++first) {
+        if (m_nodes[first].cluster != kNoCluster) {
+            continue;
+        }
+        const auto id          = static_cast<std::uint64_t>(clusters.size());
+        m_nodes[first].cluster = id;
+        clusters.push_back(
+            CandidateCluster{.representative = m_nodes[first].representative,
+                             .member_count   = 0});
+        pending.push_back(first);
+        while (!pending.empty()) {
+            if (visited++ % 1024 == 0) {
+                loki::check_interrupt();
+            }
+            const auto node = pending.back();
+            pending.pop_back();
+            const auto& a = m_nodes[node];
+            clusters[id].member_count += a.member_count;
+            clusters[id].phase_extent =
+                std::max(clusters[id].phase_extent,
+                         phase_span(clusters[id].representative,
+                                    a.representative, m_tobs));
+            const Cell center = cell_of(node);
+            const auto linked = [&](std::uint64_t other) {
+                const auto& weak   = m_nodes[std::max(node, other)];
+                const auto& strong = m_nodes[std::min(node, other)];
+                const double limit = std::max(
+                    m_options.phase_radius,
+                    m_options.radius * std::min(weak.duty, strong.duty));
+                double low  = 0;
+                double high = 0;
+                for (std::size_t k = 0; k < center.size(); ++k) {
+                    const double x = phases[node][k] - phases[other][k];
+                    low            = std::min(low, x);
+                    high           = std::max(high, x);
+                }
+                return high - low <= advance_reach(limit, largest) &&
+                       phase_span(weak.representative, strong.representative,
+                                  m_tobs, 1.0, limit) <= limit;
+            };
+            Cell corner = center;
+            for (double& x : corner) {
+                x -= 1;
+            }
+            // Cells in key order, skipping to the next one in reach.
+            for (auto it = cells.lower_bound(corner); it != cells.end();) {
+                const Cell& key = it->first;
+                std::size_t k   = 0;
+                while (k < key.size() && std::abs(key[k] - center[k]) <= 1) {
+                    ++k;
+                }
+                if (k < key.size()) {
+                    if (k == 0 && key[k] > center[k]) {
+                        break;
+                    }
+                    Cell next = corner;
+                    std::copy_n(key.begin(), k, next.begin());
+                    if (key[k] > center[k]) {
+                        next[k - 1] += 1;
+                    }
+                    it = cells.lower_bound(next);
+                    continue;
+                }
+                std::erase_if(it->second, [&](std::uint64_t other) {
+                    if (m_nodes[other].cluster != kNoCluster) {
+                        return true;
+                    }
+                    if (!linked(other)) {
+                        return false;
+                    }
+                    m_nodes[other].cluster = id;
+                    pending.push_back(other);
+                    return true;
+                });
+                it = it->second.empty() ? cells.erase(it) : std::next(it);
+            }
+        }
     }
 }
 
 std::uint64_t CandidateClusterer::cluster_id(std::uint64_t provisional) const {
     return m_options.cluster && m_options.grouping == "transitive"
-               ? m_remap.at(provisional)
+               ? m_nodes.at(provisional).cluster
                : provisional;
 }
 
