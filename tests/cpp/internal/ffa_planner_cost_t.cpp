@@ -63,12 +63,6 @@ double modelled_cost(const FFARegionPlanner<FoldType>& planner,
     return cost;
 }
 
-double sweep_budget_gb(double max_memory_gb) {
-    const double input_gb = static_cast<double>(kNsamps) * 2.0 * sizeof(float) /
-                            loki::utils::kBytesPerGB;
-    return detail::effective_memory_limit_gb(max_memory_gb) - input_gb;
-}
-
 // Chunks run from the top of each region down; their nominal ranges tile the
 // region list exactly.
 template <typename FoldType>
@@ -112,12 +106,12 @@ TEST_CASE("FFARegionPlanner CPU: cost-model chunks tile the regions and fit "
                 const FFARegionPlanner<ComplexType> planner(cfg);
                 check_covers_regions(planner, true);
                 CHECK(planner.get_stats().get_freq_sweep_memory_usage() <=
-                      sweep_budget_gb(mem_gb) + 1.0e-6);
+                      detail::effective_memory_limit_gb(mem_gb) + 1.0e-6);
             } else {
                 const FFARegionPlanner<float> planner(cfg);
                 check_covers_regions(planner, true);
                 CHECK(planner.get_stats().get_freq_sweep_memory_usage() <=
-                      sweep_budget_gb(mem_gb) + 1.0e-6);
+                      detail::effective_memory_limit_gb(mem_gb) + 1.0e-6);
             }
         }
     }

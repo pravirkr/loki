@@ -535,14 +535,8 @@ private:
         // process memory limit.
         const auto max_memory_gb = m_base_cfg.get_max_process_memory_gb();
         // Reserve headroom for what the memory model does not cover.
-        double effective_limit_gb =
+        const double effective_limit_gb =
             detail::effective_memory_limit_gb(max_memory_gb);
-        if (!m_use_gpu) {
-            const double input_gb =
-                static_cast<double>(m_base_cfg.get_nsamps()) * 2.0 *
-                static_cast<double>(sizeof(float)) / utils::kBytesPerGB;
-            effective_limit_gb -= input_gb;
-        }
         if (effective_limit_gb <= 0.0) {
             throw std::runtime_error(fmt::format(
                 "FFARegionPlanner: max_process_memory_gb ({:.2f} GB) must "

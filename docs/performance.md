@@ -310,6 +310,19 @@ RTX 6000 Ada.
   ones. The progress bars use counts the host already has and cost nothing
   measurable (16-run EP search, medians of 12: 568 against 567-576 ms at 64
   bins, 459 against 455-461 ms at 256; scatter 4-11 ms).
+- The input series counts once in the plan of a CPU FFA sweep. It was part of
+  the modelled memory and also taken off the limit, so a search of 2^27 samples
+  gave away 1 GB. Only plans that the limit binds change, to fewer and wider
+  chunks. Of 48 acceleration searches (2^25 samples, 24 pulsars, 0.8 to 1.25
+  times the pulsar's frequency, 100 m/s^2 either way, time and Fourier, wtsp
+  1.2), 5 move at 8 GB and 19 at 4 GB (3430 to 2576 chunks in all 48); the two
+  largest, near 160 Hz at 4 GB, take 283 instead of 419 s (time) and 514
+  instead of 673 s (Fourier), 8 threads. S/N of injected pulsars in the
+  searches that move: -0.06 +- 0.08 (these 24), -0.04 +- 0.03 (153 more, of
+  other pulsars; mean S/N 9.5, median change 0; single pulsars move by up to
+  1.4 either way with the trial grid). The peak memory of six searches at their
+  limit (2^25 and 2^27 samples) is at most 0.02 GB above the plan and at least
+  0.5 GB below the limit.
 
 ## Deferred, with the reason
 

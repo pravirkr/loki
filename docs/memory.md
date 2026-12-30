@@ -325,7 +325,7 @@ by the maximum of each term over the chunks:
 | brute fold | phase-run table (time domain, and Fourier plans above `nbins_min_lossy_bf`, which fold in time and transform), three times the runs while it is built; or phasor table (Fourier), see `estimate_brutefold_table_bytes` |
 | scratch | `nthreads * cpu_ffa_thread_scratch_bytes(plan)` + `cpu_hit_buffer_bytes(plan)` + the phase-step table (`cpu_phase_step_table_bytes`, the largest chunk's) |
 | extra | write staging and the `max_passing_candidates` accumulator (12 B per candidate) |
-| inputs | `ts_e`, `ts_v` |
+| inputs | `ts_e`, `ts_v`: counted here, once, and not taken off the limit |
 
 `FFARegionStats::get_scratch_memory_usage()` (`scratch_memory_usage` in
 Python) is the scratch term; the sweep logs it on its "peak memory" line.
@@ -343,9 +343,10 @@ Python) is the scratch term; the sweep logs it on its "peak memory" line.
   held at once, which exceeded the plan by up to 7.8 GB.
 - **Per-thread scratch.** `cpu_ffa_thread_scratch_bytes` is an explicit upper
   bound on what one thread allocates: the largest of the cone bands (the cone
-  budget, `kCpuConeScratchBytes` = 2 MiB or `LOKI_CONE_SCRATCH_KB`; three
-  budgets for time-domain bands, whose segment prefix sums may be shared), the
-  fused or plain brute fold (prefix sums of `bseg_brute` samples), and the
+  budget, `kCpuConeScratchBytes` = 2 MiB or `LOKI_CONE_SCRATCH_KB`; two
+  budgets for bands that start from the time series, whose segment prefix sums
+  may be shared), the fused or plain brute fold (prefix sums of `bseg_brute`
+  samples, at most eight segments), and the
   fused final level (tile and parent rows), plus the boxcar scorer and the
   lane FFT. Its terms mirror the allocations in `kernels_cpu.cpp`,
   `ffa_cpu.cpp`, `boxcar_kernels.hpp` and `lane_fft_cpu.cpp`; change them
