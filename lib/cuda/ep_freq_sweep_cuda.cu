@@ -37,6 +37,7 @@
 #include "lib/cuda/types_cuda.cuh"
 #include "lib/cuda/workspace_cuda.cuh"
 #include "lib/detail/nvtx.hpp"
+#include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/pipelines/ep_freq_sweep_engine.hpp"
@@ -316,6 +317,9 @@ public:
                 std::max(sweep_transient, chunk.ffa_transient_bytes);
         }
 
+        // One bar over the chunks; a single chunk shows its own bars instead.
+        progress::ProgressTracker bar("Pruning chunks", nchunks,
+                                      m_show_progress && nchunks > 1);
         for (const auto& group : algorithms::detail::ep_chunk_groups(
                  std::span<const algorithms::EPChunkConfig>(chunk_cfgs))) {
             const SizeType kBatchSize = group.batch_size;
@@ -432,11 +436,13 @@ public:
                     chunk_ep.set_injection_truth(&*m_truth);
                 }
                 chunk_ep.execute_device(tmp_dir, chunk_prefix);
+                bar.set_progress(i + 1);
             }
             cuda_utils::check_cuda_call(
                 cudaStreamSynchronize(stream),
                 "EPFreqSweep: chunk group synchronization failed");
         }
+        bar.mark_as_completed();
 
         const auto total_runtime = sweep_timer.stop();
 
