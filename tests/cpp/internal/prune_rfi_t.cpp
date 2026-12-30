@@ -404,11 +404,14 @@ TEST_CASE("EPMultiPass masks and harvests on CUDA as on the CPU",
     }
     using loki::algorithms::EPMultiPassFourier;
     // A pulsar near 143 Hz: harvested from level 4, under a mask elsewhere.
-    const auto cfg          = loki::test::seed_slice_config(/*nparams=*/2,
-                                                            /*fourier=*/true,
-                                                            /*nthreads=*/1);
-    const auto [ts_e, ts_v] = loki::test::seed_slice_series(cfg);
-    const auto thresholds   = loki::test::seed_slice_thresholds(cfg);
+    const auto cfg = loki::test::seed_slice_config(/*nparams=*/2,
+                                                   /*fourier=*/true,
+                                                   /*nthreads=*/1);
+    // Clang 17 cannot capture a structured binding with OpenMP on.
+    const auto series     = loki::test::seed_slice_series(cfg);
+    const auto& ts_e      = series.first;
+    const auto& ts_v      = series.second;
+    const auto thresholds = loki::test::seed_slice_thresholds(cfg);
     PruneRFIConfig rfi;
     rfi.pulsar_mask = {ParamWindow{.f_lo = 150.0, .f_hi = 151.0}};
     rfi.harvest_scheme.assign(thresholds.size(), 14.0F);

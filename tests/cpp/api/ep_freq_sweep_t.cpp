@@ -795,7 +795,10 @@ TEST_CASE("EPFreqSweep with the Kadane score runs on the plan of the boxcars",
         return make_test_cfg(4.0, 140.0, 142.0, /*n_threads=*/1,
                              /*use_fourier=*/true, kadane);
     };
-    auto [ts_e, ts_v] = make_noise_series(make(true).get_nsamps());
+    // Clang 17 cannot capture a structured binding with OpenMP on.
+    auto series      = make_noise_series(make(true).get_nsamps());
+    auto& ts_e       = series.first;
+    const auto& ts_v = series.second;
     for (SizeType i = 0; i < ts_e.size(); ++i) {
         if (std::fmod(static_cast<double>(i) * 64e-6 * 141.0, 1.0) < 0.05) {
             ts_e[i] += 0.4F;
