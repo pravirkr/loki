@@ -16,6 +16,10 @@
 
 #include "lib/cuda/types_cuda.cuh"
 
+namespace loki::search::detail {
+struct PeakCells;
+} // namespace loki::search::detail
+
 namespace loki::memory {
 
 // Helper structure to represent the two contiguous segments
@@ -160,6 +164,11 @@ public:
     void finalize_in_place_update();
     /// @brief Advance read consumed counter
     void consume_read(SizeType n);
+
+    /// Drops the leaves of the write region that lie far below a brighter one
+    /// in the cells around them.
+    void prune_below_peaks(const search::detail::PeakCells& cells,
+                           cudaStream_t stream);
 
     /// @brief Free slots of the write region: a batch with at most this many
     /// survivors takes add_batch_scattered's fast path.
@@ -329,13 +338,19 @@ private:
 
     /**
      * @brief Prune write region by threshold with in-place update.
-     * @param mode The prune mode to use
-     * @return The threshold used
+     * @param threshold The threshold to use
+     */
+    void prune_on_overload(float threshold, cudaStream_t stream);
+
+    /**
+     * @brief Keep the slots of the write region whose value is at least
+     * @p minimum, in place.
      *
      * Single-pass approach: safely compacts in-place because write never
      * overtakes read (write_logical ≤ read_logical always holds).
      */
-    void prune_on_overload(float threshold, cudaStream_t stream);
+    template <typename T>
+    void keep_from(const T* values, T minimum, cudaStream_t stream);
 
     void validate_circular_buffer_state();
 };

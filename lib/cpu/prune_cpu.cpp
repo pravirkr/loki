@@ -43,6 +43,7 @@
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
+#include "lib/search/peak_floor.hpp"
 #include "lib/search/prune_mask.hpp"
 #include "lib/search/slice_scratch.hpp"
 #include "lib/utils/workspace_impl.hpp"
@@ -780,6 +781,16 @@ private:
             std::is_same_v<FoldType, ComplexType>);
     }
 
+    /// Drops the weak leaves around a bright source from the write region.
+    void apply_peak_floor(float threshold, float score_max) {
+        const auto cells = search::detail::make_peak_cells(
+            m_cfg, m_poly_basis, threshold, score_max,
+            m_snail_scheme.get_coord(m_prune_level).second);
+        if (cells) {
+            get_workspace().world_tree.prune_below_peaks(*cells);
+        }
+    }
+
     void execute_iteration(std::span<const FoldType> ffa_fold,
                            const std::filesystem::path& log_file) {
         if (m_prune_complete) {
@@ -819,6 +830,7 @@ private:
                 m_prune_level, world_tree.get_n_overloads() - n_overloads);
         }
 
+        apply_peak_floor(threshold, stats.score_max);
         // Finalize: make new region active, defragment for contiguous access.
         world_tree.finalize_in_place_update();
 
@@ -1095,6 +1107,10 @@ private:
                     prune_ws.branched_indices, n_leaves_passing,
                     tree_report_span);
             } else {
+                if (n_leaves_passing > world_tree.get_space_left()) {
+                    // This may already make the room that a trim would.
+                    apply_peak_floor(threshold, stats.score_max);
+                }
                 current_threshold = world_tree.add_batch_scattered(
                     prune_ws.branched_leaves, prune_ws.branched_folds,
                     prune_ws.branched_scores, prune_ws.branched_indices,

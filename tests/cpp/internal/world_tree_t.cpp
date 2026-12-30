@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <numeric>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_template_test_macros.hpp>
@@ -10,6 +11,8 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "loki/common/types.hpp"
+
+#include "lib/search/peak_floor.hpp"
 
 using loki::ComplexType;
 using loki::SizeType;
@@ -323,4 +326,60 @@ TEST_CASE("WorldTree drops a batch when unread parents fill the tree",
     REQUIRE(tree.add_batch_scattered(leaves, folds, scores, indices, kThreshold,
                                      6, 0.5) == kThreshold);
     REQUIRE(tree.get_size() == 0);
+}
+
+TEST_CASE("WorldTree drops the leaves far below a brighter neighbour",
+          "[world_tree]") {
+    // Cells of 1 Hz by 1 m/s^2; only scores from 15 up set a floor.
+    const loki::search::detail::PeakCells cells{
+        .inv_df = 1.0, .inv_da = 1.0, .min_score = 15.0F};
+    struct Row {
+        double freq;
+        double accel;
+        float score;
+        bool kept;
+    };
+    const std::vector<Row> rows{
+        {100.5, 0.0, 100.0F, true},
+        {100.5, 0.2, 71.0F, true},   // above 0.7 of the peak of its cell
+        {101.5, -1.0, 60.0F, false}, // the next cell in both
+        {102.5, -1.0, 45.0F, true},  // above 0.7 of 60, though 60 is dropped
+        {102.5, -1.0, 41.0F, false},
+        {100.5, 2.0, 8.0F, true}, // two cells away in acceleration
+        {300.5, 0.0, 14.0F, true},
+        {300.5, 0.0, 8.0F, true}, // 14 is too weak for a floor
+    };
+    WorldTree<float> tree(/*capacity=*/16, /*nparams=*/2, /*nbins=*/4,
+                          /*max_batch_size=*/8);
+    const auto stride = tree.get_leaves_stride();
+    std::vector<double> leaves(rows.size() * stride, 0.0);
+    std::vector<float> scores;
+    std::vector<std::pair<float, double>> expected; // score, frequency
+    for (SizeType i = 0; i < rows.size(); ++i) {
+        leaves[i * stride]       = rows[i].accel;
+        leaves[(i * stride) + 6] = rows[i].freq;
+        scores.push_back(rows[i].score);
+        if (rows[i].kept) {
+            expected.emplace_back(rows[i].score, rows[i].freq);
+        }
+    }
+    const std::vector<float> folds(rows.size() * tree.get_folds_stride());
+    std::vector<SizeType> identity(rows.size());
+    std::iota(identity.begin(), identity.end(), SizeType{0});
+    tree.prepare_in_place_update();
+    REQUIRE(tree.add_batch_scattered(leaves, folds, scores, identity, 0.0F,
+                                     rows.size(), 0.5) == 0.0F);
+    tree.prune_below_peaks(cells);
+    REQUIRE(tree.get_n_overloads() == 0);
+    tree.finalize_in_place_update();
+    // Leaves from the end fill the gaps, with all their values.
+    const auto kept_scores = tree.get_scores_circular_view().first;
+    const auto kept_leaves = tree.get_leaves_circular_view().first;
+    std::vector<std::pair<float, double>> kept;
+    for (SizeType i = 0; i < kept_scores.size(); ++i) {
+        kept.emplace_back(kept_scores[i], kept_leaves[(i * stride) + 6]);
+    }
+    std::ranges::sort(kept);
+    std::ranges::sort(expected);
+    REQUIRE(kept == expected);
 }

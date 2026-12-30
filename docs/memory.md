@@ -586,7 +586,10 @@ keeps the upper half of the pool. A larger fraction keeps more of the best
 survivors but leaves less room, so the next overflow comes sooner: a trim
 costs one pass over the tree, and the trim work per surviving leaf grows like
 1 / (1 - fraction). At 1 the tree stays full after a trim and nearly every
-later batch trims it again. `level_stats.n_overloads` counts the overflowing
+later batch trims it again. In acceleration and jerk searches a bright
+source rarely gets that far: leaves below 0.7 of the peak score around it are
+dropped first ("Pruning floor around a bright source" in
+`docs/performance.md`). `level_stats.n_overloads` counts the overflowing
 batches of each stage. Logs and the CLI print
 `max_sugg` and the forecast populations as powers of two (`2^21.3`); the
 cache and the Python stats keep the exact counts.
@@ -673,8 +676,9 @@ levels. The batch ladder still runs when no chunk fits at all. Each run then pru
 K sequential slices of frequency cells (every acceleration) over the same FFA
 output, and writes one merged result. Each subtree descends from one seed and
 every lookup goes to the whole FFA output, so the slices' final leaves are
-those of one prune, unless the tree overflows or an early harvest widens the
-mask (a harvest can then record another leaf of the same source). The slices
+those of one prune, unless the tree overflows, an early harvest widens the
+mask (a harvest can then record another leaf of the same source), or a slice
+ends next to a bright source: its floor stops at the edge. The slices
 run in frequency order, so a harvest masks its cells only in the slices after
 it: the earlier slices have already run, where one prune of all seeds masks
 them at every later level.

@@ -53,6 +53,7 @@
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
+#include "lib/search/peak_floor.hpp"
 #include "lib/search/prune_mask.hpp"
 #include "lib/search/slice_scratch.hpp"
 
@@ -1764,6 +1765,17 @@ private:
         }
     }
 
+    /// Drops the weak leaves around a bright source from the write region.
+    void
+    apply_peak_floor(float threshold, float score_max, cudaStream_t stream) {
+        const auto cells = search::detail::make_peak_cells(
+            m_cfg, m_poly_basis, threshold, score_max,
+            m_snail_scheme.get_coord(m_prune_level).second);
+        if (cells) {
+            get_workspace().world_tree.prune_below_peaks(*cells, stream);
+        }
+    }
+
     void execute_iteration(cuda::std::span<const FoldTypeCUDA> ffa_fold,
                            cudaStream_t stream) {
         if (m_prune_complete) {
@@ -1823,6 +1835,7 @@ private:
             }
         }
 
+        apply_peak_floor(threshold, stats.score_max, stream);
         // Finalize: make new region active, defragment for contiguous access.
         world_tree.finalize_in_place_update();
 
@@ -3009,6 +3022,10 @@ private:
                     cuda_utils::as_span(prune_ws.filtered_mask_d),
                     cuda_utils::as_span(prune_ws.passing_indices_d),
                     n_leaves_batch, stream);
+                if (n_leaves_passing > world_tree.get_space_left()) {
+                    // This may already make the room that a trim would.
+                    apply_peak_floor(threshold, stats.score_max, stream);
+                }
                 current_threshold = world_tree.prepare_scored_batch(
                     cuda_utils::as_span(prune_ws.branched_scores_d),
                     cuda_utils::as_span(prune_ws.passing_indices_d),

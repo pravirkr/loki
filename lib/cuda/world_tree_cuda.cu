@@ -23,6 +23,7 @@
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/search/peak_floor.hpp"
 
 namespace loki::memory {
 namespace {
@@ -38,21 +39,21 @@ get_phys_idx_device(uint32_t logical, uint32_t start, uint32_t capacity) {
     return (logical < to_end) ? start + logical : logical - to_end;
 }
 
-struct KeepPredicate {
-    const float* __restrict__ scores;
+template <typename T> struct KeepPredicate {
+    const T* __restrict__ values;
     uint32_t start;
     uint32_t capacity;
-    float threshold;
+    T minimum;
 
     __host__ __device__ bool operator()(uint32_t logical_idx) const {
         const uint32_t phys_idx =
             get_phys_idx_device(logical_idx, start, capacity);
-        return scores[phys_idx] >= threshold;
+        return values[phys_idx] >= minimum;
     }
 };
 
-struct NotKeepPredicate {
-    KeepPredicate inner;
+template <typename T> struct NotKeepPredicate {
+    KeepPredicate<T> inner;
     __host__ __device__ bool operator()(uint32_t i) const { return !inner(i); }
 };
 
@@ -80,6 +81,84 @@ struct DirectDropPredicate {
         return flags[logical_idx] == 0U;
     }
 };
+
+constexpr uint32_t kNoPeak = 0xFFFFFFFFU;
+
+// Hash table with the best of the bright leaves of each cell. It has more
+// slots than the tree has leaves, so a search always ends at a free one.
+struct PeakTable {
+    const double* __restrict__ leaves;
+    const float* __restrict__ scores;
+    volatile uint32_t* slots; // physical index of a leaf, or kNoPeak
+    uint32_t n_slots;
+    uint32_t start;
+    uint32_t capacity;
+    uint32_t n_leaves;
+    SizeType stride;
+    SizeType nparams;
+    search::detail::PeakCells cells;
+
+    __device__ uint64_t key(uint32_t leaf) const {
+        return cells.key(leaves + (leaf * stride), nparams);
+    }
+
+    // The slot of a cell and the leaf in it, or a free slot and kNoPeak.
+    __device__ uint32_t find(uint64_t cell, uint32_t& leaf) const {
+        // MurmurHash3's 64-bit finalizer
+        uint64_t h    = (cell ^ (cell >> 33U)) * 0xff51afd7ed558ccdULL;
+        h             = (h ^ (h >> 33U)) * 0xc4ceb9fe1a85ec53ULL;
+        uint32_t slot = static_cast<uint32_t>(((h >> 32U) * n_slots) >> 32U);
+        for (;; slot = (slot + 1 == n_slots) ? 0 : slot + 1) {
+            leaf = slots[slot];
+            if (leaf == kNoPeak || key(leaf) == cell) {
+                return slot;
+            }
+        }
+    }
+};
+
+__global__ void kernel_find_peaks(PeakTable table) {
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (i >= table.n_leaves) {
+        return;
+    }
+    const uint32_t leaf = get_phys_idx_device(i, table.start, table.capacity);
+    const float score   = table.scores[leaf];
+    if (score < table.cells.min_score) {
+        return;
+    }
+    const uint64_t cell = table.key(leaf);
+    for (;;) {
+        uint32_t best       = kNoPeak;
+        const uint32_t slot = table.find(cell, best);
+        if ((best != kNoPeak && table.scores[best] >= score) ||
+            atomicCAS(const_cast<uint32_t*>(table.slots) + slot, best, leaf) ==
+                best) {
+            return;
+        }
+    }
+}
+
+// Flags the leaves to keep, by physical index.
+__global__ void kernel_flag_above_peaks(PeakTable table,
+                                        uint8_t* __restrict__ flags) {
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (i >= table.n_leaves) {
+        return;
+    }
+    const uint32_t leaf = get_phys_idx_device(i, table.start, table.capacity);
+    const uint64_t cell = table.key(leaf);
+    float peak          = std::numeric_limits<float>::lowest();
+    for (uint32_t j = 0; j < 9; ++j) {
+        uint32_t best = kNoPeak;
+        table.find(search::detail::PeakCells::neighbour(cell, j), best);
+        if (best != kNoPeak) {
+            peak = fmaxf(peak, table.scores[best]);
+        }
+    }
+    flags[leaf] = static_cast<uint8_t>(
+        table.scores[leaf] >= search::detail::PeakCells::kFraction * peak);
+}
 
 // Warp-per-row kernel (for most workloads)
 // Multi-warp per-row kernel (for large workloads)
@@ -1132,9 +1211,47 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void WorldTreeCUDA<FoldTypeCUDA>::prune_on_overload(float threshold,
                                                     cudaStream_t stream) {
     ++m_overload_count;
-    error_check::check(
-        m_is_updating,
-        "WorldTreeCUDA: prune_on_overload only allowed during updates");
+    keep_from(thrust::raw_pointer_cast(m_scores.data()), threshold, stream);
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void WorldTreeCUDA<FoldTypeCUDA>::prune_below_peaks(
+    const search::detail::PeakCells& cells, cudaStream_t stream) {
+    if (m_size == 0) {
+        return; // the first batch of a level overflowed: nothing stored yet
+    }
+    // Table and flags sit in buffers that only a trim uses.
+    auto* const slots = reinterpret_cast<uint32_t*>(
+        thrust::raw_pointer_cast(m_scratch_scores.data()));
+    auto* const flags = thrust::raw_pointer_cast(m_scratch_mask.data());
+    const PeakTable table{
+        .leaves   = thrust::raw_pointer_cast(m_leaves.data()),
+        .scores   = thrust::raw_pointer_cast(m_scores.data()),
+        .slots    = slots,
+        .n_slots  = static_cast<uint32_t>(m_scratch_scores.size()),
+        .start    = static_cast<uint32_t>(get_current_start_idx()),
+        .capacity = static_cast<uint32_t>(m_capacity),
+        .n_leaves = static_cast<uint32_t>(m_size),
+        .stride   = m_leaves_stride,
+        .nparams  = m_nparams,
+        .cells    = cells};
+    cuda_utils::check_cuda_call(
+        cudaMemsetAsync(slots, 0xFF, table.n_slots * sizeof(uint32_t), stream),
+        "WorldTreeCUDA: peak table reset failed");
+    const auto grid = static_cast<unsigned int>((m_size + 255) / 256);
+    kernel_find_peaks<<<grid, 256, 0, stream>>>(table);
+    kernel_flag_above_peaks<<<grid, 256, 0, stream>>>(table, flags);
+    cuda_utils::check_last_cuda_error("WorldTreeCUDA: peak kernels failed");
+    keep_from(flags, uint8_t{1}, stream);
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+template <typename T>
+void WorldTreeCUDA<FoldTypeCUDA>::keep_from(const T* values,
+                                            T minimum,
+                                            cudaStream_t stream) {
+    error_check::check(m_is_updating,
+                       "WorldTreeCUDA: pruning only allowed during updates");
 
     error_check::check_less_equal(
         m_size, m_capacity,
@@ -1149,11 +1266,11 @@ void WorldTreeCUDA<FoldTypeCUDA>::prune_on_overload(float threshold,
 
     auto begin = thrust::make_counting_iterator<uint32_t>(0);
     auto end   = begin + static_cast<uint32_t>(m_size);
-    KeepPredicate keep_pred{.scores = thrust::raw_pointer_cast(m_scores.data()),
-                            .start  = static_cast<uint32_t>(start_idx),
-                            .capacity  = static_cast<uint32_t>(m_capacity),
-                            .threshold = threshold};
-    NotKeepPredicate not_keep_pred{.inner = keep_pred};
+    KeepPredicate<T> keep_pred{.values   = values,
+                               .start    = static_cast<uint32_t>(start_idx),
+                               .capacity = static_cast<uint32_t>(m_capacity),
+                               .minimum  = minimum};
+    NotKeepPredicate<T> not_keep_pred{.inner = keep_pred};
     // Count how many elements survive. This defines our 'Keep Zone' [0, kept).
     const uint32_t kept =
         thrust::count_if(thrust::cuda::par.on(stream), begin, end, keep_pred);
@@ -1197,9 +1314,8 @@ void WorldTreeCUDA<FoldTypeCUDA>::prune_on_overload(float threshold,
     m_size       = kept;
     m_write_head = get_circular_index(kept, start_idx, m_capacity);
 
-    error_check::check_less_equal(
-        m_size, m_capacity,
-        "WorldTreeCUDA: Invalid size after prune_on_overload");
+    error_check::check_less_equal(m_size, m_capacity,
+                                  "WorldTreeCUDA: Invalid size after pruning");
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>

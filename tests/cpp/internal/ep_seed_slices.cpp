@@ -189,7 +189,7 @@ search::PulsarSearchConfig seed_slice_config(SizeType nparams,
 }
 
 std::pair<std::vector<float>, std::vector<float>>
-seed_slice_series(const search::PulsarSearchConfig& cfg) {
+seed_slice_series(const search::PulsarSearchConfig& cfg, float amplitude) {
     const auto nsamps = cfg.get_nsamps();
     const auto tsamp  = cfg.get_tsamp();
     std::vector<float> ts_e(nsamps);
@@ -200,7 +200,7 @@ seed_slice_series(const search::PulsarSearchConfig& cfg) {
     for (SizeType i = 0; i < nsamps; ++i) {
         const double t     = static_cast<double>(i) * tsamp;
         const double phase = (t * kFreq) - std::floor(t * kFreq);
-        ts_e[i]            = noise(rng) + (phase < 0.05 ? 0.6F : 0.0F);
+        ts_e[i]            = noise(rng) + (phase < 0.05 ? amplitude : 0.0F);
     }
     return {std::move(ts_e), std::move(ts_v)};
 }

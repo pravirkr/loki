@@ -634,7 +634,8 @@ TEST_CASE("CPU EPMultiPassTime WLSE impulsive veto matches GLRT after "
     REQUIRE(nsegments >= 5);
     // Negative thresholds keep every non-vetoed leaf so GLRT and WLSE carry
     // the exact same tree; impulsive_veto and harvest must therefore behave
-    // identically on raw M_max even immediately after a mid-run ascend.
+    // identically on raw M_max even immediately after a mid-run ascend. The
+    // Chebyshev basis has no floor around a bright source, which WLSE lacks.
     const std::vector<float> thresholds(nsegments - 1, -10.0F);
     const std::vector<SizeType> ref_segs{nsegments / 2};
     const std::vector<SizeType> ascend_levels{2U};
@@ -653,12 +654,12 @@ TEST_CASE("CPU EPMultiPassTime WLSE impulsive veto matches GLRT after "
 
     algorithms::EPMultiPassTime ep_glrt(cfg_glrt, thresholds, std::nullopt,
                                         ref_segs, ascend_levels, 1U << 15U, 256,
-                                        "taylor", false, rfi);
+                                        "chebyshev", false, rfi);
     ep_glrt.execute(ts_e, ts_v, dir.path, "glrt_veto");
 
     algorithms::EPMultiPassTime ep_wlse(cfg_wlse, thresholds, std::nullopt,
                                         ref_segs, ascend_levels, 1U << 15U, 256,
-                                        "taylor", false, rfi);
+                                        "chebyshev", false, rfi);
     ep_wlse.execute(ts_e, ts_v, dir.path, "wlse_veto");
 
     const auto glrt_path =

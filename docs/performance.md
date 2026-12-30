@@ -864,6 +864,62 @@ it doubled the forecast and took 341 s. With `use_conservative_tile` the
 forecast still runs twice, because the threshold pattern has always been
 simulated without that tile and only the bound follows it.
 
+#### Pruning floor around a bright source
+
+A bright source keeps every trial near it above the threshold, and its leaves
+overflow the tree. At the end of a level, leaves below 0.7 of the peak score
+in the 3 x 3 cells of frequency and acceleration around them are dropped
+(`lib/search/peak_floor.hpp`). A cell is half a turn wide over the time covered
+so far. Only peaks of at least 10 and 1.5 times the threshold count. The same is
+done within a level when a batch does not fit, before the tree is trimmed. The
+floor has no setting. It applies to acceleration and jerk searches in the Taylor
+basis, on the CPU and CUDA; circular searches, the Chebyshev basis and the
+`boxcar_wlse_*` modes prune as before. On CUDA it uses the buffers of the trim, so
+it needs no memory.
+
+Measured 2026-12-30 (RTX 6000 Ada, EPYC 9654, driver 550.54, CUDA 12.4; wtsp
+1.2, 128 segments, 16 or 32 runs, medians of 1-2):
+
+| Case | Score | Sweep, s | Overloads |
+|---|---|---|---|
+| Cluster A, accel 358-386 Hz, S/N 87 | Kadane | 9.70 to 1.91 | 21 to 0 |
+| | boxcars | 16.16 to 3.15 | 22 to 0 |
+| Cluster A, accel 179-184 Hz, S/N 179 | Kadane | 8.15 to 1.21 | 119 to 0 |
+| Cluster A, jerk 361-414 Hz, S/N 47 | Kadane | 38.7 to 7.36 | 119 to 0 |
+| Cluster A, jerk 742-1000 Hz, S/N 39 | Kadane | 58.8 to 25.7 | 113 to 10 |
+| Cluster B, jerk, 2^24 samples, S/N 19 | Kadane | 8.11 to 2.06 | 49 to 0 |
+| | boxcars | 19.4 to 4.66 | 45 to 0 |
+| Cluster B, jerk, 2^25 samples, S/N 22 | Kadane | 12.6 to 3.05 | 60 to 0 |
+| CPU, 8 threads, simulated accel, S/N 94 | Kadane | 8.06 to 1.59 | 139 to 0 |
+| CPU, 8 threads, simulated jerk, S/N 27 | Kadane | 11.2 to 2.78 | 168 to 0 |
+| CPU, 8 threads, simulated accel, S/N 30 | boxcars | 6.24 to 1.78 | 2 to 0 |
+| CPU, 8 threads, 4 simulated jerk series that still overflow, S/N 30 and 100 | Kadane | 12.2 to 10.2 (mean; 1.04 to 1.7 times faster) | 212-282 to 15-120 |
+
+The known pulsars kept their S/N, width, frequency and runs; the weakest of them
+gained runs. With Kadane, 593 instead of 270 of 1420 simulated weak pulsars
+(S/N 7.5-15) were found next to a bright one of S/N 30, 100 or 300; 10 were lost,
+all within 50 turns of it. The bright one was found in every run it was found in
+before. The boxcars found 176 instead of 56 of 440. With the same thresholds, CPU
+and CUDA keep the same leaves to 2 per level, and their final S/N agree within
+6e-7. Both fill the slots of the dropped leaves from the end of the region: on
+the CPU, moving the whole region up instead made two of the four series that
+still overflow 9 and 12 % slower than without a floor.
+
+Searches without a bright source launch nothing. Acceleration searches of cluster B and
+of another field take as long as before (12.9, 4.5, 8.5 and 28.3 s, all within
+1 %). In a search of 0.37 s with a pulsar of S/N 12, the floor costs about 10 ms.
+Overloaded chunks took 27-35 % of the sweep time on these cluster fields. Not
+tested: the Chebyshev basis, and weak pulsars in circular searches.
+
+| Variant | Result |
+|---|---|
+| Peak of 1.5 times the threshold alone | Fires on noise at early levels: 40 % fewer runs find a pulsar without a bright source |
+| Floor at 0.85 of the peak | The bright pulsar loses runs (590 to 583) and up to 0.19 in S/N |
+| Floor at 0.5 of the peak | Many overloads remain |
+| Cells of 4 turns (accel, jerk) | Weak pulsars up to about 200 turns away are lost |
+| Only when the tree is 25 % full | Slower, and finds fewer weak pulsars |
+| Harvesting at its default floor instead | Finds 87 of 200 weak pulsars next to S/N 100 (21 without), but loses the bright one in 10 of 10 series; a real pulsar of S/N 87 came out at 14.5 |
+
 #### Default harvest floor (`harvest_min_snr = 40`)
 
 Harvesting is a failsafe that keeps a dominating source out of the tree,

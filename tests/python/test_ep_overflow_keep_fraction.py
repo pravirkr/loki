@@ -106,6 +106,7 @@ def _run(
     *,
     ts_e: np.ndarray | None = None,
     thresholds: list[float] = THRESHOLDS,
+    poly_basis: str = "taylor",
 ) -> dict[str, np.ndarray]:
     if ts_e is None:
         ts_e = _series()
@@ -116,6 +117,7 @@ def _run(
         ref_segs=[ANCHOR],
         max_sugg=max_sugg,
         batch_size=64,
+        poly_basis=poly_basis,
         show_progress=False,
         backend=backend,
     )
@@ -174,26 +176,24 @@ def _weak_best(out: dict[str, np.ndarray]) -> float:
 
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_one_median_trim_can_lose_a_weak_pulsar(tmp_path: Path, backend: str) -> None:
-    max_sugg = 16384
+    max_sugg = 20480
     kept = {0.5: 0, 0.9: 0}
     for seed in range(1, 6):
         ts_e = _two_pulsars(seed)
-        full = _run(
-            tmp_path, 0.5, 2**20, backend, ts_e=ts_e, thresholds=RISING_THRESHOLDS
-        )
+        # In the Taylor basis the floor around the bright pulsar prevents the
+        # overflow.
+        kwargs = {
+            "ts_e": ts_e,
+            "thresholds": RISING_THRESHOLDS,
+            "poly_basis": "chebyshev",
+        }
+        full = _run(tmp_path, 0.5, 2**20, backend, **kwargs)
         assert full["level_stats"]["n_overloads"].sum() == 0
         best = _weak_best(full)
         assert best > 0
         found = {}
         for keep_fraction in kept:
-            out = _run(
-                tmp_path,
-                keep_fraction,
-                max_sugg,
-                backend,
-                ts_e=ts_e,
-                thresholds=RISING_THRESHOLDS,
-            )
+            out = _run(tmp_path, keep_fraction, max_sugg, backend, **kwargs)
             assert out["level_stats"]["n_overloads"].sum() > 0
             found[keep_fraction] = _weak_best(out) == best
             kept[keep_fraction] += found[keep_fraction]

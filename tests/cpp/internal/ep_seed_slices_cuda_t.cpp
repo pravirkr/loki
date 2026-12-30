@@ -300,14 +300,16 @@ TEST_CASE("CUDA EP sweep: seed slices are exact under a pulsar mask",
     for (SizeType level = 4; level <= n_levels; ++level) {
         harvest.harvest_scheme[level - 1] = 14.0F;
     }
-    harvest.harvest_mask_ntiles = 2.0;
-    const auto harvested        = chunk.run(1, harvest);
+    harvest.harvest_mask_ntiles     = 2.0;
+    const auto [bright_e, bright_v] = loki::test::seed_slice_series(cfg, 0.6F);
+    SharedChunk<ComplexTypeCUDA> bright(cfg, bright_e, bright_v);
+    const auto harvested = bright.run(1, harvest);
     REQUIRE(harvested.front().n_harvested_total > 0);
     for (const SizeType spill :
          {loki::search::detail::slice_spill_rows(), SizeType{0}}) {
         CAPTURE(spill);
         const loki::test::SpillRowsGuard spill_guard(spill);
-        const auto sliced = chunk.run(n_freq, harvest);
+        const auto sliced = bright.run(n_freq, harvest);
         REQUIRE(sliced.size() == harvested.size());
         for (SizeType r = 0; r < harvested.size(); ++r) {
             CHECK(sliced[r].n_harvested_total ==

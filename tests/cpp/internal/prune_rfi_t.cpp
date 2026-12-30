@@ -408,7 +408,7 @@ TEST_CASE("EPMultiPass masks and harvests on CUDA as on the CPU",
                                                    /*fourier=*/true,
                                                    /*nthreads=*/1);
     // Clang 17 cannot capture a structured binding with OpenMP on.
-    const auto series     = loki::test::seed_slice_series(cfg);
+    const auto series     = loki::test::seed_slice_series(cfg, 0.6F);
     const auto& ts_e      = series.first;
     const auto& ts_v      = series.second;
     const auto thresholds = loki::test::seed_slice_thresholds(cfg);

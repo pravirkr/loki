@@ -2,9 +2,11 @@
 #include "lib/cuda/world_tree_cuda.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <random>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -22,6 +24,8 @@
 
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/types_cuda.cuh"
+#include "lib/search/peak_floor.hpp"
+#include "lib/utils/world_tree.hpp"
 
 using loki::ComplexTypeCUDA;
 using loki::SizeType;
@@ -335,6 +339,59 @@ TEST_CASE("WorldTreeCUDA drops a batch when unread parents fill the tree",
                                      kThreshold, kBatch, kKeep,
                                      stream) == kThreshold);
     REQUIRE(tree.get_size() == 0);
+}
+
+TEST_CASE("WorldTreeCUDA drops the same leaves below a peak as the CPU tree",
+          "[world_tree][cuda]") {
+    const loki::cuda_utils::CudaSetDeviceGuard guard(0);
+    constexpr SizeType kN     = 2000;
+    const cudaStream_t stream = nullptr;
+    // Cells of 1 Hz by 1 m/s^2, a few leaves in each.
+    const loki::search::detail::PeakCells cells{
+        .inv_df = 1.0, .inv_da = 1.0, .min_score = 15.0F};
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<double> uniform;
+    WorldTreeCUDA<float> tree(kN + 1, /*nparams=*/2, /*nbins=*/4, kN);
+    loki::memory::WorldTree<float> tree_h(kN + 1, 2, 4, kN);
+    const auto stride = tree.get_leaves_stride();
+    std::vector<double> leaves(kN * stride, 0.0);
+    std::vector<float> scores(kN);
+    for (SizeType i = 0; i < kN; ++i) {
+        leaves[i * stride]       = (20.0 * uniform(rng)) - 10.0;
+        leaves[(i * stride) + 6] = 100.0 + (40.0 * uniform(rng));
+        scores[i] = static_cast<float>(6.0 * std::pow(10.0, uniform(rng)));
+    }
+    const std::vector<float> folds(kN * tree.get_folds_stride());
+    std::vector<uint32_t> identity(kN);
+    std::iota(identity.begin(), identity.end(), 0U);
+    const std::vector<SizeType> identity_h(identity.begin(), identity.end());
+    tree_h.prepare_in_place_update();
+    REQUIRE(tree_h.add_batch_scattered(leaves, folds, scores, identity_h, 0.0F,
+                                       kN, 0.5) == 0.0F);
+    tree_h.prune_below_peaks(cells);
+    tree_h.finalize_in_place_update();
+    const auto view = tree_h.get_scores_circular_view().first;
+    std::vector<float> expected(view.begin(), view.end());
+
+    const thrust::device_vector<double> leaves_d(leaves);
+    const thrust::device_vector<float> folds_d(folds);
+    const thrust::device_vector<float> scores_d(scores);
+    const thrust::device_vector<uint32_t> identity_d(identity);
+    tree.prepare_in_place_update();
+    tree.prune_below_peaks(cells, stream); // nothing stored yet
+    REQUIRE(tree.add_batch_scattered(loki::cuda_utils::as_span(leaves_d),
+                                     loki::cuda_utils::as_span(folds_d),
+                                     loki::cuda_utils::as_span(scores_d),
+                                     loki::cuda_utils::as_span(identity_d),
+                                     0.0F, kN, 0.5, stream) == 0.0F);
+    tree.prune_below_peaks(cells, stream);
+    tree.finalize_in_place_update();
+    auto kept = to_host(tree.get_scores_span(), tree.get_size());
+    // Both close the gaps with leaves from the end, in their own order.
+    std::sort(kept.begin(), kept.end());
+    std::sort(expected.begin(), expected.end());
+    REQUIRE(expected.size() < kN);
+    REQUIRE(kept == expected);
 }
 
 TEST_CASE("WorldTreeCUDA copies rows past 2^32 fold elements",
