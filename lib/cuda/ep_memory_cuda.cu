@@ -2,7 +2,9 @@
 
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
@@ -29,9 +31,15 @@ SizeType ep_cuda_cub_scratch_bytes(SizeType max_n_leaves, int device) {
     return bytes;
 }
 
-double ep_cuda_free_memory_gb(int device) {
+void check_cuda_has_room(std::string_view sweep, int device, double need_gb) {
     cuda_utils::CudaSetDeviceGuard device_guard(device);
-    return cuda_utils::get_cuda_memory_usage().first;
+    const double free_gb = cuda_utils::get_cuda_memory_usage().first;
+    if (free_gb < need_gb) {
+        throw std::runtime_error(fmt::format(
+            "{}: GPU {} has {:.2f} GB free, but the sweep needs {:.2f} GB "
+            "more. Free device memory or lower max_process_memory_gb.",
+            sweep, device, free_gb, need_gb));
+    }
 }
 
 std::string ep_cuda_device_arch(int device) {

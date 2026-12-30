@@ -67,6 +67,10 @@ public:
               .nsamps    = m_base_cfg.get_nsamps(),
               .n_workers = static_cast<int>(m_n_workers),
               .harvest = algorithms::detail::EPHarvestBound::from(m_rfi_config),
+              .rfi_active = m_rfi_config.is_active(),
+              .wlse_active =
+                  detection::is_wlse_score_mode(m_base_cfg.get_score_mode()),
+              .late_archive_top_k = m_base_cfg.get_late_archive_top_k(),
           },
           m_region_planner(m_base_cfg,
                            min_pd,

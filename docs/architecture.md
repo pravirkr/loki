@@ -457,8 +457,8 @@ allocation that grows with the problem must be in a planned workspace or
 bounded by a term the planner adds; kernels do not allocate tables sized by
 the plan.
 Both sweeps have a CPU engine and a CUDA engine. On CUDA,
-`max_process_memory_gb` is a device-memory limit: the plan uses the smaller of
-it and the free device memory less `kDeviceReserveGB`
+`max_process_memory_gb` is a device-memory limit: the plan follows it alone, and
+a sweep whose plan does not fit in the free device memory throws
 (`FFARegionPlanner(cfg, Exec)` and `EPRegionPlanner` with a GPU `Exec`; the
 CLI's `--dry-run` plans the same way). `EPFreqSweep` on CUDA prunes the runs
 of a chunk one at a time and supports `rfi_config` (pulsar mask and early

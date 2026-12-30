@@ -35,6 +35,7 @@
 #include "loki/search/configs.hpp"
 #include "loki/utils/workspace.hpp"
 
+#include "lib/algorithms/ep_memory.hpp"
 #include "lib/algorithms/prune_engine.hpp"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/dynamic_cuda.cuh"
@@ -61,10 +62,6 @@ namespace {
 
 // Parameters of a circular-orbit search (crackle, snap, jerk, accel, freq).
 constexpr SizeType kCircularParams = 5;
-
-// Rows of the late archive's frontier that stay on the device: twice this
-// many leaves and folds. A longer frontier waits on the host.
-constexpr SizeType kMaxReplayRows = 4096;
 
 constexpr float kNoLeafDist      = 1e30F;
 constexpr int kTraceBlockThreads = 256;
@@ -2079,8 +2076,9 @@ private:
         for (const auto& bucket : archive.buckets) {
             n_archived += bucket.count;
         }
-        const SizeType rows = reserve_replay(
-            std::min(n_archived, kMaxReplayRows), l_stride, f_stride, stream);
+        const SizeType rows =
+            reserve_replay(std::min(n_archived, detail::kEPMaxReplayRows),
+                           l_stride, f_stride, stream);
         const bool on_device = rows == n_archived;
         SizeType cur         = 0; // the buffer of the frontier
 

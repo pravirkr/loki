@@ -94,8 +94,9 @@ public:
               .rfi_active = rfi_config.is_active(),
               .wlse_active =
                   detection::is_wlse_score_mode(m_base_cfg.get_score_mode()),
-              .kind   = algorithms::detail::EPMemoryKind::kCuda,
-              .device = device_id,
+              .late_archive_top_k = m_base_cfg.get_late_archive_top_k(),
+              .kind               = algorithms::detail::EPMemoryKind::kCuda,
+              .device             = device_id,
               .cub_scratch_bytes =
                   &algorithms::detail::ep_cuda_cub_scratch_bytes,
               .share_ffa_fold = true,
@@ -132,6 +133,13 @@ public:
             m_device_id, m_region_planner.get_nchunks(),
             stats.get_max_memory_gb(), stats.get_memory_limit_gb(),
             utils::format_pow2(stats.get_max_sugg()));
+        // The input may be on the device already; execute() checks it.
+        algorithms::detail::check_cuda_has_room(
+            "EPFreqSweep", m_device_id,
+            stats.get_max_memory_gb() -
+                (static_cast<double>(
+                     algorithms::detail::ep_input_bytes(m_memory.nsamps)) /
+                 utils::kBytesPerGB));
 
         // The FFA workspace needs the deepest chunk's level count and the
         // largest chunk's brute-fold tables.
@@ -229,8 +237,12 @@ public:
             "EPFreqSweep::execute");
         // The plan counts the input (docs/memory.md); a resident series
         // already holds it, host input is copied in below.
-        check_device_has_room(
-            resident ? 0 : algorithms::detail::ep_input_bytes(nsamps));
+        const SizeType input_bytes =
+            resident ? 0 : algorithms::detail::ep_input_bytes(nsamps);
+        algorithms::detail::check_cuda_has_room(
+            "EPFreqSweep", m_device_id,
+            m_extra_peak_gb +
+                (static_cast<double>(input_bytes) / utils::kBytesPerGB));
 
         std::error_code ec;
         std::filesystem::create_directories(outdir, ec);
@@ -485,25 +497,6 @@ private:
     // Runtime checks of the plan against the memory model (docs/memory.md).
     // They only fire on a bug, a stale cache or a model drift: the planner
     // guarantees the budget and the model mirrors the allocations exactly.
-
-    /// The device must still have room for what the sweep allocates next:
-    /// the group workspaces and @p input_bytes of host input to copy in.
-    void check_device_has_room(SizeType input_bytes) const {
-        const double free_gb =
-            algorithms::detail::ep_cuda_free_memory_gb(m_device_id);
-        const double need_gb =
-            m_extra_peak_gb +
-            (static_cast<double>(input_bytes) / utils::kBytesPerGB);
-        if (free_gb < need_gb) {
-            throw std::runtime_error(fmt::format(
-                "EPFreqSweep: device {} has {:.2f} GB free but the sweep "
-                "still needs up to {:.2f} GB (plan peak {:.2f} GB). Free "
-                "device memory or re-plan with a smaller "
-                "max_process_memory_gb.",
-                m_device_id, free_gb, need_gb,
-                m_region_planner.get_stats().get_max_memory_gb()));
-        }
-    }
 
     /// Guard against plans whose branch_max is smaller than what a chunk's
     /// own plan needs.

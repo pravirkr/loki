@@ -269,9 +269,8 @@ RTX 6000 Ada.
   (2^24, acceleration, 256 bins; 0.30 s without). Reusing the buffers alone
   gave 0.74 and 0.89 s. Device allocations fell from about 5000 to 110, and
   host copies from 2.0 and 6.0 GB to 0.2 and 0.3 GB. At 1024 bins the archive
-  adds 65 MB to the peak instead of 86 MB. The memory model does not count
-  these buffers (at most about 68 MB per worker at 1024 bins): they are left to
-  the reserve.
+  adds 65 MB to the peak instead of 86 MB. The memory model counts these
+  buffers (docs/memory.md).
 - Planning under a tight memory limit: a sweep that has to be replanned to fit
   evaluates thousands of trial chunks, and 98 % of that time was the branching
   simulation of each trial, cell by cell over up to 128,000 frequency cells and
@@ -1605,9 +1604,7 @@ trials at the true bin count):
   0.100-0.105, C 0.998 of the 30 GB plan; at 2 GB, 2^14, Pd 0.100-0.106, C
   1.008; at 1.6 GB (2^13 at 1024 bins, 2^14 at 512, 15 chunks), Pd 0.100-0.103
   up to 256 bins but 0.105-0.111 at 512-1024 bins: the pin aims 2 SE above
-  `min_pd`, and the SE of 2^13 trials is 0.0033. On the GPU the limit is the
-  smaller of the user limit and the free device memory, so a plan made on a
-  GPU with little free memory can differ.
+  `min_pd`, and the SE of 2^13 trials is 0.0033.
 - The replan pass (5-parameter plan at a 20 GB limit: 12 chunks, replanned
   with fixed shared FFA buffers; at 12 GB, 16 chunks) reuses the same 7
   region designs, bit-identical to the 30 GB plan (judged Pd 0.0995-0.1030).

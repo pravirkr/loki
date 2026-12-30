@@ -33,8 +33,9 @@ namespace loki::pipelines {
  * max_process_memory_gb bounds host memory. On CUDA the runs of a chunk are
  * pruned in turn on one stream, the chunks are planned with the CUDA
  * DynamicThresholdScheme, and max_process_memory_gb means device memory only:
- * the plan is fitted to the smaller of it and the free device memory less a
- * fixed reserve (as for FFAFreqSweep), and host memory is never checked.
+ * the plan is fitted to it whatever the device has free, the sweep throws if
+ * the plan does not fit on the device (as for FFAFreqSweep), and host memory is
+ * never checked.
  * A plan cache written on either backend is accepted on the other: the peak is
  * rechecked with the current backend, and a plan that does not fit is
  * rejected. On both CPU and CUDA, @p rfi_config pulsar masking and early
@@ -62,8 +63,8 @@ public:
         Exec exec                                     = {});
 
     /// Publish common candidates after all independent runs have finished.
-    /// Currently supports polynomial Taylor. With an active @p rfi_config
-    /// (CPU), the final leaves are published as usual and each run's
+    /// Currently supports polynomial Taylor. With an active @p rfi_config,
+    /// the final leaves are published as usual and each run's
     /// harvested leaves stay in its `harvest` group (docs/candidates.md).
     explicit EPFreqSweep(
         const search::PulsarSearchConfig& cfg,
