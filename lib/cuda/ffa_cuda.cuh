@@ -55,7 +55,6 @@ public:
 
     const plans::FFAPlan<HostFoldT>& get_plan() const noexcept;
     [[nodiscard]] plans::FFAPlan<HostFoldT> extract_plan() && noexcept;
-    float get_brute_fold_timing() const noexcept;
 
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,

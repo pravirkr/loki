@@ -512,12 +512,9 @@ TEST_CASE("EPMultiPass rejects unsupported GPU workspace setups",
                                kEPBatchSize, "taylor", false, {}, gpu),
             std::invalid_argument);
     }
-    SECTION("an active rfi_config") {
+    SECTION("the impulsive veto") {
         PruneRFIConfig rfi;
-        rfi.harvest_scheme = loki::algorithms::make_default_harvest_scheme(
-            in.thresholds, /*min_level=*/10, /*offset=*/10.0F,
-            /*min_snr=*/15.0F);
-        REQUIRE(rfi.is_active());
+        rfi.impulsive_veto = true;
         std::vector<EPWorkspace<float>> workspaces;
         workspaces.push_back(make_ep_workspace<float>(cfg, gpu));
         REQUIRE_THROWS_AS(

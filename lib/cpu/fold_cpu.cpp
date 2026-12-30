@@ -82,12 +82,6 @@ public:
             fold.size(), get_fold_size(),
             "BruteFold::Impl::execute: fold must have size fold_size");
 
-        // Ensure output fold is zeroed
-        if constexpr (std::is_same_v<FoldType, ComplexType>) {
-            std::ranges::fill(fold, ComplexType(0.0F, 0.0F));
-        } else {
-            std::ranges::fill(fold, 0.0F);
-        }
         if constexpr (std::is_same_v<FoldType, float>) {
             core::brute_fold_ts(ts_e.data(), ts_v.data(), fold.data(),
                                 m_runs.data(), m_run_offsets.data(),

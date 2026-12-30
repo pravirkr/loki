@@ -65,6 +65,7 @@ class EPFreqSweepCudaEngine final : public detail::EPFreqSweepEngine {
 public:
     EPFreqSweepCudaEngine(
         search::PulsarSearchConfig cfg,
+        bool show_progress,
         float min_pd,
         std::string_view poly_basis,
         float ref_ducy,
@@ -76,6 +77,7 @@ public:
         : m_base_cfg(cfg.has_explicit_nsegments()
                          ? std::move(cfg)
                          : cfg.with_ep_default_nsegments()),
+          m_show_progress(show_progress),
           m_min_pd(min_pd),
           m_poly_basis(poly_basis),
           m_ref_ducy(ref_ducy),
@@ -423,7 +425,8 @@ public:
                     m_ref_segs, /*ascend_levels=*/{}, chunk.max_sugg,
                     kBatchSize, m_poly_basis, m_device_id,
                     m_chunk_rfi.empty() ? algorithms::PruneRFIConfig{}
-                                        : m_chunk_rfi[i]);
+                                        : m_chunk_rfi[i],
+                    m_show_progress && (nchunks == 1));
                 chunk_ep.set_seed_slices(chunk.seed_slice_edges);
                 if (m_truth) {
                     chunk_ep.set_injection_truth(&*m_truth);
@@ -448,6 +451,7 @@ public:
 
 private:
     search::PulsarSearchConfig m_base_cfg;
+    bool m_show_progress;
     float m_min_pd;
     std::string m_poly_basis;
     float m_ref_ducy;
@@ -530,6 +534,7 @@ private:
 namespace detail {
 std::unique_ptr<EPFreqSweepEngine> make_ep_freq_sweep_gpu(
     const search::PulsarSearchConfig& cfg,
+    bool show_progress,
     float min_pd,
     std::string_view poly_basis,
     float ref_ducy,
@@ -540,12 +545,12 @@ std::unique_ptr<EPFreqSweepEngine> make_ep_freq_sweep_gpu(
     const algorithms::PruneRFIConfig& rfi_config) {
     if (cfg.get_use_fourier()) {
         return std::make_unique<EPFreqSweepCudaEngine<ComplexType>>(
-            cfg, min_pd, poly_basis, ref_ducy, plan_cache_file, n_runs,
-            ref_segs, device_id, rfi_config);
+            cfg, show_progress, min_pd, poly_basis, ref_ducy, plan_cache_file,
+            n_runs, ref_segs, device_id, rfi_config);
     }
     return std::make_unique<EPFreqSweepCudaEngine<float>>(
-        cfg, min_pd, poly_basis, ref_ducy, plan_cache_file, n_runs, ref_segs,
-        device_id, rfi_config);
+        cfg, show_progress, min_pd, poly_basis, ref_ducy, plan_cache_file,
+        n_runs, ref_segs, device_id, rfi_config);
 }
 } // namespace detail
 

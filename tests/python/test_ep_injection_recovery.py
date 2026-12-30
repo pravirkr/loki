@@ -109,6 +109,7 @@ def test_ep_injection_harness_accel_band(
         nsegments=8,
         prune_poly_order=2,
     )
+    assert not cfg.use_boxcar_kadane
     sweep = libloki.prune.EPFreqSweep(
         cfg,
         min_pd=0.5,

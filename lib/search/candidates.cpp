@@ -163,10 +163,10 @@ constexpr double kDominanceWidthStep = 1.5;
 
 /// Fraction of the S/N of a pulse of duty @p w that a trial recovers when its
 /// phase differs from the pulse's track by @p dphi (cycles, sampled uniformly
-/// over the observation). A boxcar of width W >= w that holds a fraction q
-/// of the samples recovers about q sqrt(w / W) of it; the best W wins.
-double dominance_ratio(std::span<double> dphi, double w) {
-    std::ranges::sort(dphi);
+/// over the observation, ascending). A boxcar of width W >= w that holds a
+/// fraction q of the samples recovers about q sqrt(w / W) of it; the best W
+/// wins.
+double dominance_ratio(std::span<const double> dphi, double w) {
     const auto n = dphi.size();
     double best  = 0;
     double width = w;
@@ -188,6 +188,58 @@ double dominance_ratio(std::span<double> dphi, double w) {
         width = std::min(width * kDominanceWidthStep, kDominanceMaxDuty);
     }
     return best;
+}
+
+/// Sorts samples of a phase track, which is often monotone already.
+void sort_track(std::span<double> dphi) {
+    std::size_t rises = 0;
+    std::size_t falls = 0;
+    for (std::size_t i = 1; i < dphi.size(); ++i) {
+        rises += dphi[i - 1] <= dphi[i] ? 1 : 0;
+        falls += dphi[i - 1] >= dphi[i] ? 1 : 0;
+    }
+    if (falls + 1 == dphi.size()) {
+        std::ranges::reverse(dphi);
+    } else if (rises + 1 != dphi.size()) {
+        std::ranges::sort(dphi);
+    }
+}
+
+/// Whether snr <= scale * dominance_ratio(dphi, w), without the ratio. A
+/// width passes if it holds enough samples, a count that only grows with it:
+/// the widths end once even all samples are too few. A count within rounding
+/// of a whole number is left to dominance_ratio, so the answer is the same.
+bool within_dominance(std::span<double> dphi,
+                      double w,
+                      double scale,
+                      double snr) {
+    constexpr double kSlack = 1e-9;
+    sort_track(dphi);
+    const auto n = static_cast<double>(dphi.size());
+    double width = w;
+    while (scale > 0) {
+        const double need  = n * snr / (scale * std::sqrt(w / width));
+        const double whole = std::round(need);
+        if (std::abs(need - whole) <= kSlack * n) {
+            break;
+        }
+        if (need > n) {
+            return false;
+        }
+        const auto span    = static_cast<std::size_t>(std::max(need, 0.0));
+        std::size_t enough = 0;
+        for (std::size_t i = 0; i + span < dphi.size(); ++i) {
+            enough += dphi[i + span] <= dphi[i] + width ? 1 : 0;
+        }
+        if (enough != 0) {
+            return true;
+        }
+        if (width >= kDominanceMaxDuty) {
+            return false;
+        }
+        width = std::min(width * kDominanceWidthStep, kDominanceMaxDuty);
+    }
+    return snr <= scale * dominance_ratio(dphi, w);
 }
 
 /// Frequency reach of a link of phase span @p span over @p tobs. The phase
@@ -520,8 +572,8 @@ bool DominanceReducer::explains(const Candidate& strong,
         dphi[j] = evaluate(p, -1 + (2.0 * static_cast<double>(j) /
                                     static_cast<double>(dphi.size() - 1)));
     }
-    return weak.snr <=
-           m_options.dominance_kappa * strong.snr * dominance_ratio(dphi, w);
+    return within_dominance(dphi, w, m_options.dominance_kappa * strong.snr,
+                            weak.snr);
 }
 
 std::uint64_t DominanceReducer::reduce(std::vector<Candidate>& trials) const {

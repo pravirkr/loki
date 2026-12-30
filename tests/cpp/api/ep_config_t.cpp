@@ -12,6 +12,7 @@
 #include "loki/common/backend.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/io/preprocess.hpp"
 #include "loki/search/configs.hpp"
 
@@ -236,10 +237,16 @@ TEST_CASE("EP search needs at least two power-of-2 segments", "[config][ep]") {
                       std::invalid_argument);
 }
 
-TEST_CASE("EP search rejects Kadane peak detection", "[config][ep]") {
-    const auto cfg = loki::search::EPTomlConfig::from_string(
+TEST_CASE("EP search takes the Kadane score with the single boxcar only",
+          "[config][ep]") {
+    auto cfg = loki::search::EPTomlConfig::from_string(
         make_doc("", "nthreads = 2\n", "use_boxcar_kadane = true\n"));
-    REQUIRE_THROWS_AS(cfg.to_ep_search_config(), std::invalid_argument);
+    CHECK(cfg.to_ep_search_config().get_use_boxcar_kadane());
+    for (const auto mode : {loki::detection::ScoreMode::kDoubleBoxcarGlrt,
+                            loki::detection::ScoreMode::kBoxcarWlseOup4}) {
+        cfg.score_mode = mode;
+        CHECK_THROWS_AS(cfg.to_ep_search_config(), std::invalid_argument);
+    }
 }
 
 TEST_CASE("EPTomlConfig reads the backend, device and plan cache",

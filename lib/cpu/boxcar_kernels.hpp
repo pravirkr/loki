@@ -46,6 +46,15 @@ namespace loki::detection::detail {
 }
 #endif
 
+#if defined(__AVX2__) && defined(__FMA__)
+/// Keeps x as one operand: -ffast-math must not regroup the expression around
+/// it, or two scorers of the same formula differ in the last bit.
+[[gnu::always_inline]] inline __m256 fixed(__m256 x) noexcept {
+    __asm__("" : "+x"(x));
+    return x;
+}
+#endif
+
 struct EvTotals {
     double e_tot{0.0};
     double v_tot{0.0};
@@ -1032,8 +1041,8 @@ private:
             const __m256 v1   = _mm256_loadu_ps(v + at + 8);
             rc0 = _mm256_add_ps(rc0, _mm256_fnmadd_ps(mu0, v0, e0));
             rc1 = _mm256_add_ps(rc1, _mm256_fnmadd_ps(mu1, v1, e1));
-            rd0 = _mm256_add_ps(rd0, _mm256_sub_ps(v0, vb0));
-            rd1 = _mm256_add_ps(rd1, _mm256_sub_ps(v1, vb1));
+            rd0 = _mm256_add_ps(rd0, fixed(_mm256_sub_ps(v0, vb0)));
+            rd1 = _mm256_add_ps(rd1, fixed(_mm256_sub_ps(v1, vb1)));
             _mm256_storeu_ps(pc + at, rc0);
             _mm256_storeu_ps(pc + at + 8, rc1);
             _mm256_storeu_ps(pd + at, rd0);
@@ -1604,10 +1613,12 @@ private:
                         _mm256_fmadd_ps(r0, _mm256_mul_ps(prod0, r0), mthree_v);
                     const __m256 t21 =
                         _mm256_fmadd_ps(r1, _mm256_mul_ps(prod1, r1), mthree_v);
-                    const __m256 q0 = _mm256_mul_ps(_mm256_mul_ps(cw0, mhalf_v),
-                                                    _mm256_mul_ps(t20, r0));
-                    const __m256 q1 = _mm256_mul_ps(_mm256_mul_ps(cw1, mhalf_v),
-                                                    _mm256_mul_ps(t21, r1));
+                    const __m256 q0 =
+                        _mm256_mul_ps(_mm256_mul_ps(cw0, mhalf_v),
+                                      fixed(_mm256_mul_ps(t20, r0)));
+                    const __m256 q1 =
+                        _mm256_mul_ps(_mm256_mul_ps(cw1, mhalf_v),
+                                      fixed(_mm256_mul_ps(t21, r1)));
 
                     hv0      = _mm256_or_ps(hv0, valid0);
                     hv1      = _mm256_or_ps(hv1, valid1);
@@ -1680,10 +1691,12 @@ private:
                         _mm256_fmadd_ps(r0, _mm256_mul_ps(prod0, r0), mthree_v);
                     const __m256 t21 =
                         _mm256_fmadd_ps(r1, _mm256_mul_ps(prod1, r1), mthree_v);
-                    const __m256 q0 = _mm256_mul_ps(_mm256_mul_ps(cw0, mhalf_v),
-                                                    _mm256_mul_ps(t20, r0));
-                    const __m256 q1 = _mm256_mul_ps(_mm256_mul_ps(cw1, mhalf_v),
-                                                    _mm256_mul_ps(t21, r1));
+                    const __m256 q0 =
+                        _mm256_mul_ps(_mm256_mul_ps(cw0, mhalf_v),
+                                      fixed(_mm256_mul_ps(t20, r0)));
+                    const __m256 q1 =
+                        _mm256_mul_ps(_mm256_mul_ps(cw1, mhalf_v),
+                                      fixed(_mm256_mul_ps(t21, r1)));
 
                     hv0      = _mm256_or_ps(hv0, valid0);
                     hv1      = _mm256_or_ps(hv1, valid1);

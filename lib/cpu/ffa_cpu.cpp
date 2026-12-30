@@ -35,6 +35,7 @@
 #include "lib/core/taylor_ffa.hpp"
 #include "lib/cpu/boxcar_kernels.hpp"
 #include "lib/cpu/lane_fft.hpp"
+#include "lib/cpu/lane_scorer.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
@@ -51,11 +52,16 @@ struct ConeScoreCtx {
     float threshold{0.0F};
     // One scorer per thread, built on its first tile.
     std::vector<std::optional<detection::detail::BoxcarScorer3D>> scorers;
+    // ScoreMode::kBoxcarGlrt only: the fast form of the same scores.
+    std::vector<std::optional<detection::detail::LaneScorer>> lane_scorers;
     std::vector<std::vector<detection::SnrHit>> hits;
     // Per-thread scoring seconds, kept only when `timed` is set.
     std::vector<double> seconds;
     bool timed{false};
     detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
+    /// Reject profiles with a Kadane scan first (same detections). Not used
+    /// for thresholds below 1 and for the double boxcar.
+    bool gate{true};
 
     ConeScoreCtx() = default;
     ConeScoreCtx(
@@ -67,10 +73,23 @@ struct ConeScoreCtx {
         : widths(widths_in),
           threshold(threshold_in),
           scorers(static_cast<SizeType>(std::max(nthreads, 1))),
+          lane_scorers(static_cast<SizeType>(std::max(nthreads, 1))),
           hits(static_cast<SizeType>(std::max(nthreads, 1))),
           seconds(static_cast<SizeType>(std::max(nthreads, 1)), 0.0),
           timed(timed_in),
           score_mode(score_mode_in) {}
+
+    /// The lane scorer of thread @p tid, or null in other score modes.
+    detection::detail::LaneScorer* lane_scorer(SizeType tid, SizeType nbins) {
+        if (score_mode != detection::ScoreMode::kBoxcarGlrt) {
+            return nullptr;
+        }
+        auto& scorer = lane_scorers[tid];
+        if (!scorer.has_value()) {
+            scorer.emplace(nbins, widths);
+        }
+        return &*scorer;
+    }
 
     /// Hand the hits of every thread to `sink` in thread order (coordinate
     /// order for static contiguous partitions) and free them, so at most one
@@ -158,6 +177,19 @@ void drain_batch(void* ctx) noexcept {
     }
 }
 
+/// Appends the (profile, width index, S/N) hits of a group to @p hits; its
+/// first profile has coordinate @p base.
+auto hit_appender(std::vector<detection::SnrHit>& hits,
+                  SizeType base,
+                  SizeType nwidths) {
+    return [&hits, base, nwidths](SizeType p, SizeType iw, float snr) {
+        hits.push_back(detection::SnrHit{
+            .score_index = static_cast<uint32_t>(((base + p) * nwidths) + iw),
+            .snr         = snr,
+        });
+    };
+}
+
 void cone_score_tile(const float* profiles,
                      SizeType coord_begin,
                      SizeType nprofiles,
@@ -174,9 +206,20 @@ void cone_score_tile(const float* profiles,
         scorer.emplace(nbins, state->widths.data(), state->widths.size(),
                        state->score_mode, /*multi_stage=*/false);
     }
-    detection::detail::append_boxcar_hits(*scorer, profiles, coord_begin,
-                                          nprofiles, state->threshold,
-                                          state->hits[tid]);
+    if (auto* lanes = state->lane_scorer(tid, nbins); lanes != nullptr) {
+        constexpr SizeType kGroup = detection::detail::kLaneGroup;
+        for (SizeType p0 = 0; p0 < nprofiles; p0 += kGroup) {
+            lanes->hits_folds(profiles + (p0 * 2 * nbins),
+                              std::min(kGroup, nprofiles - p0),
+                              state->threshold, state->gate, *scorer,
+                              hit_appender(state->hits[tid], coord_begin + p0,
+                                           state->widths.size()));
+        }
+    } else {
+        detection::detail::append_boxcar_hits(*scorer, profiles, coord_begin,
+                                              nprofiles, state->threshold,
+                                              state->hits[tid]);
+    }
     if (state->timed) {
         state->seconds[tid] += static_cast<double>(timer.stop());
     }
@@ -254,19 +297,21 @@ void fourier_score_tile(ComplexType* tile,
     auto& hits             = score.hits[tid];
     const float threshold  = score.threshold;
     const SizeType nwidths = scorer->nwidths();
+    auto* lanes            = score.lane_scorer(tid, state.nbins);
     for (SizeType p0 = 0; p0 < count; p0 += lane_fft::kLanes) {
         const SizeType nvalid = std::min(lane_fft::kLanes, count - p0);
         transform->inverse(tile + (p0 * 2 * state.nbins_f), nvalid);
         const SizeType base = coord_begin + p0;
+        const auto append   = hit_appender(hits, base, nwidths);
+        if (lanes != nullptr) {
+            lanes->hits(transform->e_lanes(), transform->v_lanes(), nvalid,
+                        threshold, score.gate, *scorer, append);
+            continue;
+        }
         scorer->score_lanes(transform->e_lanes(), transform->v_lanes(), nvalid,
-                            [&hits, threshold, base,
-                             nwidths](SizeType p, SizeType iw, float snr) {
+                            [&](SizeType p, SizeType iw, float snr) {
                                 if (snr >= threshold) {
-                                    hits.push_back(detection::SnrHit{
-                                        .score_index = static_cast<uint32_t>(
-                                            ((base + p) * nwidths) + iw),
-                                        .snr = snr,
-                                    });
+                                    append(p, iw, snr);
                                 }
                             });
     }

@@ -535,14 +535,8 @@ private:
         // process memory limit.
         const auto max_memory_gb = m_base_cfg.get_max_process_memory_gb();
         // Reserve headroom for what the memory model does not cover.
-        double effective_limit_gb =
+        const double effective_limit_gb =
             detail::effective_memory_limit_gb(max_memory_gb);
-        if (!m_use_gpu) {
-            const double input_gb =
-                static_cast<double>(m_base_cfg.get_nsamps()) * 2.0 *
-                static_cast<double>(sizeof(float)) / utils::kBytesPerGB;
-            effective_limit_gb -= input_gb;
-        }
         if (effective_limit_gb <= 0.0) {
             throw std::runtime_error(fmt::format(
                 "FFARegionPlanner: max_process_memory_gb ({:.2f} GB) must "
@@ -805,6 +799,9 @@ private:
                     m_use_gpu ? min_stats.get_device_extra_memory_usage()
                               : (min_stats.get_extra_memory_usage() +
                                  min_stats.get_scratch_memory_usage());
+                // On the GPU the input is not part of the chunk.
+                const double input_gb =
+                    m_use_gpu ? 0.0 : min_stats.get_input_memory_usage();
                 throw std::runtime_error(fmt::format(
                     "FFARegionPlanner: Cannot fit minimum viable chunk at "
                     "the top of [{:08.3f}, {:08.3f}] Hz.\n"
@@ -812,14 +809,14 @@ private:
                     "Hz\n"
                     "  Required memory: {:.2f} GB (buffers {:.2f} GB + coords "
                     "{:.2f} GB + brutefold {:.2f} GB + extra/scratch {:.2f} "
-                    "GB), Available: {:.2f} GB{}\n"
+                    "GB + input {:.2f} GB), Available: {:.2f} GB{}\n"
                     "  Suggestion: Increase max_memory_gb or reduce "
                     "parameter search ranges.",
                     f_start, f_end, min_width, drift_span,
                     min_eval.chunk_only_memory_gb,
                     min_stats.get_buffer_memory_usage(),
                     min_stats.get_coord_memory_usage(),
-                    min_stats.get_brutefold_memory_usage(), extra_gb,
+                    min_stats.get_brutefold_memory_usage(), extra_gb, input_gb,
                     chunk_limit_gb,
                     index_bound ? "\n  The chunk also exceeds the 32-bit "
                                   "candidate index (ncoords * nwidths)."

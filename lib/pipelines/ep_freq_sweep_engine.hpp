@@ -67,6 +67,7 @@ std::unique_ptr<EPFreqSweepEngine> make_ep_freq_sweep_cpu(
 /// is CPU-only and rejected by the facade.
 std::unique_ptr<EPFreqSweepEngine> make_ep_freq_sweep_gpu(
     const search::PulsarSearchConfig& cfg,
+    bool show_progress,
     float min_pd,
     std::string_view poly_basis,
     float ref_ducy,

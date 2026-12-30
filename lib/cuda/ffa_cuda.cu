@@ -27,6 +27,7 @@
 #include "lib/algorithms/ffa_engine.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/cuda/cuda_utils.cuh"
+#include "lib/cuda/ffa_parent_bound_cuda.cuh"
 #include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/cuda/score_cuda.cuh"
@@ -132,8 +133,6 @@ public:
     [[nodiscard]] plans::FFAPlan<HostFoldT> extract_plan() && noexcept {
         return std::move(m_ffa_plan);
     }
-
-    float get_brute_fold_timing() const noexcept { return m_brutefold_time; }
 
     void execute_h(std::span<const float> ts_e,
                    std::span<const float> ts_v,
@@ -394,7 +393,7 @@ public:
         DeviceFoldT* out_ptr = work_d.data();
         {
             const nvtx::Range range("ffa: brute fold");
-            initialize_device(ts_e_d, ts_v_d, in_ptr, out_ptr, stream);
+            sweep_brute_fold(ts_e_d, ts_v_d, in_ptr, out_ptr, stream);
         }
         const nvtx::Range merge_range("ffa: merges + final score");
 
@@ -428,6 +427,7 @@ public:
         }
 
         m_score_parent = in_ptr;
+        m_score_free   = out_ptr;
         m_score_depth  = depth;
         score_final(args, stream);
     }
@@ -462,6 +462,58 @@ public:
         const auto ncoords_prev   = ncoords[last - 1];
         const auto ncoords_src    = ncoords[last - depth];
         const auto nbins          = m_cfg.get_nbins();
+        // Final profiles that their two parents rule out are never merged. A
+        // frequency-only level has as many parents as profiles: no gain.
+        if (args.first_pass && !m_is_freq_only && depth == 2 &&
+            args.profile_begin == 0 && args.profile_end >= ncoords_cur) {
+            const auto base = ws.coords_d.get_raw_ptrs();
+            core::FFAAccelResolveLevel final_level{};
+            if (m_final_computed) {
+                final_level = ws.accel_resolve_level(m_ffa_plan, last);
+            }
+            const core::FFAParentLevels levels{
+                .fold_in      = in_ptr,
+                .fourier      = std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>,
+                .final_level  = m_final_computed ? &final_level : nullptr,
+                .coords_final = base.offset(offsets[last]),
+                .coords_prev  = base.offset(offsets[last - 1]),
+                .ncoords_cur  = static_cast<uint32_t>(ncoords_cur),
+                .ncoords_prev = static_cast<uint32_t>(ncoords_prev),
+                .ncoords_src  = static_cast<uint32_t>(ncoords_src),
+                .nbins        = static_cast<uint32_t>(nbins),
+                .prev_cols    = static_cast<uint32_t>(
+                    m_ffa_plan.get_param_counts()[last - 1].back())};
+            const SizeType free_bytes =
+                required_buffer_size() * sizeof(DeviceFoldT);
+            core::FFAParentBound bound(levels, args, m_score_free, free_bytes,
+                                       stream);
+            if (bound.active()) {
+                for (SizeType i = 0; i < ncoords_cur; i += bound.piece()) {
+                    args.survivors   = bound.list();
+                    args.profile_end = bound.select(static_cast<uint32_t>(i));
+                    launch_final(args, stream);
+                }
+                return;
+            }
+        }
+        launch_final(args, stream);
+    }
+
+    void launch_final(const core::FFAFinalScoreArgs& args,
+                      cudaStream_t stream) {
+        if (args.profile_end == 0) {
+            return;
+        }
+        auto& ws                  = get_workspace();
+        const DeviceFoldT* in_ptr = m_score_parent;
+        const SizeType last       = m_ffa_plan.get_n_levels() - 1;
+        const auto ncoords        = m_ffa_plan.get_ncoords();
+        const auto offsets        = m_ffa_plan.get_ncoords_offsets();
+        const auto ncoords_cur    = ncoords[last];
+        const auto ncoords_prev   = ncoords[last - 1];
+        const auto ncoords_src =
+            ncoords[last - static_cast<SizeType>(m_score_depth)];
+        const auto nbins = m_cfg.get_nbins();
         if constexpr (std::is_same_v<FoldTypeCUDA, float>) {
             if (m_is_freq_only) {
                 const auto base = ws.coords_freq_d.get_raw_ptrs();
@@ -516,6 +568,8 @@ private:
     // Source level of the fused final kernel and its depth, left by the
     // last execute_score.
     const DeviceFoldT* m_score_parent{nullptr};
+    // The other fold buffer: free while the final level is scored.
+    DeviceFoldT* m_score_free{nullptr};
     int m_score_depth{1};
     // Accel: the final level's coordinates were not stored.
     bool m_final_computed{false};
@@ -525,8 +579,6 @@ private:
                    ? algorithms::detail::gpu_sweep_buffer_size(m_ffa_plan)
                    : m_ffa_plan.get_buffer_size();
     }
-
-    float m_brutefold_time{0.0F};
 
     // Persistent input/output buffers
     thrust::device_vector<float> m_ts_e_d;
@@ -652,17 +704,6 @@ private:
                                                  nfft * ((nbins / 2) + 1)),
                 nfft, nbins, stream);
         }
-    }
-
-    void initialize_device(cuda::std::span<const float> ts_e_d,
-                           cuda::std::span<const float> ts_v_d,
-                           DeviceFoldT* init_buffer_d,
-                           DeviceFoldT* temp_buffer_d,
-                           cudaStream_t stream) {
-        timing::SimpleTimer timer;
-        timer.start();
-        sweep_brute_fold(ts_e_d, ts_v_d, init_buffer_d, temp_buffer_d, stream);
-        m_brutefold_time += timer.stop();
     }
 
     // Fused-merge groups (frequency-only folds) for levels 1 .. n_keep - 1:
@@ -817,8 +858,8 @@ private:
         }
 
         // Initialize in the current buffer
-        initialize_device(ts_e_d, ts_v_d, current_in_ptr, current_out_ptr,
-                          stream);
+        sweep_brute_fold(ts_e_d, ts_v_d, current_in_ptr, current_out_ptr,
+                         stream);
 
         // FFA iterations: the sweep's merge kernels (fused frequency-only
         // groups; FP32 phasors for complex folds).
@@ -951,10 +992,6 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 auto FFACudaCore<FoldTypeCUDA>::extract_plan() && noexcept
     -> plans::FFAPlan<HostFoldT> {
     return std::move(*m_impl).extract_plan();
-}
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float FFACudaCore<FoldTypeCUDA>::get_brute_fold_timing() const noexcept {
-    return m_impl->get_brute_fold_timing();
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -1134,9 +1171,6 @@ public:
     }
     plans::FFAPlan<FoldType> extract_plan() && noexcept override {
         return std::move(m_impl).extract_plan();
-    }
-    float get_brute_fold_timing() const noexcept override {
-        return m_impl.get_brute_fold_timing();
     }
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,

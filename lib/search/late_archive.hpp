@@ -239,6 +239,41 @@ select_top_k_indices(std::span<const float> first,
     return out;
 }
 
+/// One step of the search for the highest scores with a 256-bin histogram of
+/// [@p lo, @p hi) whose end bins hold the scores beyond it: either the cutoff
+/// to collect above, or the narrower range to count next.
+struct ScoreCut {
+    bool collect{false};
+    float cutoff{0.0F};
+    float lo{0.0F};
+    float hi{0.0F};
+};
+
+/// Finds the bin of the @p keep-th highest score. Collects from its lower edge
+/// if at most @p cap scores lie there or above, else zooms into that bin, so
+/// that one far outlier costs a pass and not the resolution of the rest.
+/// Rounding can move a score across an edge: the caller checks the count.
+[[nodiscard]] inline ScoreCut
+cut_score_histogram(std::span<const std::uint32_t, 256> hist,
+                    float lo,
+                    float hi,
+                    SizeType keep,
+                    SizeType cap) noexcept {
+    SizeType count = 0;
+    SizeType b     = hist.size();
+    while (b > 0 && count < keep) {
+        count += hist[--b];
+    }
+    const float span  = hi - lo;
+    const float width = span / 256.0F;
+    const float edge  = lo + (static_cast<float>(b) * width);
+    const float below = edge - (1e-5F * span);
+    return ScoreCut{.collect = count <= cap,
+                    .cutoff  = below,
+                    .lo      = b == 0 ? lo : below,
+                    .hi      = edge + width};
+}
+
 /// For a greedy extension batch of @p n_parents parents producing @p n_children
 /// children (each tagged with parent index @p origins[c] and score @p
 /// scores[c], optional validity mask @p valid_mask where 0 skips the child),

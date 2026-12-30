@@ -34,22 +34,15 @@ constexpr uint32_t align_up(uint32_t x, uint32_t a) {
 // kPairs profiles are transformed per round, so kProfiles is a multiple.
 // The rows are kept small (kMaxRowBytes) so that several blocks share an
 // SM: the transforms are latency bound.
-// Kadane (kKadane, the EP's Kadane scorer) keeps one normalized row per
-// profile; GLRT and double-boxcar GLRT keep two rows (e and v).
-template <uint32_t N,
-          bool kSerial,
-          uint32_t kPairs,
-          bool kKadane  = false,
-          bool kTwoRows = !kKadane>
-struct RowLayout {
-    // 1 normalized row (Kadane), or 2 rows (e and v). An odd pitch keeps the
-    // rows written by one warp on distinct banks.
+template <uint32_t N, bool kSerial, uint32_t kPairs> struct RowLayout {
+    // Two rows (e and v). An odd pitch keeps the rows written by one warp on
+    // distinct banks.
     static constexpr uint32_t kPitch          = N + 1;
-    static constexpr uint32_t kRowsPerProfile = kTwoRows ? 2 : 1;
+    static constexpr uint32_t kRowsPerProfile = 2;
     static constexpr uint32_t kMaxRowBytes    = 12U * 1024U;
     static constexpr uint32_t kFit =
         kMaxRowBytes / (kRowsPerProfile * (N + 1) * 4U);
-    static constexpr uint32_t kMaxWant = kKadane ? 32U : 16U;
+    static constexpr uint32_t kMaxWant = 16U;
     static constexpr uint32_t kWant =
         kSerial ? 32U : (kFit < 1U ? 1U : (kFit > kMaxWant ? kMaxWant : kFit));
     static constexpr uint32_t kProfiles =
@@ -156,14 +149,15 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
     uint32_t ncoords_src,
     uint32_t nbins,
     FFAFinalScoreArgs args,
-    float eta_floor) {
+    float eta_floor,
+    GateParams gate) {
     using Rows                  = FourierRows<kDepth>;
     constexpr bool kTailShift   = FinalParents::kTailShift;
     constexpr uint32_t kNMax    = kChirp ? M / 2 : M;
     constexpr uint32_t kNFMax   = (kNMax / 2) + 1;
     constexpr uint32_t F        = FFT::ffts_per_block;
     constexpr uint32_t kEpt     = FFT::elements_per_thread;
-    using Layout                = RowLayout<kNMax, kSerial, F, false, true>;
+    using Layout                = RowLayout<kNMax, kSerial, F>;
     using complex_type          = typename FFT::value_type;
     constexpr uint32_t kPB      = Layout::kProfiles;
     constexpr uint32_t kMaxIter = (kNFMax + FFT::stride - 1) / FFT::stride;
@@ -344,7 +338,7 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
                     e_row, e_row + pitch, args.fold_scale, static_cast<int>(n),
                     s_wc, tile_order(p0 + tid, args) * args.nwidths, args,
                     eta_floor);
-            } else {
+            } else if (!gate.on || gate_lane(e_row, e_row + pitch, n, gate)) {
                 score_ev_serial<NW>(e_row, e_row + pitch, args.fold_scale,
                                     static_cast<int>(n), s_wc,
                                     tile_order(p0 + tid, args) * args.nwidths,
@@ -362,7 +356,8 @@ __launch_bounds__(FFT::max_threads_per_block) void kernel_final_score_c2c(
                     e_row, e_row + pitch, args.fold_scale, static_cast<int>(n),
                     s_wc, tile_order(p0 + p, args) * args.nwidths, args,
                     lane_id, eta_floor);
-            } else {
+            } else if (!gate.on ||
+                       gate_warp(e_row, e_row + pitch, n, lane_id, gate)) {
                 score_ev_warp<NW>(e_row, e_row + pitch, args.fold_scale,
                                   static_cast<int>(n), s_wc,
                                   tile_order(p0 + p, args) * args.nwidths, args,
@@ -392,7 +387,7 @@ void launch_c2c_cfg(const ComplexTypeCUDA* fold_in,
     constexpr uint32_t F      = FFT::ffts_per_block;
     constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
     constexpr uint32_t kNFMax = (kNMax / 2) + 1;
-    using Layout              = RowLayout<kNMax, kSerial, F, false, true>;
+    using Layout              = RowLayout<kNMax, kSerial, F>;
     const auto kernel =
         kernel_final_score_c2c<FinalParents, PrevParents, FFT, M, kChirp,
                                kSerial, NW, kDepth, kDouble>;
@@ -400,13 +395,16 @@ void launch_c2c_cfg(const ComplexTypeCUDA* fold_in,
                           (F * 2 * kNFMax * sizeof(ComplexTypeCUDA)) +
                           Layout::kRowBytes;
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     const SizeType end    = std::min<SizeType>(ncoords_cur, args.profile_end);
     const SizeType nrange = end - args.profile_begin;
     const dim3 grid((nrange + Layout::kProfiles - 1) / Layout::kProfiles);
     kernel<<<grid, FFT::block_dim, smem, stream>>>(
         fold_in, parents, prev_parents, static_cast<uint32_t>(end),
         static_cast<uint32_t>(ncoords_src), static_cast<uint32_t>(nbins), args,
-        loki::detection::detail::kGlrtDefaultEtaFloor);
+        kEtaFloor,
+        gate_params(args, args.fold_scale, static_cast<uint32_t>(nbins),
+                    kEtaFloor));
     cuda_utils::check_last_cuda_error("kernel_final_score_c2c launch failed");
 }
 

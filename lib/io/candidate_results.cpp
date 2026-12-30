@@ -9,8 +9,8 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
-#include <queue>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -559,137 +559,210 @@ std::vector<Candidate> read_ep_candidates(const HighFive::File& file,
 static_assert(std::is_trivially_copyable_v<Candidate>);
 // docs/candidates.md and docs/memory.md quote the sort record size.
 static_assert(sizeof(Candidate) == 184);
-void write_record(std::ostream& out, const Candidate& c) {
-    out.write(reinterpret_cast<const char*>(&c), sizeof(c));
-    if (!out) {
-        throw std::runtime_error(
-            "cannot write candidate sort run (disk full?)");
-    }
-}
-bool read_record(std::istream& in, Candidate& c) {
-    in.read(reinterpret_cast<char*>(&c), sizeof(c));
-    if (in.gcount() == 0 && in.eof()) {
-        return false;
-    }
-    if (!in) {
-        throw std::runtime_error("truncated or unreadable candidate sort run");
-    }
-    return true;
-}
 
-// Bounded fan-in; caller stores only a logarithmic number of pending runs.
-void merge_runs(std::span<const std::filesystem::path> inputs,
-                const std::filesystem::path& output,
-                PostProgress& progress) {
-    struct Item {
-        Candidate record;
-        std::size_t source;
-    };
-    const auto later = [](const Item& a, const Item& b) {
-        return search::detail::candidate_brighter(b.record, a.record);
-    };
-    std::priority_queue<Item, std::vector<Item>, decltype(later)> heap(later);
-    std::vector<std::ifstream> streams;
-    streams.reserve(inputs.size());
-    for (const auto& path : inputs) {
-        streams.emplace_back(path, std::ios::binary);
-        Candidate c;
-        if (read_record(streams.back(), c)) {
-            heap.push({c, streams.size() - 1});
-        }
-    }
-    std::ofstream out(output, std::ios::binary);
-    if (!out) {
-        throw std::runtime_error("cannot create candidate merge run");
-    }
-    while (!heap.empty()) {
-        progress.tick_merge();
-        const auto item = heap.top();
-        heap.pop();
-        write_record(out, item.record);
-        Candidate c;
-        if (read_record(streams[item.source], c)) {
-            heap.push({c, item.source});
-        }
-    }
-    out.close();
-    if (!out) {
-        throw std::runtime_error("cannot finish candidate merge run");
-    }
-}
-
-class ExternalSort {
+/// Trials in detection order: a block in memory, or a file of them read a
+/// batch at a time.
+class SortedRun {
 public:
-    ExternalSort(std::filesystem::path directory, PostProgress& progress)
-        : m_directory(std::move(directory)),
-          m_progress(&progress) {}
-    void add(std::vector<Candidate>& records) {
-        std::ranges::sort(records, search::detail::candidate_brighter);
-        auto path = next_path();
-        {
-            std::ofstream out(path, std::ios::binary);
-            if (!out) {
-                throw std::runtime_error("cannot create candidate sort run");
-            }
-            for (const auto& c : records) {
-                write_record(out, c);
-            }
-            out.close();
-            if (!out) {
-                throw std::runtime_error("cannot finish candidate sort run");
-            }
-        }
-        // Binary carries bound pending paths and open descriptors even when
-        // tiny batches create millions of runs.
-        std::size_t level = 0;
-        while (true) {
-            if (level == m_levels.size()) {
-                m_levels.emplace_back();
-            }
-            if (m_levels[level].empty()) {
-                m_levels[level] = path;
-                break;
-            }
-            const auto merged = next_path();
-            const std::array inputs{m_levels[level], path};
-            merge_runs(inputs, merged, *m_progress);
-            for (const auto& input : inputs) {
-                std::filesystem::remove(input);
-            }
-            m_levels[level].clear();
-            path = merged;
-            ++level;
-        }
+    explicit SortedRun(std::vector<Candidate> block)
+        : m_block(std::move(block)) {}
+    /// Removes the file once it is read.
+    SortedRun(std::filesystem::path path, std::size_t batch)
+        : m_path(std::move(path)),
+          m_file(std::make_unique<std::ifstream>(m_path, std::ios::binary)),
+          m_batch(batch) {
+        refill();
     }
-    std::filesystem::path finish() {
-        std::filesystem::path result;
-        for (auto& path : m_levels) {
-            if (path.empty()) {
-                continue;
-            }
-            if (result.empty()) {
-                result = path;
-            } else {
-                const auto merged = next_path();
-                const std::array inputs{result, path};
-                merge_runs(inputs, merged, *m_progress);
-                for (const auto& input : inputs) {
-                    std::filesystem::remove(input);
-                }
-                result = merged;
-            }
+    [[nodiscard]] bool empty() const { return m_next == m_block.size(); }
+    [[nodiscard]] const Candidate& front() const { return m_block[m_next]; }
+    void pop() {
+        if (++m_next == m_block.size()) {
+            refill();
         }
-        return result;
     }
 
 private:
-    std::filesystem::path next_path() {
-        return m_directory / (std::to_string(m_serial++) + ".run");
+    void refill() {
+        m_next = 0;
+        if (!m_file) {
+            m_block = {};
+            return;
+        }
+        m_block.resize(m_batch);
+        m_file->read(reinterpret_cast<char*>(m_block.data()),
+                     static_cast<std::streamsize>(m_batch * sizeof(Candidate)));
+        const auto bytes = static_cast<std::size_t>(m_file->gcount());
+        if (m_file->bad() || (!*m_file && !m_file->eof()) ||
+            bytes % sizeof(Candidate) != 0) {
+            throw std::runtime_error(
+                "truncated or unreadable candidate sort run");
+        }
+        m_block.resize(bytes / sizeof(Candidate));
+        if (bytes == 0) {
+            m_block = {};
+            m_file.reset();
+            std::filesystem::remove(m_path);
+        }
+    }
+    std::vector<Candidate> m_block;
+    std::size_t m_next{};
+    std::filesystem::path m_path;
+    std::unique_ptr<std::ifstream> m_file; ///< Null for a block in memory.
+    std::size_t m_batch{};                 ///< Trials per read.
+};
+
+/// Merges sorted runs into one detection order.
+class MergedRuns {
+    /// Heap order: the brightest front on top.
+    [[nodiscard]] auto later() const {
+        return [this](std::size_t a, std::size_t b) {
+            return search::detail::candidate_brighter(m_runs[b].front(),
+                                                      m_runs[a].front());
+        };
+    }
+
+public:
+    MergedRuns() = default;
+    explicit MergedRuns(std::vector<SortedRun> runs) : m_runs(std::move(runs)) {
+        for (std::size_t i = 0; i < m_runs.size(); ++i) {
+            if (!m_runs[i].empty()) {
+                m_heap.push_back(i);
+            }
+        }
+        std::ranges::make_heap(m_heap, later());
+    }
+    /// The next trial in @p c; false after the last.
+    bool next(Candidate& c) {
+        if (m_heap.empty()) {
+            return false;
+        }
+        std::ranges::pop_heap(m_heap, later());
+        auto& run = m_runs[m_heap.back()];
+        c         = run.front();
+        run.pop();
+        if (run.empty()) {
+            m_heap.pop_back();
+        } else {
+            std::ranges::push_heap(m_heap, later());
+        }
+        return true;
+    }
+
+private:
+    std::vector<SortedRun> m_runs;
+    std::vector<std::size_t> m_heap; ///< Runs with trials left.
+};
+
+/// Sorts trials into detection order. They stay in memory while they fit
+/// @p memory_bytes; beyond that they go to sorted files of that size.
+class TrialSort {
+public:
+    TrialSort(std::filesystem::path directory,
+              double memory_bytes,
+              PostProgress& progress)
+        : m_directory(std::move(directory)),
+          m_limit(static_cast<std::size_t>(memory_bytes / sizeof(Candidate))),
+          m_batch(std::clamp<std::size_t>(
+              m_limit / (4 * kFanIn), 1, kReadBytes / sizeof(Candidate))),
+          m_progress(&progress) {}
+    void add(std::vector<Candidate> records) {
+        if (records.empty()) {
+            return;
+        }
+        if (records.capacity() - records.size() > records.size() / 4) {
+            records.shrink_to_fit();
+        }
+        if (m_held != 0 && m_held + records.capacity() > m_limit) {
+            spill();
+        }
+        std::ranges::sort(records, search::detail::candidate_brighter);
+        m_held += records.capacity();
+        m_blocks.emplace_back(std::move(records));
+        if (m_held > m_limit) {
+            spill();
+        }
+    }
+    /// Ends the input: next() then returns the trials, brightest first.
+    void finish() {
+        while (m_files.size() > kFanIn) {
+            // First so many that every later merge is a full one.
+            merge_files(((m_files.size() - 2) % (kFanIn - 1)) + 2);
+        }
+        auto runs = std::exchange(m_blocks, {});
+        for (const auto& path : m_files) {
+            runs.push_back(open(path));
+        }
+        m_merged = MergedRuns(std::move(runs));
+    }
+    bool next(Candidate& c) { return m_merged.next(c); }
+
+private:
+    /// Files open at once, and the bytes read at once from each of them.
+    static constexpr std::size_t kFanIn     = 64;
+    static constexpr std::size_t kReadBytes = std::size_t{1} << 20U;
+
+    [[nodiscard]] SortedRun open(const std::filesystem::path& path) const {
+        return {path, m_batch};
+    }
+    void spill() {
+        write(MergedRuns(std::exchange(m_blocks, {})));
+        m_held = 0;
+    }
+    /// Replaces the @p count oldest files, the smallest, by their merge.
+    void merge_files(std::size_t count) {
+        const auto end = m_files.begin() + static_cast<std::ptrdiff_t>(count);
+        const std::vector<std::filesystem::path> inputs(m_files.begin(), end);
+        m_files.erase(m_files.begin(), end);
+        std::vector<SortedRun> runs;
+        runs.reserve(count);
+        for (const auto& path : inputs) {
+            runs.push_back(open(path));
+        }
+        write(MergedRuns(std::move(runs)));
+    }
+    /// Writes @p runs, merged, to a new file.
+    void write(MergedRuns runs) {
+        const auto path = m_directory / (std::to_string(m_serial++) + ".run");
+        std::ofstream out(path, std::ios::binary);
+        if (!out) {
+            throw std::runtime_error("cannot create candidate sort run");
+        }
+        std::vector<Candidate> batch;
+        batch.reserve(m_batch);
+        const auto flush = [&] {
+            out.write(
+                reinterpret_cast<const char*>(batch.data()),
+                static_cast<std::streamsize>(batch.size() * sizeof(Candidate)));
+            if (!out) {
+                throw std::runtime_error(
+                    "cannot write candidate sort run (disk full?)");
+            }
+            batch.clear();
+        };
+        Candidate c;
+        while (runs.next(c)) {
+            m_progress->tick_merge();
+            batch.push_back(c);
+            if (batch.size() == m_batch) {
+                flush();
+            }
+        }
+        flush();
+        out.close();
+        if (!out) {
+            throw std::runtime_error("cannot finish candidate sort run");
+        }
+        m_files.push_back(path);
     }
     std::filesystem::path m_directory;
+    std::size_t m_limit; ///< Trials held in memory.
+    std::size_t m_batch; ///< Trials per file read or write.
     PostProgress* m_progress;
+    std::size_t m_held{};
     std::uint64_t m_serial{};
-    std::vector<std::filesystem::path> m_levels;
+    std::vector<SortedRun> m_blocks;
+    std::vector<std::filesystem::path> m_files;
+    MergedRuns m_merged;
 };
 
 /// The zapped frequency windows (CandidateOptions::zap_windows) as a (n, 2)
@@ -1023,7 +1096,9 @@ void publish_candidate_results(const std::filesystem::path& spool,
                65536,
                static_cast<std::size_t>(options.memory_gb * utils::kBytesPerGB /
                                         (32 * sizeof(Candidate)))));
-    ExternalSort sort(scratch.path, progress);
+    // Grouping takes at most half the budget, the sort a quarter.
+    TrialSort sort(scratch.path, options.memory_gb * utils::kBytesPerGB / 4,
+                   progress);
     // With a cell cap, only the trials it keeps are sorted and grouped.
     std::optional<search::detail::CellCap> cap;
     if (options.max_per_cell != 0) {
@@ -1042,7 +1117,7 @@ void publish_candidate_results(const std::filesystem::path& spool,
     std::vector<RunReduction> reductions(ep && cap ? sources.size() : 0);
     // Cells belong to one source, so an EP run's kept trials can be reduced
     // and sorted as soon as it is read: the cap then holds one run at a time.
-    const auto drain = [&](RunReduction* run) {
+    const auto drain = [&](RunReduction* run, bool already_reduced) {
         if (!cap) {
             return;
         }
@@ -1053,8 +1128,12 @@ void publish_candidate_results(const std::filesystem::path& spool,
                          "to fit candidate memory_gb",
                          used, options.max_per_cell);
         }
-        auto kept                    = cap->take();
-        const std::uint64_t absorbed = dominance ? dominance->reduce(kept) : 0;
+        auto kept = cap->take();
+        // A run already reduced with these options (check_reduced_run), all
+        // of it kept: the reduction would compare every pair and absorb none.
+        const bool reduced = already_reduced && run->cell_dropped == 0;
+        const std::uint64_t absorbed =
+            dominance && !reduced ? dominance->reduce(kept) : 0;
         dominated += absorbed;
         if (run != nullptr) {
             run->dominated            = absorbed;
@@ -1067,22 +1146,16 @@ void publish_candidate_results(const std::filesystem::path& spool,
             std::ranges::sort(run->retained);
         }
         nrows += kept.size();
-        for (std::size_t start = 0; start < kept.size(); start += batch) {
-            std::vector<Candidate> records(
-                kept.begin() + static_cast<std::ptrdiff_t>(start),
-                kept.begin() + static_cast<std::ptrdiff_t>(
-                                   std::min(start + batch, kept.size())));
-            sort.add(records);
-        }
+        sort.add(std::move(kept));
     };
-    const auto keep = [&](std::vector<Candidate>& records) {
+    const auto keep = [&](std::vector<Candidate> records) {
         if (cap) {
             for (const auto& c : records) {
                 cap->add(c);
             }
-        } else if (!records.empty()) {
+        } else {
             nrows += records.size();
-            sort.add(records);
+            sort.add(std::move(records));
         }
     };
     if (ep) {
@@ -1104,16 +1177,17 @@ void publish_candidate_results(const std::filesystem::path& spool,
                 if (!reductions.empty()) {
                     reductions[run_id].above_snr_min += records.size();
                 }
-                keep(records);
+                keep(std::move(records));
             }
             if (!reductions.empty()) {
                 auto& run        = reductions[run_id];
                 run.final_leaves = count;
                 run.cell_dropped = run.above_snr_min - cap->kept();
             }
-            drain(reductions.empty() ? nullptr : &reductions[run_id]);
-            // A run the search reduced: add the search's counts.
             const auto group = raw.getGroup(sources[run_id].path);
+            drain(reductions.empty() ? nullptr : &reductions[run_id],
+                  group.hasAttribute("reduced_max_per_cell"));
+            // A run the search reduced: add the search's counts.
             if (!reductions.empty() && group.hasAttribute("n_final_leaves")) {
                 auto& run      = reductions[run_id];
                 const auto get = [&](const char* name) {
@@ -1143,10 +1217,10 @@ void publish_candidate_results(const std::filesystem::path& spool,
             progress.tick(std::min(batch, count - start));
             auto records = read_candidates(
                 raw, start, std::min(batch, count - start), nparams);
-            keep(records);
+            keep(std::move(records));
         }
     }
-    drain(nullptr);
+    drain(nullptr, false);
     if (ep) {
         warn_if_unreduced(options, nrows);
     }
@@ -1155,7 +1229,7 @@ void publish_candidate_results(const std::filesystem::path& spool,
     dominated += spool_dominated;
     cap.reset();
     progress.phase("merging sorted runs", 0);
-    const auto sorted = sort.finish();
+    sort.finish();
     processor.set_expected_detections(nrows);
     const bool singleton_stream = !options.cluster && !options.flag_harmonics;
     if (const double worst_gb = processor.worst_case_memory_gb(nrows);
@@ -1325,29 +1399,25 @@ void publish_candidate_results(const std::filesystem::path& spool,
             progress.phase(singleton_stream ? "writing detections"
                                             : "clustering detections",
                            nrows);
-            if (!sorted.empty()) {
-                std::ifstream in(sorted, std::ios::binary);
-                Candidate c;
-                while (read_record(in, c)) {
-                    progress.tick();
-                    std::uint64_t id = 0;
-                    if (singleton_stream) {
-                        id = cluster_count++;
-                        CandidateCluster singleton{.representative = c};
-                        singleton.selected = options.max_candidates == 0 ||
-                                             selected < options.max_candidates;
-                        clusters.append(singleton, id);
-                        if (singleton.selected) {
-                            candidates.append(singleton, id);
-                            ++selected;
-                        }
-                    } else {
-                        id = processor.append(c);
+            for (Candidate c; sort.next(c);) {
+                progress.tick();
+                std::uint64_t id = 0;
+                if (singleton_stream) {
+                    id = cluster_count++;
+                    CandidateCluster singleton{.representative = c};
+                    singleton.selected = options.max_candidates == 0 ||
+                                         selected < options.max_candidates;
+                    clusters.append(singleton, id);
+                    if (singleton.selected) {
+                        candidates.append(singleton, id);
+                        ++selected;
                     }
-                    if (detections) {
-                        detections->append(
-                            CandidateCluster{.representative = c}, id);
-                    }
+                } else {
+                    id = processor.append(c);
+                }
+                if (detections) {
+                    detections->append(CandidateCluster{.representative = c},
+                                       id);
                 }
             }
             if (detections) {

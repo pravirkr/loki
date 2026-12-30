@@ -136,6 +136,8 @@ void bind_configs(py::module_& m) {
         .def_property_readonly("nsegments", &FFASearchConfig::get_nsegments)
         .def_property_readonly("bseg_ffa", &FFASearchConfig::get_bseg_ffa)
         .def_property_readonly("use_fourier", &FFASearchConfig::get_use_fourier)
+        .def_property_readonly("use_boxcar_kadane",
+                               &FFASearchConfig::get_use_boxcar_kadane)
         .def_property_readonly("score_mode", &FFASearchConfig::get_score_mode,
                                "Scoring statistic (ScoreMode).")
         .def_property_readonly("use_conservative_tile",
@@ -155,13 +157,6 @@ void bind_configs(py::module_& m) {
                                })
         .def_property_readonly("n_scoring_widths",
                                &FFASearchConfig::get_n_scoring_widths)
-        .def_property_readonly("boxcar_kadane_biases",
-                               [](const FFASearchConfig& self) {
-                                   return as_pyarray_ref(
-                                       self.get_boxcar_kadane_biases());
-                               })
-        .def_property_readonly("n_boxcar_kadane_biases",
-                               &FFASearchConfig::get_n_boxcar_kadane_biases)
         .def("dparams_f", &FFASearchConfig::get_dparams_f, py::arg("tseg_cur"))
         .def("dparams", &FFASearchConfig::get_dparams, py::arg("tseg_cur"))
         .def("dparams_actual", &FFASearchConfig::get_dparams_actual,

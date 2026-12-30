@@ -58,7 +58,9 @@ TEST_CASE("Candidate external sorting is independent of batch size",
           "[candidates][hdf5]") {
     const loki::test::TempDir dir("loki-candidate-results");
     const auto raw = dir / "raw.h5";
-    spool(raw, 120);
+    // The small budget keeps 145 trials in memory: the rest go through more
+    // files than one merge takes.
+    spool(raw, 10000);
     loki::io::ObservationMetadata obs;
     obs.dm              = 42;
     obs.start_mjd       = 60000;
@@ -79,10 +81,12 @@ TEST_CASE("Candidate external sorting is independent of batch size",
     const HighFive::File b(second.string(), HighFive::File::ReadOnly);
     REQUIRE(column<float>(a, "candidates/snr") ==
             column<float>(b, "candidates/snr"));
+    REQUIRE(column<std::uint64_t>(a, "detections/id") ==
+            column<std::uint64_t>(b, "detections/id"));
     REQUIRE(column<std::uint64_t>(a, "detections/cluster_id") ==
             column<std::uint64_t>(b, "detections/cluster_id"));
     REQUIRE(column<std::uint64_t>(a, "clusters/member_count") ==
-            std::vector<std::uint64_t>(4, 30));
+            std::vector<std::uint64_t>(4, 2500));
     REQUIRE(a.getDataSet("candidates/snr").getDimensions()[0] == 4);
     int complete = 0;
     a.getAttribute("complete").read(complete);

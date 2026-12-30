@@ -100,6 +100,8 @@ public:
         }
     }
 
+    [[nodiscard]] bool wants_rows() const { return m_limit != 0; }
+
     /// The kept rows, best first.
     [[nodiscard]] std::vector<Ranked> take() {
         std::vector<Ranked> rows;
@@ -120,6 +122,9 @@ private:
 void rank_column(const HighFive::DataSet& snr,
                  std::uint64_t row_offset,
                  TopRows& top) {
+    if (!top.wants_rows()) {
+        return;
+    }
     const auto nrows = snr.getDimensions().at(0);
     std::vector<float> values;
     for (std::size_t start = 0; start < nrows; start += kBatchRows) {

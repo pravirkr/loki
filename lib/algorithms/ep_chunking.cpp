@@ -1,6 +1,7 @@
 #include "lib/algorithms/ep_chunking.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -803,33 +804,44 @@ private:
             throw std::logic_error("EPRegionPlanner: seeds are not a grid of "
                                    "frequency cells");
         }
-        std::vector<double> live(n_freq, 1.0);
-        std::vector<double> peak(n_freq, 1.0);
-        std::vector<double> prev(n_freq, 1.0);
-        const auto add_stage = [&](SizeType s, auto&& leaves_per_seed) {
+        // Live, peak and last population per seed of each run of equal cells.
+        std::vector<SizeType> edges;
+        std::vector<double> live;
+        std::vector<double> peak;
+        std::vector<double> prev;
+        const auto add_stage = [&](SizeType s,
+                                   std::span<const SizeType> run_edges,
+                                   std::span<const double> leaves_per_seed) {
+            const SizeType n_runs = leaves_per_seed.size();
+            if (edges.empty()) {
+                edges.assign(run_edges.begin(), run_edges.end());
+                live.assign(n_runs, 1.0);
+                peak.assign(n_runs, 1.0);
+                prev.assign(n_runs, 1.0);
+            }
             if (s >= q.size()) {
                 return;
             }
-            for (SizeType i = 0; i < n_freq; ++i) {
-                const double cur = leaves_per_seed(i) * q[s];
-                live[i]          = std::max(live[i], prev[i] + cur);
-                peak[i]          = std::max(peak[i], cur);
-                prev[i]          = cur;
+            for (SizeType r = 0; r < n_runs; ++r) {
+                const double cur = leaves_per_seed[r] * q[s];
+                live[r]          = std::max(live[r], prev[r] + cur);
+                peak[r]          = std::max(peak[r], cur);
+                prev[r]          = cur;
             }
         };
         if (design.design) {
             const auto forecast = plans::detail::simulate_branching_stages(
-                plan, m_poly_basis, [&](SizeType s, std::span<const double> w) {
-                    add_stage(s, [w](SizeType i) { return w[i]; });
-                });
+                plan, m_poly_basis, add_stage);
             if (forecast.mean.size() != g.branching_pattern.size()) {
                 throw std::logic_error("EPRegionPlanner: a chunk's stages "
                                        "differ from its branching pattern");
             }
         } else {
             // Synthetic: the same complexity for every cell.
+            const std::array<SizeType, 2> one_run{0, n_freq};
+            const std::array<double, 1> one_leaf{1.0};
             for (SizeType s = 0; s < q.size(); ++s) {
-                add_stage(s, [](SizeType) { return 1.0; });
+                add_stage(s, one_run, one_leaf);
             }
         }
 
@@ -837,11 +849,20 @@ private:
         CellForecast cells;
         cells.live.assign(n_freq + 1, 0.0);
         cells.peak.assign(n_freq + 1, 0.0);
+        // Summed cell by cell: the slice edges depend on the rounding.
+        std::vector<double> cell_live(n_freq, 1.0);
+        std::vector<double> cell_peak(n_freq, 1.0);
+        for (SizeType r = 0; r < live.size(); ++r) {
+            for (SizeType i = edges[r]; i < edges[r + 1]; ++i) {
+                cell_live[i] = live[r];
+                cell_peak[i] = peak[r];
+            }
+        }
         for (SizeType i = 0; i < n_freq; ++i) {
-            cells.live[i + 1] = cells.live[i] + (n_accel * live[i]);
-            cells.peak[i + 1] = cells.peak[i] + (n_accel * peak[i]);
+            cells.live[i + 1] = cells.live[i] + (n_accel * cell_live[i]);
+            cells.peak[i + 1] = cells.peak[i] + (n_accel * cell_peak[i]);
             cells.max_cell_live =
-                std::max(cells.max_cell_live, n_accel * live[i]);
+                std::max(cells.max_cell_live, n_accel * cell_live[i]);
         }
         return m_cells.emplace(key, std::move(cells)).first->second;
     }

@@ -456,19 +456,19 @@ cpu_ffa_thread_scratch_bytes(const plans::FFAPlan<FoldType>& plan) {
         merge = std::max(merge, ((4 * row_len) + (8 * nbins_f)) * kF);
     }
     if (freq_only) {
-        // Cone bands. Time domain: the two tiles and the prefix sums fit the
-        // budget; the 4-segment prefix copies (AVX2) double the prefix sums;
-        // a band too narrow for one group per thread shares prefix sums of
-        // at most 2 * budget per thread instead. Fourier: the two tiles.
+        // Cone bands. The two tiles and, for a bottom band that starts from
+        // the time series, the prefix sums fit the budget. A band too narrow
+        // for one group per thread shares prefix sums of at most one budget
+        // per thread instead. The bands of a stored level hold the two tiles.
         const SizeType budget = cpu_cone_scratch_budget_bytes();
-        merge = std::max(merge, (kFourier && !lossy) ? budget : 3 * budget);
+        merge = std::max(merge, (kFourier && !lossy) ? budget : 2 * budget);
         if (!kFourier) {
             // Fused brute fold of the plain path (execute_unified): two
-            // tiles and the prefix sums of 2^k segments.
-            merge =
-                std::max(merge, (2 * kCpuFuseScratchBytes) +
-                                    ((SizeType{2} << cpu_fuse_levels(plan)) *
-                                     (seg_len + 1) * kD));
+            // tiles and the prefix sums of up to four segments.
+            const SizeType nseg =
+                std::min(SizeType{4}, SizeType{1} << cpu_fuse_levels(plan));
+            merge = std::max(merge, (2 * kCpuFuseScratchBytes) +
+                                        (2 * nseg * (seg_len + 1) * kD));
         }
     }
     // Fused final level: the tile, and for accel the level-(L-1) parents

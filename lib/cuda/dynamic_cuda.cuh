@@ -16,6 +16,7 @@
 #include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/types_cuda.cuh"
 #include "lib/cuda/workspace_cuda.cuh"
+#include "lib/detection/kadane_score.hpp"
 
 namespace loki::core {
 
@@ -188,6 +189,10 @@ public:
     /// crackle-resolved orbits; nullptr stops counting. Other bases ignore it.
     virtual void set_basis_counts(unsigned long long* /*counts_d*/) noexcept {}
 
+    /// Kadane scans of the batches scored next (none: the boxcar bank).
+    virtual void
+    set_kadane_plan(const detection::detail::KadanePlan& plan) noexcept = 0;
+
     virtual void ascend(
         cuda::std::span<const FoldTypeCUDA> folds_ffa,
         cuda::std::span<const double> leaves_tree,
@@ -237,7 +242,7 @@ protected:
     thrust::device_vector<double> m_dparams_init_d;
     thrust::device_vector<ParamLimit> m_param_limits_d;
     thrust::device_vector<uint32_t> m_boxcar_widths_d;
-    thrust::device_vector<float> m_boxcar_kadane_biases_d;
+    detection::detail::KadanePlan m_kadane_plan{};
     thrust::device_vector<float> m_wlse_priors_d;
     thrust::device_vector<uint32_t> m_report_max_key_d;
     std::unique_ptr<uint32_t, void (*)(uint32_t*)> m_report_max_key_h{nullptr,
@@ -273,6 +278,11 @@ protected:
                           cudaStream_t stream = nullptr);
 
 public:
+    void set_kadane_plan(
+        const detection::detail::KadanePlan& plan) noexcept override {
+        m_kadane_plan = plan;
+    }
+
     // Common implementations shared by all variants
     void final_widths(cuda::std::span<const FoldTypeCUDA> folds,
                       cuda::std::span<uint32_t> widths,

@@ -1,7 +1,9 @@
 #include "lib/search/late_archive.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <span>
 #include <vector>
 
@@ -16,6 +18,7 @@
 
 using Catch::Approx;
 using loki::SizeType;
+using loki::search::detail::cut_score_histogram;
 using loki::search::detail::pre_report_leaf_distance;
 using loki::search::detail::trace_rescued_leaves;
 
@@ -83,4 +86,38 @@ TEST_CASE("A rescued leaf is measured in the gauge of the report",
                                        n_params,
                                        at) == Approx(0.9).epsilon(0.01));
     }
+}
+
+TEST_CASE("One far outlier does not hide the best of the other scores",
+          "[late_archive]") {
+    // Fewer outliers than are kept: the cut is in the lowest bin.
+    std::vector<float> scores(20000);
+    for (SizeType i = 0; i < scores.size(); ++i) {
+        scores[i] = 5.0F + (5e-7F * static_cast<float>(i));
+    }
+    std::fill_n(scores.begin(), 10, 2000.0F);
+    constexpr SizeType kKeep = 64;
+    constexpr SizeType kCap  = 1024;
+    float lo                 = 5.0F;
+    float hi                 = 2000.0F;
+    int passes               = 0;
+    loki::search::detail::ScoreCut cut;
+    for (; passes < 4; ++passes) {
+        std::array<std::uint32_t, 256> hist{};
+        for (const float s : scores) {
+            const auto bin = static_cast<int>((s - lo) / (hi - lo) * 256.0F);
+            ++hist[static_cast<SizeType>(std::clamp(bin, 0, 255))];
+        }
+        cut = cut_score_histogram(hist, lo, hi, kKeep, kCap);
+        if (cut.collect) {
+            break;
+        }
+        lo = cut.lo;
+        hi = cut.hi;
+    }
+    CHECK(passes == 2);
+    const auto n_above = static_cast<SizeType>(
+        std::ranges::count_if(scores, [&](float s) { return s > cut.cutoff; }));
+    CHECK(n_above >= kKeep);
+    CHECK(n_above <= kCap);
 }

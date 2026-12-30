@@ -195,10 +195,7 @@ TEST_CASE("FFARegionPlanner splits a band when the full range exceeds memory",
     REQUIRE(bands.size() == 1);
     const FFARegionPlanner<ComplexType> planner(cfg);
     REQUIRE(planner.get_nregions() > 1);
-    const double k_input_gb =
-        (static_cast<double>(kNsamps) * 2.0 * sizeof(float)) /
-        static_cast<double>(1ULL << 30U);
-    const double k_sweep_budget_gb = 0.65 - 0.5 - k_input_gb;
+    const double k_sweep_budget_gb = 0.65 - 0.5;
     CHECK(planner.get_stats().get_freq_sweep_memory_usage() <=
           k_sweep_budget_gb + 1.0e-3);
 }

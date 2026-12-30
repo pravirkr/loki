@@ -8,6 +8,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "loki/common/backend.hpp"
+#include "loki/detection/score.hpp"
 #include "loki/io/preprocess.hpp"
 #include "loki/search/configs.hpp"
 
@@ -145,7 +146,7 @@ TEST_CASE("FFATomlConfig resolves the baseline window from f_min",
     REQUIRE(cfg.to_preprocess_options().filter_window == 0.0);
 }
 
-TEST_CASE("FFATomlConfig rejects use_boxcar_kadane at preflight",
+TEST_CASE("FFATomlConfig rejects use_boxcar_kadane with the double boxcar",
           "[config][ffa]") {
     const std::string toml = R"(
 [search]
@@ -153,9 +154,16 @@ f_min = 1.0
 f_max = 10.0
 nbins = 64
 use_boxcar_kadane = true
+score_mode = "double_boxcar_glrt"
 )";
-    const auto cfg         = loki::search::FFATomlConfig::from_string(toml);
-    REQUIRE_THROWS_AS(cfg.to_search_config(), std::invalid_argument);
+    auto cfg               = loki::search::FFATomlConfig::from_string(toml);
+    cfg.nsamps             = 65536;
+    cfg.tsamp              = 1e-4;
+    REQUIRE_THROWS_WITH(
+        cfg.to_search_config(),
+        Catch::Matchers::ContainsSubstring("needs score_mode 'boxcar_glrt'"));
+    cfg.score_mode = loki::detection::ScoreMode::kBoxcarGlrt;
+    CHECK(cfg.to_search_config().get_use_boxcar_kadane());
 }
 
 TEST_CASE("FFATomlConfig reads the execution backend", "[config][ffa]") {

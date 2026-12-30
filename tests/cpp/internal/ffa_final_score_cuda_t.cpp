@@ -4,8 +4,11 @@
 #include <complex>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <numeric>
 #include <random>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -20,6 +23,7 @@
 
 #include "lib/cuda/coord_cuda.cuh"
 #include "lib/cuda/cuda_utils.cuh"
+#include "lib/cuda/ffa_parent_bound_cuda.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
@@ -82,6 +86,23 @@ bool bit_equal(const Hits& a, const Hits& b) {
                        a.scores.size() * sizeof(float)) == 0;
 }
 
+// The hits at or above a threshold that is itself one of the scores (about
+// the 200th largest), and that threshold: the hardest case of the first pass.
+std::pair<Hits, float> hits_at_own_threshold(const Hits& all) {
+    std::vector<float> sorted = all.scores;
+    std::ranges::sort(sorted, std::greater<>{});
+    const float threshold =
+        std::max(1.0F, sorted[std::min<SizeType>(200, sorted.size() - 1)]);
+    Hits out;
+    for (SizeType i = 0; i < all.scores.size(); ++i) {
+        if (all.scores[i] >= threshold) {
+            out.indices.push_back(all.indices[i]);
+            out.scores.push_back(all.scores[i]);
+        }
+    }
+    return {out, threshold};
+}
+
 // Random coordinates of one merge level into a level of `nsrc` coords.
 struct LevelCoords {
     thrust::device_vector<uint32_t> i_tail;
@@ -107,6 +128,10 @@ struct LevelCoords {
             st[c] = freq_only ? 0.0F : unif(rng) * static_cast<float>(nbins);
             sh[c] = unif(rng) * static_cast<float>(nbins);
         }
+        // Coordinates 0 and 1 descend from sources 0 and 1 only.
+        for (uint32_t c = 0; c < 2; ++c) {
+            it[c] = ih[c] = c;
+        }
         i_tail.assign(it.begin(), it.end());
         i_head.assign(ih.begin(), ih.end());
         s_tail.assign(st.begin(), st.end());
@@ -125,6 +150,37 @@ struct LevelCoords {
                 .size  = i_tail.size()};
     }
 };
+
+// The parents of a final (accel, freq) grid: four rows per parent row, two
+// columns per parent column, as in a search.
+void set_grid_parents(LevelCoords& fin,
+                      SizeType grid_rows,
+                      SizeType grid_cols,
+                      SizeType mid_cols,
+                      SizeType nbins,
+                      std::mt19937& rng) {
+    const SizeType ncoords_cur = grid_rows * grid_cols;
+    std::uniform_real_distribution<float> unif(0.0F, 1.0F);
+    std::vector<uint32_t> it(ncoords_cur);
+    std::vector<uint32_t> ih(ncoords_cur);
+    std::vector<float> st(ncoords_cur);
+    std::vector<float> sh(ncoords_cur);
+    for (SizeType a = 0; a < grid_rows; ++a) {
+        for (SizeType f = 0; f < grid_cols; ++f) {
+            const SizeType c  = (a * grid_cols) + f;
+            const SizeType ma = a / 4;
+            const SizeType mf = (f / 2) + (a % 4);
+            it[c]             = static_cast<uint32_t>((ma * mid_cols) + mf);
+            ih[c]             = static_cast<uint32_t>((ma * mid_cols) + mf + 1);
+            st[c]             = unif(rng) * static_cast<float>(nbins);
+            sh[c]             = unif(rng) * static_cast<float>(nbins);
+        }
+    }
+    fin.i_tail.assign(it.begin(), it.end());
+    fin.i_head.assign(ih.begin(), ih.end());
+    fin.s_tail.assign(st.begin(), st.end());
+    fin.s_head.assign(sh.begin(), sh.end());
+}
 
 // A random source level (2^depth segments, positive variances with a few
 // zeros) and random coordinates for the levels above it. Compares the
@@ -152,6 +208,14 @@ void check_final_score(SizeType nbins,
             source[(p * stride) + nbins + i] =
                 unif(rng) < 0.01F ? 0.0F : 0.5F + unif(rng);
         }
+    }
+    // Sources 0 and 1 of every segment: no variance at all, and one NaN.
+    for (SizeType s = 0; s < nseg; ++s) {
+        const auto row = source.begin() +
+                         static_cast<std::ptrdiff_t>(s * ncoords_src * stride);
+        std::fill_n(row + static_cast<std::ptrdiff_t>(nbins), nbins, 0.0F);
+        row[static_cast<std::ptrdiff_t>(stride)] =
+            std::numeric_limits<float>::quiet_NaN();
     }
     // depth 2: an intermediate level of ncoords_mid coordinates.
     const SizeType ncoords_mid =
@@ -201,7 +265,7 @@ void check_final_score(SizeType nbins,
     thrust::device_vector<float> scores_d(nscores);
     thrust::device_vector<uint32_t> indices_d(nscores);
     counter.reset(stream);
-    const loki::core::FFAFinalScoreArgs args{
+    loki::core::FFAFinalScoreArgs args{
         .widths     = thrust::raw_pointer_cast(widths_d.data()),
         .nwidths    = static_cast<uint32_t>(widths.size()),
         .threshold  = threshold,
@@ -211,16 +275,19 @@ void check_final_score(SizeType nbins,
         .counter    = counter.data(),
         .score_mode = mode,
         .double_c2  = double_c2};
-    if (freq_only) {
-        loki::core::ffa_freq_final_score_cuda(
-            source_ptr, fin.freq(), mid.freq(), ncoords_cur, ncoords_mid,
-            ncoords_src, depth, nbins, args, stream);
-    } else {
-        loki::core::ffa_final_score_cuda(source_ptr, fin.accel(), mid.accel(),
-                                         ncoords_cur, ncoords_mid, ncoords_src,
-                                         depth, nbins, args, stream);
-    }
-    const SizeType n_fused = counter.value_sync(stream);
+    const auto score_fused = [&] {
+        if (freq_only) {
+            loki::core::ffa_freq_final_score_cuda(
+                source_ptr, fin.freq(), mid.freq(), ncoords_cur, ncoords_mid,
+                ncoords_src, depth, nbins, args, stream);
+        } else {
+            loki::core::ffa_final_score_cuda(
+                source_ptr, fin.accel(), mid.accel(), ncoords_cur, ncoords_mid,
+                ncoords_src, depth, nbins, args, stream);
+        }
+        return counter.value_sync(stream);
+    };
+    const SizeType n_fused = score_fused();
 
     REQUIRE(n_ref > 0);
     REQUIRE(n_fused == n_ref);
@@ -228,6 +295,13 @@ void check_final_score(SizeType nbins,
     const auto fused = collect(scores_d, indices_d, n_fused);
     if (mode == loki::detection::ScoreMode::kBoxcarGlrt) {
         CHECK(bit_equal(ref, fused));
+        const auto [strong, t] = hits_at_own_threshold(ref);
+        args.threshold         = t;
+        args.first_pass        = true;
+        args.wmax              = std::ranges::max(widths);
+        counter.reset(stream);
+        const SizeType n_first = score_fused();
+        CHECK(bit_equal(strong, collect(scores_d, indices_d, n_first)));
     } else {
         // The fused and standalone double scorers order the same float
         // operations differently.
@@ -335,17 +409,20 @@ void check_final_score_fourier(SizeType nbins,
         .counter    = counter.data(),
         .score_mode = mode,
         .double_c2  = double_c2};
-    args.bluestein = thrust::raw_pointer_cast(bluestein_d.data());
-    if (freq_only) {
-        loki::core::ffa_freq_final_score_fourier_cuda(
-            source_ptr, fin.freq(), mid.freq(), ncoords_cur, ncoords_mid,
-            ncoords_src, depth, nbins, args, stream);
-    } else {
-        loki::core::ffa_final_score_fourier_cuda(
-            source_ptr, fin.accel(), mid.accel(), ncoords_cur, ncoords_mid,
-            ncoords_src, depth, nbins, args, stream);
-    }
-    const SizeType n_fused = counter.value_sync(stream);
+    args.bluestein         = thrust::raw_pointer_cast(bluestein_d.data());
+    const auto score_fused = [&] {
+        if (freq_only) {
+            loki::core::ffa_freq_final_score_fourier_cuda(
+                source_ptr, fin.freq(), mid.freq(), ncoords_cur, ncoords_mid,
+                ncoords_src, depth, nbins, args, stream);
+        } else {
+            loki::core::ffa_final_score_fourier_cuda(
+                source_ptr, fin.accel(), mid.accel(), ncoords_cur, ncoords_mid,
+                ncoords_src, depth, nbins, args, stream);
+        }
+        return counter.value_sync(stream);
+    };
+    const SizeType n_fused = score_fused();
     REQUIRE(n_ref == nscores);
     REQUIRE(n_fused == nscores);
     const auto ref   = collect(ref_scores_d, ref_indices_d, n_ref);
@@ -359,6 +436,15 @@ void check_final_score_fourier(SizeType nbins,
     INFO("nbins " << nbins << " freq_only " << freq_only << " depth " << depth
                   << " max |dS/N| " << max_diff);
     CHECK(max_diff < 1.0e-5F);
+    if (mode == loki::detection::ScoreMode::kBoxcarGlrt) {
+        const auto [strong, t] = hits_at_own_threshold(fused);
+        args.threshold         = t;
+        args.first_pass        = true;
+        args.wmax              = std::ranges::max(widths);
+        counter.reset(stream);
+        const SizeType n_first = score_fused();
+        CHECK(bit_equal(strong, collect(scores_d, indices_d, n_first)));
+    }
 }
 
 std::vector<uint32_t> geometric_widths(SizeType nbins, SizeType count) {
@@ -518,26 +604,8 @@ TEST_CASE("Fused final FFA level parent pruning preserves all passing hits",
     std::mt19937 rng(42);
     LevelCoords mid(ncoords_mid, ncoords_src, nbins, false, rng);
     LevelCoords fin(ncoords_cur, ncoords_mid, nbins, false, rng);
+    set_grid_parents(fin, grid_rows, grid_cols, mid_cols, nbins, rng);
     std::uniform_real_distribution<float> unif(0.0F, 1.0F);
-    std::vector<uint32_t> it(ncoords_cur);
-    std::vector<uint32_t> ih(ncoords_cur);
-    std::vector<float> st(ncoords_cur);
-    std::vector<float> sh(ncoords_cur);
-    for (SizeType a = 0; a < grid_rows; ++a) {
-        for (SizeType f = 0; f < grid_cols; ++f) {
-            const SizeType c  = (a * grid_cols) + f;
-            const SizeType ma = a / 4;
-            const SizeType mf = (f / 2) + (a % 4);
-            it[c]             = static_cast<uint32_t>((ma * mid_cols) + mf);
-            ih[c]             = static_cast<uint32_t>((ma * mid_cols) + mf + 1);
-            st[c]             = unif(rng) * static_cast<float>(nbins);
-            sh[c]             = unif(rng) * static_cast<float>(nbins);
-        }
-    }
-    fin.i_tail.assign(it.begin(), it.end());
-    fin.i_head.assign(ih.begin(), ih.end());
-    fin.s_tail.assign(st.begin(), st.end());
-    fin.s_head.assign(sh.begin(), sh.end());
 
     const thrust::device_vector<uint32_t> widths_d(widths.begin(),
                                                    widths.end());
@@ -605,5 +673,144 @@ TEST_CASE("Fused final FFA level parent pruning preserves all passing hits",
     REQUIRE(n_fused == n_ref);
     CHECK(bit_equal(collect(ref_scores_d, ref_indices_d, n_ref),
                     collect(scores_d, indices_d, n_fused)));
+}
+
+// Scores above a threshold that is itself a score, with and without the bound
+// of the parents, on noise with a few pulses and a few uneven variances.
+template <typename FoldT> void check_parent_bound(SizeType nbins) {
+    constexpr float kSigma     = 100.0F; // V per bin 1e4, as in a search
+    constexpr bool kFourier    = !std::is_same_v<FoldT, float>;
+    const SizeType grid_rows   = 64;
+    const SizeType grid_cols   = 1100;
+    const SizeType ncoords_cur = grid_rows * grid_cols;
+    const SizeType mid_cols    = (grid_cols / 2) + 8;
+    const SizeType ncoords_mid = (grid_rows / 4) * mid_cols;
+    const SizeType ncoords_src = 4096;
+    const int depth            = 2;
+    const SizeType nseg        = 4;
+    std::mt19937 rng(7);
+    LevelCoords mid(ncoords_mid, ncoords_src, nbins, false, rng);
+    LevelCoords fin(ncoords_cur, ncoords_mid, nbins, false, rng);
+    set_grid_parents(fin, grid_rows, grid_cols, mid_cols, nbins, rng);
+
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    const SizeType len = kFourier ? (nbins / 2) + 1 : nbins;
+    std::vector<FoldT> source(nseg * ncoords_src * 2 * len);
+    for (SizeType p = 0; p < nseg * ncoords_src; ++p) {
+        FoldT* e           = source.data() + (p * 2 * len);
+        FoldT* v           = e + len;
+        const float uneven = p % 1000 == 0 ? 0.2F : 0.001F;
+        const float pulse  = p % 128 == 0 ? 16.0F * kSigma : 0.0F;
+        const auto n       = static_cast<float>(nbins);
+        for (SizeType k = 0; k < len; ++k) {
+            if constexpr (kFourier) {
+                const float s = kSigma * std::sqrt(n / 2.0F);
+                e[k]          = {(s * normal(rng)) + pulse,
+                                 k == 0 ? 0.0F : s * normal(rng)};
+                v[k] = {kSigma * kSigma *
+                            (k == 0 ? n : (k == 1 ? uneven * n / 2.0F : 0.0F)),
+                        0.0F};
+            } else {
+                e[k] = kSigma * normal(rng) + (k == 5 ? pulse : 0.0F);
+                v[k] =
+                    kSigma * kSigma * (1.0F + (k % 2 == 0 ? uneven : -uneven));
+                // A gap of one bin with a pulse in it, in rows and bins that
+                // different lanes of a warp read.
+                if (p % 40 == 3 && k < 2) {
+                    v[k] = k == 0 ? 0.0F : 2.0F * kSigma * kSigma;
+                    e[k] += k == 0 ? kSigma * static_cast<float>(p % 13) : 0.0F;
+                }
+            }
+        }
+    }
+    const thrust::device_vector<FoldT> source_d(source.begin(), source.end());
+    const FoldT* source_ptr = thrust::raw_pointer_cast(source_d.data());
+    const auto widths       = geometric_widths(nbins, 8);
+    const thrust::device_vector<uint32_t> widths_d(widths.begin(),
+                                                   widths.end());
+    thrust::device_vector<float> scores_d(ncoords_cur * widths.size());
+    thrust::device_vector<uint32_t> indices_d(ncoords_cur * widths.size());
+    cudaStream_t stream = nullptr;
+    loki::memory::DeviceCounter counter;
+    loki::core::FFAFinalScoreArgs args{
+        .widths     = thrust::raw_pointer_cast(widths_d.data()),
+        .nwidths    = static_cast<uint32_t>(widths.size()),
+        .wmax       = std::ranges::max(widths),
+        .threshold  = 4.0F,
+        .fold_scale = kFourier ? 1.0F / static_cast<float>(nbins) : 1.0F,
+        .scores     = thrust::raw_pointer_cast(scores_d.data()),
+        .indices    = thrust::raw_pointer_cast(indices_d.data()),
+        .counter    = counter.data(),
+        .grid_rows  = static_cast<uint32_t>(grid_rows),
+        .grid_cols  = static_cast<uint32_t>(grid_cols),
+        .tile_rows  = 16U};
+    thrust::device_vector<loki::ComplexTypeCUDA> bluestein_d;
+    if (kFourier && loki::core::ffa_fourier_needs_bluestein(nbins)) {
+        const auto table = loki::core::ffa_fourier_bluestein_table(nbins);
+        bluestein_d.assign(table.begin(), table.end());
+        args.bluestein = thrust::raw_pointer_cast(bluestein_d.data());
+    }
+    const auto score = [&] {
+        if constexpr (kFourier) {
+            loki::core::ffa_final_score_fourier_cuda(
+                source_ptr, fin.accel(), mid.accel(), ncoords_cur, ncoords_mid,
+                ncoords_src, depth, nbins, args, stream);
+        } else {
+            loki::core::ffa_final_score_cuda(
+                source_ptr, fin.accel(), mid.accel(), ncoords_cur, ncoords_mid,
+                ncoords_src, depth, nbins, args, stream);
+        }
+    };
+    counter.reset(stream);
+    score();
+    const auto [strong, threshold] = hits_at_own_threshold(
+        collect(scores_d, indices_d, counter.value_sync(stream)));
+    REQUIRE(threshold > 4.0F);
+    args.threshold = threshold;
+
+    // Room for the bounds and a list of about a third of the profiles.
+    thrust::device_vector<float> scratch_d(
+        (4 * ncoords_mid) + (nseg * ncoords_src) + (ncoords_cur / 3) + 4096);
+    const loki::core::FFAParentLevels levels{
+        .fold_in      = source_ptr,
+        .fourier      = kFourier,
+        .final_level  = nullptr,
+        .coords_final = fin.accel(),
+        .coords_prev  = mid.accel(),
+        .ncoords_cur  = static_cast<uint32_t>(ncoords_cur),
+        .ncoords_prev = static_cast<uint32_t>(ncoords_mid),
+        .ncoords_src  = static_cast<uint32_t>(ncoords_src),
+        .nbins        = static_cast<uint32_t>(nbins),
+        .prev_cols    = static_cast<uint32_t>(mid_cols)};
+    loki::core::FFAParentBound bound(levels, args,
+                                     thrust::raw_pointer_cast(scratch_d.data()),
+                                     scratch_d.size() * sizeof(float), stream);
+    INFO("nbins " << nbins << " fourier " << kFourier);
+    REQUIRE(bound.active());
+    CHECK(bound.piece() < ncoords_cur);
+    counter.reset(stream);
+    SizeType left = 0;
+    for (SizeType i = 0; i < ncoords_cur; i += bound.piece()) {
+        args.survivors   = bound.list();
+        args.profile_end = bound.select(static_cast<uint32_t>(i));
+        left += args.profile_end;
+        if (args.profile_end > 0) {
+            score();
+        }
+    }
+    CHECK(left < ncoords_cur);
+    CHECK(bit_equal(strong,
+                    collect(scores_d, indices_d, counter.value_sync(stream))));
+}
+
+TEST_CASE("The bound of the parents keeps every hit", "[ffa][cuda][score]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("CUDA backend not available");
+    }
+    const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
+    check_parent_bound<float>(50);
+    for (const SizeType nbins : {16, 64, 256}) {
+        check_parent_bound<loki::ComplexTypeCUDA>(nbins);
+    }
 }
 #endif // LOKI_ENABLE_CUDA

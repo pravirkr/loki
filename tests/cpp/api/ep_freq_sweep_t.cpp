@@ -48,7 +48,8 @@ PulsarSearchConfig make_test_cfg(double max_memory_gb = 4.0,
                                  double f_min         = 140.0,
                                  double f_max         = 145.0,
                                  int n_threads        = 0,
-                                 bool use_fourier     = false) {
+                                 bool use_fourier     = false,
+                                 bool use_kadane      = false) {
     constexpr SizeType kNsamps = 1U << 16U;
     constexpr double kTsamp    = 64e-6;
     const std::vector<ParamLimit> limits{
@@ -77,7 +78,14 @@ PulsarSearchConfig make_test_cfg(double max_memory_gb = 4.0,
             /*nsegments=*/8,
             /*snr_min=*/5.0,
             /*max_passing_candidates=*/1U << 22U,
-            /*prune_poly_order=*/2};
+            /*prune_poly_order=*/2,
+            /*p_orb_min=*/1e-5,
+            /*m_c_max=*/10.0,
+            /*m_p_min=*/1.4,
+            /*propagator_significance=*/2.0,
+            /*validation_significance=*/5.0,
+            /*use_conservative_tile=*/false,
+            /*use_boxcar_kadane=*/use_kadane};
 }
 
 std::pair<std::vector<float>, std::vector<float>>
@@ -778,6 +786,52 @@ TEST_CASE("EPFreqSweep CUDA matches the CPU sweep on the same plan",
     const auto gpu_max = *std::ranges::max_element(gpu_scores);
     CHECK(gpu_max == Catch::Approx(cpu_max).epsilon(0.05));
     CHECK(cpu_max > 8.0F);
+}
+
+TEST_CASE("EPFreqSweep with the Kadane score runs on the plan of the boxcars",
+          "[ep_freq_sweep][kadane]") {
+    const TempDir outdir("loki-ep-sweep-kadane-test");
+    const auto make = [](bool kadane) {
+        return make_test_cfg(4.0, 140.0, 142.0, /*n_threads=*/1,
+                             /*use_fourier=*/true, kadane);
+    };
+    // Clang 17 cannot capture a structured binding with OpenMP on.
+    auto series      = make_noise_series(make(true).get_nsamps());
+    auto& ts_e       = series.first;
+    const auto& ts_v = series.second;
+    for (SizeType i = 0; i < ts_e.size(); ++i) {
+        if (std::fmod(static_cast<double>(i) * 64e-6 * 141.0, 1.0) < 0.05) {
+            ts_e[i] += 0.4F;
+        }
+    }
+    // The scores of the final leaves: reported, and of the last pruning level.
+    const auto search = [&](bool kadane, const std::string& name, Exec exec) {
+        // The first search writes the plan, the others load it.
+        EPFreqSweep sweep(make(kadane), false, 0.1F, "taylor", 0.1F, {},
+                          outdir / "plan.h5", std::nullopt,
+                          std::vector<SizeType>{4U}, exec);
+        sweep.execute(ts_e, ts_v, outdir.path(), name);
+        const HighFive::File h5((outdir / (name + "_ep_results.h5")).string(),
+                                HighFive::File::ReadOnly);
+        const auto run = h5.getGroup("/chunks/chunk_0000/runs/004_00");
+        auto scores    = run.getDataSet("scores").read<std::vector<float>>();
+        auto pruned    = run.getDataSet("scores_ep").read<std::vector<float>>();
+        REQUIRE(!scores.empty());
+        return std::pair{std::move(scores), std::move(pruned)};
+    };
+    const auto [boxcar, boxcar_ep] = search(false, "boxcar", Exec::cpu());
+    const auto [cpu, cpu_ep]       = search(true, "cpu", Exec::cpu());
+    // The final S/N is the boxcar's either way; the pruning score is not.
+    CHECK(std::ranges::max(boxcar) > 8.0F);
+    CHECK(std::ranges::max(cpu) == std::ranges::max(boxcar));
+    CHECK(cpu_ep != boxcar_ep);
+    if (cuda_available()) {
+        const auto [gpu, gpu_ep] = search(true, "gpu", Exec::cuda(0));
+        CHECK(std::ranges::max(gpu) ==
+              Catch::Approx(std::ranges::max(cpu)).epsilon(1e-4));
+        CHECK(std::ranges::max(gpu_ep) ==
+              Catch::Approx(std::ranges::max(cpu_ep)).epsilon(1e-4));
+    }
 }
 
 TEST_CASE("EPFreqSweep CUDA sweeps with Fourier folds",

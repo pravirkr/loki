@@ -325,7 +325,7 @@ by the maximum of each term over the chunks:
 | brute fold | phase-run table (time domain, and Fourier plans above `nbins_min_lossy_bf`, which fold in time and transform), three times the runs while it is built; or phasor table (Fourier), see `estimate_brutefold_table_bytes` |
 | scratch | `nthreads * cpu_ffa_thread_scratch_bytes(plan)` + `cpu_hit_buffer_bytes(plan)` + the phase-step table (`cpu_phase_step_table_bytes`, the largest chunk's) |
 | extra | write staging and the `max_passing_candidates` accumulator (12 B per candidate) |
-| inputs | `ts_e`, `ts_v` |
+| inputs | `ts_e`, `ts_v`: counted here, once, and not taken off the limit |
 
 `FFARegionStats::get_scratch_memory_usage()` (`scratch_memory_usage` in
 Python) is the scratch term; the sweep logs it on its "peak memory" line.
@@ -343,9 +343,10 @@ Python) is the scratch term; the sweep logs it on its "peak memory" line.
   held at once, which exceeded the plan by up to 7.8 GB.
 - **Per-thread scratch.** `cpu_ffa_thread_scratch_bytes` is an explicit upper
   bound on what one thread allocates: the largest of the cone bands (the cone
-  budget, `kCpuConeScratchBytes` = 2 MiB or `LOKI_CONE_SCRATCH_KB`; three
-  budgets for time-domain bands, whose segment prefix sums may be shared), the
-  fused or plain brute fold (prefix sums of `bseg_brute` samples), and the
+  budget, `kCpuConeScratchBytes` = 2 MiB or `LOKI_CONE_SCRATCH_KB`; two
+  budgets for bands that start from the time series, whose segment prefix sums
+  may be shared), the fused or plain brute fold (prefix sums of `bseg_brute`
+  samples, at most four segments, five in the plain fold), and the
   fused final level (tile and parent rows), plus the boxcar scorer and the
   lane FFT. Its terms mirror the allocations in `kernels_cpu.cpp`,
   `ffa_cpu.cpp`, `boxcar_kernels.hpp` and `lane_fft_cpu.cpp`; change them
@@ -471,8 +472,9 @@ tree. Each run keeps on the host, per CPU worker, the top `k` leaves of each
 level from `nsegments / 2` on: about `k * nsegments / 2` leaves of
 `(nparams + 2) * 16` bytes plus one fold (`2 * nbins` floats in the time
 domain, `2 * (nbins / 2 + 1)` complex values in the Fourier domain). The
-greedy extension at the end of the run holds about as much again, and on
-CUDA the extended leaves are copied to the device to be ascended. With
+greedy extension at the end of the run holds about as much again. On CUDA it
+runs in two device buffers that take turns, of up to 4096 rows, kept from run
+to run: at most about 68 MB per worker at 1024 bins, left to the reserve. With
 `k = 64`, 64 segments and 128 Fourier bins that is about 2.3 MB, inside the
 reserve; with 1024 segments and 1024 bins it is about 270 MB per worker, so
 lower `late_archive_top_k` (0 turns the archive off) for such searches on a
@@ -610,7 +612,9 @@ their seeds) to keep the limit. This is how to give a search more room per
 coordinate, for example to rerun one whose trees overflowed. Raising
 `max_process_memory_gb` does not do it: the limit does not enter the capacity,
 so a larger limit widens the chunks and leaves the room per coordinate about
-where it was. The plan cache records the factor, and a cache written before the
+where it was. A search with `use_boxcar_kadane` uses the same forecast and
+keeps more leaves (0-9 % at `wtsp = 1.2`, up to 30 % at 1.5): set the factor to
+1.25 if its trees overflow. The plan cache records the factor, and a cache written before the
 setting existed counts as 1.
 
 ### Width search
@@ -825,8 +829,8 @@ cap remains a device limit, and this candidate budget applies separately to
 host memory. The raw writer also stages uint64 detection identities (8 bytes
 per write-batch row), included in the host sweep memory estimate.
 
-Postprocessing sorts bounded candidate runs on disk and merges two runs at a
-time. Transitive grouping keeps a union-find node and ordered neighbor indexes
+Postprocessing sorts candidates in memory within a quarter of `memory_gb`, and
+beyond that in files of that size, merged up to 64 at a time. Transitive grouping keeps a union-find node and ordered neighbor indexes
 for each distinct full Taylor track, including nonrepresentatives that may
 bridge components. Exact-track width duplicates share a node; its widest
 recorded duty cycle preserves all possible graph edges. Nodes, both index
@@ -837,6 +841,7 @@ The raw membership column is remapped in bounded batches after transitive
 components are complete, so later bridges cannot leave stale cluster IDs. Exhaustion is an
 explicit error, never a silent candidate cap. HDF5/runtime/allocator overhead
 is additional to accounted buffers. Temporary disk use can exceed the final
-HDF5 size even when raw retention is disabled: the sort keeps 184 bytes per
-detection in two runs at its peak, about 37 GB for 10^8 detections (see
-[Candidate products](candidates.md) for the estimate).
+HDF5 size even when raw retention is disabled: a sort that does not fit in
+memory writes 184 bytes per detection, up to twice that at its peak, about 18
+to 37 GB for 10^8 detections (see [Candidate products](candidates.md) for the
+estimate).
