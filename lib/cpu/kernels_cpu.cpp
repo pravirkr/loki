@@ -1404,6 +1404,95 @@ void fill_segment_prefix_4seg(const float* __restrict__ src,
 }
 #endif
 
+namespace {
+
+/// Segments per prefix array of a brute fold of @p nseg segments: 4
+/// interleaved (fill_segment_prefix_4seg, read by the 4-segment kernel) or 1.
+[[nodiscard]] constexpr SizeType
+prefix_unit([[maybe_unused]] SizeType nseg) noexcept {
+#if defined(__AVX2__)
+    return nseg >= 4 ? 4 : 1;
+#else
+    return 1;
+#endif
+}
+
+/// Prefix sums of segments [seg0, seg0 + nseg), @p unit segments per array;
+/// segment i starts at i * (segment_len + 1) in either layout.
+void fill_segments_prefix(const float* __restrict__ ts,
+                          SizeType seg0,
+                          SizeType nseg,
+                          SizeType unit,
+                          SizeType segment_len,
+                          SizeType total_samps,
+                          double* __restrict__ dst) noexcept {
+    for (SizeType iseg = 0; iseg < nseg; iseg += unit) {
+        const SizeType start = (seg0 + iseg) * segment_len;
+        const SizeType valid =
+            segment_valid_samps(start, unit * segment_len, total_samps);
+        double* out = dst + (iseg * (segment_len + 1));
+#if defined(__AVX2__)
+        if (unit == 4) {
+            fill_segment_prefix_4seg(ts + start, segment_len, out, valid);
+            continue;
+        }
+#endif
+        fill_segment_prefix(ts + start, out, segment_len, valid);
+    }
+}
+
+/// Folds @p unit segments from the arrays of fill_segments_prefix, the
+/// profiles of a segment @p seg_stride floats after those of the one before.
+/// @p scratch holds 8 * nbins floats (unit 4).
+void brute_fold_runs_unit([[maybe_unused]] SizeType unit,
+                          const double* prefix_e,
+                          const double* prefix_v,
+                          float* fold,
+                          [[maybe_unused]] float* scratch,
+                          [[maybe_unused]] SizeType seg_stride,
+                          const PhaseRun* runs,
+                          const SizeType* run_offsets,
+                          SizeType coord_begin,
+                          SizeType coord_end,
+                          SizeType nbins) noexcept {
+#if defined(__AVX2__)
+    if (unit == 4) {
+        brute_fold_runs_range_4seg(prefix_e, prefix_v, fold, scratch,
+                                   seg_stride, runs, run_offsets, coord_begin,
+                                   coord_end, nbins);
+        return;
+    }
+#endif
+    brute_fold_runs_range(prefix_e, prefix_v, fold, runs, run_offsets,
+                          coord_begin, coord_end, nbins);
+}
+
+/// Prefix sums of every segment, for threads that share them.
+void fill_shared_prefix(const float* ts_e,
+                        const float* ts_v,
+                        SizeType nsegments,
+                        SizeType unit,
+                        SizeType segment_len,
+                        SizeType total_samps,
+                        int nthreads,
+                        utils::UninitVector<double>& prefix_e,
+                        utils::UninitVector<double>& prefix_v) {
+    prefix_e.resize(nsegments * (segment_len + 1));
+    prefix_v.resize(nsegments * (segment_len + 1));
+#pragma omp parallel for schedule(static) num_threads(nthreads) default(none)  \
+    shared(ts_e, ts_v, nsegments, unit, segment_len, total_samps, prefix_e,    \
+               prefix_v)
+    for (SizeType iseg = 0; iseg < nsegments; iseg += unit) {
+        const SizeType off = iseg * (segment_len + 1);
+        fill_segments_prefix(ts_e, iseg, unit, unit, segment_len, total_samps,
+                             prefix_e.data() + off);
+        fill_segments_prefix(ts_v, iseg, unit, unit, segment_len, total_samps,
+                             prefix_v.data() + off);
+    }
+}
+
+} // namespace
+
 void brute_fold_ts(const float* __restrict__ ts_e,
                    const float* __restrict__ ts_v,
                    float* __restrict__ fold,
@@ -1499,37 +1588,34 @@ void brute_fold_ffa_fused_freq(const float* __restrict__ ts_e,
     }
     const SizeType out_tile_stride = ncoords[nlevels] * fold_stride;
     const SizeType prefix_stride   = segment_len + 1;
+    const SizeType unit            = prefix_unit(tile_segments);
 
 #pragma omp parallel num_threads(nthreads) default(none)                       \
     shared(ts_e, ts_v, fold_out, runs, run_offsets, coords_levels, ncoords,    \
                nfreqs, segment_len, nbins, nlevels, tile_segments, ntiles,     \
-               fold_stride, tile_floats, out_tile_stride, prefix_stride,       \
+               fold_stride, tile_floats, out_tile_stride, prefix_stride, unit, \
                total_samps)
     {
         std::vector<float> scratch_a(tile_floats);
         std::vector<float> scratch_b(tile_floats);
-        std::vector<double> prefix_e(tile_segments * prefix_stride);
-        std::vector<double> prefix_v(tile_segments * prefix_stride);
+        // One unit of segments at a time: each prefix array is read once.
+        utils::UninitVector<double> prefix_e(unit * prefix_stride);
+        utils::UninitVector<double> prefix_v(unit * prefix_stride);
 
 #pragma omp for schedule(static)
         for (SizeType itile = 0; itile < ntiles; ++itile) {
             float* cur  = scratch_a.data();
             float* next = scratch_b.data();
-            for (SizeType iseg = 0; iseg < tile_segments; ++iseg) {
-                const auto start_idx =
-                    ((itile * tile_segments) + iseg) * segment_len;
-                const auto valid_len =
-                    segment_valid_samps(start_idx, segment_len, total_samps);
-                fill_segment_prefix(ts_e + start_idx,
-                                    prefix_e.data() + (iseg * prefix_stride),
-                                    segment_len, valid_len);
-                fill_segment_prefix(ts_v + start_idx,
-                                    prefix_v.data() + (iseg * prefix_stride),
-                                    segment_len, valid_len);
-                brute_fold_runs_range(prefix_e.data() + (iseg * prefix_stride),
-                                      prefix_v.data() + (iseg * prefix_stride),
-                                      cur + (iseg * nfreqs * fold_stride), runs,
-                                      run_offsets, 0, nfreqs, nbins);
+            for (SizeType iseg = 0; iseg < tile_segments; iseg += unit) {
+                const SizeType seg = (itile * tile_segments) + iseg;
+                fill_segments_prefix(ts_e, seg, unit, unit, segment_len,
+                                     total_samps, prefix_e.data());
+                fill_segments_prefix(ts_v, seg, unit, unit, segment_len,
+                                     total_samps, prefix_v.data());
+                brute_fold_runs_unit(unit, prefix_e.data(), prefix_v.data(),
+                                     cur + (iseg * nfreqs * fold_stride), next,
+                                     nfreqs * fold_stride, runs, run_offsets, 0,
+                                     nfreqs, nbins);
             }
             for (SizeType j = 1; j <= nlevels; ++j) {
                 const SizeType nseg_out      = tile_segments >> j;
@@ -3197,9 +3283,7 @@ void cone_execute_tile(float* scratch_a,
                        bool time_it,
                        double* brute_s,
                        double* merge_s,
-                       double* score_s,
-                       [[maybe_unused]] const double* p4_e = nullptr,
-                       [[maybe_unused]] const double* p4_v = nullptr) {
+                       double* score_s) {
     const SizeType fold_stride = 2 * nbins;
     std::array<CoordRange, 17> ranges{};
     tile_input_ranges(coords_levels, k_levels, coord_begin, coord_end,
@@ -3213,25 +3297,13 @@ void cone_execute_tile(float* scratch_a,
         time_it ? ConeClock::now() : ConeClock::time_point{};
 
     if (level_in == nullptr) {
-        SizeType iseg = 0;
-#if defined(__AVX2__)
-        if (p4_e != nullptr && p4_v != nullptr && scratch_b != nullptr) {
-            for (; iseg + 4 <= nseg0; iseg += 4) {
-                brute_fold_runs_range_4seg(p4_e + (iseg * prefix_stride),
-                                           p4_v + (iseg * prefix_stride),
-                                           cur + (iseg * width0 * fold_stride),
-                                           scratch_b, width0 * fold_stride,
-                                           runs, run_offsets, ranges[0].lo,
-                                           ranges[0].hi, nbins);
-            }
-        }
-#endif
-        for (; iseg < nseg0; ++iseg) {
-            brute_fold_runs_range(prefix_e + (iseg * prefix_stride),
-                                  prefix_v + (iseg * prefix_stride),
-                                  cur + (iseg * width0 * fold_stride), runs,
-                                  run_offsets, ranges[0].lo, ranges[0].hi,
-                                  nbins);
+        const SizeType unit = prefix_unit(nseg0);
+        for (SizeType iseg = 0; iseg < nseg0; iseg += unit) {
+            brute_fold_runs_unit(unit, prefix_e + (iseg * prefix_stride),
+                                 prefix_v + (iseg * prefix_stride),
+                                 cur + (iseg * width0 * fold_stride), scratch_b,
+                                 width0 * fold_stride, runs, run_offsets,
+                                 ranges[0].lo, ranges[0].hi, nbins);
         }
         if (time_it) {
             *brute_s += cone_seconds(level_start);
@@ -3520,105 +3592,39 @@ void ffa_cone_band_freq(const float* level_in,
         cone_max_tiles(ncoords_top, tile_coords, batch_coords);
     const SizeType batch_span = batch_tiles * tile_coords;
 
-    std::vector<double> shared_prefix_e;
-    std::vector<double> shared_prefix_v;
-    // NOLINTBEGIN(misc-const-correctness): resized and written under AVX2
-    std::vector<double> shared_p4_e;
-    std::vector<double> shared_p4_v;
-    // NOLINTEND(misc-const-correctness)
+    const SizeType unit = prefix_unit(nseg_group);
+    utils::UninitVector<double> shared_prefix_e;
+    utils::UninitVector<double> shared_prefix_v;
     if (bottom && !parallel_groups) {
-        const auto prefix_start = ConeClock::now();
-        shared_prefix_e.resize(nsegments_in * prefix_stride);
-        shared_prefix_v.resize(nsegments_in * prefix_stride);
-#if defined(__AVX2__)
-        shared_p4_e.resize(nsegments_in * prefix_stride);
-        shared_p4_v.resize(nsegments_in * prefix_stride);
-#endif
-#pragma omp parallel for schedule(static) num_threads(nthreads) default(none)  \
-    shared(ts_e, ts_v, shared_prefix_e, shared_prefix_v, nsegments_in,         \
-               segment_len, prefix_stride, total_samps)
-        for (SizeType iseg = 0; iseg < nsegments_in; ++iseg) {
-            const SizeType start_idx = iseg * segment_len;
-            const SizeType valid_len =
-                segment_valid_samps(start_idx, segment_len, total_samps);
-            fill_segment_prefix(ts_e + start_idx,
-                                shared_prefix_e.data() + (iseg * prefix_stride),
-                                segment_len, valid_len);
-            fill_segment_prefix(ts_v + start_idx,
-                                shared_prefix_v.data() + (iseg * prefix_stride),
-                                segment_len, valid_len);
-        }
-#if defined(__AVX2__)
-        const SizeType n_prefix = segment_len + 1;
-        const SizeType nbatches = nsegments_in / 4;
-#pragma omp parallel for schedule(static) num_threads(nthreads) default(none)  \
-    shared(shared_prefix_e, shared_prefix_v, shared_p4_e, shared_p4_v,         \
-               nbatches, prefix_stride, n_prefix)
-        for (SizeType ibatch = 0; ibatch < nbatches; ++ibatch) {
-            const SizeType iseg = ibatch * 4;
-            const double* pe0 =
-                shared_prefix_e.data() + (iseg + 0) * prefix_stride;
-            const double* pe1 =
-                shared_prefix_e.data() + (iseg + 1) * prefix_stride;
-            const double* pe2 =
-                shared_prefix_e.data() + (iseg + 2) * prefix_stride;
-            const double* pe3 =
-                shared_prefix_e.data() + (iseg + 3) * prefix_stride;
-            double* dst_e = shared_p4_e.data() + (iseg * prefix_stride);
-
-            const double* pv0 =
-                shared_prefix_v.data() + (iseg + 0) * prefix_stride;
-            const double* pv1 =
-                shared_prefix_v.data() + (iseg + 1) * prefix_stride;
-            const double* pv2 =
-                shared_prefix_v.data() + (iseg + 2) * prefix_stride;
-            const double* pv3 =
-                shared_prefix_v.data() + (iseg + 3) * prefix_stride;
-            double* dst_v = shared_p4_v.data() + (iseg * prefix_stride);
-
-            for (SizeType i = 0; i < n_prefix; ++i) {
-                dst_e[i * 4 + 0] = pe0[i];
-                dst_e[i * 4 + 1] = pe1[i];
-                dst_e[i * 4 + 2] = pe2[i];
-                dst_e[i * 4 + 3] = pe3[i];
-
-                dst_v[i * 4 + 0] = pv0[i];
-                dst_v[i * 4 + 1] = pv1[i];
-                dst_v[i * 4 + 2] = pv2[i];
-                dst_v[i * 4 + 3] = pv3[i];
-            }
-        }
-#endif
+        const auto prefix_start =
+            time_it ? ConeClock::now() : ConeClock::time_point{};
+        fill_shared_prefix(ts_e, ts_v, nsegments_in, unit, segment_len,
+                           total_samps, nthreads, shared_prefix_e,
+                           shared_prefix_v);
         if (time_it) {
             thread_seconds->prefix_wall += cone_seconds(prefix_start);
         }
     }
 
-#pragma omp parallel num_threads(nthreads) default(none) shared(               \
-        level_in, ts_e, ts_v, runs, run_offsets, level_out, coords_levels,     \
-            ncoords, nbins, k_levels, tile_coords, score_fn, score_ctx,        \
-            thread_seconds, nseg_group, nseg_out, ncoords_top, scratch_floats, \
-            bottom, parallel_groups, time_it, prefix_stride, segment_len,      \
-            shared_prefix_e, shared_prefix_v, shared_p4_e, shared_p4_v,        \
-            batch_span, batch_fn, batch_ctx, total_samps)
+#pragma omp parallel num_threads(nthreads) default(none)                       \
+    shared(level_in, ts_e, ts_v, runs, run_offsets, level_out, coords_levels,  \
+               ncoords, nbins, k_levels, tile_coords, score_fn, score_ctx,     \
+               thread_seconds, nseg_group, nseg_out, ncoords_top,              \
+               scratch_floats, bottom, parallel_groups, time_it,               \
+               prefix_stride, segment_len, shared_prefix_e, shared_prefix_v,   \
+               unit, batch_span, batch_fn, batch_ctx, total_samps)
     {
         double brute_local = 0.0;
         double merge_local = 0.0;
         double score_local = 0.0;
-        std::vector<float> scratch_a(scratch_floats);
-        std::vector<float> scratch_b(scratch_floats);
-        std::vector<double> prefix_e;
-        std::vector<double> prefix_v;
-        std::vector<double> p4_e;
-        std::vector<double> p4_v;
+        utils::UninitVector<float> scratch_a(scratch_floats);
+        utils::UninitVector<float> scratch_b(scratch_floats);
+        utils::UninitVector<double> prefix_e;
+        utils::UninitVector<double> prefix_v;
         SizeType cached_group = std::numeric_limits<SizeType>::max();
         if (bottom && parallel_groups) {
             prefix_e.resize(nseg_group * prefix_stride);
             prefix_v.resize(nseg_group * prefix_stride);
-#if defined(__AVX2__)
-            p4_e.resize(nseg_group * prefix_stride);
-            p4_v.resize(nseg_group * prefix_stride);
-#endif
         }
 
         for (SizeType batch0 = 0; batch0 < ncoords_top; batch0 += batch_span) {
@@ -3632,59 +3638,12 @@ void ffa_cone_band_freq(const float* level_in,
                                                       ? ConeClock::now()
                                                       : ConeClock::time_point{};
                         const SizeType seg0     = group * nseg_group;
-                        for (SizeType iseg = 0; iseg < nseg_group; ++iseg) {
-                            const SizeType global_seg = seg0 + iseg;
-                            const SizeType start_idx = global_seg * segment_len;
-                            const SizeType valid_len = segment_valid_samps(
-                                start_idx, segment_len, total_samps);
-                            fill_segment_prefix(ts_e + start_idx,
-                                                prefix_e.data() +
-                                                    (iseg * prefix_stride),
-                                                segment_len, valid_len);
-                            fill_segment_prefix(ts_v + start_idx,
-                                                prefix_v.data() +
-                                                    (iseg * prefix_stride),
-                                                segment_len, valid_len);
-                        }
-#if defined(__AVX2__)
-                        const SizeType n_prefix = segment_len + 1;
-                        for (SizeType iseg = 0; iseg + 4 <= nseg_group;
-                             iseg += 4) {
-                            const double* pe0 =
-                                prefix_e.data() + (iseg + 0) * prefix_stride;
-                            const double* pe1 =
-                                prefix_e.data() + (iseg + 1) * prefix_stride;
-                            const double* pe2 =
-                                prefix_e.data() + (iseg + 2) * prefix_stride;
-                            const double* pe3 =
-                                prefix_e.data() + (iseg + 3) * prefix_stride;
-                            double* dst_e =
-                                p4_e.data() + (iseg * prefix_stride);
-
-                            const double* pv0 =
-                                prefix_v.data() + (iseg + 0) * prefix_stride;
-                            const double* pv1 =
-                                prefix_v.data() + (iseg + 1) * prefix_stride;
-                            const double* pv2 =
-                                prefix_v.data() + (iseg + 2) * prefix_stride;
-                            const double* pv3 =
-                                prefix_v.data() + (iseg + 3) * prefix_stride;
-                            double* dst_v =
-                                p4_v.data() + (iseg * prefix_stride);
-
-                            for (SizeType i = 0; i < n_prefix; ++i) {
-                                dst_e[i * 4 + 0] = pe0[i];
-                                dst_e[i * 4 + 1] = pe1[i];
-                                dst_e[i * 4 + 2] = pe2[i];
-                                dst_e[i * 4 + 3] = pe3[i];
-
-                                dst_v[i * 4 + 0] = pv0[i];
-                                dst_v[i * 4 + 1] = pv1[i];
-                                dst_v[i * 4 + 2] = pv2[i];
-                                dst_v[i * 4 + 3] = pv3[i];
-                            }
-                        }
-#endif
+                        fill_segments_prefix(ts_e, seg0, nseg_group, unit,
+                                             segment_len, total_samps,
+                                             prefix_e.data());
+                        fill_segments_prefix(ts_v, seg0, nseg_group, unit,
+                                             segment_len, total_samps,
+                                             prefix_v.data());
                         if (time_it) {
                             brute_local += cone_seconds(prefix_start);
                         }
@@ -3695,14 +3654,11 @@ void ffa_cone_band_freq(const float* level_in,
                             std::min(coord0 + tile_coords, ncoords_top);
                         cone_execute_tile(
                             scratch_a.data(), scratch_b.data(), level_in,
-                            bottom ? prefix_e.data() : nullptr,
-                            bottom ? prefix_v.data() : nullptr, runs,
-                            run_offsets, prefix_stride, level_out,
-                            coords_levels, ncoords, group, coord0, coord1,
-                            nbins, k_levels, score_fn, score_ctx, time_it,
-                            &brute_local, &merge_local, &score_local,
-                            bottom ? p4_e.data() : nullptr,
-                            bottom ? p4_v.data() : nullptr);
+                            prefix_e.data(), prefix_v.data(), runs, run_offsets,
+                            prefix_stride, level_out, coords_levels, ncoords,
+                            group, coord0, coord1, nbins, k_levels, score_fn,
+                            score_ctx, time_it, &brute_local, &merge_local,
+                            &score_local);
                     }
                 }
             } else {
@@ -3712,26 +3668,20 @@ void ffa_cone_band_freq(const float* level_in,
                     const SizeType coord1 =
                         std::min(coord0 + tile_coords, ncoords_top);
                     for (SizeType group = 0; group < nseg_out; ++group) {
-                        const double* pe  = nullptr;
-                        const double* pv  = nullptr;
-                        const double* p4e = nullptr;
-                        const double* p4v = nullptr;
+                        const double* pe = nullptr;
+                        const double* pv = nullptr;
                         if (bottom) {
                             const SizeType off =
                                 group * nseg_group * prefix_stride;
                             pe = shared_prefix_e.data() + off;
                             pv = shared_prefix_v.data() + off;
-#if defined(__AVX2__)
-                            p4e = shared_p4_e.data() + off;
-                            p4v = shared_p4_v.data() + off;
-#endif
                         }
                         cone_execute_tile(
                             scratch_a.data(), scratch_b.data(), level_in, pe,
                             pv, runs, run_offsets, prefix_stride, level_out,
                             coords_levels, ncoords, group, coord0, coord1,
                             nbins, k_levels, score_fn, score_ctx, time_it,
-                            &brute_local, &merge_local, &score_local, p4e, p4v);
+                            &brute_local, &merge_local, &score_local);
                     }
                 }
             }
@@ -3814,76 +3764,15 @@ void ffa_complex_cone_band_freq(const ComplexType* level_in,
         lane_fft::EVTransform::prepare(nbins);
     }
 
-    std::vector<double> shared_prefix_e;
-    std::vector<double> shared_prefix_v;
-    // NOLINTBEGIN(misc-const-correctness): resized and written under AVX2
-    std::vector<double> shared_p4_e;
-    std::vector<double> shared_p4_v;
-    // NOLINTEND(misc-const-correctness)
+    const SizeType unit = prefix_unit(nseg_group);
+    utils::UninitVector<double> shared_prefix_e;
+    utils::UninitVector<double> shared_prefix_v;
     if (bottom && !parallel_groups) {
         const auto prefix_start =
             time_it ? ConeClock::now() : ConeClock::time_point{};
-        shared_prefix_e.resize(nsegments_in * prefix_stride);
-        shared_prefix_v.resize(nsegments_in * prefix_stride);
-#if defined(__AVX2__)
-        shared_p4_e.resize(nsegments_in * prefix_stride);
-        shared_p4_v.resize(nsegments_in * prefix_stride);
-#endif
-#pragma omp parallel for schedule(static) num_threads(nthreads) default(none)  \
-    shared(ts_e, ts_v, shared_prefix_e, shared_prefix_v, nsegments_in,         \
-               segment_len, prefix_stride, total_samps)
-        for (SizeType iseg = 0; iseg < nsegments_in; ++iseg) {
-            const SizeType start_idx = iseg * segment_len;
-            const SizeType valid_len =
-                segment_valid_samps(start_idx, segment_len, total_samps);
-            fill_segment_prefix(ts_e + start_idx,
-                                shared_prefix_e.data() + (iseg * prefix_stride),
-                                segment_len, valid_len);
-            fill_segment_prefix(ts_v + start_idx,
-                                shared_prefix_v.data() + (iseg * prefix_stride),
-                                segment_len, valid_len);
-        }
-#if defined(__AVX2__)
-        const SizeType n_prefix = segment_len + 1;
-        const SizeType nbatches = nsegments_in / 4;
-#pragma omp parallel for schedule(static) num_threads(nthreads) default(none)  \
-    shared(shared_prefix_e, shared_prefix_v, shared_p4_e, shared_p4_v,         \
-               nbatches, prefix_stride, n_prefix)
-        for (SizeType ibatch = 0; ibatch < nbatches; ++ibatch) {
-            const SizeType iseg = ibatch * 4;
-            const double* pe0 =
-                shared_prefix_e.data() + (iseg + 0) * prefix_stride;
-            const double* pe1 =
-                shared_prefix_e.data() + (iseg + 1) * prefix_stride;
-            const double* pe2 =
-                shared_prefix_e.data() + (iseg + 2) * prefix_stride;
-            const double* pe3 =
-                shared_prefix_e.data() + (iseg + 3) * prefix_stride;
-            double* dst_e = shared_p4_e.data() + (iseg * prefix_stride);
-
-            const double* pv0 =
-                shared_prefix_v.data() + (iseg + 0) * prefix_stride;
-            const double* pv1 =
-                shared_prefix_v.data() + (iseg + 1) * prefix_stride;
-            const double* pv2 =
-                shared_prefix_v.data() + (iseg + 2) * prefix_stride;
-            const double* pv3 =
-                shared_prefix_v.data() + (iseg + 3) * prefix_stride;
-            double* dst_v = shared_p4_v.data() + (iseg * prefix_stride);
-
-            for (SizeType i = 0; i < n_prefix; ++i) {
-                dst_e[i * 4 + 0] = pe0[i];
-                dst_e[i * 4 + 1] = pe1[i];
-                dst_e[i * 4 + 2] = pe2[i];
-                dst_e[i * 4 + 3] = pe3[i];
-
-                dst_v[i * 4 + 0] = pv0[i];
-                dst_v[i * 4 + 1] = pv1[i];
-                dst_v[i * 4 + 2] = pv2[i];
-                dst_v[i * 4 + 3] = pv3[i];
-            }
-        }
-#endif
+        fill_shared_prefix(ts_e, ts_v, nsegments_in, unit, segment_len,
+                           total_samps, nthreads, shared_prefix_e,
+                           shared_prefix_v);
         if (time_it) {
             thread_seconds->prefix_wall += cone_seconds(prefix_start);
         }
@@ -3895,36 +3784,28 @@ void ffa_complex_cone_band_freq(const ComplexType* level_in,
             thread_seconds, nseg_group, nseg_out, ncoords_top, fold_stride,    \
             scratch_elems, steps, batches, bottom, parallel_groups, time_it,   \
             prefix_stride, segment_len, shared_prefix_e, shared_prefix_v,      \
-            shared_p4_e, shared_p4_v, batch_fn, batch_ctx, total_samps)
+            unit, batch_fn, batch_ctx, total_samps)
     {
         double brute_local = 0.0;
         double merge_local = 0.0;
         utils::UninitVector<ComplexType> scratch_a(scratch_elems);
         utils::UninitVector<ComplexType> scratch_b(scratch_elems);
         std::optional<lane_fft::EVTransform> fft;
-        std::vector<double> prefix_e;
-        std::vector<double> prefix_v;
-        std::vector<double> p4_e;
-        std::vector<double> p4_v;
+        utils::UninitVector<double> prefix_e;
+        utils::UninitVector<double> prefix_v;
         SizeType cached_group = std::numeric_limits<SizeType>::max();
         if (bottom) {
             fft.emplace(nbins);
             if (parallel_groups) {
                 prefix_e.resize(nseg_group * prefix_stride);
                 prefix_v.resize(nseg_group * prefix_stride);
-#if defined(__AVX2__)
-                p4_e.resize(nseg_group * prefix_stride);
-                p4_v.resize(nseg_group * prefix_stride);
-#endif
             }
         }
         // The 2^k input segments of `group`, merged k levels for the top
         // coordinates [coord0, coord1) of batch `b` in scratch.
         const auto run_tile = [&](const ConeBatch& b, SizeType group,
                                   SizeType coord0, SizeType coord1,
-                                  const double* pe, const double* pv,
-                                  [[maybe_unused]] const double* p4e,
-                                  [[maybe_unused]] const double* p4v) {
+                                  const double* pe, const double* pv) {
             std::array<CoordRange, 17> ranges{};
             tile_input_ranges(coords_levels, k_levels, coord0, coord1,
                               ranges.data());
@@ -3935,37 +3816,14 @@ void ffa_complex_cone_band_freq(const ComplexType* level_in,
                 const auto brute_start =
                     time_it ? ConeClock::now() : ConeClock::time_point{};
                 auto* time_buf = reinterpret_cast<float*>(next);
-                SizeType iseg  = 0;
-#if defined(__AVX2__)
-                if (p4e != nullptr && p4v != nullptr) {
-                    const SizeType time_stride = 2 * nbins;
-                    for (; iseg + 4 <= nseg_group; iseg += 4) {
-                        ComplexType* dst_c =
-                            cur + (iseg * width0 * fold_stride);
-                        auto* time_tmp = reinterpret_cast<float*>(dst_c);
-                        brute_fold_runs_range_4seg(
-                            p4e + (iseg * prefix_stride),
-                            p4v + (iseg * prefix_stride), time_buf, time_tmp,
-                            width0 * time_stride, runs, run_offsets,
-                            ranges[0].lo, ranges[0].hi, nbins);
-                        const SizeType nrows = 4 * width0 * 2;
-                        for (SizeType r0 = 0; r0 < nrows;
-                             r0 += 2 * lane_fft::kLanes) {
-                            const SizeType cnt =
-                                std::min(2 * lane_fft::kLanes, nrows - r0);
-                            fft->forward_rows(time_buf + (r0 * nbins), cnt,
-                                              dst_c + (r0 * nbins_f));
-                        }
-                    }
-                }
-#endif
-                for (; iseg < nseg_group; ++iseg) {
+                for (SizeType iseg = 0; iseg < nseg_group; iseg += unit) {
                     ComplexType* dst_c = cur + (iseg * width0 * fold_stride);
-                    brute_fold_runs_range(pe + (iseg * prefix_stride),
-                                          pv + (iseg * prefix_stride), time_buf,
-                                          runs, run_offsets, ranges[0].lo,
-                                          ranges[0].hi, nbins);
-                    const SizeType nrows = width0 * 2;
+                    brute_fold_runs_unit(unit, pe + (iseg * prefix_stride),
+                                         pv + (iseg * prefix_stride), time_buf,
+                                         reinterpret_cast<float*>(dst_c),
+                                         width0 * 2 * nbins, runs, run_offsets,
+                                         ranges[0].lo, ranges[0].hi, nbins);
+                    const SizeType nrows = unit * width0 * 2;
                     for (SizeType r0 = 0; r0 < nrows;
                          r0 += 2 * lane_fft::kLanes) {
                         const SizeType cnt =
@@ -4063,59 +3921,12 @@ void ffa_complex_cone_band_freq(const ComplexType* level_in,
                                                       ? ConeClock::now()
                                                       : ConeClock::time_point{};
                         const SizeType seg0     = group * nseg_group;
-                        for (SizeType iseg = 0; iseg < nseg_group; ++iseg) {
-                            const SizeType global_seg = seg0 + iseg;
-                            const SizeType start_idx = global_seg * segment_len;
-                            const SizeType valid_len = segment_valid_samps(
-                                start_idx, segment_len, total_samps);
-                            fill_segment_prefix(ts_e + start_idx,
-                                                prefix_e.data() +
-                                                    (iseg * prefix_stride),
-                                                segment_len, valid_len);
-                            fill_segment_prefix(ts_v + start_idx,
-                                                prefix_v.data() +
-                                                    (iseg * prefix_stride),
-                                                segment_len, valid_len);
-                        }
-#if defined(__AVX2__)
-                        const SizeType n_prefix = segment_len + 1;
-                        for (SizeType iseg = 0; iseg + 4 <= nseg_group;
-                             iseg += 4) {
-                            const double* pe0 =
-                                prefix_e.data() + (iseg + 0) * prefix_stride;
-                            const double* pe1 =
-                                prefix_e.data() + (iseg + 1) * prefix_stride;
-                            const double* pe2 =
-                                prefix_e.data() + (iseg + 2) * prefix_stride;
-                            const double* pe3 =
-                                prefix_e.data() + (iseg + 3) * prefix_stride;
-                            double* dst_e =
-                                p4_e.data() + (iseg * prefix_stride);
-
-                            const double* pv0 =
-                                prefix_v.data() + (iseg + 0) * prefix_stride;
-                            const double* pv1 =
-                                prefix_v.data() + (iseg + 1) * prefix_stride;
-                            const double* pv2 =
-                                prefix_v.data() + (iseg + 2) * prefix_stride;
-                            const double* pv3 =
-                                prefix_v.data() + (iseg + 3) * prefix_stride;
-                            double* dst_v =
-                                p4_v.data() + (iseg * prefix_stride);
-
-                            for (SizeType i = 0; i < n_prefix; ++i) {
-                                dst_e[i * 4 + 0] = pe0[i];
-                                dst_e[i * 4 + 1] = pe1[i];
-                                dst_e[i * 4 + 2] = pe2[i];
-                                dst_e[i * 4 + 3] = pe3[i];
-
-                                dst_v[i * 4 + 0] = pv0[i];
-                                dst_v[i * 4 + 1] = pv1[i];
-                                dst_v[i * 4 + 2] = pv2[i];
-                                dst_v[i * 4 + 3] = pv3[i];
-                            }
-                        }
-#endif
+                        fill_segments_prefix(ts_e, seg0, nseg_group, unit,
+                                             segment_len, total_samps,
+                                             prefix_e.data());
+                        fill_segments_prefix(ts_v, seg0, nseg_group, unit,
+                                             segment_len, total_samps,
+                                             prefix_v.data());
                         if (time_it) {
                             brute_local += cone_seconds(prefix_start);
                         }
@@ -4124,10 +3935,7 @@ void ffa_complex_cone_band_freq(const ComplexType* level_in,
                          coord0 += tile_coords) {
                         run_tile(b, group, coord0,
                                  std::min(coord0 + tile_coords, b.c1),
-                                 bottom ? prefix_e.data() : nullptr,
-                                 bottom ? prefix_v.data() : nullptr,
-                                 bottom ? p4_e.data() : nullptr,
-                                 bottom ? p4_v.data() : nullptr);
+                                 prefix_e.data(), prefix_v.data());
                     }
                 }
             } else {
@@ -4135,23 +3943,16 @@ void ffa_complex_cone_band_freq(const ComplexType* level_in,
                 for (SizeType coord0 = b.c0; coord0 < b.c1;
                      coord0 += tile_coords) {
                     for (SizeType group = 0; group < nseg_out; ++group) {
-                        const double* pe  = nullptr;
-                        const double* pv  = nullptr;
-                        const double* p4e = nullptr;
-                        const double* p4v = nullptr;
+                        const double* pe = nullptr;
+                        const double* pv = nullptr;
                         if (bottom) {
                             const SizeType off =
                                 group * nseg_group * prefix_stride;
                             pe = shared_prefix_e.data() + off;
                             pv = shared_prefix_v.data() + off;
-#if defined(__AVX2__)
-                            p4e = shared_p4_e.data() + off;
-                            p4v = shared_p4_v.data() + off;
-#endif
                         }
                         run_tile(b, group, coord0,
-                                 std::min(coord0 + tile_coords, b.c1), pe, pv,
-                                 p4e, p4v);
+                                 std::min(coord0 + tile_coords, b.c1), pe, pv);
                     }
                 }
             }

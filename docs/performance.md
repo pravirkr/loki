@@ -102,6 +102,20 @@ the FFA and EP workloads and the comparison tools).
 | AVX-512 16-column transpose in `BoxcarScorer3D::score_group` | 1–4 % **slower** than 8×8 blocks on Zen 4 (nbins 64–256, bit-identical, repeatable). Removed. Intel AVX-512 was not measured. `simd_utils::transpose16x16` stays for the lane FFT. |
 | Reusing member index vectors in `PruneCircTaylorDPFuncts` | Not worth it |
 
+### FFA
+
+2^25 samples, wtsp 1.2; CPU searches with 8 threads on an EPYC 9654, CUDA on an
+RTX 6000 Ada.
+
+| Idea | Result |
+|---|---|
+| CPU: direct Fourier brute fold with the frequencies in the outer loop over blocks of segments | Brute fold 8-24 % slower at 64 bins and 29-44 % slower at 32 (133-200 Hz), no gain at 10-15 Hz. The planner picks segments of 32-64 samples with 1-5 frequencies, so the phasor tables (about 50 KB) already stay in cache |
+| CPU: store the parents of the fused final level once (time domain) and split the shifted add at the wrap | 4 % at 64 bins, 1 % at 256 (acceleration search, 50 m/s^2 either way). The bound arithmetic is 71-78 % of that level, the second copy 4-5 % |
+| CPU: expect gigabytes from the shared prefix sums of a cone band | They are only built below about 2^17 samples per thread (2 MiB scratch budget), so they never exceed about one budget per thread |
+| CUDA: size the brute-fold tables once from the plan | All allocations inside a sweep take under 1 ms; the GPU is 97-99 % busy |
+| CUDA: send an overflowed chunk straight to the scoring in ranges | No chunk overflowed in a frequency-only sweep with 97 million detections in 10 chunks |
+| CUDA: pin the host arrays that receive the detections | All copies to the host take 34 ms of a 32.5 s sweep with 97 million detections; writing them is the cost |
+
 ### Host FFT
 
 | Idea | Result |
@@ -272,6 +286,30 @@ the FFA and EP workloads and the comparison tools).
   1105 to 5.6 s; a jerk search under 8 GB 10.2 to 0.66 s; a crackle search
   under 3 GB (945 chunks, up to 22 seed slices) 254 to 7.0 s. A plan that fits
   at once is unchanged (0.42 s).
+- Prefix sums of the CPU brute fold in one layout: the bottom band of a
+  frequency-only search built them per segment, zero-filled, and copied them
+  into groups of four, but read only one of the two. Built once in the layout
+  that is read, they take 16 instead of 32 bytes per sample and about half the
+  time. The older fused fold, which time-domain searches of slow pulsars use
+  (segments too long for a cone band, below about 0.8 Hz at 64 us and 64 bins),
+  now folds four segments at a time and is 1.7-2 times faster. The brute fold
+  no longer clears its output first. 2^25 samples, wtsp 1.2, 8 threads, EPYC
+  9654: brute fold 1.15 to 1.00 s (Fourier, 64 bins), 0.70 to 0.63 s (time,
+  64), 2.72 to 2.63 s (Fourier, 256), 1.44 to 1.31 s (time, 256); the whole
+  search is 1-4 % faster, about the size of the noise between two links of one
+  program, and acceleration searches are unchanged. Bit-identical.
+- Timers and work counts on CUDA: the timers of the FFA sweep are host time.
+  "ffa" is queueing the GPU's work and waiting for it (folds, merges and
+  scores together), "io" is copying and writing candidates. They add up to the
+  wall time (33.9 of 33.9 s for an acceleration search of 99 chunks, where
+  6.8 s was reported before). The brute fold and the scores have no time of
+  their own, because timing a queued kernel needs a synchronisation; for the
+  same reason EP on CUDA reports no time per step. One formula gives the GFLOP
+  number of an EP run on both backends. CUDA numbers from before this change
+  are higher (89.2 against 65.5 at 64 bins) and must not be compared with new
+  ones. The progress bars use counts the host already has and cost nothing
+  measurable (16-run EP search, medians of 12: 568 against 567-576 ms at 64
+  bins, 459 against 455-461 ms at 256; scatter 4-11 ms).
 
 ## Deferred, with the reason
 
