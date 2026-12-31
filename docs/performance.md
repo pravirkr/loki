@@ -31,9 +31,8 @@ the FFA and EP workloads and the comparison tools).
   study at 2^25 samples.
 - CUDA FFA folds, scores, and candidate sets are bit-reproducible run to run
   (within-chunk candidate row order in `FFAFreqSweep` uses atomic slot
-  claiming); so is the CUDA EP search, except a circular-orbit
-  search whose tree overflows (`docs/architecture.md`): compare that one
-  against the old-vs-old jitter, not against zero.
+  claiming); so is the CUDA EP search, also when its tree overflows
+  (`docs/architecture.md`).
 - Kernel math, RNG streams and output formats never change as a side effect
   of a layout or API change.
 
@@ -89,6 +88,12 @@ the FFA and EP workloads and the comparison tools).
 | One warp per parent's children | No gain |
 | Occupancy tuning | Rejected by the portability rule |
 | Writing 3-D `folds_out` for non-direct batches | At production scale (2^25, jerk, 16 runs) all 2219 batches were direct and none non-direct |
+| Several runs (reference segments) of a chunk at once on one GPU | The GPU idles 35-70 us per batch: 9-22 % of the prune window with the boxcars and 20-31 % with `use_boxcar_kadane` on real acceleration and overloading circular searches, 47-63 % in sweeps under 1 s (wtsp 1.2, 128 segments). Two runs at once, emulated by two sweeps with half the runs each, less the repeated FFA: 8-18 % shorter with twice the memory, but from 12 % shorter to 4 % longer at the same 16 GB, because plans already fill the limit and a second tree makes the chunks smaller. Three were mostly slower than two; on one CPU core 0-3 %. |
+| Fusing two EP stages (one score for two segments) where the second branches by at most 1.01 and the first keeps at least 0.9 of the noise | A prototype (wtsp 1.2, 128 segments) changed the acceleration sweeps of two real fields by -4 to +4 %: such pairs hold 2-3 % of the leaves. Sweeps under 0.6 s gained 5-19 %, partly because fewer levels were archived, and an overflowing circular search 5-19 %. Without the limit on the noise, and with the thresholds solved again, 5-22 % (1.5 % in a wide jerk search), but 1.35 +- 0.66 points fewer pulsars at 256 bins with one threshold design. About 500-700 lines. |
+| FP16 signal in the tree folds (V in FP32, one scale per tree) | Measured 2026-12-30 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2, 128 segments) with FP16 really stored on CUDA: sweeps 0-4 % slower, the fused kernel 2-13 %. No memory saved in 134 of 163 acceleration and jerk plans, because the tree folds share the FFA buffer; 15 % in circular ones, which got no fewer chunks. S/N in the tree moves by 1e-4 to 2e-4 (median) and 0.1-0.5 % of the survivors change. Recovery is the same (2080 against 2081 of 3360 weak pulsars). BF16 was not measured |
+| Removing duplicate leaves before an overflowing tree is trimmed (also on the CPU) | None in jerk trees (4 dumps of 56,000-240,000 leaves). In an overflowing circular search 0-23 % of the leaves have the same parameters as another, about 8 % on average over 12 dumps. The tree is full with or without them, so this saves no time and only adds that much room |
+| Keeping exactly the K best leaves of an overflowing tree (`overflow_keep_fraction = 1`, also 0.9) | With the pruning floor, 1 finds 4 of 280 and 1 of 240 more simulated weak pulsars next to a bright one in jerk searches than 0.5, and 0.9 finds 5 and 1, with 4-5 times more trims. On a real overflowing circular search (S/N 105) the sweep goes from 57 to 74 s at 0.9 and to 97 s at 1, with the same S/N of the pulsar |
+| Accepting a leaf from a few boxcars around its parent's best one before scanning all of them | Measured 2026-12-30 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2, 128 segments, 16 runs) with an extra launch in which 63 % of the leaves take one window of 3 widths and 32 phases: at best 5.7 and 3.3 % of a wide-band sweep at 64 and 256 bins, 5.8 and 0 % in narrow bands. The prefix sums are needed either way. It also needs the parent's best window stored per leaf, and gives only a lower bound of the score, which the pruning floor, the trim and the late archive read. `use_boxcar_kadane` saves 26 % |
 | Hoisting `PruneCUDAImpl` across chunks | Constructor 0.4–1.4 ms per chunk against 90–330 ms of pruning; it also depends on the chunk's grid and steps, so a hoist needs a re-initialise API |
 | Clamping the late archive's score histogram to the level threshold | No use: the first pass already collected in all 527 histogram selections of two searches |
 | Per-chunk CUDA batch ladder (halve only the batch of a chunk whose minimum width does not fit; the planner halves one batch cap for every chunk) | Plans that fit were unchanged, and a circular search that the global ladder took to batch 8 kept 51 of 54 chunks at their default batch. But a lowered chunk stops at the first batch at which its minimum width fits, so it is barely wider than the minimum: a full-band jerk search (2^26 samples, 1.5 GB) planned 191 chunks at batches 4096-32768 against 98 at 4096, and pruned in 37.6 s against 30.0 s (wall 46.1 against 35.8 s); a tighter circular plan had 531 chunks against 110 and planned in 1297 s against 297 s. Narrow chunks repeat the per-chunk setup and the `2 · max_drift · f` overlap. A fix needs the batch and the width chosen together from the search cost (deferred) |
@@ -269,9 +274,8 @@ RTX 6000 Ada.
   (2^24, acceleration, 256 bins; 0.30 s without). Reusing the buffers alone
   gave 0.74 and 0.89 s. Device allocations fell from about 5000 to 110, and
   host copies from 2.0 and 6.0 GB to 0.2 and 0.3 GB. At 1024 bins the archive
-  adds 65 MB to the peak instead of 86 MB. The memory model does not count
-  these buffers (at most about 68 MB per worker at 1024 bins): they are left to
-  the reserve.
+  adds 65 MB to the peak instead of 86 MB. The memory model counts these
+  buffers (docs/memory.md).
 - Planning under a tight memory limit: a sweep that has to be replanned to fit
   evaluates thousands of trial chunks, and 98 % of that time was the branching
   simulation of each trial, cell by cell over up to 128,000 frequency cells and
@@ -330,8 +334,6 @@ RTX 6000 Ada.
 | Item | Why deferred |
 |---|---|
 | Device-driven GPU batches (persistent kernel or CUDA graphs) | Large change for 0.2–0.3 s of a 1.5 s prune window; the whole GPU sweep is 0.38 s at 2^25 |
-| Exact K-th trimming on world-tree overflow | Science change on overflow; needs a recovery study |
-| FP16 / BF16 tree folds | Science change; needs a recovery study |
 | CPU intra-run threading | Workers are `min(nthreads, n_runs)`; with 16 runs a large node idles in the pruning stage. Medium effort, exact numerics required. Measure the pruning share of a CPU production run first. |
 | CUDA seed index list in the memory model (4 B per FFA coordinate, allocated by sliced or masked runs; counted only with RFI control) | About 100 kB per chunk at 25k coordinates, inside the 0.5 GiB unmodelled reserve. Counting it moves chunk edges wherever the limit binds (2026-11-26, 8 CUDA configs: identical at 30 GB; at 4 GB 8 and 11 of 27 chunks of two wide searches moved, edges by up to 3.7 Hz). Add it with the next memory-model version bump. |
 | S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | Measured and reduced for Fourier acceleration FFA searches and Fourier multi-parameter EP searches (see EP FFA tolerance ladder below, with residual retention and grid-free DTS `P_d` measurements for issue #39). Open: period-only searches (a bright pulsar still leaks 2 % into an alias); the 2.5-bin figure has no recorded reproduction. |
@@ -405,8 +407,33 @@ and near-threshold pairs. A search with 1.7 million final leaves went from 27.7
 to 21.4 s. Vectorizing the evaluation of the samples gained nothing (316 against
 327 ns per pair): the sort and the width loop were the cost.
 
-Transitive grouping is still quadratic for a bright source without a cell cap:
-315,000 of 4.9 million detections took 470 s.
+Transitive grouping builds its graph once all tracks are known (2026-12-30, EPYC
+9654, one core; lists of an S/N 80 pulsar from an RTX 6000 Ada). The phase
+difference of a linked pair spans at most the link limit, so the phases that the
+two tracks gain from the start of the observation to any later time differ by no
+more. In cells of that phase at six times, the neighbors of a track are in its
+own cell or an adjacent one, for every search order. Without a cell cap, 150,000
+acceleration trials went from 339 to 0.33 s, 100,000 jerk trials from 384 to
+0.42 s and 200,000 crackle trials from 1452 to 2.2 s, with the same clusters;
+4.9 million acceleration trials take 22 s. Ordinary lists take as long as before.
+Cells of frequency and its first derivative stay quadratic from jerk up: 77 s
+against 1.2 s for 200,000 trials. The charge per distinct track went from 3,968
+to 1,680 bytes (measured peak 1,136).
+
+Harmonic parents are looked up by the phase a track gains over the observation.
+It differs by no more than the phase limit, whatever the shape of the tracks: a
+window in frequency had to be 36 times wider and missed harmonics on more than
+25 orbits per observation. The flags of 33,406 clusters around one bright source
+take 0.6 s with the grouping, before 11.5 s, and are the same.
+
+Circular candidates are compared along their orbits, not along the fifth-order
+polynomial of their derivatives. A simulated S/N 60 pulsar with an orbit of 0.36
+of the observation goes from 91 clusters to 1, two such pulsars from 154 to 2.
+With an orbit of 1 to 2 observations the gain is small (5,685 to 5,280
+clusters in a real search): the remaining trials follow the pulse for part of the orbit only.
+Taking the phase difference modulo one turn in the dominance test explains only
+3 % of them. Grouping 2.5 million circular trials takes 51 instead of 44 s, and
+the per-run reduction of that search 0.37-0.48 instead of 0.14 s.
 
 ### Per-run reduction of EP final leaves
 
@@ -841,6 +868,117 @@ it doubled the forecast and took 341 s. With `use_conservative_tile` the
 forecast still runs twice, because the threshold pattern has always been
 simulated without that tile and only the bound follows it.
 
+#### Pruning floor around a bright source
+
+A bright source keeps every trial near it above the threshold, and its leaves
+overflow the tree. At the end of a level, leaves below 0.7 of the peak score
+in the 3 x 3 cells of frequency and acceleration around them are dropped
+(`lib/search/peak_floor.hpp`). A cell is half a turn wide over the time covered
+so far. Only peaks of at least 10 and 1.5 times the threshold count. The same is
+done within a level when a batch does not fit, before the tree is trimmed. The
+floor has no setting. It applies to acceleration and jerk searches in the Taylor
+basis, on the CPU and CUDA; circular searches, the Chebyshev basis and the
+`boxcar_wlse_*` modes prune as before. On CUDA it uses the buffers of the trim, so
+it needs no memory.
+
+Measured 2026-12-30 (RTX 6000 Ada, EPYC 9654, driver 550.54, CUDA 12.4; wtsp
+1.2, 128 segments, 16 or 32 runs, medians of 1-2):
+
+| Case | Score | Sweep, s | Overloads |
+|---|---|---|---|
+| Cluster A, accel 358-386 Hz, S/N 87 | Kadane | 9.70 to 1.91 | 21 to 0 |
+| | boxcars | 16.16 to 3.15 | 22 to 0 |
+| Cluster A, accel 179-184 Hz, S/N 179 | Kadane | 8.15 to 1.21 | 119 to 0 |
+| Cluster A, jerk 361-414 Hz, S/N 47 | Kadane | 38.7 to 7.36 | 119 to 0 |
+| Cluster A, jerk 742-1000 Hz, S/N 39 | Kadane | 58.8 to 25.7 | 113 to 10 |
+| Cluster B, jerk, 2^24 samples, S/N 19 | Kadane | 8.11 to 2.06 | 49 to 0 |
+| | boxcars | 19.4 to 4.66 | 45 to 0 |
+| Cluster B, jerk, 2^25 samples, S/N 22 | Kadane | 12.6 to 3.05 | 60 to 0 |
+| CPU, 8 threads, simulated accel, S/N 94 | Kadane | 8.06 to 1.59 | 139 to 0 |
+| CPU, 8 threads, simulated jerk, S/N 27 | Kadane | 11.2 to 2.78 | 168 to 0 |
+| CPU, 8 threads, simulated accel, S/N 30 | boxcars | 6.24 to 1.78 | 2 to 0 |
+| CPU, 8 threads, 4 simulated jerk series that still overflow, S/N 30 and 100 | Kadane | 12.2 to 10.2 (mean; 1.04 to 1.7 times faster) | 212-282 to 15-120 |
+
+The known pulsars kept their S/N, width, frequency and runs; the weakest of them
+gained runs. With Kadane, 593 instead of 270 of 1420 simulated weak pulsars
+(S/N 7.5-15) were found next to a bright one of S/N 30, 100 or 300; 10 were lost,
+all within 50 turns of it. The bright one was found in every run it was found in
+before. The boxcars found 176 instead of 56 of 440. With the same thresholds, CPU
+and CUDA keep the same leaves to 2 per level, and their final S/N agree within
+6e-7. Both fill the slots of the dropped leaves from the end of the region: on
+the CPU, moving the whole region up instead made two of the four series that
+still overflow 9 and 12 % slower than without a floor.
+
+Searches without a bright source launch nothing. Acceleration searches of cluster B and
+of another field take as long as before (12.9, 4.5, 8.5 and 28.3 s, all within
+1 %). In a search of 0.37 s with a pulsar of S/N 12, the floor costs about 10 ms.
+Overloaded chunks took 27-35 % of the sweep time on these cluster fields. Not
+tested: the Chebyshev basis, and weak pulsars in circular searches.
+
+| Variant | Result |
+|---|---|
+| Peak of 1.5 times the threshold alone | Fires on noise at early levels: 40 % fewer runs find a pulsar without a bright source |
+| Floor at 0.85 of the peak | The bright pulsar loses runs (590 to 583) and up to 0.19 in S/N |
+| Floor at 0.5 of the peak | Many overloads remain |
+| Cells of 4 turns (accel, jerk) | Weak pulsars up to about 200 turns away are lost |
+| Only when the tree is 25 % full | Slower, and finds fewer weak pulsars |
+| Harvesting at its default floor instead | Finds 87 of 200 weak pulsars next to S/N 100 (21 without), but loses the bright one in 10 of 10 series; a real pulsar of S/N 87 came out at 14.5 |
+
+#### Tilted thresholds (study, not built)
+
+A slope over the stages, falling from the first to the last, is added to the
+designed thresholds, and the stages are moved by one amount back to the designed
+detection probability of a single run. A pulsar lost early in one run can be found
+by another, but a late loss is a loss in every run. Two forms, both with a slope of
+0.4 in S/N: the full one is 0.04 higher at the first stage, 0.16 lower in the middle
+and 0.36 lower at the last. The mild one keeps the last threshold of the design.
+
+Built into the planner for 16 or more runs, measured and taken out again
+(2026-12-30), because:
+
+- the slope is tuned by hand, on white noise with 128 segments and 16 runs. Other
+  segment counts, red noise and circular searches were not tested;
+- on real data it found no known pulsar that was missed before, and lost one of
+  S/N 6.8 that a single run had found;
+- the gain is small, and at S/N 8 or more it is gone from 512 bins on.
+
+The mild form in simulated searches: pulsars found by any of 16 runs, with and
+without the tilt, in the same series (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp
+1.2, 128 segments, S/N near the design, 24 pulsars per series, 2-3 designs, with the
+pruning floor). The gain at equal leaves takes off what lower thresholds would find
+with the same extra leaves:
+
+| Bins | Series | Found without | Gain at equal leaves, points | The same, S/N >= 8 | Leaves |
+|---|---|---|---|---|---|
+| 16, boxcars | 24 | 52.8 % | +2.7 +- 0.8 | +0.7 +- 0.5 | -0.1 % |
+| 32, boxcars | 24 | 72.5 % | +1.4 +- 0.6 | +1.2 +- 0.6 | -0.2 % |
+| 64, boxcars | 40 | 58.6 % | +3.1 +- 0.4 | +2.6 +- 0.5 | 0.0 % |
+| 64, Kadane | 40 | 58.7 % | +2.9 +- 0.4 | +2.8 +- 0.5 | 0.0 % |
+| 128, boxcars | 24 | 64.1 % | +2.0 +- 0.5 | +1.6 +- 0.4 | +3.8 % |
+| 256, boxcars | 40 | 76.0 % | +1.4 +- 0.3 | +0.5 +- 0.3 | +1.0 % |
+| 256, Kadane | 40 | 76.7 % | +1.3 +- 0.3 | +0.4 +- 0.3 | +1.5 % |
+| 512, boxcars | 24 | 76.7 % | +1.1 +- 0.6 | -0.2 +- 0.5 | +3.9 % |
+| 1024, boxcars | 24 | 78.7 % | +0.6 +- 0.6 | -0.2 +- 0.5 | +3.8 % |
+
+64 and 128 bins were jerk searches, the others acceleration. Pulsars 8 % stronger
+at 256 bins (88 % found) gain nothing.
+
+The mild form on real data, one design, medians of 2: acceleration searches of cluster
+A next to a pulsar of S/N 87 and of two bands of another field take as long as before (-0.4 to
++1.0 %), a jerk search of cluster B with 32 runs 4.5 % (Kadane) and 6.9 % (boxcars)
+longer. The final leaves rise by 12-61 % (276 to 389 on one of these bands). Known pulsars
+above S/N 7 keep their S/N; one gains a run and one loses one.
+
+| Variant | Result |
+|---|---|
+| Full form | +3.4 points instead of +2.6 at 64 bins on the same designs, but up to 5 times the final leaves (276 to 1412 on one of these bands), nearly all below S/N 7 |
+| Slope of 0.6 or 0.8 in the full form | 0.7-1.2 points more than 0.4 in the threshold simulation, for 25 and 70 times the final leaves of the design instead of 10. Not tried in the mild form |
+| Only the last threshold lowered | Gains nothing |
+| All thresholds lowered | 1.2 points per 10 % more leaves at 64 bins |
+| Fewer than 16 runs | The gain shrinks: +2.3 points at 64 bins with 8 of the runs, +1.1 with 4 and +0.4 with 1 |
+| 2^16 signal trials in the design instead of 2^15 | +0.3 to 0.5 points at 64 and 256 bins in the threshold simulation, without a tilt or on top of it: too little to see in searches |
+| Designing the thresholds for all runs together | 1.03-1.17 times fewer leaves for the same pulsars, for a new solver. The full tilt gives 1.08-1.14 in the threshold simulation |
+
 #### Default harvest floor (`harvest_min_snr = 40`)
 
 Harvesting is a failsafe that keeps a dominating source out of the tree,
@@ -914,9 +1052,9 @@ One chunk of a circular Fourier search on CUDA (L40, 2^26 samples, nbins 16,
   median run shrinks 36-fold, the worst only 16-fold.
 - The final leaves were bit-identical for K = 1, 2 and 8. Intermediate
   level counts differed by single leaves at a threshold (one survivor in
-  1.3 M), which then died: the CUDA Fourier pruning is not bit-reproducible
-  near thresholds (see the numerics in docs/architecture.md), and slicing,
-  which changes how leaves share batches, makes that more visible.
+  1.3 M), which then died: slicing changes how leaves share batches, and with
+  it the rounding of Fourier scores near thresholds (see the numerics in
+  docs/architecture.md).
 
 The planner now chooses slices (docs/memory.md, "Seed slices"): a chunk that
 does not fit takes the fewest slices that fit, before the width search
@@ -1595,9 +1733,7 @@ trials at the true bin count):
   0.100-0.105, C 0.998 of the 30 GB plan; at 2 GB, 2^14, Pd 0.100-0.106, C
   1.008; at 1.6 GB (2^13 at 1024 bins, 2^14 at 512, 15 chunks), Pd 0.100-0.103
   up to 256 bins but 0.105-0.111 at 512-1024 bins: the pin aims 2 SE above
-  `min_pd`, and the SE of 2^13 trials is 0.0033. On the GPU the limit is the
-  smaller of the user limit and the free device memory, so a plan made on a
-  GPU with little free memory can differ.
+  `min_pd`, and the SE of 2^13 trials is 0.0033.
 - The replan pass (5-parameter plan at a 20 GB limit: 12 chunks, replanned
   with fixed shared FFA buffers; at 12 GB, 16 chunks) reuses the same 7
   region designs, bit-identical to the 30 GB plan (judged Pd 0.0995-0.1030).
@@ -1787,6 +1923,10 @@ at 16-1024 bins, synthetic ones at other S/N, bin counts and targets
 | Keeping the CUDA simulation buffers and their stream for a whole design, with one signal bank for the pin and its challenger at 128 bins and below | A design takes 0.112 / 0.137 / 0.233 / 0.225 / 0.617 s instead of 0.120 / 0.149 / 0.245 / 0.243 / 0.637 at 16 / 64 / 128 / 256 / 1024 bins (3-8 %), bit-identical, with 24-27 allocations instead of 108-115. Not taken: 8-20 ms per design for about 200 more lines and up to 9 MB more peak memory. |
 | Tiles of 64 trials at every bin count in the CPU noise evaluation | Setting up the scorer costs about 1.3 us per tile: `evaluate()` on 1 thread was 22 % slower at 16 bins and 5 % at 64. |
 | Software prefetch of the scattered survivor rows in the CPU noise evaluation | No gain within the scatter on 1 thread (16, 64 and 256 bins). |
+| A 2^19 pin bank (2026-12-30, wtsp 1.2, 128 segments, 48 seeds, as the next three rows) | Leaves at equal Pd -0.1 ± 0.2 % (64 bins) and 0.0 ± 0.3 % (256) at `min_pd` 0.1. The scatter of Pd halves (0.0009 to 0.0004); design time +30-65 %. |
+| 2^16 signal trials instead of 2^15 | 1.0-1.5 % fewer leaves at equal Pd at `min_pd` 0.1 and about 4 % at 0.02, for 0.03-0.06 s per GPU design. Too little to move every threshold; take it if the thresholds change for another reason. A pilot of 2^13 helps only at `min_pd` of 0.02 and below. |
+| Best of 8 or 16 designs by simulated detections in any of 16 runs | 0.6 / 0.7 points more pulsars at 64 bins and 0.8 / 1.0 at 256 at equal leaves, for 8-16 designs and a pulsar simulator. |
+| Mean of 8 designs | 2.4-3.1 % fewer leaves at equal Pd in simulation, but on 960 injected pulsars -0.8 ± 0.6 points at 64 bins and -0.4 ± 0.5 at 256. |
 
 ### Circular crackle–jerk validation and greedy late archive
 

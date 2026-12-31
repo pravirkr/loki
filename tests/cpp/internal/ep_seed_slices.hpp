@@ -60,9 +60,11 @@ search::PulsarSearchConfig seed_slice_config(SizeType nparams,
                                              double accel_max   = 30.0,
                                              SizeType nsegments = 16);
 
-/// Unit-variance noise and one bright pulsar near 143 Hz.
+/// Unit-variance noise and one pulsar near 143 Hz: S/N 9 by default, below
+/// the peaks that set a pruning floor (one that stops at the edge of a slice).
 std::pair<std::vector<float>, std::vector<float>>
-seed_slice_series(const search::PulsarSearchConfig& cfg);
+seed_slice_series(const search::PulsarSearchConfig& cfg,
+                  float amplitude = 0.08F);
 
 /// A rising threshold per pruning level that keeps the pulsar and some
 /// noise, and never fills the tree.

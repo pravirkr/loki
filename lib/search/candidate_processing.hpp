@@ -4,9 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "loki/search/candidates.hpp"
@@ -90,8 +92,6 @@ public:
     std::uint64_t reduce(std::vector<Candidate>& trials) const;
 
 private:
-    [[nodiscard]] bool explains(const Candidate& strong,
-                                const Candidate& weak) const;
     double m_tobs;
     CandidateOptions m_options;
     bool m_bins;
@@ -161,8 +161,8 @@ private:
     std::span<const std::uint32_t> widths);
 
 /// Receives globally S/N-sorted trials. append() returns a provisional
-/// identity; cluster_id() resolves it after finish(), including bridges from
-/// later trials. The host index is charged conservatively against
+/// identity; cluster_id() resolves it after finish(), which links the tracks.
+/// The host index is charged conservatively against
 /// CandidateOptions::memory_gb.
 class CandidateClusterer {
 public:
@@ -184,22 +184,24 @@ public:
     std::vector<CandidateCluster> clusters;
 
 private:
+    static constexpr auto kNoCluster =
+        std::numeric_limits<std::uint64_t>::max();
     struct Node {
         Candidate representative;
         double duty{}; // Widest recorded trial: preserves every possible edge.
-        std::uint64_t parent{};
-        std::uint64_t member_count{1}; // Meaningful on union-find roots only.
+        std::uint64_t member_count{1};
+        std::uint64_t cluster{kNoCluster};
     };
-    // Both node/cluster vector reallocations, two tree indexes, union-find
-    // remapping and serialization scratch are covered conservatively.
+    // The node and cluster vectors while they grow (old plus doubled new) and
+    // the tree nodes of the track, cell and harmonic indexes.
     static constexpr std::size_t kBytesPerNode =
-        8 * sizeof(Node) + 8 * sizeof(CandidateCluster) + 512;
+        3 * sizeof(Node) + 3 * sizeof(CandidateCluster) + 384;
     // Includes old + new vector allocations during growth, map nodes, and
     // harmonic/serialization scratch. The remaining half is reserved for I/O.
     static constexpr std::size_t kBytesPerCluster =
         8 * sizeof(CandidateCluster) + 256;
-    std::uint64_t root(std::uint64_t node);
     std::uint64_t append_transitive(const Candidate& candidate);
+    /// Links the tracks: the connected components of the graph of all of them.
     void finish_transitive();
     /// Sets each cluster's harmonic parent (CandidateOptions::flag_harmonics).
     void flag_harmonic_families();
@@ -210,10 +212,11 @@ private:
     std::size_t m_reserved_bytes{0};
     std::size_t m_expected_detections{0};
     std::size_t m_appended{0};
+    /// Anchored: representatives by the phase their track advances.
     std::multimap<double, std::uint64_t> m_index;
-    std::map<std::array<double, 6>, std::uint64_t> m_tracks;
+    /// Tracks by derivatives and orbital period, 0 for a polynomial.
+    std::map<std::pair<std::array<double, 6>, float>, std::uint64_t> m_tracks;
     std::vector<Node> m_nodes;
-    std::vector<std::uint64_t> m_remap;
 };
 
 } // namespace loki::search::detail

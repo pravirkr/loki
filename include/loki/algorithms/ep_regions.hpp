@@ -143,8 +143,7 @@ public:
         return m_max_memory_gb;
     }
     /// Memory the plan was fitted to, before the unmodelled reserve: the
-    /// config's max_process_memory_gb on the CPU, and on CUDA the smaller of
-    /// that and the free device memory less a fixed device reserve.
+    /// config's max_process_memory_gb.
     [[nodiscard]] double get_memory_limit_gb() const noexcept {
         return m_memory_limit_gb;
     }
@@ -254,14 +253,14 @@ struct EPCudaHostMemory {
  * chunk's Pd is the design's.
  *
  * Memory model (mirrors EPFreqSweep, see docs/memory.md): per-worker buffers
- * (EP workspace and, when harvesting is enabled, the harvest store) are sized
- * from the maxima of each contiguous run of chunks with the same nbins, while
- * the FFA workspace, the fold buffer and the input series are held for the
- * whole sweep. The peak must stay within
- * max_process_memory_gb minus a fixed reserve for unmodelled memory. If the
- * shared size grows after an earlier run was planned, the plan is recomputed
- * with the shared size fixed (searching a smaller fixed size if needed), so
- * every run fits next to the final shared buffers.
+ * (EP workspace, late archive and, when harvesting is enabled, the harvest
+ * store) are sized from the maxima of each contiguous run of chunks with the
+ * same nbins, while the FFA workspace, the fold buffer and the input series are
+ * held for the whole sweep. The peak must stay within max_process_memory_gb
+ * minus a fixed reserve for unmodelled memory. If the shared size grows after
+ * an earlier run was planned, the plan is recomputed with the shared size fixed
+ * (searching a smaller fixed size if needed), so every run fits next to the
+ * final shared buffers.
  *
  * Supports saving and loading planned chunk configurations to/from HDF5 cache
  * files with strict validation of all search parameters.
@@ -278,8 +277,8 @@ struct EPCudaHostMemory {
  * nthreads. Ignored on CUDA, where one worker prunes the runs in turn.
  * @param exec Backend of the sweep the plan is for. On CUDA the threshold
  * schemes are designed with the CUDA DynamicThresholdScheme and memory means
- * device memory only: max_process_memory_gb is capped by the free device
- * memory less a fixed reserve, and host memory is never checked. On CUDA,
+ * device memory only: max_process_memory_gb limits it, whatever the device
+ * has free, and host memory is never checked. On CUDA,
  * @p rfi_config pulsar masking and harvesting are budgeted in device memory,
  * while impulsive_veto is rejected (CPU-only). A plan cache written on
  * one backend is accepted on the other: its threshold scheme is statistically

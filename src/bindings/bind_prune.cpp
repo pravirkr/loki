@@ -135,9 +135,8 @@ void bind_prune(py::module_& m) {
                                "memory limit.")
         .def_property_readonly(
             "memory_limit_gb", &EPRegionStats::get_memory_limit_gb,
-            "Limit the plan was fitted to, before the unmodelled reserve. "
-            "On CUDA this is the smaller of max_process_memory_gb and the "
-            "free device memory less a fixed reserve.")
+            "Limit the plan was fitted to, before the unmodelled reserve: "
+            "max_process_memory_gb.")
         .def_property_readonly("max_buffer_size",
                                &EPRegionStats::get_max_buffer_size)
         .def_property_readonly("max_coord_size",

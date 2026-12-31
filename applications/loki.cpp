@@ -613,8 +613,6 @@ SearchDims dry_run_dims(const loki::search::FFATomlConfig& cfg) {
 /// Plans the FFA chunks of @p cfg (no sweep buffers) and prints them.
 template <loki::SupportedFoldType FoldType>
 void print_ffa_plan(const loki::search::FFASearchConfig& cfg, loki::Exec exec) {
-    // On a GPU, the planner caps the limit by the device's free memory, as
-    // the sweep does, so the plan printed is the one the sweep would run.
     const loki::algorithms::FFARegionPlanner<FoldType> planner(cfg, exec);
     const auto& cfgs   = planner.get_cfgs();
     const auto& chunks = planner.get_chunk_stats();
@@ -626,9 +624,7 @@ void print_ffa_plan(const loki::search::FFASearchConfig& cfg, loki::Exec exec) {
                "GB against a limit of {:.3f} GB\n",
                cfgs.size(), cfg.get_nsamps(), cfg.get_tobs(),
                planner.get_stats().get_freq_sweep_memory_usage(),
-               planner.get_cfgs().empty()
-                   ? cfg.get_max_process_memory_gb()
-                   : planner.get_cfgs().front().get_max_process_memory_gb());
+               cfg.get_max_process_memory_gb());
     std::cout << con.header(fmt::format("{:>6} {:>6} {:>23} {:>23} {:>9}",
                                         "chunk", "nbins", "nominal f [Hz]",
                                         "actual f [Hz]", "mem [GB]"))
@@ -1542,9 +1538,7 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
                 std::min(*toml_cfg.n_runs, plan_base.get_nsegments_ref_pool());
         }
         // The plan cache is prepared as the search would prepare it, so a
-        // search after the dry run reuses it. On a GPU whose free memory
-        // sets the budget, the search plans with its series resident and
-        // may replan (docs/memory.md, "Preprocessing on CUDA").
+        // search after the dry run reuses it.
         plan_and_print_ep(toml_cfg, preview_cfg,
                           prepare_ep_plan_cache(toml_cfg, preview_cfg, exec),
                           exec);

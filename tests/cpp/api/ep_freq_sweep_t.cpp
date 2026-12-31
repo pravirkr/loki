@@ -881,7 +881,8 @@ TEST_CASE("EPFreqSweep prunes a planned chunk in seed slices exactly",
           "[ep_freq_sweep]") {
     // A plan whose chunk carries seed slices (as the planner sets them under
     // a tight limit): the CPU sweep must give the final leaves of the same
-    // chunk pruned with every seed at once.
+    // chunk pruned with every seed at once. In the Taylor basis the floor
+    // around the bright pulsar would stop at the edge of a slice.
     const TempDir outdir("loki-ep-sweep-slices");
     const auto cfg    = make_test_cfg(4.0, 140.0, 142.0, /*n_threads=*/2);
     auto [ts_e, ts_v] = make_noise_series(cfg.get_nsamps());
@@ -897,7 +898,7 @@ TEST_CASE("EPFreqSweep prunes a planned chunk in seed slices exactly",
     const auto whole_cache  = outdir / "whole.h5";
     const auto sliced_cache = outdir / "sliced.h5";
     {
-        EPFreqSweep whole(cfg, false, 0.1F, "taylor", 0.1F, {}, whole_cache,
+        EPFreqSweep whole(cfg, false, 0.1F, "chebyshev", 0.1F, {}, whole_cache,
                           std::nullopt, ref_segs);
         whole.execute(ts_e, ts_v, outdir.path(), "whole");
     }
@@ -920,8 +921,8 @@ TEST_CASE("EPFreqSweep prunes a planned chunk in seed slices exactly",
                             std::vector<SizeType>{0, 1, n_freq / 2, n_freq});
     }
     {
-        EPFreqSweep sliced(cfg, false, 0.1F, "taylor", 0.1F, {}, sliced_cache,
-                           std::nullopt, ref_segs);
+        EPFreqSweep sliced(cfg, false, 0.1F, "chebyshev", 0.1F, {},
+                           sliced_cache, std::nullopt, ref_segs);
         sliced.execute(ts_e, ts_v, outdir.path(), "sliced");
     }
     const HighFive::File whole_h5((outdir / "whole_ep_results.h5").string(),

@@ -17,6 +17,7 @@
 
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/search/peak_floor.hpp"
 
 namespace loki::memory {
 
@@ -570,6 +571,52 @@ void WorldTree<FoldType>::add_batch_scattered_prefolded(
     m_size += slots_to_write;
 }
 
+template <SupportedFoldType FoldType>
+void WorldTree<FoldType>::prune_below_peaks(
+    const search::detail::PeakCells& cells) {
+    using search::detail::PeakCells;
+    const auto start = get_current_start_idx();
+    const auto key   = [&](SizeType slot) {
+        return cells.key(m_leaves.data() + (slot * m_leaves_stride), m_nparams);
+    };
+    std::unordered_map<std::uint64_t, float> peaks;
+    for (SizeType i = 0; i < m_size; ++i) {
+        const auto slot = get_circular_index(i, start, m_capacity);
+        if (m_scores[slot] >= cells.min_score) {
+            float& peak = peaks[key(slot)];
+            peak        = std::max(peak, m_scores[slot]);
+        }
+    }
+    SizeType kept = 0;
+    for (SizeType i = 0; i < m_size; ++i) {
+        const auto slot = get_circular_index(i, start, m_capacity);
+        const auto cell = key(slot);
+        float peak      = std::numeric_limits<float>::lowest();
+        for (unsigned j = 0; j < 9; ++j) {
+            const auto it = peaks.find(PeakCells::neighbour(cell, j));
+            if (it != peaks.end()) {
+                peak = std::max(peak, it->second);
+            }
+        }
+        m_scratch_mask[i] =
+            static_cast<uint8_t>(m_scores[slot] >= PeakCells::kFraction * peak);
+        kept += m_scratch_mask[i];
+    }
+    // Few leaves go: fill their slots from the end (as on CUDA) rather than
+    // move the whole region up as keep() does.
+    for (SizeType to = 0, from = kept; to < kept; ++to) {
+        if (m_scratch_mask[to] == 0U) {
+            while (m_scratch_mask[from] == 0U) {
+                ++from;
+            }
+            move_slot(get_circular_index(from++, start, m_capacity),
+                      get_circular_index(to, start, m_capacity));
+        }
+    }
+    m_size       = kept;
+    m_write_head = get_circular_index(kept, start, m_capacity);
+}
+
 template <SupportedFoldType FoldType> void WorldTree<FoldType>::deduplicate() {
     error_check::check(m_is_updating,
                        "WorldTree: deduplicate only allowed during updates");
@@ -792,50 +839,22 @@ void WorldTree<FoldType>::prune_on_overload(float threshold) {
     error_check::check(
         m_is_updating,
         "WorldTree: prune_on_overload only allowed during updates");
-    if (m_size == 0) {
-        return;
+    const auto start = get_current_start_idx();
+    for (SizeType i = 0; i < m_size; ++i) {
+        m_scratch_mask[i] = static_cast<uint8_t>(
+            m_scores[get_circular_index(i, start, m_capacity)] >= threshold);
     }
-    const auto start_idx    = get_current_start_idx();
-    const SizeType old_size = m_size;
-    // Use logical indices to abstract circular wrapping
-    SizeType phys_read  = start_idx;
-    SizeType phys_write = start_idx;
-    SizeType kept_count = 0;
-    // Single-pass: scan and compact in-place
-    for (SizeType read_logical = 0; read_logical < old_size; ++read_logical) {
-        // Check filter condition
-        if (m_scores[phys_read] >= threshold) {
-            // Move data only if gaps were created
-            if (phys_read != phys_write) {
-                std::copy_n(m_leaves.begin() + (phys_read * m_leaves_stride),
-                            m_leaves_stride,
-                            m_leaves.begin() + (phys_write * m_leaves_stride));
-                std::copy_n(m_folds.begin() + (phys_read * m_folds_stride),
-                            m_folds_stride,
-                            m_folds.begin() + (phys_write * m_folds_stride));
-                m_scores[phys_write]    = m_scores[phys_read];
-                m_scores_ep[phys_write] = m_scores_ep[phys_read];
-            }
-            // Advance write pointer (with wrap)
-            kept_count++;
-            phys_write++;
-            if (phys_write == m_capacity) {
-                phys_write = 0;
-            }
-        }
-        // Always advance read pointer (with wrap)
-        phys_read++;
-        if (phys_read == m_capacity) {
-            phys_read = 0;
-        }
-    }
+    keep(std::span<const uint8_t>(m_scratch_mask.data(), m_size));
+}
 
-    // Update valid size
-    m_size = kept_count;
-    // After trimming, the write head must be updated to the new end
-    m_write_head = phys_write;
-    error_check::check_less_equal(m_size, m_capacity,
-                                  "WorldTree: Invalid size after keep");
+template <SupportedFoldType FoldType>
+void WorldTree<FoldType>::move_slot(SizeType from, SizeType to) {
+    std::copy_n(m_leaves.begin() + (from * m_leaves_stride), m_leaves_stride,
+                m_leaves.begin() + (to * m_leaves_stride));
+    std::copy_n(m_folds.begin() + (from * m_folds_stride), m_folds_stride,
+                m_folds.begin() + (to * m_folds_stride));
+    m_scores[to]    = m_scores[from];
+    m_scores_ep[to] = m_scores_ep[from];
 }
 
 template <SupportedFoldType FoldType>
@@ -865,14 +884,7 @@ void WorldTree<FoldType>::keep(std::span<const uint8_t> keep_mask) {
         if (keep_mask[read_logical] != 0U) {
             // Move data only if gaps were created
             if (phys_read != phys_write) {
-                std::copy_n(m_leaves.begin() + (phys_read * m_leaves_stride),
-                            m_leaves_stride,
-                            m_leaves.begin() + (phys_write * m_leaves_stride));
-                std::copy_n(m_folds.begin() + (phys_read * m_folds_stride),
-                            m_folds_stride,
-                            m_folds.begin() + (phys_write * m_folds_stride));
-                m_scores[phys_write]    = m_scores[phys_read];
-                m_scores_ep[phys_write] = m_scores_ep[phys_read];
+                move_slot(phys_read, phys_write);
             }
             // Advance write pointer (with wrap)
             kept_count++;

@@ -251,42 +251,40 @@ __global__ void kernel_materialize_branches_circular(
     leaves_origins[branch_ileaf] = tree_ileaf;
 }
 
+// Counts how many more leaves child i becomes when it is split along crackle,
+// which it is in a circular hole.
 __global__ void
-kernel_expand_crackle_holes(const double* __restrict__ leaves_tree,
-                            double* __restrict__ leaves_branch,
-                            uint32_t* __restrict__ leaves_origins,
-                            uint32_t n_leaves_branched,
-                            double dt,
-                            double nbins,
-                            double eta,
-                            double propagator_significance,
-                            uint32_t capacity,
-                            uint32_t* __restrict__ out_count,
-                            memory::BranchingWorkspaceCUDAView branch_ws) {
+kernel_count_crackle_holes(const double* __restrict__ leaves_tree,
+                           const double* __restrict__ leaves_branch,
+                           const uint32_t* __restrict__ leaves_origins,
+                           uint32_t n_leaves_branched,
+                           double dt,
+                           double nbins,
+                           double eta,
+                           double propagator_significance,
+                           uint32_t* __restrict__ extra_counts,
+                           memory::BranchingWorkspaceCUDAView branch_ws) {
     constexpr uint32_t kParams       = 5;
-    constexpr uint32_t kParamStride  = 2;
-    constexpr uint32_t kLeavesStride = (kParams + 2) * kParamStride;
+    constexpr uint32_t kLeavesStride = (kParams + 2) * 2;
 
     const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
     if (i >= n_leaves_branched) {
         return;
     }
-
-    const SizeType bo         = static_cast<SizeType>(i) * kLeavesStride;
-    double* __restrict__ leaf = leaves_branch + bo;
-    const uint32_t origin     = leaves_origins[i];
-    const SizeType origin_lo  = static_cast<SizeType>(origin) * kLeavesStride;
-    const SizeType fb         = static_cast<SizeType>(origin) * kParams;
-    const uint32_t n_d5       = branch_ws.scratch_counts[fb + 0];
+    const double* __restrict__ leaf =
+        leaves_branch + (static_cast<SizeType>(i) * kLeavesStride);
+    const uint32_t origin    = leaves_origins[i];
+    const SizeType origin_lo = static_cast<SizeType>(origin) * kLeavesStride;
+    const uint32_t n_d5 =
+        branch_ws.scratch_counts[static_cast<SizeType>(origin) * kParams];
+    extra_counts[i] = 0;
 
     const bool in_hole =
         is_in_hole_device(leaf[2], leaf[3], leaf[4], leaf[5], leaf[6], leaf[7],
                           propagator_significance);
-
     if (!in_hole || n_d5 == 1) {
         return;
     }
-    const double d5_val_parent = leaves_tree[origin_lo + 0];
     const double d5_sig_parent = leaves_tree[origin_lo + 1];
     const double f0            = leaves_tree[origin_lo + 12];
     // Recompute shift_d5 from parent
@@ -299,24 +297,50 @@ kernel_expand_crackle_holes(const double* __restrict__ leaves_tree,
     const double shift_d5 =
         (d5_sig_parent - d5_sig_new) * dt5 * nbins / (1920.0 * dfactor);
 
-    if (shift_d5 < (eta * (1.0 - utils::kBranchShiftRelTol))) {
+    if (shift_d5 >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
+        extra_counts[i] = n_d5 - 1;
+    }
+}
+
+// Splits each child with extra leaves along crackle. The exclusive sum of the
+// counts places them, so their order does not depend on the scheduling of the
+// threads.
+__global__ void
+kernel_expand_crackle_holes(const double* __restrict__ leaves_tree,
+                            double* __restrict__ leaves_branch,
+                            uint32_t* __restrict__ leaves_origins,
+                            uint32_t n_leaves_branched,
+                            uint32_t capacity,
+                            const uint32_t* __restrict__ extra_counts,
+                            const uint32_t* __restrict__ extra_offsets,
+                            memory::BranchingWorkspaceCUDAView branch_ws) {
+    constexpr uint32_t kParams       = 5;
+    constexpr uint32_t kLeavesStride = (kParams + 2) * 2;
+
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (i >= n_leaves_branched || extra_counts[i] == 0) {
         return;
     }
+    double* __restrict__ leaf =
+        leaves_branch + (static_cast<SizeType>(i) * kLeavesStride);
+    const uint32_t origin      = leaves_origins[i];
+    const SizeType origin_lo   = static_cast<SizeType>(origin) * kLeavesStride;
+    const double d5_val_parent = leaves_tree[origin_lo + 0];
+    const double d5_sig_parent = leaves_tree[origin_lo + 1];
 
     // Exact physical span of the newly created child cells
-    const double d5_sig_actual = branch_ws.scratch_dparams[fb + 0];
+    const double d5_sig_actual =
+        branch_ws.scratch_dparams[static_cast<SizeType>(origin) * kParams];
     // Find the absolute minimum boundary of the parent cell
     const double parent_min = d5_val_parent - (d5_sig_parent / 2.0);
     // Place the center of the first child cell exactly half a sub-span inward
     const double first_center = parent_min + (d5_sig_actual / 2.0);
 
     // Overwrite slot i in-place with first crackle child
-    leaf[0]                   = fma(0.0, d5_sig_actual, first_center);
-    const uint32_t extra      = n_d5 - 1;
-    const uint32_t tail_start = atomicAdd(out_count, extra);
+    leaf[0] = fma(0.0, d5_sig_actual, first_center);
 
-    for (uint32_t a = 1; a < n_d5; ++a) {
-        const uint32_t write_idx = tail_start + a - 1;
+    for (uint32_t a = 1; a <= extra_counts[i]; ++a) {
+        const uint32_t write_idx = n_leaves_branched + extra_offsets[i] + a - 1;
         if (write_idx >= capacity) {
             // Counted, not written: the host rejects the batch.
             break;
@@ -833,36 +857,42 @@ circ_taylor_branch_batch_cuda(cuda::std::span<const double> leaves_tree,
             "cudaMemsetAsync failed");
         return n_leaves_branched;
     }
-    // Init out_count = n_leaves_branched
-    uint32_t* const final_count_h =
-        scratch_ws.h_scalars + memory::CUBScratchArena::kReduceOut;
-    *final_count_h = static_cast<uint32_t>(n_leaves_branched);
-    cuda_utils::check_cuda_call(cudaMemcpyAsync(scratch_ws.d_reduce_out,
-                                                final_count_h, sizeof(uint32_t),
-                                                cudaMemcpyHostToDevice, stream),
-                                "cudaMemcpyAsync failed");
-
-    const SizeType blocks_per_grid_3 =
-        (n_leaves_branched + kThreadsPerBlock - 1) / kThreadsPerBlock;
-    const dim3 grid_dim_3(blocks_per_grid_3);
-    cuda_utils::check_kernel_launch_params(grid_dim_3, block_dim);
-    kernel_expand_crackle_holes<<<grid_dim_3, block_dim, 0, stream>>>(
+    // The parameter grids are used up by kernel 2: their buffer holds the
+    // counts of the new leaves, then the offsets.
+    auto* const extra_counts =
+        reinterpret_cast<uint32_t*>(branch_ws.scratch_params);
+    auto* const extra_offsets = extra_counts + n_leaves_branched;
+    kernel_count_crackle_holes<<<grid_dim_out, block_dim, 0, stream>>>(
         leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
         n_leaves_branched, coord_cur.second, static_cast<double>(nbins), eta,
-        propagator_significance, static_cast<uint32_t>(capacity),
-        scratch_ws.d_reduce_out, branch_ws);
+        propagator_significance, extra_counts, branch_ws);
     cuda_utils::check_last_cuda_error("Kernel 3 launch failed");
-
-    // Sync + read back final count
+    const utils::BranchOffsetOutIter extra_out{
+        extra_offsets, extra_counts, scratch_ws.d_reduce_out, 0U,
+        static_cast<uint32_t>(n_leaves_branched - 1)};
     cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(final_count_h, scratch_ws.d_reduce_out,
-                        sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
+        cub::DeviceScan::ExclusiveSum(scratch_ws.cub_temp_storage,
+                                      scratch_ws.cub_temp_bytes, extra_counts,
+                                      extra_out, n_leaves_branched, stream),
+        "cub::DeviceScan::ExclusiveSum failed");
+    kernel_expand_crackle_holes<<<grid_dim_out, block_dim, 0, stream>>>(
+        leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
+        n_leaves_branched, static_cast<uint32_t>(capacity), extra_counts,
+        extra_offsets, branch_ws);
+    cuda_utils::check_last_cuda_error("Kernel 4 launch failed");
+
+    // Sync + read back the number of new leaves
+    uint32_t* const n_extra_h =
+        scratch_ws.h_scalars + memory::CUBScratchArena::kReduceOut;
+    cuda_utils::check_cuda_call(
+        cudaMemcpyAsync(n_extra_h, scratch_ws.d_reduce_out, sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, stream),
         "cudaMemcpyAsync failed");
 
     // Unavoidable sync
     cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
                                 "cudaStreamSynchronize kernel 3 failed");
-    const uint32_t final_count = *final_count_h;
+    const SizeType final_count = n_leaves_branched + *n_extra_h;
     // Children past capacity were counted but not written.
     utils::check_branch_fits(0U, final_count, capacity, branch_max);
 

@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -154,8 +155,9 @@ Points roots(Polynomial p) {
     return result;
 }
 
-/// Time samples of a phase-difference track for the dominance test.
-constexpr std::size_t kDominanceSamples = 129;
+/// Time samples of a phase-difference track over the observation, for the
+/// dominance test and for the span between tracks of which one is an orbit.
+constexpr std::size_t kTrackSamples = 129;
 /// Widest pulse, in duty cycle, the dominance test considers, and the step
 /// between the widths it tries.
 constexpr double kDominanceMaxDuty   = 0.3;
@@ -242,13 +244,81 @@ bool within_dominance(std::span<double> dphi,
     return snr <= scale * dominance_ratio(dphi, w);
 }
 
-/// Frequency reach of a link of phase span @p span over @p tobs. The phase
-/// difference on [-1, 1] has p'(0) = delta_f * Tobs / 2, and Bernstein's
-/// inequality at the midpoint bounds |p'(0)| by degree * span / 2, so every
-/// linkable track lies within |delta_f| <= degree * span / Tobs, even when
-/// higher derivatives cancel the endpoint phase. 1 % slack covers rounding.
-double link_reach(double span, double tobs) {
-    return 1.01 * static_cast<double>(kPhaseDegree) * span / tobs;
+using TrackPhases = std::array<double, kPhaseDegree>;
+/// Times at which tracks are sampled, in units of tobs / 2 from the midpoint of
+/// the observation. With its start at -1 they bound every term of a track.
+constexpr TrackPhases kTrackTimes{1, 0, -0.5, 0.5, -0.875, 0.875};
+
+/// Phase, in cycles, that the track of @p c gains from the midpoint of the
+/// observation to time @p t after it: along its orbit where it has one, else
+/// along the polynomial of its derivatives.
+double phase_at(const Candidate& c, double t) {
+    if (c.p_orb > 0) {
+        const double omega = 2 * std::numbers::pi / c.p_orb;
+        const double sine  = std::sin(omega * t / 2);
+        return (c.derivatives[0] * t) +
+               (((c.derivatives[1] * 2 * sine * sine) +
+                 (c.derivatives[2] * (t - (std::sin(omega * t) / omega)))) /
+                (omega * omega));
+    }
+    double phase = 0;
+    for (std::size_t k = c.derivatives.size(); k > 0; --k) {
+        phase = (phase + c.derivatives[k - 1]) * t / static_cast<double>(k);
+    }
+    return phase;
+}
+
+/// Phase that the track of @p c gains from the start of the observation to
+/// each of kTrackTimes; the first is the end. The difference of two tracks
+/// gains no more than its span, whatever the shape of the tracks.
+TrackPhases phase_advances(const Candidate& c, double tobs) {
+    auto advances = kTrackTimes;
+    for (double& x : advances) {
+        x = phase_at(c, x * tobs / 2) - phase_at(c, -tobs / 2);
+        if (!utils::is_finite(x)) {
+            throw std::invalid_argument("phase-track coefficients overflow");
+        }
+    }
+    return advances;
+}
+
+/// Largest difference in phase advance, for advances up to @p largest, of
+/// tracks whose phase difference spans at most @p span, with room for the
+/// rounding of both.
+double advance_reach(double span, double largest) {
+    return (1.01 * span) + (1e-12 * std::abs(largest));
+}
+
+/// Uniform steps over the observation that resolve the phase difference of two
+/// tracks: at least 16 per orbit. The samples include kTrackTimes.
+std::size_t track_steps(const Candidate& a, const Candidate& b, double tobs) {
+    double steps = kTrackSamples - 1;
+    for (const double p_orb : {a.p_orb, b.p_orb}) {
+        if (p_orb > 0) {
+            steps = std::max(steps, 16 * std::ceil(tobs / p_orb));
+        }
+    }
+    return static_cast<std::size_t>(steps);
+}
+
+/// phase_span() where at least one track is an orbit.
+double orbit_span(const Candidate& a,
+                  const Candidate& b,
+                  double tobs,
+                  double scale_a,
+                  double reject_above) {
+    const std::size_t steps = track_steps(a, b, tobs);
+    double low              = 0;
+    double high             = 0;
+    for (std::size_t i = 0; i <= steps && high - low <= reject_above; ++i) {
+        const double t =
+            tobs *
+            ((static_cast<double>(i) / static_cast<double>(steps)) - 0.5);
+        const double phase = (scale_a * phase_at(a, t)) - phase_at(b, t);
+        low                = std::min(low, phase);
+        high               = std::max(high, phase);
+    }
+    return high - low;
 }
 
 /// Span (max - min) over [-1, 1] of the phase difference between the tracks
@@ -261,6 +331,9 @@ double phase_span(const Candidate& a,
                   double tobs,
                   double scale_a      = 1.0,
                   double reject_above = std::numeric_limits<double>::max()) {
+    if (a.p_orb > 0 || b.p_orb > 0) {
+        return orbit_span(a, b, tobs, scale_a, reject_above);
+    }
     Polynomial p;
     double factor = 1;
     for (std::size_t k = 0; k < a.derivatives.size(); ++k) {
@@ -302,6 +375,50 @@ double phase_span(const Candidate& a,
         high           = std::max(high, y);
     }
     return high - low;
+}
+
+/// Whether the pulse of @p strong explains the trial @p weak (see
+/// DominanceReducer).
+bool explains(const Candidate& strong,
+              const Candidate& weak,
+              double tobs,
+              const CandidateOptions& options) {
+    if (weak.snr > options.dominance_kappa * strong.snr) {
+        return false; // the ratio never exceeds one
+    }
+    // The narrower duty cycle, also in the boxcar model below: the stronger
+    // trial's own absorbs more per-run detections of the same source
+    // (docs/candidates.md, "Absorbing trials a stronger trial explains").
+    const double w     = std::min(strong.duty_cycle(), weak.duty_cycle());
+    const double limit = std::max(options.phase_radius, options.radius * w);
+    if (phase_span(weak, strong, tobs, 1.0, limit) <= limit) {
+        return true;
+    }
+    const double scale = options.dominance_kappa * strong.snr;
+    // Sample j of n, in units of tobs / 2 from the midpoint.
+    const auto sample = [](std::size_t j, std::size_t n) {
+        return -1 + (2.0 * static_cast<double>(j) / static_cast<double>(n - 1));
+    };
+    if (weak.p_orb > 0 || strong.p_orb > 0) {
+        std::vector<double> dphi(track_steps(weak, strong, tobs) + 1);
+        for (std::size_t j = 0; j < dphi.size(); ++j) {
+            const double t = sample(j, dphi.size()) * tobs / 2;
+            dphi[j]        = phase_at(weak, t) - phase_at(strong, t);
+        }
+        return within_dominance(dphi, w, scale, weak.snr);
+    }
+    Polynomial p;
+    double factor = 1;
+    for (std::size_t k = 0; k < weak.derivatives.size(); ++k) {
+        factor *= (tobs / 2) / static_cast<double>(k + 1);
+        p.c[k + 1] = (weak.derivatives[k] - strong.derivatives[k]) * factor;
+    }
+    p.n = kPhaseDegree + 1;
+    std::array<double, kTrackSamples> dphi{};
+    for (std::size_t j = 0; j < dphi.size(); ++j) {
+        dphi[j] = evaluate(p, sample(j, dphi.size()));
+    }
+    return within_dominance(dphi, w, scale, weak.snr);
 }
 } // namespace
 
@@ -547,35 +664,6 @@ DominanceReducer::DominanceReducer(double tobs, const CandidateOptions& options)
         m_bins ? 2 * options.cell_bins / tobs : 2 * options.cell_log_width;
 }
 
-bool DominanceReducer::explains(const Candidate& strong,
-                                const Candidate& weak) const {
-    if (weak.snr > m_options.dominance_kappa * strong.snr) {
-        return false; // the ratio never exceeds one
-    }
-    // The narrower duty cycle, also in the boxcar model below: the stronger
-    // trial's own absorbs more per-run detections of the same source
-    // (docs/candidates.md, "Absorbing trials a stronger trial explains").
-    const double w     = std::min(strong.duty_cycle(), weak.duty_cycle());
-    const double limit = std::max(m_options.phase_radius, m_options.radius * w);
-    if (phase_span(weak, strong, m_tobs, 1.0, limit) <= limit) {
-        return true;
-    }
-    Polynomial p;
-    double factor = 1;
-    for (std::size_t k = 0; k < weak.derivatives.size(); ++k) {
-        factor *= (m_tobs / 2) / static_cast<double>(k + 1);
-        p.c[k + 1] = (weak.derivatives[k] - strong.derivatives[k]) * factor;
-    }
-    p.n = kPhaseDegree + 1;
-    std::array<double, kDominanceSamples> dphi{};
-    for (std::size_t j = 0; j < dphi.size(); ++j) {
-        dphi[j] = evaluate(p, -1 + (2.0 * static_cast<double>(j) /
-                                    static_cast<double>(dphi.size() - 1)));
-    }
-    return within_dominance(dphi, w, m_options.dominance_kappa * strong.snr,
-                            weak.snr);
-}
-
 std::uint64_t DominanceReducer::reduce(std::vector<Candidate>& trials) const {
     std::ranges::sort(trials, [](const Candidate& a, const Candidate& b) {
         if (a.source_region != b.source_region) {
@@ -603,7 +691,7 @@ std::uint64_t DominanceReducer::reduce(std::vector<Candidate>& trials) const {
         bool explained  = false;
         for (auto it = by_freq.lower_bound(lo);
              it != by_freq.end() && it->first <= hi; ++it) {
-            if (explains(kept[it->second], c)) {
+            if (explains(kept[it->second], c, m_tobs, m_options)) {
                 explained = true;
                 break;
             }
@@ -814,13 +902,13 @@ std::uint64_t CandidateClusterer::append(const Candidate& c) {
     std::uint64_t match = std::numeric_limits<std::uint64_t>::max();
     if (m_options.cluster) {
         // min(duty_a,duty_b) <= duty_c, including the phase-cycle floor,
-        // making this a conservative prefilter for every Taylor order.
-        const double reach = link_reach(
+        // making this a conservative prefilter.
+        const double advance = phase_advances(c, m_tobs)[0];
+        const double reach   = advance_reach(
             std::max(m_options.radius * c.duty_cycle(), m_options.phase_radius),
-            m_tobs);
-        const auto end = m_index.upper_bound(c.derivatives[0] + reach);
-        for (auto it = m_index.lower_bound(c.derivatives[0] - reach); it != end;
-             ++it) {
+            advance);
+        const auto end = m_index.upper_bound(advance + reach);
+        for (auto it = m_index.lower_bound(advance - reach); it != end; ++it) {
             if (it->second >= match) {
                 continue;
             }
@@ -871,33 +959,14 @@ std::uint64_t CandidateClusterer::append(const Candidate& c) {
     const auto id = static_cast<std::uint64_t>(clusters.size());
     clusters.push_back(CandidateCluster{.representative = c});
     if (m_options.cluster) {
-        m_index.emplace(c.derivatives[0], id);
+        m_index.emplace(phase_advances(c, m_tobs)[0], id);
     }
     return id;
 }
 
-std::uint64_t CandidateClusterer::root(std::uint64_t node) {
-    while (m_nodes[node].parent != node) {
-        m_nodes[node].parent = m_nodes[m_nodes[node].parent].parent;
-        node                 = m_nodes[node].parent;
-    }
-    return node;
-}
-
 std::uint64_t CandidateClusterer::append_transitive(const Candidate& c) {
-    const auto found   = m_tracks.find(c.derivatives);
-    std::uint64_t node = 0;
-    if (found != m_tracks.end()) {
-        node = found->second;
-        ++m_nodes[root(node)].member_count;
-        if (c.duty_cycle() <= m_nodes[node].duty) {
-            return node;
-        }
-        // Identical tracks are a clique. Their widest trial covers the union
-        // of their neighbor sets under the narrower-duty link rule. Expanding
-        // this envelope must discover NEW edges even when the score is weaker.
-        m_nodes[node].duty = c.duty_cycle();
-    } else {
+    const auto found = m_tracks.find({c.derivatives, c.p_orb});
+    if (found == m_tracks.end()) {
         const double required = static_cast<double>(m_nodes.size() + 1) *
                                 static_cast<double>(kBytesPerNode);
         if (required > m_memory_gb * utils::kBytesPerGB / 2) {
@@ -924,67 +993,153 @@ std::uint64_t CandidateClusterer::append_transitive(const Candidate& c) {
                 m_options.memory_gb, m_nodes.size() + 1,
                 format_memory_gb(need_now)));
         }
-        node = static_cast<std::uint64_t>(m_nodes.size());
-        m_nodes.push_back(
-            Node{.representative = c, .duty = c.duty_cycle(), .parent = node});
-        m_tracks.emplace(c.derivatives, node);
-        m_index.emplace(c.derivatives[0], node);
+        const auto node = static_cast<std::uint64_t>(m_nodes.size());
+        m_nodes.push_back(Node{.representative = c, .duty = c.duty_cycle()});
+        m_tracks.emplace(std::pair{c.derivatives, c.p_orb}, node);
+        return node;
     }
-    // Every matching track is within this frequency interval (link_reach).
-    const double reach = link_reach(
-        std::max(m_options.phase_radius, m_options.radius * m_nodes[node].duty),
-        m_tobs);
-    const auto end = m_index.upper_bound(c.derivatives[0] + reach);
-    for (auto it = m_index.lower_bound(c.derivatives[0] - reach); it != end;
-         ++it) {
-        const auto other = it->second;
-        auto a           = root(node);
-        auto b           = root(other);
-        if (a == b) {
-            continue;
-        }
-        const double limit =
-            std::max(m_options.phase_radius,
-                     m_options.radius *
-                         std::min(m_nodes[node].duty, m_nodes[other].duty));
-        if (phase_span(c, m_nodes[other].representative, m_tobs, 1.0, limit) >
-            limit) {
-            continue;
-        }
-        // Inputs are globally sorted. The earliest root is the strongest
-        // ORIGINAL physical trial, including deterministic tie breakers.
-        if (a > b) {
-            std::swap(a, b);
-        }
-        m_nodes[b].parent = a;
-        m_nodes[a].member_count += m_nodes[b].member_count;
-    }
-    return node;
+    // Identical tracks are a clique. Their widest trial covers the union of
+    // their neighbor sets under the narrower-duty link rule.
+    auto& node = m_nodes[found->second];
+    ++node.member_count;
+    node.duty = std::max(node.duty, c.duty_cycle());
+    return found->second;
 }
 
 void CandidateClusterer::finish_transitive() {
-    m_remap.resize(m_nodes.size());
+    m_tracks.clear();
+    // In cells as wide as the phase advances of linked tracks can differ, the
+    // neighbors of a track are in its own cell or an adjacent one.
+    std::vector<TrackPhases> phases(m_nodes.size());
+    double duty    = 0;
+    double largest = 0; // phase advance, in cycles
     for (std::size_t i = 0; i < m_nodes.size(); ++i) {
-        if (root(i) == i) {
-            m_remap[i] = clusters.size();
-            clusters.push_back(
-                CandidateCluster{.representative = m_nodes[i].representative,
-                                 .member_count   = m_nodes[i].member_count});
+        phases[i] = phase_advances(m_nodes[i].representative, m_tobs);
+        duty      = std::max(duty, m_nodes[i].duty);
+        for (const double advance : phases[i]) {
+            largest = std::max(largest, std::abs(advance));
         }
     }
+    const double width = advance_reach(
+        std::max(m_options.phase_radius, m_options.radius * duty), largest);
+    if (!utils::is_finite(width)) {
+        throw std::invalid_argument("phase-track coefficients overflow");
+    }
+    using Cell         = TrackPhases; // in whole widths
+    const auto cell_of = [&](std::size_t node) {
+        Cell cell = phases[node];
+        for (double& x : cell) {
+            x = std::floor(x / width);
+        }
+        return cell;
+    };
+    std::map<Cell, std::vector<std::uint64_t>> cells;
     for (std::size_t i = 0; i < m_nodes.size(); ++i) {
-        m_remap[i]    = m_remap[root(i)];
-        auto& cluster = clusters[m_remap[i]];
-        cluster.phase_extent =
-            std::max(cluster.phase_extent,
-                     phase_span(cluster.representative,
-                                m_nodes[i].representative, m_tobs));
+        cells[cell_of(i)].push_back(i);
+    }
+    // Flood fill from each track not yet in a cluster. Inputs are globally
+    // sorted, so that track is the strongest original trial of its cluster,
+    // including deterministic tie breakers. Tracks leave their cell as they
+    // join, so none is compared again.
+    std::vector<std::uint64_t> pending;
+    // An orbit also joins only a cluster whose representative explains it: a
+    // chain of links along its many terms can reach a second pulsar.
+    std::vector<std::uint64_t> refused_by(m_nodes.size(), kNoCluster);
+    const auto refused = [&](std::uint64_t id, std::uint64_t other) {
+        const auto& strong = clusters[id].representative;
+        const auto& weak   = m_nodes[other].representative;
+        if (m_options.dominance_kappa > 0 &&
+            (strong.p_orb > 0 || weak.p_orb > 0) &&
+            !explains(strong, weak, m_tobs, m_options)) {
+            refused_by[other] = id;
+        }
+        return refused_by[other] == id;
+    };
+    std::size_t visited = 0;
+    for (std::size_t first = 0; first < m_nodes.size(); ++first) {
+        if (m_nodes[first].cluster != kNoCluster) {
+            continue;
+        }
+        const auto id          = static_cast<std::uint64_t>(clusters.size());
+        m_nodes[first].cluster = id;
+        clusters.push_back(
+            CandidateCluster{.representative = m_nodes[first].representative,
+                             .member_count   = 0});
+        pending.push_back(first);
+        while (!pending.empty()) {
+            if (visited++ % 1024 == 0) {
+                loki::check_interrupt();
+            }
+            const auto node = pending.back();
+            pending.pop_back();
+            const auto& a = m_nodes[node];
+            clusters[id].member_count += a.member_count;
+            clusters[id].phase_extent =
+                std::max(clusters[id].phase_extent,
+                         phase_span(clusters[id].representative,
+                                    a.representative, m_tobs));
+            const Cell center = cell_of(node);
+            const auto linked = [&](std::uint64_t other) {
+                const auto& weak   = m_nodes[std::max(node, other)];
+                const auto& strong = m_nodes[std::min(node, other)];
+                const double limit = std::max(
+                    m_options.phase_radius,
+                    m_options.radius * std::min(weak.duty, strong.duty));
+                double low  = 0;
+                double high = 0;
+                for (std::size_t k = 0; k < center.size(); ++k) {
+                    const double x = phases[node][k] - phases[other][k];
+                    low            = std::min(low, x);
+                    high           = std::max(high, x);
+                }
+                return high - low <= advance_reach(limit, largest) &&
+                       phase_span(weak.representative, strong.representative,
+                                  m_tobs, 1.0, limit) <= limit;
+            };
+            Cell corner = center;
+            for (double& x : corner) {
+                x -= 1;
+            }
+            // Cells in key order, skipping to the next one in reach.
+            for (auto it = cells.lower_bound(corner); it != cells.end();) {
+                const Cell& key = it->first;
+                std::size_t k   = 0;
+                while (k < key.size() && std::abs(key[k] - center[k]) <= 1) {
+                    ++k;
+                }
+                if (k < key.size()) {
+                    if (k == 0 && key[k] > center[k]) {
+                        break;
+                    }
+                    Cell next = corner;
+                    std::copy_n(key.begin(), k, next.begin());
+                    if (key[k] > center[k]) {
+                        next[k - 1] += 1;
+                    }
+                    it = cells.lower_bound(next);
+                    continue;
+                }
+                std::erase_if(it->second, [&](std::uint64_t other) {
+                    if (m_nodes[other].cluster != kNoCluster) {
+                        return true;
+                    }
+                    if (refused_by[other] == id || !linked(other) ||
+                        refused(id, other)) {
+                        return false;
+                    }
+                    m_nodes[other].cluster = id;
+                    pending.push_back(other);
+                    return true;
+                });
+                it = it->second.empty() ? cells.erase(it) : std::next(it);
+            }
+        }
     }
 }
 
 std::uint64_t CandidateClusterer::cluster_id(std::uint64_t provisional) const {
     return m_options.cluster && m_options.grouping == "transitive"
-               ? m_remap.at(provisional)
+               ? m_nodes.at(provisional).cluster
                : provisional;
 }
 
@@ -1042,16 +1197,10 @@ void CandidateClusterer::flag_harmonic_families() {
         }
         std::ranges::sort(values);
     }
-    // The track test needs |f - r f_parent| * T / 2 <= limit * n^2 (Markov's
-    // inequality: a degree-n polynomial with p(0) = 0 spans at least
-    // |p'(0)| / n^2 on [-1, 1]), and limit <= harmonic_phase_distance (duty
-    // cycles are at most 1).
-    constexpr auto kDegree = static_cast<double>(
-        std::tuple_size_v<decltype(Candidate{}.derivatives)>);
-    const double track_window =
-        2 * m_options.harmonic_phase_distance * kDegree * kDegree / m_tobs;
-    // Roots so far by frequency (index into clusters).
+    // Roots so far (index into clusters) by the phase they gain over the
+    // observation, and by frequency for the Doppler test.
     std::multimap<double, std::size_t> roots;
+    std::multimap<double, std::size_t> roots_by_freq;
     for (std::size_t h = 0; h < clusters.size(); ++h) {
         loki::check_interrupt();
         auto& child              = clusters[h];
@@ -1060,39 +1209,59 @@ void CandidateClusterer::flag_harmonic_families() {
         std::uint64_t best_order = 0;
         std::size_t best_parent  = 0;
         const Ratio* best_ratio  = nullptr;
+        // The limit of the track test is at most harmonic_phase_distance (duty
+        // cycles are at most 1).
+        const double advance = phase_advances(hc, m_tobs)[0];
+        const double reach =
+            advance_reach(m_options.harmonic_phase_distance, advance);
         for (const auto& r : ratios) {
             const auto order = static_cast<std::uint64_t>(r.p) * r.q;
             if (best_ratio != nullptr && order > best_order) {
                 break;
             }
-            double lo_freq = (fh - track_window) / r.value;
-            double hi_freq = (fh + track_window) / r.value;
-            if (doppler_tol > 0.0) {
-                const double target_c = fh / r.value;
-                lo_freq = std::min(lo_freq, (target_c / (1.0 + doppler_tol)) *
-                                                (1.0 - 1.0e-12));
-                hi_freq = std::max(hi_freq, (target_c / (1.0 - doppler_tol)) *
-                                                (1.0 + 1.0e-12));
-            }
-            const auto lo = roots.lower_bound(lo_freq);
-            const auto hi = roots.upper_bound(hi_freq);
-            for (auto it = lo; it != hi; ++it) {
-                const std::size_t f = it->second;
-                if (best_ratio != nullptr && f >= best_parent) {
-                    continue;
-                }
-                const auto& fc = clusters[f].representative;
+            const auto eligible = [&](std::size_t f) {
                 // A harmonic is not stronger than its parent.
-                if (hc.snr > fc.snr + m_options.harmonic_snr_distance) {
+                return (best_ratio == nullptr || f < best_parent) &&
+                       hc.snr <= clusters[f].representative.snr +
+                                     m_options.harmonic_snr_distance;
+            };
+            const auto adopt = [&](std::size_t f) {
+                best_order  = order;
+                best_parent = f;
+                best_ratio  = &r;
+            };
+            const auto end = roots.upper_bound((advance + reach) / r.value);
+            for (auto it = roots.lower_bound((advance - reach) / r.value);
+                 it != end; ++it) {
+                if (!eligible(it->second)) {
                     continue;
                 }
+                const auto& fc = clusters[it->second].representative;
+                const double duty =
+                    fh >= fc.derivatives[0] ? hc.duty_cycle() : fc.duty_cycle();
+                const double limit = m_options.harmonic_phase_distance * duty;
+                if (phase_span(fc, hc, m_tobs, r.value, limit) <= limit) {
+                    adopt(it->second);
+                }
+            }
+            if (doppler_tol <= 0.0) {
+                continue;
+            }
+            const double target_c = fh / r.value;
+            const auto end_freq   = roots_by_freq.upper_bound(
+                (target_c / (1.0 - doppler_tol)) * (1.0 + 1.0e-12));
+            for (auto it = roots_by_freq.lower_bound(
+                     (target_c / (1.0 + doppler_tol)) * (1.0 - 1.0e-12));
+                 it != end_freq; ++it) {
+                if (!eligible(it->second)) {
+                    continue;
+                }
+                const auto& fc        = clusters[it->second].representative;
                 const double fc_freq  = fc.derivatives[0];
                 const double target_f = r.value * fc_freq;
-                const double df       = std::abs(fh - target_f);
-                bool related          = false;
-                if (doppler_tol > 0.0 &&
-                    fc.snr >= m_options.harmonic_doppler_min_snr &&
-                    df <= doppler_tol * target_f * (1.0 + 1.0e-12)) {
+                if (fc.snr >= m_options.harmonic_doppler_min_snr &&
+                    std::abs(fh - target_f) <=
+                        doppler_tol * target_f * (1.0 + 1.0e-12)) {
                     // Only an unambiguous ratio: with large orders some p/q
                     // lies within the window of almost any frequency.
                     const double ratio = fh / fc_freq;
@@ -1112,22 +1281,9 @@ void CandidateClusterer::flag_harmonic_families() {
                             }
                         }
                     }
-                    related = (in_window == 1);
-                }
-                if (!related) {
-                    const double duty = fh >= fc.derivatives[0]
-                                            ? hc.duty_cycle()
-                                            : fc.duty_cycle();
-                    const double limit =
-                        m_options.harmonic_phase_distance * duty;
-                    related =
-                        df * (m_tobs / 2) <= limit * kDegree * kDegree &&
-                        phase_span(fc, hc, m_tobs, r.value, limit) <= limit;
-                }
-                if (related) {
-                    best_order  = order;
-                    best_parent = f;
-                    best_ratio  = &r;
+                    if (in_window == 1) {
+                        adopt(it->second);
+                    }
                 }
             }
         }
@@ -1136,7 +1292,10 @@ void CandidateClusterer::flag_harmonic_families() {
             child.harmonic_numerator   = best_ratio->p;
             child.harmonic_denominator = best_ratio->q;
         } else {
-            roots.emplace(fh, h);
+            roots.emplace(advance, h);
+            if (doppler_tol > 0.0) {
+                roots_by_freq.emplace(fh, h);
+            }
         }
     }
 }

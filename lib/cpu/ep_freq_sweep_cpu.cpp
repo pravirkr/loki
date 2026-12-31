@@ -25,6 +25,7 @@
 #include "lib/algorithms/ep_memory.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/algorithms/prune_engine.hpp"
+#include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/pipelines/ep_freq_sweep_engine.hpp"
@@ -66,6 +67,10 @@ public:
               .nsamps    = m_base_cfg.get_nsamps(),
               .n_workers = static_cast<int>(m_n_workers),
               .harvest = algorithms::detail::EPHarvestBound::from(m_rfi_config),
+              .rfi_active = m_rfi_config.is_active(),
+              .wlse_active =
+                  detection::is_wlse_score_mode(m_base_cfg.get_score_mode()),
+              .late_archive_top_k = m_base_cfg.get_late_archive_top_k(),
           },
           m_region_planner(m_base_cfg,
                            min_pd,
@@ -157,6 +162,9 @@ public:
         constexpr SizeType kBatchSize = algorithms::detail::kEPBatchSize;
         const auto& stats             = m_region_planner.get_stats();
 
+        // One bar over the chunks; a single chunk shows its own bars instead.
+        progress::ProgressTracker bar("Pruning chunks", nchunks,
+                                      m_show_progress && nchunks > 1);
         for (const auto& group : algorithms::detail::ep_chunk_groups(
                  std::span<const algorithms::EPChunkConfig>(chunk_cfgs))) {
             const SizeType chunk_idx = group.begin;
@@ -250,8 +258,10 @@ public:
                 }
 
                 chunk_ep->execute(ts_e, ts_v, tmp_dir, chunk_prefix);
+                bar.set_progress(i + 1);
             }
         }
+        bar.mark_as_completed();
 
         const auto total_runtime = sweep_timer.stop();
 

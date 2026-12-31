@@ -30,7 +30,8 @@
  * brute fold, which is live while the EP workspace is. With RFI control
  * (pulsar mask, early harvest) it adds the device mask, the seed index list
  * and the worst-case harvest staging of one batch (ep_cuda_rfi_bytes); the
- * host harvest store is not device memory.
+ * host harvest store is not device memory. With a late archive it adds the
+ * archive's device buffers (ep_cuda_late_archive_bytes).
  */
 
 #include <algorithm>
@@ -68,6 +69,10 @@ constexpr SizeType kEPBatchSizeCuda = SizeType{1} << 16U;
 /// batch of 2^16 measured at nbins 64. Below it the per-batch overhead
 /// dominates (docs/performance.md, "CUDA batch and branch_max").
 constexpr SizeType kEPCudaBatchWork = SizeType{1} << 22U;
+
+/// Rows of the late archive's frontier that stay on the CUDA device: twice
+/// this many leaves and folds. A longer frontier waits on the host.
+constexpr SizeType kEPMaxReplayRows = 4096;
 
 /// CUDA batch of a chunk with @p nbins phase bins: kEPCudaBatchWork / nbins
 /// as a power of two, at most @p max_batch (the policy's batch, which the
@@ -122,6 +127,9 @@ struct EPMemoryContext {
     /// Width-marginalised log-sum-exp pruning is active (counts the raw
     /// M_max report-score buffer when harvest or impulsive veto tracks it).
     bool wlse_active{false};
+    /// Leaves the late archive keeps per level; 0: no archive. Counted per
+    /// worker on the CPU, as device buffers by the CUDA policy.
+    SizeType late_archive_top_k{0};
     EPMemoryKind kind{EPMemoryKind::kCpu};
     /// CUDA policy: the device the sweep runs on.
     int device{0};
@@ -227,6 +235,29 @@ constexpr SizeType ep_cuda_effective_max_sugg(SizeType batch_size,
                                               SizeType branch_max,
                                               SizeType max_sugg) noexcept {
     return std::max(max_sugg, (batch_size * branch_max) + 1);
+}
+
+/// Rows of the late archive: @p top_k leaves of the levels nsegments / 2 to
+/// nsegments - 2.
+constexpr SizeType ep_late_archive_rows(SizeType top_k,
+                                        SizeType nsegments) noexcept {
+    return top_k * (nsegments - std::min(nsegments, (nsegments / 2) + 1));
+}
+
+/// Host bytes of one CPU worker's late archive: twice its rows of leaf, fold
+/// and score. That is the archive of the run and of a seed slice, or the
+/// leaves of two levels while the archive is extended.
+template <SupportedFoldType FoldType>
+SizeType ep_late_archive_bytes(SizeType nparams,
+                               SizeType nbins,
+                               SizeType nsegments,
+                               SizeType top_k) noexcept {
+    const SizeType nbins_arg =
+        std::is_same_v<FoldType, ComplexType> ? (nbins / 2) + 1 : nbins;
+    const SizeType row_bytes = ((nparams + 2) * 2 * sizeof(double)) +
+                               (2 * nbins_arg * fold_bytes<FoldType>()) +
+                               sizeof(float);
+    return 2 * ep_late_archive_rows(top_k, nsegments) * row_bytes;
 }
 
 /// Largest world-tree capacity the backend can index.
@@ -489,6 +520,36 @@ SizeType ep_cuda_rfi_bytes(const EPMemoryContext& ctx,
     return mask + seeds + staging + folds;
 }
 
+/// Device bytes of the CUDA late archive in one chunk group: the selection
+/// of a level's top leaves, their gather, and the two replay buffers. Zero
+/// without an archive.
+template <SupportedFoldType FoldType>
+SizeType ep_cuda_late_archive_bytes(const EPMemoryContext& ctx,
+                                    SizeType nbins,
+                                    SizeType nsegments) {
+    const SizeType top_k = ctx.late_archive_top_k;
+    if (top_k == 0) {
+        return 0;
+    }
+    const SizeType nbins_arg =
+        std::is_same_v<FoldType, ComplexType> ? (nbins / 2) + 1 : nbins;
+    const SizeType leaf_bytes = (ctx.nparams + 2) * 2 * sizeof(double);
+    const SizeType row_bytes =
+        leaf_bytes + (2 * nbins_arg * fold_bytes<FoldType>());
+    // A histogram with two counts, and the candidates (score and index).
+    const SizeType selection =
+        (258 * sizeof(std::uint32_t)) +
+        ((std::max<SizeType>(top_k * 8, 8192) + top_k) * 2 * sizeof(float));
+    const SizeType gather =
+        top_k * (row_bytes + sizeof(std::uint32_t) + sizeof(float));
+    // A row holds two leaves and folds, three indices, a phase shift, two
+    // scores and a flag.
+    const SizeType replay =
+        std::min(ep_late_archive_rows(top_k, nsegments), kEPMaxReplayRows) *
+        ((2 * row_bytes) + (6 * sizeof(float)) + sizeof(std::uint8_t));
+    return selection + gather + replay;
+}
+
 template <SupportedFoldType FoldType>
 SizeType ep_cuda_workspace_bytes(const EPMemoryContext& ctx,
                                  SizeType nbins,
@@ -508,7 +569,8 @@ SizeType ep_cuda_workspace_bytes(const EPMemoryContext& ctx,
     return ep_cuda_ep_workspace_bytes<FoldType>(
                ctx, nbins, nsegments, ncoords_ffa, max_sugg, branch_max) -
            overlap + ep_cuda_scorer_scratch_bytes(ctx, branch_max) +
-           ep_cuda_rfi_bytes<FoldType>(ctx, nbins, ncoords_ffa, branch_max);
+           ep_cuda_rfi_bytes<FoldType>(ctx, nbins, ncoords_ffa, branch_max) +
+           ep_cuda_late_archive_bytes<FoldType>(ctx, nbins, nsegments);
 }
 
 /// Bytes of the FFA workspace (internal fold buffer and device coordinates)
@@ -612,6 +674,8 @@ SizeType ep_thread_bytes(const EPMemoryContext& ctx,
                                         ncoords_ffa, max_sugg, branch_max,
                                         ctx.batch_size) +
            ep_harvest_bytes<FoldType>(ctx.nparams, nbins, ctx.harvest) +
+           ep_late_archive_bytes<FoldType>(ctx.nparams, nbins, nsegments,
+                                           ctx.late_archive_top_k) +
            wlse_report_bytes + max_sugg * sizeof(std::uint32_t) +
            held_leaves * ep_held_leaf_bytes(ctx.nparams);
 }

@@ -166,12 +166,11 @@ available for other supported searches.
 A circular search reports each leaf's derivatives at the observation midpoint
 under the leaf's own model (an orbit, or a polynomial where its terms are not
 significant), so the common tables hold them as for a Taylor search.
-Clustering compares candidates by the Taylor track through crackle; over an
-observation that is a small fraction of the orbit, the next term is small,
-and it largely cancels between two candidates on the same orbit. Clustering of
-circular-orbit candidates is experimental: over a larger fraction of the orbit
-the truncated tracks of one source drift apart, and it then keeps several
-clusters.
+Clustering and the per-run reduction compare a candidate that has an orbit
+(`p_orb` above 0) along that orbit, and any other along its polynomial.
+Trials that follow the pulse for only part of the orbit are far from the
+pulsar's own track and have more S/N than it explains, so a bright pulsar
+in a circular search can still leave weak clusters around its main one.
 
 In Python, pass `candidates=CandidateOptions.ep_defaults()` to opt in with
 the EP defaults (a plain `CandidateOptions()` keeps every leaf);
@@ -490,6 +489,13 @@ Equal frequencies with incompatible acceleration tracks do not get a direct
 edge. Mixed offsets use the full phase polynomial, not separately normalized
 frequency and acceleration cuts. Edges cross chunk/band boundaries and bin counts.
 
+A track with an orbit has no phase polynomial: its residual to another track
+is sampled at 129 times or more, at least 16 per orbit. It joins a cluster
+only if the representative also explains it (below, with `dominance_kappa`
+above 0), so that a chain of links along an orbit's many terms does not carry
+a second pulsar into the cluster of a brighter one. The polynomial and the
+orbit of the same derivatives are different tracks.
+
 A transitive link limit is not a component-diameter bound. Chains can join
 nearby independent pulsars; a component describes a connected response family,
 not a guarantee of one source. `clusters/phase_extent` records the maximum
@@ -501,8 +507,8 @@ separate identical derivative tracks differing only in pulse phase.
 Exact derivative-track duplicates are compressed in the neighbor index, while
 all their raw detections and membership counts are preserved. The strongest
 trial supplies the representative; the widest recorded duty cycle supplies
-the union of that track's possible neighbor edges. A later weaker, wider trial
-therefore triggers another neighbor query. This compression exactly preserves
+the union of that track's possible neighbor edges. The graph is built once
+every trial is known. This compression exactly preserves
 the full per-width graph; it does not discard weaker widths before clustering.
 EP inputs that already retain only the winning width use the same interface.
 

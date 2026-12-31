@@ -259,7 +259,7 @@ TEST_CASE("FFARegionPlanner with Exec plans as the backend's sweep",
         const FFARegionPlanner<ComplexType> by_flag(cfg, false);
         CHECK(same_chunks(by_exec, by_flag));
     }
-    SECTION("CUDA: same plan as use_gpu = true below the free memory") {
+    SECTION("CUDA: same plan as use_gpu = true") {
         if (!loki::is_available(Backend::kCUDA)) {
             SKIP("needs a CUDA build");
         }
@@ -268,16 +268,13 @@ TEST_CASE("FFARegionPlanner with Exec plans as the backend's sweep",
         CHECK(same_chunks(by_exec, by_flag));
         CHECK(by_exec.get_cfgs().front().get_max_process_memory_gb() == 2.0);
     }
-    SECTION("CUDA: a limit above the device memory is capped") {
+    SECTION("CUDA: the limit is the user's, not the free memory") {
         if (!loki::is_available(Backend::kCUDA)) {
             SKIP("needs a CUDA build");
         }
         constexpr double kHuge = 1.0e6;
         const FFARegionPlanner<ComplexType> planner(
             make_exec_planner_cfg(kHuge), Exec::cuda(0));
-        const double limit =
-            planner.get_cfgs().front().get_max_process_memory_gb();
-        CHECK(limit < kHuge);
-        CHECK(planner.get_stats().get_freq_sweep_memory_usage() <= limit);
+        CHECK(planner.get_cfgs().front().get_max_process_memory_gb() == kHuge);
     }
 }

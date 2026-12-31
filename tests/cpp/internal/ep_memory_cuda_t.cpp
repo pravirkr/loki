@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -356,6 +357,16 @@ TEMPLATE_TEST_CASE("CUDA EP shared group seeds only each chunk's coordinates",
     CHECK(ffa.get_brute_table_bytes() == table_bytes);
     CHECK(thrust::raw_pointer_cast(ffa.bf_freqs_d.data()) == freqs_ptr);
     CHECK(thrust::raw_pointer_cast(ffa.bf_phase_map_d.data()) == map_ptr);
+}
+
+TEST_CASE("A sweep too large for the GPU stops with an error",
+          "[ep_memory][cuda]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    using loki::algorithms::detail::check_cuda_has_room;
+    CHECK_NOTHROW(check_cuda_has_room("sweep", 0, 0.0));
+    CHECK_THROWS_AS(check_cuda_has_room("sweep", 0, 1.0e6), std::runtime_error);
 }
 
 TEST_CASE("CUDA threshold engines hold no simulation buffers between calls",

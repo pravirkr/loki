@@ -69,7 +69,7 @@ namespace {
 /// The loki release and a revision, compared whole: a plan of any other build
 /// is replanned. Raise the revision with every change between releases to the
 /// file, the thresholds, the forecast or the memory model.
-constexpr std::string_view kCacheVersion = LOKI_PRODUCER_VERSION "-r1";
+constexpr std::string_view kCacheVersion = LOKI_PRODUCER_VERSION "-r3";
 
 /// Threshold design of the planner: DynamicThresholdScheme's descent
 /// (docs/dts.md) at the true nbins of every region. The seed is fixed: the
@@ -192,6 +192,7 @@ make_memory_context(const search::PulsarSearchConfig& cfg,
         .harvest     = detail::EPHarvestBound::from(rfi_config),
         .rfi_active  = rfi_config.is_active(),
         .wlse_active = detection::is_wlse_score_mode(cfg.get_score_mode()),
+        .late_archive_top_k = cfg.get_late_archive_top_k(),
     };
     if (exec.backend == Backend::kCPU) {
         return ctx;
@@ -209,34 +210,6 @@ make_memory_context(const search::PulsarSearchConfig& cfg,
         ctx.cub_scratch_bytes = &detail::ep_cuda_cub_scratch_bytes;
         ctx.share_ffa_fold    = true;
         return ctx;
-    }
-#endif
-    loki::detail::throw_unavailable("EPRegionPlanner", exec.backend);
-}
-
-/// Memory the plan is fitted to. The CPU uses max_process_memory_gb. A GPU
-/// sweep follows the FFA GPU sweep: the smaller of that and the free device
-/// memory less detail::kDeviceReserveGB, and host memory is never checked.
-double resolve_memory_limit_gb(const search::PulsarSearchConfig& cfg,
-                               const Exec& exec) {
-    const double user_limit = cfg.get_max_process_memory_gb();
-    if (exec.backend == Backend::kCPU) {
-        return user_limit;
-    }
-#ifdef LOKI_ENABLE_GPU
-    if (exec.backend == loki::detail::kGPUBackend) {
-        const double free_gb   = detail::ep_cuda_free_memory_gb(exec.device);
-        const double usable_gb = free_gb - detail::kDeviceReserveGB;
-        spdlog::info("EPRegionPlanner: GPU {} has {:.2f} GB free, {:.2f} GB "
-                     "usable for the sweep (user limit {:.2f} GB)",
-                     exec.device, free_gb, usable_gb, user_limit);
-        if (usable_gb < 1.0) {
-            throw std::runtime_error(fmt::format(
-                "EPRegionPlanner: insufficient GPU memory: {:.2f} GB free, "
-                "need at least {:.2f} GB",
-                free_gb, 1.0 + detail::kDeviceReserveGB));
-        }
-        return std::min(user_limit, usable_gb);
     }
 #endif
     loki::detail::throw_unavailable("EPRegionPlanner", exec.backend);
@@ -283,7 +256,7 @@ public:
           m_ref_segs(ref_segs),
           m_memory(
               make_memory_context(m_base_cfg, rfi_config, n_workers, exec)),
-          m_memory_limit_gb(resolve_memory_limit_gb(m_base_cfg, exec)) {
+          m_memory_limit_gb(m_base_cfg.get_max_process_memory_gb()) {
         if (!utils::is_finite(m_min_pd) || m_min_pd <= 0.0F ||
             m_min_pd > 1.0F) {
             throw std::invalid_argument(
@@ -1140,7 +1113,7 @@ private:
     std::optional<SizeType> m_n_runs;
     std::optional<std::vector<SizeType>> m_ref_segs;
     detail::EPMemoryContext m_memory;
-    /// Memory the plan is fitted to (see resolve_memory_limit_gb).
+    /// Memory the plan is fitted to.
     double m_memory_limit_gb;
 
     std::vector<EPChunkConfig> m_chunk_cfgs;

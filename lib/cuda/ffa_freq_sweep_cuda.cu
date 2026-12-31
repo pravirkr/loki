@@ -22,6 +22,7 @@
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
 
+#include "lib/algorithms/ep_memory_cuda.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_cuda.cuh"
@@ -60,6 +61,11 @@ public:
           m_fft_manager(device_id) {
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         const auto& planner_stats = m_region_planner.get_stats();
+        // Without the input, which may be on the device already.
+        algorithms::detail::check_cuda_has_room(
+            "FFAFreqSweep", m_device_id,
+            planner_stats.get_freq_sweep_memory_usage() -
+                planner_stats.get_input_memory_usage());
         // Allocate buffers once, sized for the largest chunk
         m_ffa_workspace = memory::FFAWorkspaceCUDA<FoldTypeCUDA>(
             planner_stats.get_max_buffer_size(),
@@ -174,19 +180,11 @@ public:
         // An earlier call that threw may have left a slot selected.
         m_ffa_workspace.select_staging_slot(-1);
 
-        // Write metadata to result file
-        const std::string filebase = fmt::format("{}_ffa", file_prefix);
-        const auto result_file =
-            outdir / fmt::format("{}_results.h5", filebase);
-        auto writer = search::FFAResultWriter(
-            result_file, search::FFAResultWriter::Mode::kWrite);
-        writer.write_metadata(
-            search::FFAResultMetadata(m_base_cfg, config_toml, "cuda"));
-        writer.write_regions(m_region_planner.get_cfgs());
-
         // The input on the device: a resident series in place, host input
         // copied once.
         cudaStream_t stream = m_stream.get();
+        // The copy of an earlier call would count as room taken.
+        cuda_utils::release_on_device(m_device_id, m_ts_e_d, m_ts_v_d);
         if (input.resident()) {
             if (input.device_e.size() != input.device_v.size()) {
                 throw std::invalid_argument(
@@ -197,6 +195,10 @@ public:
         } else {
             const auto ts_e = input.host_e;
             const auto ts_v = input.host_v;
+            algorithms::detail::check_cuda_has_room(
+                "FFAFreqSweep", m_device_id,
+                static_cast<double>(ts_e.size_bytes() + ts_v.size_bytes()) /
+                    utils::kBytesPerGB);
             m_ts_e_d.resize(ts_e.size());
             m_ts_v_d.resize(ts_v.size());
             cuda_utils::check_cuda_call(
@@ -217,6 +219,16 @@ public:
             m_in_v = {thrust::raw_pointer_cast(m_ts_v_d.data()),
                       m_ts_v_d.size()};
         }
+
+        // Write metadata to result file
+        const std::string filebase = fmt::format("{}_ffa", file_prefix);
+        const auto result_file =
+            outdir / fmt::format("{}_results.h5", filebase);
+        auto writer = search::FFAResultWriter(
+            result_file, search::FFAResultWriter::Mode::kWrite);
+        writer.write_metadata(
+            search::FFAResultMetadata(m_base_cfg, config_toml, "cuda"));
+        writer.write_regions(m_region_planner.get_cfgs());
         timers["io"] += timer.stop();
 
         double accumulated_flops     = 0.0;
@@ -365,8 +377,7 @@ private:
 
     memory::DeviceCounter m_passing_counter{m_device_id};
 
-    // The plan of FFARegionPlanner(Exec::cuda): the memory limit capped by
-    // the device's free memory less the reserve (shared with the dry run).
+    // The plan of FFARegionPlanner(Exec::cuda), shared with the dry run.
     static algorithms::FFARegionPlanner<HostFoldT>
     create_region_planner(const search::FFASearchConfig& base_cfg,
                           int device_id) {

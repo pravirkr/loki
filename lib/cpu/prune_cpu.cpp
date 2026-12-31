@@ -43,6 +43,7 @@
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
+#include "lib/search/peak_floor.hpp"
 #include "lib/search/prune_mask.hpp"
 #include "lib/search/slice_scratch.hpp"
 #include "lib/utils/workspace_impl.hpp"
@@ -780,6 +781,16 @@ private:
             std::is_same_v<FoldType, ComplexType>);
     }
 
+    /// Drops the weak leaves around a bright source from the write region.
+    void apply_peak_floor(float threshold, float score_max) {
+        const auto cells = search::detail::make_peak_cells(
+            m_cfg, m_poly_basis, threshold, score_max,
+            m_snail_scheme.get_coord(m_prune_level).second);
+        if (cells) {
+            get_workspace().world_tree.prune_below_peaks(*cells);
+        }
+    }
+
     void execute_iteration(std::span<const FoldType> ffa_fold,
                            const std::filesystem::path& log_file) {
         if (m_prune_complete) {
@@ -819,6 +830,7 @@ private:
                 m_prune_level, world_tree.get_n_overloads() - n_overloads);
         }
 
+        apply_peak_floor(threshold, stats.score_max);
         // Finalize: make new region active, defragment for contiguous access.
         world_tree.finalize_in_place_update();
 
@@ -1095,6 +1107,10 @@ private:
                     prune_ws.branched_indices, n_leaves_passing,
                     tree_report_span);
             } else {
+                if (n_leaves_passing > world_tree.get_space_left()) {
+                    // This may already make the room that a trim would.
+                    apply_peak_floor(threshold, stats.score_max);
+                }
                 current_threshold = world_tree.add_batch_scattered(
                     prune_ws.branched_leaves, prune_ws.branched_folds,
                     prune_ws.branched_scores, prune_ws.branched_indices,
@@ -1345,6 +1361,17 @@ private:
         std::vector<FoldType> next_folds;
         std::vector<float> next_ep_scores;
         std::vector<SizeType> pass_idx;
+        // Every archived leaf keeps one child per level: no later growth.
+        SizeType n_rows = 0;
+        for (const auto& bucket : archive.buckets) {
+            n_rows += bucket.count;
+        }
+        for (auto* leaves : {&front_leaves, &next_leaves}) {
+            leaves->reserve(n_rows * l_stride);
+        }
+        for (auto* folds : {&front_folds, &next_folds}) {
+            folds->reserve(n_rows * f_stride);
+        }
 
         for (SizeType lvl = archive.start_level + 1; lvl < nsegments; ++lvl) {
             loki::check_interrupt();
@@ -1466,6 +1493,10 @@ private:
             front_count = next_count;
         }
         archive.clear();
+        // Freed here: the results below are a second copy of the rows.
+        std::vector<double>().swap(next_leaves);
+        std::vector<FoldType>().swap(next_folds);
+        std::vector<float>().swap(next_ep_scores);
         if (front_count == 0) {
             return out;
         }
@@ -1474,20 +1505,21 @@ private:
         const auto uniq = search::detail::deduplicate_leaves(
             front_leaves, front_count, l_stride);
         if (uniq.size() < front_count) {
-            std::vector<double> dedup_l(uniq.size() * l_stride);
-            std::vector<FoldType> dedup_f(uniq.size() * f_stride);
-            std::vector<float> dedup_s(uniq.size());
+            // In place: the indices ascend, so rows only move down.
             for (SizeType i = 0; i < uniq.size(); ++i) {
+                if (uniq[i] == i) {
+                    continue;
+                }
                 std::copy_n(front_leaves.data() + (uniq[i] * l_stride),
-                            l_stride, dedup_l.data() + (i * l_stride));
+                            l_stride, front_leaves.data() + (i * l_stride));
                 std::copy_n(front_folds.data() + (uniq[i] * f_stride), f_stride,
-                            dedup_f.data() + (i * f_stride));
-                dedup_s[i] = front_ep_scores[uniq[i]];
+                            front_folds.data() + (i * f_stride));
+                front_ep_scores[i] = front_ep_scores[uniq[i]];
             }
-            front_leaves.swap(dedup_l);
-            front_folds.swap(dedup_f);
-            front_ep_scores.swap(dedup_s);
             front_count = uniq.size();
+            front_leaves.resize(front_count * l_stride);
+            front_folds.resize(front_count * f_stride);
+            front_ep_scores.resize(front_count);
         }
 
         const SizeType final_lvl = nsegments - 1;

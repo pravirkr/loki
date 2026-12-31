@@ -13,6 +13,10 @@
 
 #include "loki/common/types.hpp"
 
+namespace loki::search::detail {
+struct PeakCells;
+} // namespace loki::search::detail
+
 namespace loki::memory {
 
 // Helper structure to represent the two contiguous segments
@@ -291,6 +295,10 @@ public:
         SizeType slots_to_write,
         std::span<const float> report_scores_batch = {});
 
+    /// Drops the leaves of the write region that lie far below a brighter one
+    /// in the cells around them.
+    void prune_below_peaks(const search::detail::PeakCells& cells);
+
     // Prune to keep only unique candidates
     void deduplicate();
 
@@ -421,6 +429,9 @@ private:
      * overtakes read (write_logical ≤ read_logical always holds).
      */
     void prune_on_overload(float threshold);
+
+    /// Copies a leaf to another physical slot.
+    void move_slot(SizeType from, SizeType to);
 
     /**
      * @brief Compact current region keeping only marked elements

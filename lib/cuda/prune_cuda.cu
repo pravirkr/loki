@@ -35,6 +35,7 @@
 #include "loki/search/configs.hpp"
 #include "loki/utils/workspace.hpp"
 
+#include "lib/algorithms/ep_memory.hpp"
 #include "lib/algorithms/prune_engine.hpp"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/dynamic_cuda.cuh"
@@ -52,6 +53,7 @@
 #include "lib/search/cands.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/late_archive.hpp"
+#include "lib/search/peak_floor.hpp"
 #include "lib/search/prune_mask.hpp"
 #include "lib/search/slice_scratch.hpp"
 
@@ -61,10 +63,6 @@ namespace {
 
 // Parameters of a circular-orbit search (crackle, snap, jerk, accel, freq).
 constexpr SizeType kCircularParams = 5;
-
-// Rows of the late archive's frontier that stay on the device: twice this
-// many leaves and folds. A longer frontier waits on the host.
-constexpr SizeType kMaxReplayRows = 4096;
 
 constexpr float kNoLeafDist      = 1e30F;
 constexpr int kTraceBlockThreads = 256;
@@ -1767,6 +1765,17 @@ private:
         }
     }
 
+    /// Drops the weak leaves around a bright source from the write region.
+    void
+    apply_peak_floor(float threshold, float score_max, cudaStream_t stream) {
+        const auto cells = search::detail::make_peak_cells(
+            m_cfg, m_poly_basis, threshold, score_max,
+            m_snail_scheme.get_coord(m_prune_level).second);
+        if (cells) {
+            get_workspace().world_tree.prune_below_peaks(*cells, stream);
+        }
+    }
+
     void execute_iteration(cuda::std::span<const FoldTypeCUDA> ffa_fold,
                            cudaStream_t stream) {
         if (m_prune_complete) {
@@ -1826,6 +1835,7 @@ private:
             }
         }
 
+        apply_peak_floor(threshold, stats.score_max, stream);
         // Finalize: make new region active, defragment for contiguous access.
         world_tree.finalize_in_place_update();
 
@@ -2079,8 +2089,9 @@ private:
         for (const auto& bucket : archive.buckets) {
             n_archived += bucket.count;
         }
-        const SizeType rows = reserve_replay(
-            std::min(n_archived, kMaxReplayRows), l_stride, f_stride, stream);
+        const SizeType rows =
+            reserve_replay(std::min(n_archived, detail::kEPMaxReplayRows),
+                           l_stride, f_stride, stream);
         const bool on_device = rows == n_archived;
         SizeType cur         = 0; // the buffer of the frontier
 
@@ -3011,6 +3022,10 @@ private:
                     cuda_utils::as_span(prune_ws.filtered_mask_d),
                     cuda_utils::as_span(prune_ws.passing_indices_d),
                     n_leaves_batch, stream);
+                if (n_leaves_passing > world_tree.get_space_left()) {
+                    // This may already make the room that a trim would.
+                    apply_peak_floor(threshold, stats.score_max, stream);
+                }
                 current_threshold = world_tree.prepare_scored_batch(
                     cuda_utils::as_span(prune_ws.branched_scores_d),
                     cuda_utils::as_span(prune_ws.passing_indices_d),

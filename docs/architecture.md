@@ -336,15 +336,11 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   on its stage, branch and trial index, so its results are reproducible per
   seed.
 - The CUDA EP search in the Fourier domain repeats bit for bit on the same
-  GPU, toolchain, build and configuration in Taylor searches, and in
-  circular-orbit searches whose tree never overflows. When a circular-orbit
-  search overflows, its result depends on scheduling: the crackle children
-  claim their output slots with an atomic counter
-  (`lib/cuda/circular_cuda.cu`), and the trim then keeps other leaves from run
-  to run. The strongest S/N agrees within 1e-5 relative, but the number of
-  detections varies. Leaves that tie exactly at the trimming cutoff also
-  claim slots atomically (`lib/cuda/prune_cuda.cu`); that case is not
-  characterised separately for Taylor searches. Nothing is bit-identical by
+  GPU, toolchain, build and configuration, also when its tree overflows. No
+  step may depend on the order in which threads run: new leaves take their
+  slots from a prefix sum, and leaves that tie at a cutoff are all dropped or
+  chosen by index. A tree that overflows is trimmed batch by batch, so its
+  result still depends on the batch size. Nothing is bit-identical by
   contract between two GPU models, or between the CPU and a GPU. Production
   needs statistical, not bit, reproducibility: the same detections, with S/N
   within 1e-4 relative. Every other path is deterministic for a fixed seed.
@@ -357,8 +353,7 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   product, bit for bit, in any thread count. Ties are broken by S/N, then the
   frequency derivatives (lower first, frequency first), then the narrower
   duty cycle, then the larger `nbins`, then the identity `(run << 32) | leaf`
-  (`candidate_brighter`). A near-tie that an overflowing
-  circular-orbit search reverses can still change which leaf represents a cluster.
+  (`candidate_brighter`).
 - The CUDA `FFAFreqSweep` merges the last FFA level(s) on chip with the
   boxcar scorer. In the time domain this is bit-identical to storing the
   levels and calling `score_and_filter_cuda_d`
@@ -457,8 +452,8 @@ allocation that grows with the problem must be in a planned workspace or
 bounded by a term the planner adds; kernels do not allocate tables sized by
 the plan.
 Both sweeps have a CPU engine and a CUDA engine. On CUDA,
-`max_process_memory_gb` is a device-memory limit: the plan uses the smaller of
-it and the free device memory less `kDeviceReserveGB`
+`max_process_memory_gb` is a device-memory limit: the plan follows it alone, and
+a sweep whose plan does not fit in the free device memory throws
 (`FFARegionPlanner(cfg, Exec)` and `EPRegionPlanner` with a GPU `Exec`; the
 CLI's `--dry-run` plans the same way). `EPFreqSweep` on CUDA prunes the runs
 of a chunk one at a time and supports `rfi_config` (pulsar mask and early

@@ -75,9 +75,9 @@ leaves whose reintegrated score clears `snr_min` are not lost before `ascend`,
 invalidation.
 
 Memory and runtime of a design are bounded. It allocates no search pools,
-only samples, and their sizes follow the memory limit (a quarter of it, at
-most 4 GB: 24 B per trial and bin for a signal sample, 12 B for a noise
-evaluation; at most 2^17 signal and 2^15 noise trials, at least 2^13 and
+only samples, and their sizes follow `max_process_memory_gb` less the reserve (a
+quarter of it, at most 4 GB: 24 B per trial and bin for a signal sample, 16 B for
+a noise evaluation; at most 2^17 signal and 2^15 noise trials, at least 2^13 and
 2^11). The designs run once per plan and are kept in the plan cache (see
 [performance.md](performance.md) for measured design timings and leaf counts).
 
@@ -101,7 +101,7 @@ peak = n_workers * thread_bytes(group) + shared_bytes + input_bytes
 
 | Term | Contents | Lifetime |
 | --- | --- | --- |
-| `thread_bytes` | `ep_workspace_bytes` (world tree, prune and branch scratch, FFA seeds) + `ep_harvest_bytes`, on the CPU the final leaves a run holds between its seed slices (see Seed slices), and with a `boxcar_wlse_*` score mode and active RFI control the raw `M_max` of one branched batch (`batch_size * branch_max` floats). The pruning functors score in tiles of 16 leaves and hold no batch-sized scoring scratch | one group |
+| `thread_bytes` | `ep_workspace_bytes` (world tree, prune and branch scratch, FFA seeds) + `ep_harvest_bytes` + `ep_late_archive_bytes`, on the CPU the final leaves a run holds between its seed slices (see Seed slices), and with a `boxcar_wlse_*` score mode and active RFI control the raw `M_max` of one branched batch (`batch_size * branch_max` floats). The pruning functors score in tiles of 16 leaves and hold no batch-sized scoring scratch | one group |
 | `shared_bytes` | FFA workspace fold buffer and coordinates + output fold buffer, sized from the global maxima of `buffer_size` and `coord_size` | whole sweep |
 | `input_bytes` | `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
 
@@ -162,17 +162,13 @@ the CPU the key is ignored with a warning: `max_process_memory_gb` already
 caps the host memory there.
 The model fits execution buffers. The threshold designs run before the sweep
 allocates, and their samples are sized from the limit on their own (see
-above); tail buffers and temporary peaks are covered by fixed reserves. As for `FFAFreqSweep`, the plan is fitted to
-
-```text
-limit = min(max_process_memory_gb, free device memory - kDeviceReserveGB)   (1 GB)
-effective limit = limit - reserve       (0.5 GB)
-```
-
-`kDeviceReserveGB` (`planner_memory.hpp`) covers the CUDA context, kernel
-images and what other processes allocate meanwhile. `EPRegionStats::
-get_memory_limit_gb()` (`memory_limit_gb` in Python) is the limit the plan was
-fitted to.
+above); tail buffers and temporary peaks are covered by the fixed reserve. As for
+`FFAFreqSweep`, the plan is fitted to `max_process_memory_gb` less the reserve
+(0.5 GB) and never looks at the free device memory: a configuration has one
+plan, however busy the GPU is. Both sweeps compare the plan with the free memory
+before they allocate, and stop with an error if it does not fit.
+`EPRegionStats::get_memory_limit_gb()` (`memory_limit_gb` in Python) is the
+limit the plan was fitted to.
 
 | Term | Contents | Lifetime |
 | --- | --- | --- |
@@ -180,6 +176,7 @@ fitted to.
 | shared | `ep_cuda_shared_bytes`: logical FFA internal fold size, coordinates, and seed-output fold buffer; internal/tree overlap is subtracted once from the group total | coordinates/output: whole sweep; shared fold arena: one group |
 | inputs | the device copy of `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
 | RFI control | with an active `[ep.rfi]`, `ep_cuda_rfi_bytes`: the device mask bitset and seed index list (one cell per FFA coordinate) and, with harvesting enabled, the staging of one batch's harvest candidates (reported leaves and scores, at most `batch_size * branch_max`) and of the recorded folds. Zero without RFI control, so default plans do not change. The run's harvest store is host memory and not counted | one group |
+| late archive | with `late_archive_top_k > 0`, `ep_cuda_late_archive_bytes`: the selection of a level's top leaves (about `8 * max(8 k, 8192)` bytes), their gather (`k` rows) and the two replay buffers of up to 4096 rows. 5 MB at 64 bins and 17 MB at 256 with the default `k = 64` | one chunk |
 | FFA brute-fold tables | the level-0 frequencies and the phase-bin map of the brute fold, `ep_ffa_transient_bytes` (CUDA; sizes from `ep_cuda_brute_table_sizes`). The engine sizes them once in its constructor, at the largest chunk, so no chunk grows them mid-sweep. The frequency and phase-map maxima may come from different chunks; the excess is the frequency table, 8 bytes per frequency, inside the unmodelled reserve | whole sweep |
 
 The CUB temporary storage is not a formula: `ep_cuda_cub_scratch_bytes`
@@ -206,9 +203,8 @@ Differences from the CPU policy:
   GPU, then run on the CPU with the same cache.
 - The Bluestein tables (under 64 KiB per size), CUB temporaries and the few
   small FFA arrays (counts, offsets, limits) are not in the exact model.
-  `kDeviceReserveGB` (1 GB) is what the GPU planners leave for the CUDA
-  context, kernel images and those arrays, and the unmodelled reserve
-  (0.5 GB) is a second margin.
+  The unmodelled reserve (0.5 GB) covers the CUDA context, kernel images and
+  those arrays.
 - The CPU batch is 1024 parents (`kEPBatchSize`). A GPU batch is one kernel
   round trip and one world-tree synchronisation, so it must carry enough work:
   a CUDA chunk is planned with `kEPCudaBatchWork / nbins` parents
@@ -243,8 +239,7 @@ Differences from the CPU policy:
   minimum-width CUDA chunk cannot fit (after the group
   `branch_max` replan in [Width search](#width-search)), planning retries with
   successively halved batches, down to one parent. It never reduces forecast capacity
-  to force a fit. The chosen batch is stored per chunk
-  and of the cache, which records it. On the GPU, a run that overflows the
+  to force a fit. The plan cache records the chosen batch of each chunk. On the GPU, a run that overflows the
   world tree trims at batch boundaries, so results can depend on the batch.
 - Neither backend keeps FFT plans or scratch for pruning: CUDA inverts on
   chip, the CPU with the lane FFT inside its scoring tiles. The FFA stage's
@@ -274,7 +269,7 @@ FFT, `ffa_score_fourier_impl.cuh`: a direct transform for a power-of-two
 any other `nbins` up to 1024, both on the portable block FFT
 `ffa_portable_fft.cuh`; see `docs/fft.md`). Accel searches also resolve the
 final level's coordinates on the fly instead of storing them. The plan is
-fitted to `min(max_process_memory_gb, free device memory - kDeviceReserveGB)`
+fitted to `max_process_memory_gb` less the reserve
 (`FFARegionPlanner(cfg, Exec)`, which `loki search ffa --dry-run` also uses),
 and the planner models what the fused path allocates (`planner_memory.hpp`):
 
@@ -420,13 +415,7 @@ as an `io::SearchSeries`, so the folding inputs (`ts_e`, `ts_v`: 8 bytes per
 sample) stay on the device through the sweep instead of being copied back
 and uploaded again. The EP sweep counts uploaded inputs in its
 device-memory check; resident ones are already out of the free memory it
-reads. The planner reads the free memory after the series is resident, so
-when the free memory rather than the user limit sets the budget, the budget
-is 8 bytes per sample smaller (1.07 GB at 2^27). A dry run plans before
-any series is resident, so in that case the plan cache it writes may need
-more than the search allows; the search then warns, replans and overwrites
-it. In production the user limit binds (30 GB against 43 GB usable on an
-L40), and plans are the same.
+reads.
 Everything else preprocessing allocates is freed before the sweep is
 planned, so it is not part of the plan. The robust passes hold the series
 three times (`x`, `z` as floats and a byte mask: 9 bytes per sample) plus
@@ -467,21 +456,21 @@ checks: `max_process_memory_gb` means device memory, and host memory has its
 own forecast (CUDA backend, Host memory).
 
 The late archive of EP pruning (`late_archive_top_k`, 64 by default) is
-not in the model either; it is bounded by its configuration, not by the
-tree. Each run keeps on the host, per CPU worker, the top `k` leaves of each
-level from `nsegments / 2` on: about `k * nsegments / 2` leaves of
-`(nparams + 2) * 16` bytes plus one fold (`2 * nbins` floats in the time
-domain, `2 * (nbins / 2 + 1)` complex values in the Fourier domain). The
-greedy extension at the end of the run holds about as much again. On CUDA it
-runs in two device buffers that take turns, of up to 4096 rows, kept from run
-to run: at most about 68 MB per worker at 1024 bins, left to the reserve. With
-`k = 64`, 64 segments and 128 Fourier bins that is about 2.3 MB, inside the
-reserve; with 1024 segments and 1024 bins it is about 270 MB per worker, so
-lower `late_archive_top_k` (0 turns the archive off) for such searches on a
-tight limit. On CUDA the archive finds each level's top `k` from a
-histogram of the scores; when more than `max(8 k, 8192)` leaves tie near
-the top, it copies all the level's scores to the host instead (4 bytes per
-leaf of the tree).
+bounded by its configuration, not by the tree. Each run keeps on the host the
+top `k` leaves of each level from `nsegments / 2` on: about
+`k * nsegments / 2` leaves of `(nparams + 2) * 16` bytes plus one fold
+(`2 * nbins` floats in the time domain, `2 * (nbins / 2 + 1)` complex values in
+the Fourier domain) and the score. The greedy extension at the end of the run
+holds as much for each of two levels. The CPU policy counts both per worker
+(`ep_late_archive_bytes`): 4.4 MB with `k = 64`, 64 segments and 128 Fourier
+bins, about 540 MB with 1024 segments and 1024 bins, so lower
+`late_archive_top_k` (0 turns the archive off) for such searches on a tight
+limit. On CUDA the extension runs in two device buffers that take turns, kept
+from run to run, which the model counts (CUDA backend, late archive); the
+archive itself is host memory. On CUDA the archive finds
+each level's top `k` from a histogram of the scores; when more than `max(8 k,
+8192)` leaves tie near the top, it copies all the level's scores to the host
+instead (4 bytes per leaf of the tree).
 
 ## Planning
 
@@ -597,7 +586,10 @@ keeps the upper half of the pool. A larger fraction keeps more of the best
 survivors but leaves less room, so the next overflow comes sooner: a trim
 costs one pass over the tree, and the trim work per surviving leaf grows like
 1 / (1 - fraction). At 1 the tree stays full after a trim and nearly every
-later batch trims it again. `level_stats.n_overloads` counts the overflowing
+later batch trims it again. In acceleration and jerk searches a bright
+source rarely gets that far: leaves below 0.7 of the peak score around it are
+dropped first ("Pruning floor around a bright source" in
+`docs/performance.md`). `level_stats.n_overloads` counts the overflowing
 batches of each stage. Logs and the CLI print
 `max_sugg` and the forecast populations as powers of two (`2^21.3`); the
 cache and the Python stats keep the exact counts.
@@ -684,8 +676,9 @@ levels. The batch ladder still runs when no chunk fits at all. Each run then pru
 K sequential slices of frequency cells (every acceleration) over the same FFA
 output, and writes one merged result. Each subtree descends from one seed and
 every lookup goes to the whole FFA output, so the slices' final leaves are
-those of one prune, unless the tree overflows or an early harvest widens the
-mask (a harvest can then record another leaf of the same source). The slices
+those of one prune, unless the tree overflows, an early harvest widens the
+mask (a harvest can then record another leaf of the same source), or a slice
+ends next to a bright source: its floor stops at the edge. The slices
 run in frequency order, so a harvest masks its cells only in the slices after
 it: the earlier slices have already run, where one prune of all seeds masks
 them at every later level.
@@ -830,13 +823,14 @@ host memory. The raw writer also stages uint64 detection identities (8 bytes
 per write-batch row), included in the host sweep memory estimate.
 
 Postprocessing sorts candidates in memory within a quarter of `memory_gb`, and
-beyond that in files of that size, merged up to 64 at a time. Transitive grouping keeps a union-find node and ordered neighbor indexes
-for each distinct full Taylor track, including nonrepresentatives that may
-bridge components. Exact-track width duplicates share a node; its widest
-recorded duty cycle preserves all possible graph edges. Nodes, both index
-trees, final membership remapping and representative vectors have a conservative
-memory charge including allocation growth. No dense pairwise matrix is built.
-Anchored mode charges its representative vector and frequency index instead.
+beyond that in files of that size, merged up to 64 at a time. Transitive
+grouping keeps one node for each distinct full Taylor track, including
+nonrepresentatives that may bridge components, and, once all are known, its
+phases at six times and an ordered index of cells. Exact-track width duplicates
+share a node; its widest recorded duty cycle preserves all possible graph edges.
+Nodes, the index trees and representative vectors have a conservative memory
+charge including allocation growth. No dense pairwise matrix is built.
+Anchored mode charges its representative vector and its index instead.
 The raw membership column is remapped in bounded batches after transitive
 components are complete, so later bridges cannot leave stale cluster IDs. Exhaustion is an
 explicit error, never a silent candidate cap. HDF5/runtime/allocator overhead

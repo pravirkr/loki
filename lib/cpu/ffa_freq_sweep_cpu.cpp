@@ -25,6 +25,7 @@
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/nvtx.hpp"
+#include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/score_engine.hpp"
@@ -45,9 +46,7 @@ public:
           m_region_decode(
               build_region_decode_table<FoldType>(m_region_planner.get_cfgs())),
           m_cands(m_region_planner.get_stats().get_max_candidates()),
-          // A progress bar per chunk would be unreadable across many chunks.
-          m_show_progress(show_progress &&
-                          m_region_planner.get_nregions() == 1) {
+          m_show_progress(show_progress) {
         const auto& planner_stats = m_region_planner.get_stats();
         // Allocate buffers once, sized for the largest chunk
         m_ffa_workspace = memory::FFAWorkspaceCPU<FoldType>(
@@ -127,6 +126,10 @@ public:
         search::FFATimerStats ffa_timer_stats_pipeline;
         double accumulated_flops     = 0.0;
         const auto& ffa_regions_cfgs = m_region_planner.get_cfgs();
+        // One bar over the chunks; a single chunk shows its own bars instead.
+        progress::ProgressTracker bar("Computing FFA", ffa_regions_cfgs.size(),
+                                      m_show_progress &&
+                                          ffa_regions_cfgs.size() > 1);
         for (SizeType i = 0; i < ffa_regions_cfgs.size(); ++i) {
             loki::check_interrupt();
             const search::FFASearchConfig& cfg_cur = ffa_regions_cfgs[i];
@@ -142,7 +145,9 @@ public:
                           ffa_timer_stats.get_concise_timer_summary());
             // Update accumulated stats
             m_ffa_stats.update_stats(ffa_timer_stats);
+            bar.set_progress(i + 1);
         }
+        bar.mark_as_completed();
 
         // Drain whatever is still in RAM
         timer.start();
@@ -193,7 +198,8 @@ private:
         // Internal pipeline: build the CPU engine directly on the shared
         // workspace (no facade, no dispatch).
         const auto ffa_engine = algorithms::detail::make_ffa_cpu<FoldType>(
-            m_ffa_workspace, cfg, m_show_progress);
+            m_ffa_workspace, cfg,
+            m_show_progress && m_region_planner.get_nregions() == 1);
         auto& the_ffa                            = *ffa_engine;
         const plans::FFAPlan<FoldType>& ffa_plan = the_ffa.get_plan();
         const auto& dec                          = m_region_decode[region_id];

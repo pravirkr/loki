@@ -165,17 +165,15 @@ public:
      * @param cfg The FFA search configuration object.
      * @param use_gpu Plan for a GPU sweep: chunks as wide as
      * max_process_memory_gb of device memory allows, with the GPU workspace
-     * model. false plans the CPU sweep. The constructor below takes an Exec
-     * and also considers the device's free memory.
+     * model. false plans the CPU sweep.
      */
     explicit FFARegionPlanner(const search::FFASearchConfig& cfg,
                               bool use_gpu = false);
     /**
      * @brief The plan the FFAFreqSweep of @p exec runs. Backend::kCPU plans
-     * as `use_gpu = false`. A GPU backend plans as `use_gpu = true` against
-     * the smaller of max_process_memory_gb and the free memory of
-     * `exec.device` less a fixed reserve, as the GPU sweep does.
-     * @throws std::runtime_error if the device has less than 1 GB usable.
+     * as `use_gpu = false`, a GPU backend as `use_gpu = true`. The plan does
+     * not depend on the free memory of the device: the sweep throws if it
+     * does not fit.
      * @throws std::invalid_argument if this build lacks the backend.
      */
     FFARegionPlanner(const search::FFASearchConfig& cfg, Exec exec);
