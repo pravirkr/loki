@@ -1,5 +1,6 @@
 #include "lib/algorithms/ep_memory.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -62,6 +63,39 @@ TEMPLATE_TEST_CASE("EP memory model matches the per-thread EPWorkspaceCPU",
                                                 sizeof(std::uint32_t)),
                    WithinRel(static_cast<double>(reporting_model), 1e-5));
     }
+}
+
+TEST_CASE("CPU workers keep whole trees in the idle FFA buffer",
+          "[ep_memory]") {
+    namespace detail               = loki::algorithms::detail;
+    constexpr SizeType kNBins      = 16;
+    constexpr SizeType kMaxSugg    = 300;
+    constexpr SizeType kTreeFolds  = kMaxSugg * 2 * kNBins;
+    constexpr SizeType kBufferSize = (2 * kTreeFolds) + 100;
+    detail::EPMemoryContext ctx{.nparams        = 2,
+                                .n_workers      = 3,
+                                .batch_size     = 16,
+                                .harvest        = {},
+                                .share_ffa_fold = true};
+    ctx.shared_fold_bytes = kBufferSize * sizeof(float);
+    const SizeType n_shared =
+        detail::ep_n_shared_trees<float>(ctx, kNBins, kMaxSugg);
+    REQUIRE(n_shared == 2);
+    const SizeType thread_bytes =
+        detail::ep_thread_bytes<float>(ctx, kNBins, 24, 120, kMaxSugg, 40);
+    CHECK(
+        detail::ep_workers_bytes<float>(ctx, kNBins, kMaxSugg, thread_bytes) ==
+        (3 * thread_bytes) - (2 * kTreeFolds * sizeof(float)));
+    ctx.n_workers = 1;
+    CHECK(detail::ep_n_shared_trees<float>(ctx, kNBins, kMaxSugg) == 1);
+
+    std::vector<float> buffer(kBufferSize, 0.0F);
+    EPWorkspaceCPU<float> ws(16, 40, kMaxSugg, 120, 2, kNBins, 24,
+                             std::span(buffer).subspan(kTreeFolds, kTreeFolds));
+    std::ranges::fill(ws.world_tree.get_folds_writable(), 1.0F);
+    CHECK(std::ranges::count(buffer, 1.0F) == kTreeFolds);
+    CHECK(buffer[kTreeFolds - 1] == 0.0F);
+    CHECK(buffer[2 * kTreeFolds] == 0.0F);
 }
 
 TEMPLATE_TEST_CASE("EP memory model matches the shared FFA buffers",

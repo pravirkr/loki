@@ -30,6 +30,7 @@
 
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ep_score_cuda.cuh"
+#include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/detail/utils.hpp"
@@ -305,6 +306,8 @@ void verify_ep_score_wlse_parity(SizeType nbins,
 
     auto* stats_ptr =
         reinterpret_cast<uint32_t*>(thrust::raw_pointer_cast(d_state.data()));
+    thrust::device_vector<ComplexTypeCUDA> fft_table;
+    const auto fft = core::ffa_fourier_fft(nbins, fft_table);
     core::EPScoreArgs<FoldT> args{
         .folds_tree         = thrust::raw_pointer_cast(d_tree.data()),
         .indices_tree       = thrust::raw_pointer_cast(d_idx_tree.data()),
@@ -323,6 +326,7 @@ void verify_ep_score_wlse_parity(SizeType nbins,
         .physical_start_idx = static_cast<uint32_t>(phys_start),
         .capacity           = static_cast<uint32_t>(capacity),
         .nbins              = static_cast<uint32_t>(nbins),
+        .fft                = fft,
         .score_mode         = mode,
         .wlse_priors        = thrust::raw_pointer_cast(d_priors.data()),
         .wlse_tau           = tau,
@@ -387,7 +391,7 @@ void verify_ep_score_wlse_parity(SizeType nbins,
         core::ep_score_rows_fourier_cuda(
             thrust::raw_pointer_cast(d_ref_folds.data()), n_leaves, nbins,
             thrust::raw_pointer_cast(d_widths.data()), widths.size(),
-            thrust::raw_pointer_cast(d_row_scores.data()), nullptr, nullptr,
+            thrust::raw_pointer_cast(d_row_scores.data()), fft, nullptr,
             nullptr, mode, 0.0F, thrust::raw_pointer_cast(d_priors.data()),
             tau);
     } else {

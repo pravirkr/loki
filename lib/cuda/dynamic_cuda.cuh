@@ -13,6 +13,7 @@
 #include <thrust/device_vector.h>
 
 #include "lib/core/dynamic.hpp"
+#include "lib/cuda/ffa_mixed_fft.cuh"
 #include "lib/cuda/fft_cuda.cuh"
 #include "lib/cuda/types_cuda.cuh"
 #include "lib/cuda/workspace_cuda.cuh"
@@ -238,8 +239,9 @@ protected:
     std::unique_ptr<uint32_t, void (*)(uint32_t*)> m_report_max_key_h{nullptr,
                                                                       nullptr};
 
-    // On-chip scoring, including Bluestein for non-power-of-two widths.
-    thrust::device_vector<ComplexTypeCUDA> m_bluestein_d;
+    // The on-chip inverse FFT and its table (Fourier folds).
+    detail::MixedFFT m_fft{};
+    thrust::device_vector<ComplexTypeCUDA> m_fft_table_d;
     // The fused kernel's batch statistics (kStatsWords words), then the
     // tile states of its ordered compaction (direct writes; at most one per
     // leaf), zeroed by one memset; and the pinned host copy of the

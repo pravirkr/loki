@@ -506,6 +506,23 @@ TEST_CASE("EP forecasts account for adjacent populations, once per chunk",
           chunk.predicted_live + chunk.batch_size * chunk.branch_max);
 }
 
+TEST_CASE("CPU EP lowers the batch when a minimum chunk cannot fit",
+          "[ep_chunking]") {
+    const auto cfg     = make_cfg(140.0, 145.0, 1);
+    const auto designs = make_designs(cfg, 1000.0);
+    const auto ctx     = make_ctx(cfg);
+    const auto ample =
+        plan_chunks<float>(cfg, "taylor", designs, 0.0, 8.0, ctx);
+    REQUIRE(!ample.chunk_cfgs.empty());
+    CHECK(ample.chunk_cfgs.front().batch_size == ctx.batch_size);
+    const double limit_gb = 0.5 * ample.peak_memory_gb;
+    const auto tight =
+        plan_chunks<float>(cfg, "taylor", designs, 0.0, limit_gb, ctx);
+    REQUIRE(!tight.chunk_cfgs.empty());
+    CHECK(tight.chunk_cfgs.front().batch_size < ctx.batch_size);
+    check_plan_fits(tight, ctx, limit_gb);
+}
+
 TEST_CASE("CUDA batch keeps the work per batch at 2^22 parent-bins",
           "[ep_chunking]") {
     using loki::algorithms::detail::ep_cuda_batch_for_nbins;
@@ -537,8 +554,8 @@ TEST_CASE("CUDA EP lowers the batch when a minimum chunk cannot fit",
     const auto tight =
         plan_chunks<float>(cfg, "taylor", designs, 0.0, 0.03, ctx);
     std::erase(logger->sinks(), sink);
-    CHECK(ample_log.find("CUDA batch is at most") == std::string::npos);
-    CHECK(log.str().find("CUDA batch is at most") != std::string::npos);
+    CHECK(ample_log.find("the batch is at most") == std::string::npos);
+    CHECK(log.str().find("the batch is at most") != std::string::npos);
     REQUIRE(!ample.chunk_cfgs.empty());
     CHECK(ample.chunk_cfgs.front().batch_size == ctx.batch_size);
     REQUIRE(!tight.chunk_cfgs.empty());

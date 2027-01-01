@@ -11,6 +11,7 @@
 #include "lib/cuda/ep_fourier_device.cuh"
 #include "lib/cuda/ep_score_cuda.cuh"
 #include "lib/cuda/ep_score_device.cuh"
+#include "lib/cuda/ffa_mixed_fft.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/detail/error_check.hpp"
@@ -21,250 +22,137 @@ namespace loki::core {
 
 namespace {
 
-// Leaves per block of the Kadane scorer, a power of two: up to 64 bins one
-// lane per scan, above as many as the row budget of the warp scorer holds.
-template <uint32_t N, uint32_t F> constexpr uint32_t kadane_profiles() {
-    uint32_t p =
-        N <= 64 ? 32
-                : std::bit_floor(detail::RowLayout<N, false, 1>::kProfiles);
-    return std::max(p, F);
-}
-
-using detail::align_up;
-using detail::cmul;
 using detail::EPBlock;
-using detail::hermitian_at;
 using detail::kWarpSize;
-using detail::RowLayout;
 using detail::width_consts_at;
 using detail::width_consts_bytes;
 using detail::WidthConstsView;
 
-// Parent and FFA harmonics of one leaf held by a thread, loaded a round
-// ahead so that their latency overlaps the previous round's transform.
-struct LeafHarmonics {
-    ComplexTypeCUDA tree_e;
-    ComplexTypeCUDA tree_v;
-    ComplexTypeCUDA ffa_e;
-    ComplexTypeCUDA ffa_v;
-};
+/// Leaves per block at most: a lane each in the serial scorer.
+constexpr uint32_t kMaxPB = 32;
 
-// Without an FFA term (rows mode, @p ffa null) only the tree is loaded.
-template <uint32_t kMaxIter, uint32_t kStride>
-__device__ __forceinline__ void
-load_leaf_harmonics(LeafHarmonics (&h)[kMaxIter],
-                    const ComplexTypeCUDA* __restrict__ tree,
-                    const ComplexTypeCUDA* __restrict__ ffa,
-                    uint32_t nf) {
-#pragma unroll
-    for (uint32_t i = 0; i < kMaxIter; ++i) {
-        const uint32_t k = (i * kStride) + threadIdx.x;
-        if (k < nf) {
-            if (ffa != nullptr) {
-                h[i] = {tree[k], tree[nf + k], ffa[k], ffa[nf + k]};
-            } else {
-                h[i] = {tree[k], tree[nf + k], {}, {}};
-            }
+constexpr uint32_t kThreads = detail::kMixedThreads;
+
+/// Shared memory before the rows: the width constants, aligned.
+__host__ __device__ constexpr uint32_t consts_bytes(uint32_t nwidths,
+                                                    bool kadane) {
+    return kadane ? 0U : (width_consts_bytes(nwidths) + 15U) / 16U * 16U;
+}
+
+// Harmonics k = lane, lane + lanes, ... of leaf q of a block: put(k, e, v) with
+// the merged values, or in rows mode (no FFA term) with the tree's own.
+template <uint32_t kPB, bool kTrack, class Put>
+__device__ __forceinline__ void merge_leaf(const EPBlock<kPB, kTrack>& b,
+                                           const EPFourierScoreArgs& a,
+                                           uint32_t q,
+                                           uint32_t nf,
+                                           uint32_t lane,
+                                           uint32_t lanes,
+                                           const Put& put) {
+    const bool rows_mode = a.indices_tree == nullptr;
+    const ComplexTypeCUDA* __restrict__ tree =
+        a.folds_tree + (static_cast<size_t>(b.tree[q]) * 2 * nf);
+    const ComplexTypeCUDA* __restrict__ ffa =
+        a.folds_ffa + (static_cast<size_t>(b.ffa[q]) * 2 * nf);
+    const float shift = b.shift[q];
+    for (uint32_t k = lane; k < nf; k += lanes) {
+        ComplexTypeCUDA e = tree[k];
+        ComplexTypeCUDA v = tree[nf + k];
+        if (!rows_mode) {
+            detail::ep_shift_add_harmonic(e, v, ffa[k], ffa[nf + k], k, shift,
+                                          a.nbins, e, v);
         }
+        put(k, e, v);
     }
 }
 
 /**
- * One pruning batch, fused: each block takes kPB leaves. In rounds of F
- * leaves (one complex transform each: e + i v), the threads merge the
- * leaf's harmonics (ep_shift_add_harmonic, also stored to folds_out) into
- * shared half spectra, run the inverse DFT on chip (direct or Bluestein, as
- * kernel_final_score_c2c) and write the real profile rows. Then the rows are
- * scored with the thread or warp scorer of snr_boxcar_3d_max_cuda_d, or
- * (kKadane) with the Kadane scorer: every e row, then every v row, so that the
- * lanes of a warp, on different leaves, read different banks.
+ * One pruning batch, fused. A block takes kpb leaves, at most as many as its
+ * threads transform at once (MixedFFT::fit). e and v are real, so one complex
+ * transform gives both. The merged harmonics (ep_shift_add_harmonic, also
+ * stored to folds_out) go straight into the transforms, and the real rows
+ * replace them. Then the rows are scored with the thread (kSerial) or warp
+ * scorer of snr_boxcar_3d_max_cuda_d, or with the Kadane scorer at kRuns lanes
+ * per scan (0: boxcars).
  */
-template <class FFT,
-          uint32_t M,
-          bool kChirp,
-          bool kSerial,
-          bool kKadane,
-          uint32_t NW,
-          bool kDouble = false,
-          bool kWlse   = false>
-// The Kadane kernel above 32 points spills if the compiler aims for
-// occupancy: with one block per SM as the bound it takes the registers.
-__global__ __launch_bounds__(
-    FFT::max_threads_per_block,
-    (kKadane && (M > 32))
-        ? 1
-        : 0) void kernel_ep_shift_add_score_c2c(EPFourierScoreArgs a,
-                                                float eta_floor) {
-    constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
-    constexpr uint32_t kNFMax = (kNMax / 2) + 1;
-    constexpr uint32_t F      = FFT::ffts_per_block;
-    constexpr uint32_t kEpt   = FFT::elements_per_thread;
-    using Layout              = RowLayout<kNMax, kSerial, F>;
-    using complex_type        = typename FFT::value_type;
-    constexpr uint32_t kPB =
-        kKadane ? kadane_profiles<kNMax, F>() : Layout::kProfiles;
-    constexpr uint32_t kMaxIter = (kNFMax + FFT::stride - 1) / FFT::stride;
-    static_assert(kPB % F == 0, "rounds must tile the profiles");
-    static_assert(FFT::max_threads_per_block % kWarpSize == 0,
-                  "the scorers need whole warps");
-    static_assert(!kSerial || kPB <= FFT::max_threads_per_block,
-                  "the serial scorer needs a thread per profile");
+template <bool kSerial, uint32_t kRuns, bool kDouble, bool kWlse>
+__global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_c2c(
+    EPFourierScoreArgs a, uint32_t kpb, float eta_floor) {
+    // Few widths at a time keep the registers low, which bound the blocks on a
+    // device.
+    constexpr uint32_t NW  = 4;
+    constexpr bool kKadane = kRuns > 0;
     static_assert(!(kSerial && kKadane), "one scorer");
 
     extern __shared__ __align__(16) unsigned char smem_raw[]; // NOLINT
-    __shared__ EPBlock<kPB, kWlse> b;
-    __shared__ detail::EPKadaneSums<kKadane ? kPB : 1U> sums;
-    auto* fft_smem = reinterpret_cast<complex_type*>(smem_raw);
-    auto* s_half   = reinterpret_cast<ComplexTypeCUDA*>(
-        smem_raw + align_up(FFT::shared_memory_size, 16U));
-    auto* rows = reinterpret_cast<float*>(s_half + (F * 2 * kNFMax));
-    [[maybe_unused]] WidthConstsView s_wc = width_consts_at(
-        reinterpret_cast<unsigned char*>(rows) + Layout::kRowBytes, a.nwidths);
+    __shared__ EPBlock<kMaxPB, kWlse> b;
+    __shared__ detail::EPKadaneSums<kKadane ? kMaxPB : 1U> sums;
+    __shared__ float s_mean[2 * kMaxPB]; // of e and v per leaf
+    [[maybe_unused]] WidthConstsView s_wc =
+        width_consts_at(smem_raw, a.nwidths);
+    auto* rows =
+        reinterpret_cast<float*>(smem_raw + consts_bytes(a.nwidths, kKadane));
 
-    const uint32_t n        = kChirp ? a.nbins : M;
-    const uint32_t nf       = (n / 2) + 1;
-    const uint32_t stride   = 2 * nf;
-    const uint32_t pitch    = n | 1U;
-    const uint32_t tid      = (threadIdx.y * blockDim.x) + threadIdx.x;
-    const uint32_t nthreads = blockDim.x * blockDim.y;
-    const bool direct       = a.tree_folds != nullptr;
-    const bool rows_mode    = a.indices_tree == nullptr;
+    const detail::MixedFFT& fft = a.fft;
+    const uint32_t n            = fft.n;
+    const uint32_t nf           = (n / 2) + 1;
+    const uint32_t pitch        = n | 1U;
+    const uint32_t tid          = threadIdx.x;
+    const uint32_t nthreads     = kThreads;
+    const bool direct           = a.tree_folds != nullptr;
     uint32_t p0;
     uint32_t nprof;
-    detail::ep_block_begin(b, a, kPB, tid, nthreads, p0, nprof);
+    detail::ep_block_begin(b, a, kpb, tid, nthreads, p0, nprof);
     if constexpr (!kKadane) {
         detail::load_width_consts(a.widths, a.nwidths, static_cast<int>(n),
                                   s_wc, tid, nthreads);
     }
     __syncthreads();
 
-    const ComplexTypeCUDA* __restrict__ chirp = a.bluestein;
-    const ComplexTypeCUDA* __restrict__ kern  = a.bluestein + n;
-    const uint32_t fft_id                     = threadIdx.y;
-    ComplexTypeCUDA* half_e                   = s_half + (fft_id * 2 * kNFMax);
-    ComplexTypeCUDA* half_v                   = half_e + kNFMax;
-    const auto load_round = [&](LeafHarmonics(&h)[kMaxIter], uint32_t r) {
-        const uint32_t q = r + fft_id;
-        if (q < nprof && b.valid[q] != 0) {
-            load_leaf_harmonics<kMaxIter, FFT::stride>(
-                h, a.folds_tree + (static_cast<size_t>(b.tree[q]) * stride),
-                rows_mode
-                    ? nullptr
-                    : a.folds_ffa + (static_cast<size_t>(b.ffa[q]) * stride),
-                nf);
-        }
-    };
-    LeafHarmonics next[kMaxIter];
-    load_round(next, 0);
-    for (uint32_t r = 0; r < kPB; r += F) {
-        const uint32_t q  = r + fft_id;
-        const bool active = q < nprof && b.valid[q] != 0;
-        LeafHarmonics cur[kMaxIter];
-#pragma unroll
-        for (uint32_t i = 0; i < kMaxIter; ++i) {
-            cur[i] = next[i];
-        }
-        if (r + F < kPB) {
-            load_round(next, r + F);
-        }
-        if (active) {
-            ComplexTypeCUDA* __restrict__ out =
-                a.folds_out == nullptr
-                    ? nullptr
-                    : a.folds_out + (static_cast<size_t>(p0 + q) * stride);
-            const float shift = b.shift[q];
-#pragma unroll
-            for (uint32_t i = 0; i < kMaxIter; ++i) {
-                const uint32_t k = (i * FFT::stride) + threadIdx.x;
-                if (k < nf) {
-                    ComplexTypeCUDA me = cur[i].tree_e;
-                    ComplexTypeCUDA mv = cur[i].tree_v;
-                    if (!rows_mode) {
-                        detail::ep_shift_add_harmonic(
-                            cur[i].tree_e, cur[i].tree_v, cur[i].ffa_e,
-                            cur[i].ffa_v, k, shift, n, me, mv);
-                    }
-                    half_e[k] = me;
-                    half_v[k] = mv;
-                    if constexpr (kKadane) {
-                        if (k == 0) { // the sums of the two rows
-                            sums.e[q] = me.real();
-                            sums.v[q] = mv.real();
-                        }
-                    }
-                    if (!direct && !rows_mode && out != nullptr) {
-                        out[k]      = me;
-                        out[nf + k] = mv;
-                    }
-                }
-            }
-        }
-        FFT::sync();
-
-        complex_type x[FFT::storage_size];
-#pragma unroll
-        for (uint32_t i = 0; i < kEpt; ++i) {
-            const uint32_t j = (i * FFT::stride) + threadIdx.x;
-            ComplexTypeCUDA v{0.0F, 0.0F};
-            if (active && j < n) {
-                const ComplexTypeCUDA xe = hermitian_at(half_e, j, n);
-                const ComplexTypeCUDA xv = hermitian_at(half_v, j, n);
-                v = {xe.real() - xv.imag(), xe.imag() + xv.real()};
-                if constexpr (kChirp) {
-                    v = cmul(v, chirp[j]);
-                } else {
-                    v = {v.real(), -v.imag()};
-                }
-            }
-            x[i] = complex_type{v.real(), v.imag()};
-        }
-        FFT().execute(x, fft_smem);
-        if constexpr (kChirp) {
-#pragma unroll
-            for (uint32_t i = 0; i < kEpt; ++i) {
-                const uint32_t j        = (i * FFT::stride) + threadIdx.x;
-                const ComplexTypeCUDA y = cmul({x[i].x, x[i].y}, kern[j]);
-                x[i]                    = complex_type{y.real(), -y.imag()};
-            }
-            FFT::sync();
-            FFT().execute(x, fft_smem);
-        }
-        if (active) {
-            [[maybe_unused]] const float s = 1.0F / static_cast<float>(n);
-#pragma unroll
-            for (uint32_t i = 0; i < kEpt; ++i) {
-                const uint32_t j = (i * FFT::stride) + threadIdx.x;
-                if (j < n) {
-                    ComplexTypeCUDA z{x[i].x, -x[i].y};
-                    if constexpr (kChirp) {
-                        z = cmul(z, chirp[j]);
-                    }
-                    if constexpr (kKadane) {
-                        rows[(q * pitch) + j]         = z.real() * s;
-                        rows[((kPB + q) * pitch) + j] = z.imag() * s;
-                    } else {
-                        rows[(((q * 2) + 0) * pitch) + j] = z.real();
-                        rows[(((q * 2) + 1) * pitch) + j] = z.imag();
-                    }
-                }
-            }
-        }
-        // The next round rewrites the half spectra and fft_smem.
-        FFT::sync();
+    // Harmonics lane + i lanes of the leaf q are this thread's.
+    const uint32_t lanes = nthreads / kpb;
+    const uint32_t q     = tid / lanes;
+    const uint32_t lane  = tid - (q * lanes);
+    auto* buf            = reinterpret_cast<float2*>(rows);
+    const float scale    = kKadane ? 1.0F / static_cast<float>(n) : 1.0F;
+    if (q < nprof && b.valid[q] != 0) {
+        ComplexTypeCUDA* __restrict__ out =
+            direct || a.indices_tree == nullptr || a.folds_out == nullptr
+                ? nullptr
+                : a.folds_out + (static_cast<size_t>(p0 + q) * 2 * nf);
+        merge_leaf(b, a, q, nf, lane, lanes,
+                   [&](uint32_t k, const ComplexTypeCUDA& e,
+                       const ComplexTypeCUDA& v) {
+                       if (out != nullptr) {
+                           out[k]      = e;
+                           out[nf + k] = v;
+                       }
+                       if (k == 0) {
+                           if constexpr (kKadane) {
+                               sums.e[q] = e.real();
+                               sums.v[q] = v.real();
+                           }
+                           // The means stay out of the transform: v is mostly
+                           // mean, and its rounding would reach e.
+                           s_mean[2 * q]       = e.real() * scale;
+                           s_mean[(2 * q) + 1] = v.real() * scale;
+                       }
+                       const float keep = k == 0 ? 0.0F : 1.0F;
+                       detail::mixed_put(fft, buf + (q * fft.size), k,
+                                         {e.real() * keep, e.imag()},
+                                         {v.real() * keep, v.imag()});
+                   });
     }
-    // The scorers read rows of every profile.
+    __syncthreads();
+    detail::mixed_inverse(fft, buf, rows, pitch, scale, nprof, tid, s_mean);
+    // The scorers read rows of every leaf.
     __syncthreads();
 
     uint32_t npass = 0;
     if constexpr (kKadane) {
-        constexpr uint32_t kRuns =
-            FFT::max_threads_per_block / (detail::kKadaneScans * kPB);
-        static_assert(kRuns * detail::kKadaneScans * kPB ==
-                          FFT::max_threads_per_block,
-                      "every thread scans");
-        detail::ep_score_kadane_rows<kRuns>(b, sums, a, rows,
-                                            rows + (kPB * pitch), pitch, kPB,
-                                            eta_floor, p0, nprof, tid, npass);
+        detail::ep_score_kadane_rows<kRuns>(b, sums, a, rows, rows + pitch,
+                                            2 * pitch, kpb, eta_floor, p0,
+                                            nprof, tid, npass);
     } else if constexpr (kDouble) {
         const float s = 1.0F / static_cast<float>(n);
         if constexpr (kSerial) {
@@ -425,113 +313,67 @@ __global__ __launch_bounds__(
     // Direct mode: the survivors' folds. They are merged again (the rows
     // are hot in L2), with the same arithmetic, rather than kept on chip for
     // every profile.
-    // No barrier inside: unrolled, all the loads are issued up front.
-#pragma unroll
-    for (uint32_t r = 0; r < kPB; r += F) {
-        const uint32_t q = r + fft_id;
-        if (q < nprof && b.flag[q] != 0) {
-            LeafHarmonics h[kMaxIter];
-            load_leaf_harmonics<kMaxIter, FFT::stride>(
-                h, a.folds_tree + (static_cast<size_t>(b.tree[q]) * stride),
-                a.folds_ffa + (static_cast<size_t>(b.ffa[q]) * stride), nf);
-            ComplexTypeCUDA* __restrict__ out =
-                a.tree_folds +
-                (static_cast<size_t>(detail::ep_block_slot(b, a, q)) * stride);
-            const float shift = b.shift[q];
-#pragma unroll
-            for (uint32_t i = 0; i < kMaxIter; ++i) {
-                const uint32_t k = (i * FFT::stride) + threadIdx.x;
-                if (k < nf) {
-                    detail::ep_shift_add_harmonic(
-                        h[i].tree_e, h[i].tree_v, h[i].ffa_e, h[i].ffa_v, k,
-                        shift, n, out[k], out[nf + k]);
-                }
-            }
-        }
+    if (q < nprof && b.flag[q] != 0) {
+        ComplexTypeCUDA* __restrict__ out =
+            a.tree_folds +
+            (static_cast<size_t>(detail::ep_block_slot(b, a, q)) * 2 * nf);
+        merge_leaf(b, a, q, nf, lane, lanes,
+                   [&](uint32_t k, const ComplexTypeCUDA& e,
+                       const ComplexTypeCUDA& v) {
+                       out[k]      = e;
+                       out[nf + k] = v;
+                   });
     }
 }
 
-template <class FFT,
-          uint32_t M,
-          bool kChirp,
-          bool kSerial,
-          bool kKadane,
-          uint32_t NW,
-          bool kDouble = false,
-          bool kWlse   = false>
-void launch_cfg(const EPFourierScoreArgs& args,
-                float eta_floor,
-                cudaStream_t stream) {
-    constexpr uint32_t F      = FFT::ffts_per_block;
-    constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
-    constexpr uint32_t kNFMax = (kNMax / 2) + 1;
-    using Layout              = RowLayout<kNMax, kSerial, F>;
-    constexpr uint32_t kPB =
-        kKadane ? kadane_profiles<kNMax, F>() : Layout::kProfiles;
+/// Shared memory of a block of @p kpb leaves.
+SizeType shared_bytes(const EPFourierScoreArgs& args, uint32_t kpb) {
+    return consts_bytes(args.nwidths, args.kadane.nscans != 0) +
+           (kpb * args.fft.size * sizeof(float2));
+}
+
+/**
+ * Leaves per block of a batch that runs @p kernel. The warps of a block score
+ * its leaves one after another, so a small batch is spread over the blocks
+ * that the device holds at once, kWaves times.
+ */
+template <class Kernel>
+uint32_t leaves_per_block(const Kernel& kernel,
+                          const EPFourierScoreArgs& args) {
+    constexpr uint32_t kWaves = 2;
+    const uint32_t most       = std::min(args.fft.fit, kMaxPB);
+    int device                = 0;
+    int sms                   = 0;
+    int per_sm                = 0;
+    cuda_utils::check_cuda_call(cudaGetDevice(&device), "cudaGetDevice failed");
+    cuda_utils::check_cuda_call(
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device),
+        "cudaDeviceGetAttribute failed");
+    const SizeType smem = shared_bytes(args, most);
+    cuda_utils::set_kernel_dynamic_smem(kernel, smem); // the query needs it
+    cuda_utils::check_cuda_call(
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kThreads,
+                                                      smem),
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor failed");
+    const auto blocks =
+        kWaves * static_cast<uint32_t>(std::max(per_sm * sms, 1));
+    return std::clamp((args.n_leaves + blocks - 1) / blocks,
+                      std::min(most, kThreads / kWarpSize), most);
+}
+
+template <bool kSerial, uint32_t kRuns, bool kDouble, bool kWlse>
+void launch_kernel(const EPFourierScoreArgs& args,
+                   uint32_t kpb,
+                   cudaStream_t stream) {
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     const auto kernel =
-        kernel_ep_shift_add_score_c2c<FFT, M, kChirp, kSerial, kKadane, NW,
-                                      kDouble, kWlse>;
-    const SizeType smem = align_up(FFT::shared_memory_size, 16U) +
-                          (F * 2 * kNFMax * sizeof(ComplexTypeCUDA)) +
-                          (kPB * 2 * Layout::kPitch * sizeof(float)) +
-                          (kKadane ? 0U : width_consts_bytes(args.nwidths));
+        kernel_ep_shift_add_score_c2c<kSerial, kRuns, kDouble, kWlse>;
+    const SizeType smem = shared_bytes(args, kpb);
     cuda_utils::set_kernel_dynamic_smem(kernel, smem);
-    const SizeType nblocks =
-        (static_cast<SizeType>(args.n_leaves) + kPB - 1) / kPB;
-    const dim3 grid(static_cast<uint32_t>(nblocks));
-    kernel<<<grid, FFT::block_dim, smem, stream>>>(args, eta_floor);
+    kernel<<<(args.n_leaves + kpb - 1) / kpb, kThreads, smem, stream>>>(
+        args, kpb, kEtaFloor);
     cuda_utils::check_last_cuda_error(
         "kernel_ep_shift_add_score_c2c launch failed");
-}
-
-template <class FFT, uint32_t M, bool kChirp>
-void launch_m(const EPFourierScoreArgs& args,
-              cudaStream_t stream,
-              SizeType* profiles_per_block) {
-    constexpr uint32_t kNMax  = kChirp ? M / 2 : M;
-    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
-    if (args.kadane.nscans != 0) {
-        if (profiles_per_block != nullptr) {
-            *profiles_per_block = kadane_profiles<kNMax, FFT::ffts_per_block>();
-            return;
-        }
-        launch_cfg<FFT, M, kChirp, false, true, detail::kEPWidthGroup>(
-            args, kEtaFloor, stream);
-        return;
-    }
-    const bool is_double =
-        args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt;
-    const bool is_wlse =
-        loki::detection::detail::wlse_prunes(args.score_mode, args.wlse_tau) &&
-        args.wlse_priors != nullptr;
-    const auto launch = [&]<bool kSerial>() {
-        if (profiles_per_block != nullptr) {
-            *profiles_per_block =
-                RowLayout<kNMax, kSerial, FFT::ffts_per_block>::kProfiles;
-            return;
-        }
-        if (is_double) {
-            launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup,
-                       true, false>(args, kEtaFloor, stream);
-            return;
-        }
-        if (is_wlse) {
-            launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup,
-                       false, true>(args, kEtaFloor, stream);
-            return;
-        }
-        launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup, false,
-                   false>(args, kEtaFloor, stream);
-    };
-    // Same regime choice as snr_boxcar_3d_max_cuda_d.
-    constexpr SizeType kThreadRegimeMinProfiles = 1U << 16U;
-    if constexpr (kNMax <= 64) {
-        if (args.nbins <= 64 && args.n_leaves >= kThreadRegimeMinProfiles) {
-            launch.template operator()<true>();
-            return;
-        }
-    }
-    launch.template operator()<false>();
 }
 
 } // namespace
@@ -544,73 +386,79 @@ bool ep_shift_add_score_supported<ComplexTypeCUDA>(SizeType nbins,
 
 namespace {
 
-// Launches the kernel, or with @p profiles_per_block only reports the
-// profiles per block of the configuration it would launch.
-void dispatch(const EPFourierScoreArgs& args,
-              cudaStream_t stream,
-              SizeType* profiles_per_block) {
-    const SizeType nbins = args.nbins;
-    const bool kadane    = args.kadane.nscans != 0;
+/// The Kadane kernel whose scans take all threads at @p kpb leaves.
+template <uint32_t kRuns>
+void launch_kadane(const EPFourierScoreArgs& args,
+                   uint32_t kpb,
+                   cudaStream_t stream) {
+    if (kRuns * kpb * detail::kKadaneScans == kThreads) {
+        launch_kernel<false, kRuns, false, false>(args, kpb, stream);
+    } else if constexpr (kRuns * detail::kKadaneScans < kThreads) {
+        launch_kadane<2 * kRuns>(args, kpb, stream);
+    }
+}
+
+template <bool kSerial, bool kDouble, bool kWlse>
+void launch_boxcar(const EPFourierScoreArgs& args, cudaStream_t stream) {
+    const uint32_t kpb =
+        kSerial ? std::min(args.fft.fit, kMaxPB)
+                : leaves_per_block(
+                      kernel_ep_shift_add_score_c2c<false, 0, kDouble, kWlse>,
+                      args);
+    launch_kernel<kSerial, 0, kDouble, kWlse>(args, kpb, stream);
+}
+
+void dispatch(const EPFourierScoreArgs& args, cudaStream_t stream) {
+    const bool kadane = args.kadane.nscans != 0;
     error_check::check(ep_shift_add_score_supported<ComplexTypeCUDA>(
-                           nbins, kadane ? 1 : args.nwidths),
+                           args.nbins, kadane ? 1 : args.nwidths),
                        "ep_shift_add_score_fourier_cuda: unsupported nbins or "
                        "number of widths");
-    error_check::check(!kadane || (args.indices_tree != nullptr ||
-                                   profiles_per_block != nullptr),
-                       "ep_shift_add_score_fourier_cuda: Kadane has no rows "
-                       "mode");
-    const bool direct = !ffa_fourier_needs_bluestein(nbins);
-    if (!direct && profiles_per_block == nullptr) {
-        error_check::check(args.bluestein != nullptr,
-                           "ep_shift_add_score_fourier_cuda: nbins needs the "
-                           "Bluestein table (args.bluestein)");
+    error_check::check(args.fft.n == args.nbins && args.fft.table != nullptr,
+                       "ep_shift_add_score_fourier_cuda: nbins needs its "
+                       "transform (args.fft)");
+    if (kadane) {
+        error_check::check(args.indices_tree != nullptr,
+                           "ep_shift_add_score_fourier_cuda: Kadane has no "
+                           "rows mode");
+        // All threads scan, so the leaves are a power of two.
+        const uint32_t kpb = std::min(
+            std::bit_ceil(leaves_per_block(
+                kernel_ep_shift_add_score_c2c<false, 1, false, false>, args)),
+            std::bit_floor(std::min(args.fft.fit, kMaxPB)));
+        launch_kadane<1>(args, kpb, stream);
+        return;
     }
-    const SizeType m =
-        direct ? nbins : std::max<SizeType>(32, std::bit_ceil((2 * nbins) - 1));
-#define LOKI_EP_C2C_M(M)                                                       \
-    case M:                                                                    \
-        if (direct) {                                                          \
-            if constexpr (M <= 1024) {                                         \
-                launch_m<detail::PortableC2C<M>, M, false>(                    \
-                    args, stream, profiles_per_block);                         \
-            } else {                                                           \
-                throw std::invalid_argument(                                   \
-                    "ep_shift_add_score_fourier_cuda: unsupported nbins");     \
-            }                                                                  \
-        } else {                                                               \
-            launch_m<detail::PortableC2C<M>, M, true>(args, stream,            \
-                                                      profiles_per_block);     \
-        }                                                                      \
-        break
-    switch (m) {
-        LOKI_EP_C2C_M(32);
-        LOKI_EP_C2C_M(64);
-        LOKI_EP_C2C_M(128);
-        LOKI_EP_C2C_M(256);
-        LOKI_EP_C2C_M(512);
-        LOKI_EP_C2C_M(1024);
-        LOKI_EP_C2C_M(2048);
-    default:
-        throw std::invalid_argument(
-            "ep_shift_add_score_fourier_cuda: unsupported nbins");
+    const bool two =
+        args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    const bool wlse =
+        loki::detection::detail::wlse_prunes(args.score_mode, args.wlse_tau) &&
+        args.wlse_priors != nullptr;
+    const auto launch = [&]<bool kSerial>() {
+        if (two) {
+            launch_boxcar<kSerial, true, false>(args, stream);
+        } else if (wlse) {
+            launch_boxcar<kSerial, false, true>(args, stream);
+        } else {
+            launch_boxcar<kSerial, false, false>(args, stream);
+        }
+    };
+    // Same regime choice as snr_boxcar_3d_max_cuda_d.
+    constexpr uint32_t kThreadRegimeMinProfiles = 1U << 16U;
+    if (args.nbins <= 64 && args.n_leaves >= kThreadRegimeMinProfiles) {
+        launch.template operator()<true>();
+    } else {
+        launch.template operator()<false>();
     }
-#undef LOKI_EP_C2C_M
 }
 
 } // namespace
 
 template <>
-SizeType ep_shift_add_score_tile_words<ComplexTypeCUDA>(SizeType nbins,
+SizeType ep_shift_add_score_tile_words<ComplexTypeCUDA>(SizeType /*nbins*/,
                                                         SizeType n_leaves,
-                                                        bool kadane) {
-    EPFourierScoreArgs query{};
-    query.nbins         = static_cast<uint32_t>(nbins);
-    query.n_leaves      = static_cast<uint32_t>(n_leaves);
-    query.nwidths       = 1;
-    query.kadane.nscans = kadane ? 1 : 0;
-    SizeType per_block  = 1;
-    dispatch(query, nullptr, &per_block);
-    return ((n_leaves + per_block - 1) / per_block) + 1;
+                                                        bool /*kadane*/) {
+    return n_leaves + 1; // a block takes one leaf or more
 }
 
 void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
@@ -619,7 +467,7 @@ void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
                                 const uint32_t* widths,
                                 SizeType nwidths,
                                 float* scores,
-                                const ComplexTypeCUDA* bluestein,
+                                const detail::MixedFFT& fft,
                                 cudaStream_t stream,
                                 uint32_t* winning_widths,
                                 detection::ScoreMode score_mode,
@@ -640,12 +488,12 @@ void ep_score_rows_fourier_cuda(const ComplexTypeCUDA* folds,
     args.threshold      = cuda::std::numeric_limits<float>::lowest();
     args.n_leaves       = static_cast<uint32_t>(n_rows);
     args.nbins          = static_cast<uint32_t>(nbins);
-    args.bluestein      = bluestein;
+    args.fft            = fft;
     args.score_mode     = score_mode;
     args.double_c2      = double_c2;
     args.wlse_priors    = wlse_priors;
     args.wlse_tau       = wlse_tau;
-    dispatch(args, stream, nullptr);
+    dispatch(args, stream);
 }
 
 template <>
@@ -654,7 +502,7 @@ void ep_shift_add_score_cuda<ComplexTypeCUDA>(const EPFourierScoreArgs& args,
     if (args.n_leaves == 0) {
         return;
     }
-    dispatch(args, stream, nullptr);
+    dispatch(args, stream);
 }
 
 } // namespace loki::core

@@ -71,11 +71,14 @@ public:
      * @param nbins Number of bins
      * @param max_batch_size Maximum number of candidates that can be added in a
      * single batch. This is used to allocate the scratch buffer.
+     * @param shared_folds Storage for the folds (capacity x 2 x nbins) that
+     * outlives the tree; empty: the tree allocates its own.
      */
     WorldTree(SizeType capacity,
               SizeType nparams,
               SizeType nbins,
-              SizeType max_batch_size);
+              SizeType max_batch_size,
+              std::span<FoldType> shared_folds = {});
 
     ~WorldTree()                               = default;
     WorldTree(const WorldTree&)                = delete;
@@ -87,7 +90,7 @@ public:
     [[nodiscard]] const std::vector<double>& get_leaves() const noexcept {
         return m_leaves;
     }
-    [[nodiscard]] const std::vector<FoldType>& get_folds() const noexcept {
+    [[nodiscard]] std::span<const FoldType> get_folds() const noexcept {
         return m_folds;
     }
     [[nodiscard]] const std::vector<float>& get_scores() const noexcept {
@@ -309,8 +312,9 @@ private:
     SizeType m_folds_stride{};
 
     // Host-side storage
-    std::vector<double> m_leaves;   // Shape: (capacity, nparams + 2, 2)
-    std::vector<FoldType> m_folds;  // Shape: (capacity, 2, nbins)
+    std::vector<double> m_leaves; // Shape: (capacity, nparams + 2, 2)
+    std::vector<FoldType> m_owned_folds;
+    std::span<FoldType> m_folds;    // Shape: (capacity, 2, nbins)
     std::vector<float> m_scores;    // Shape: (capacity)
     std::vector<float> m_scores_ep; // Shape: (capacity)
 

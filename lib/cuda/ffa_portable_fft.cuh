@@ -3,8 +3,8 @@
 /**
  * @file ffa_portable_fft.cuh
  * @brief Block-level power-of-two complex FFT in registers and shared memory
- * (forward, natural order), the on-chip transform of the fused Fourier
- * scorers. Plain CUDA (no library), so it runs on every architecture loki
+ * (forward, natural order), the transform of the batched rows
+ * (fft_cuda.cu). Plain CUDA (no library), so it runs on every architecture loki
  * supports (sm_50+). See docs/fft.md. CUDA only.
  *
  * Layout: transform threadIdx.y of the block; thread threadIdx.x holds

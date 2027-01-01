@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 #include <highfive/highfive.hpp>
 
@@ -88,7 +89,8 @@ constexpr auto kFullRfi = "pulsar_mask = [[49.9, 50.1], [59.5, 60.5]]\n"
                           "impulsive_min_level = 3\n"
                           "impulsive_min_snr = 9.0\n";
 
-PulsarSearchConfig make_sweep_cfg(double f_min, double f_max) {
+PulsarSearchConfig
+make_sweep_cfg(double f_min, double f_max, bool use_fourier = false) {
     const std::vector<ParamLimit> limits{
         ParamLimit{.min = -10.0, .max = 10.0},
         ParamLimit{.min = f_min, .max = f_max},
@@ -100,7 +102,7 @@ PulsarSearchConfig make_sweep_cfg(double f_min, double f_max) {
             limits,
             /*ducy_max=*/0.3,
             /*wtsp=*/1.5,
-            /*use_fourier=*/false,
+            use_fourier,
             /*nthreads=*/2,
             /*max_process_memory_gb=*/4.0,
             /*region_growth_factor=*/2.0,
@@ -356,7 +358,9 @@ TEST_CASE("EPFreqSweep masks, harvests and vetoes on the CPU",
     // A bright source at 141 Hz is harvested; one at 143.5 Hz is masked.
     constexpr double kHarvested = 141.0;
     constexpr double kMasked    = 143.5;
-    const auto cfg              = make_sweep_cfg(140.0, 145.0);
+    const bool use_fourier      = GENERATE(false, true);
+    CAPTURE(use_fourier);
+    const auto cfg = make_sweep_cfg(140.0, 145.0, use_fourier);
     const auto [ts_e, ts_v] =
         make_series(cfg.get_nsamps(), cfg.get_tsamp(),
                     {{kHarvested, 1.0F}, {kMasked, 1.0F}});
@@ -540,7 +544,9 @@ TEST_CASE("EPFreqSweep masks and harvests on CUDA as on the CPU",
     }
     constexpr double kHarvested = 141.0;
     constexpr double kMasked    = 143.5;
-    const auto cfg              = make_sweep_cfg(140.0, 145.0);
+    const bool use_fourier      = GENERATE(false, true);
+    CAPTURE(use_fourier);
+    const auto cfg = make_sweep_cfg(140.0, 145.0, use_fourier);
     const auto [ts_e, ts_v] =
         make_series(cfg.get_nsamps(), cfg.get_tsamp(),
                     {{kHarvested, 1.0F}, {kMasked, 1.0F}});
@@ -576,7 +582,9 @@ TEST_CASE("EPFreqSweep masks and harvests on CUDA as on the CPU",
 TEST_CASE("EPFreqSweep removes harvested leaves at the final pruning level",
           "[ep_freq_sweep][rfi]") {
     constexpr double kHarvested = 141.0;
-    const auto cfg              = make_sweep_cfg(140.0, 145.0);
+    const bool use_fourier      = GENERATE(false, true);
+    CAPTURE(use_fourier);
+    const auto cfg = make_sweep_cfg(140.0, 145.0, use_fourier);
     const auto [ts_e, ts_v] =
         make_series(cfg.get_nsamps(), cfg.get_tsamp(), {{kHarvested, 1.0F}});
     PruneRFIConfig rfi;

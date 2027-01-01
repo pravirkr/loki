@@ -2,8 +2,8 @@
 
 /**
  * @file ffa_mixed_fft.cuh
- * @brief Inverse FFT of the fused FFA kernels, any length from 2 to 1024 at
- * run time: up to three passes of radix 2 to 16 over transforms in shared
+ * @brief Inverse FFT of the fused FFA and EP kernels, any length from 2 to 1024
+ * at run time: up to three passes of radix 2 to 16 over transforms in shared
  * memory, or Bluestein's algorithm for a length with another factor. Plain
  * CUDA (no library). See docs/fft.md. CUDA only.
  *

@@ -33,7 +33,7 @@ options with processing off.
 ## EP candidates
 
 Taylor EP sweeps can publish the same common candidate tables after every
-independent run has finished and the run files have been merged. CPU runs
+independent run has finished. CPU runs
 remain independent and may execute concurrently. Postprocessing reads their
 final leaves across all runs/chunks, applies `snr_min`, reduces each run's
 leaves (by default; see [Keeping the strongest trials per frequency

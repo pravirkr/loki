@@ -347,7 +347,7 @@ public:
             detail::check_ep_group_budget(
                 group,
                 algorithms::detail::ep_total_gb(
-                    m_memory.n_workers, thread_bytes,
+                    thread_bytes,
                     algorithms::detail::ep_fixed_bytes<FoldType>(
                         m_memory, stats.get_max_buffer_size(),
                         stats.get_max_coord_size(), sweep_transient)),

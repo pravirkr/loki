@@ -69,7 +69,7 @@ namespace {
 /// The loki release and a revision, compared whole: a plan of any other build
 /// is replanned. Raise the revision with every change between releases to the
 /// file, the thresholds, the forecast or the memory model.
-constexpr std::string_view kCacheVersion = LOKI_PRODUCER_VERSION "-r4";
+constexpr std::string_view kCacheVersion = LOKI_PRODUCER_VERSION "-r5";
 
 /// Threshold design of the planner: DynamicThresholdScheme's descent
 /// (docs/dts.md) at the true nbins of every region. The seed is fixed: the
@@ -194,6 +194,7 @@ make_memory_context(const search::PulsarSearchConfig& cfg,
         .impulsive_veto = rfi_config.impulsive_veto,
         .wlse_active    = detection::is_wlse_score_mode(cfg.get_score_mode()),
         .late_archive_top_k = cfg.get_late_archive_top_k(),
+        .share_ffa_fold     = true,
     };
     if (exec.backend == Backend::kCPU) {
         return ctx;
@@ -205,7 +206,6 @@ make_memory_context(const search::PulsarSearchConfig& cfg,
         ctx.kind              = detail::EPMemoryKind::kCuda;
         ctx.device            = exec.device;
         ctx.cub_scratch_bytes = &detail::ep_cuda_cub_scratch_bytes;
-        ctx.share_ffa_fold    = true;
         return ctx;
     }
 #endif

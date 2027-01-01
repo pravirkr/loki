@@ -137,7 +137,8 @@ struct EPMemoryContext {
     int device{0};
     /// CUDA policy: sizes the CUB temporary storage. Required for kCuda.
     CubScratchBytesFn cub_scratch_bytes{nullptr};
-    /// Sweep-only: FFA internal folds and tree folds share one allocation.
+    /// Sweep-only: FFA internal folds and tree folds share one allocation (on
+    /// the CPU the folds of as many workers' trees as fit in it).
     bool share_ffa_fold{false};
     SizeType shared_fold_bytes{0};
 };
@@ -720,13 +721,48 @@ SizeType ep_fixed_bytes(const EPMemoryContext& ctx,
            ep_input_bytes(ctx.nsamps) + ffa_transient_bytes;
 }
 
-[[nodiscard]] inline double ep_total_gb(int n_workers,
-                                        SizeType thread_bytes,
-                                        SizeType fixed_bytes) noexcept {
-    const auto total =
-        (static_cast<double>(n_workers) * static_cast<double>(thread_bytes)) +
-        static_cast<double>(fixed_bytes);
-    return total / utils::kBytesPerGB;
+[[nodiscard]] constexpr double ep_total_gb(SizeType workers_bytes,
+                                           SizeType fixed_bytes) noexcept {
+    return (static_cast<double>(workers_bytes) +
+            static_cast<double>(fixed_bytes)) /
+           utils::kBytesPerGB;
+}
+
+/// Bytes of the folds of one CPU worker's tree.
+template <SupportedFoldType FoldType>
+constexpr SizeType ep_tree_fold_bytes(SizeType nbins,
+                                      SizeType max_sugg) noexcept {
+    const SizeType nbins_arg =
+        std::is_same_v<FoldType, ComplexType> ? (nbins / 2) + 1 : nbins;
+    return max_sugg * 2 * nbins_arg * fold_bytes<FoldType>();
+}
+
+/// How many of the CPU workers' trees keep their folds in the internal FFA
+/// buffer, which is idle while a chunk is pruned: whole trees only.
+template <SupportedFoldType FoldType>
+SizeType ep_n_shared_trees(const EPMemoryContext& ctx,
+                           SizeType nbins,
+                           SizeType max_sugg) noexcept {
+    const SizeType tree_bytes = ep_tree_fold_bytes<FoldType>(nbins, max_sugg);
+    if (!ctx.share_ffa_fold || ctx.kind != EPMemoryKind::kCpu ||
+        tree_bytes == 0) {
+        return 0;
+    }
+    return std::min(static_cast<SizeType>(ctx.n_workers),
+                    ctx.shared_fold_bytes / tree_bytes);
+}
+
+/// Bytes of all workers of a group, each of @p thread_bytes, less the tree
+/// folds that lie in the FFA buffer. The CUDA @p thread_bytes already leave
+/// them out.
+template <SupportedFoldType FoldType>
+SizeType ep_workers_bytes(const EPMemoryContext& ctx,
+                          SizeType nbins,
+                          SizeType max_sugg,
+                          SizeType thread_bytes) noexcept {
+    return (static_cast<SizeType>(ctx.n_workers) * thread_bytes) -
+           (ep_n_shared_trees<FoldType>(ctx, nbins, max_sugg) *
+            ep_tree_fold_bytes<FoldType>(nbins, max_sugg));
 }
 
 /// A contiguous run of chunks with the same nbins and its maxima: one
@@ -782,7 +818,7 @@ SizeType ep_group_thread_bytes(const EPMemoryContext& ctx,
 /**
  * @brief Peak memory of a sweep over @p chunks, in GB.
  *
- * The largest chunk group's per-worker buffers plus the shared FFA buffers
+ * The largest chunk group's worker buffers plus the shared FFA buffers
  * (global maxima) and the inputs.
  */
 template <SupportedFoldType FoldType>
@@ -798,13 +834,15 @@ double ep_sweep_peak_gb(std::span<const EPChunkConfig> chunks,
     }
     auto memory              = ctx;
     memory.shared_fold_bytes = buffer_size * fold_bytes<FoldType>();
-    SizeType peak_thread     = 0;
+    SizeType peak_workers    = 0;
     for (const auto& g : ep_chunk_groups(chunks)) {
-        peak_thread =
-            std::max(peak_thread, ep_group_thread_bytes<FoldType>(memory, g));
+        peak_workers = std::max(
+            peak_workers, ep_workers_bytes<FoldType>(
+                              memory, g.nbins, g.max_sugg,
+                              ep_group_thread_bytes<FoldType>(memory, g)));
     }
     return ep_total_gb(
-        ctx.n_workers, peak_thread,
+        peak_workers,
         ep_fixed_bytes<FoldType>(ctx, buffer_size, coord_size, transient));
 }
 

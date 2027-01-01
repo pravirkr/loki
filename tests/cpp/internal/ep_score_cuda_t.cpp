@@ -313,12 +313,7 @@ Fused<FoldT> run_fused(const Batch<FoldT>& b,
     const SizeType words = 3 + loki::core::ep_shift_add_score_tile_words<FoldT>(
                                    b.nbins, b.n_leaves, plan.nscans != 0);
     thrust::device_vector<unsigned long long> state(words, 0ULL);
-    thrust::device_vector<ComplexTypeCUDA> bluestein;
-    if (Batch<FoldT>::kComplex &&
-        loki::core::ffa_fourier_needs_bluestein(b.nbins)) {
-        const auto table = loki::core::ffa_fourier_bluestein_table(b.nbins);
-        bluestein.assign(table.begin(), table.end());
-    }
+    thrust::device_vector<ComplexTypeCUDA> table;
     thrust::device_vector<double> dst_leaves(dst_capacity * 10, 0.0);
     thrust::device_vector<FoldT> dst_folds(dst_capacity * b.stride);
     thrust::device_vector<float> dst_scores(dst_capacity, 0.0F);
@@ -343,9 +338,7 @@ Fused<FoldT> run_fused(const Batch<FoldT>& b,
         .physical_start_idx = static_cast<uint32_t>(b.physical_start),
         .capacity           = static_cast<uint32_t>(b.capacity),
         .nbins              = static_cast<uint32_t>(b.nbins),
-        .bluestein          = bluestein.empty()
-                                  ? nullptr
-                                  : thrust::raw_pointer_cast(bluestein.data()),
+        .fft                = loki::core::ffa_fourier_fft(b.nbins, table),
     };
     args.kadane     = plan;
     args.score_mode = mode;
@@ -604,20 +597,15 @@ TEST_CASE("Fused EP row scoring (seeds, ascend) matches cuFFT + scorer",
         loki::detection::snr_boxcar_3d_max_cuda_d(
             as_span(real), as_span(b.widths), as_span(ref), n_rows, nbins,
             nullptr);
-        thrust::device_vector<ComplexTypeCUDA> bluestein;
-        if (loki::core::ffa_fourier_needs_bluestein(nbins)) {
-            const auto table = loki::core::ffa_fourier_bluestein_table(nbins);
-            bluestein.assign(table.begin(), table.end());
-        }
+        thrust::device_vector<ComplexTypeCUDA> table;
+        const auto fft = loki::core::ffa_fourier_fft(nbins, table);
         thrust::device_vector<float> got(n_rows);
         thrust::device_vector<uint32_t> winners(n_rows);
         loki::core::ep_score_rows_fourier_cuda(
             thrust::raw_pointer_cast(b.tree.data()), n_rows, nbins,
             thrust::raw_pointer_cast(b.widths.data()), b.widths.size(),
-            thrust::raw_pointer_cast(got.data()),
-            bluestein.empty() ? nullptr
-                              : thrust::raw_pointer_cast(bluestein.data()),
-            nullptr, thrust::raw_pointer_cast(winners.data()));
+            thrust::raw_pointer_cast(got.data()), fft, nullptr,
+            thrust::raw_pointer_cast(winners.data()));
         cudaDeviceSynchronize();
         thrust::device_vector<float> per_width(n_rows * b.widths.size());
         loki::detection::snr_boxcar_3d_cuda_d(as_span(real), as_span(b.widths),
@@ -701,20 +689,15 @@ TEST_CASE("Final CUDA EP width ties select the first configured width",
                 ComplexTypeCUDA{static_cast<float>(nbins), 0};
         }
         const thrust::device_vector<ComplexTypeCUDA> folds = folds_h;
-        thrust::device_vector<ComplexTypeCUDA> bluestein;
-        if (loki::core::ffa_fourier_needs_bluestein(nbins)) {
-            const auto table = loki::core::ffa_fourier_bluestein_table(nbins);
-            bluestein.assign(table.begin(), table.end());
-        }
+        thrust::device_vector<ComplexTypeCUDA> table;
+        const auto fft = loki::core::ffa_fourier_fft(nbins, table);
         thrust::device_vector<uint32_t> winners(kN);
         thrust::device_vector<float> scores(kN);
         loki::core::ep_score_rows_fourier_cuda(
             thrust::raw_pointer_cast(folds.data()), kN, nbins,
             thrust::raw_pointer_cast(widths.data()), widths.size(),
-            thrust::raw_pointer_cast(scores.data()),
-            bluestein.empty() ? nullptr
-                              : thrust::raw_pointer_cast(bluestein.data()),
-            nullptr, thrust::raw_pointer_cast(winners.data()));
+            thrust::raw_pointer_cast(scores.data()), fft, nullptr,
+            thrust::raw_pointer_cast(winners.data()));
         cudaDeviceSynchronize();
         for (const auto width : to_host(winners)) {
             REQUIRE(width == 5);

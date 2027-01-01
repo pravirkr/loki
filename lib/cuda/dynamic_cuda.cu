@@ -124,12 +124,8 @@ PruneDPFunctsCUDA<FoldTypeCUDA>::PruneDPFunctsCUDA(
                         cudaMemcpyHostToDevice, stream),
         "cudaMemcpyAsync param limits failed");
 
-    const auto nbins = m_cfg.get_nbins();
     if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        if (ffa_fourier_needs_bluestein(nbins)) {
-            const auto table = ffa_fourier_bluestein_table(nbins);
-            m_bluestein_d.assign(table.begin(), table.end());
-        }
+        m_fft = ffa_fourier_fft(m_cfg.get_nbins(), m_fft_table_d);
     }
 }
 
@@ -156,11 +152,8 @@ void PruneDPFunctsCUDA<FoldTypeCUDA>::score_rows(
         ep_score_rows_fourier_cuda(
             folds.data(), n_rows, nbins,
             thrust::raw_pointer_cast(m_boxcar_widths_d.data()),
-            m_boxcar_widths_d.size(), scores.data(),
-            m_bluestein_d.empty()
-                ? nullptr
-                : thrust::raw_pointer_cast(m_bluestein_d.data()),
-            stream, winning_widths, score_mode, c2);
+            m_boxcar_widths_d.size(), scores.data(), m_fft, stream,
+            winning_widths, score_mode, c2);
     } else {
         detection::snr_boxcar_3d_max_cuda_d(
             folds, cuda_utils::as_span(m_boxcar_widths_d), scores, n_rows,
@@ -184,12 +177,8 @@ void PruneDPFunctsCUDA<FoldTypeCUDA>::score_folds_wlse(
         ep_score_rows_fourier_cuda(
             folds.data(), n_rows, nbins,
             thrust::raw_pointer_cast(m_boxcar_widths_d.data()),
-            m_boxcar_widths_d.size(), scores.data(),
-            m_bluestein_d.empty()
-                ? nullptr
-                : thrust::raw_pointer_cast(m_bluestein_d.data()),
-            stream, nullptr, m_cfg.get_score_mode(), 0.0F, priors_ptr,
-            wlse_tau);
+            m_boxcar_widths_d.size(), scores.data(), m_fft, stream, nullptr,
+            m_cfg.get_score_mode(), 0.0F, priors_ptr, wlse_tau);
     } else {
         ep_score_rows_time_cuda(
             folds.data(), n_rows, nbins,
@@ -316,11 +305,9 @@ SizeType PruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
         .physical_start_idx = static_cast<uint32_t>(physical_start_idx),
         .capacity           = static_cast<uint32_t>(capacity),
         .nbins              = static_cast<uint32_t>(m_cfg.get_nbins()),
-        .bluestein      = m_bluestein_d.empty()
-                              ? nullptr
-                              : thrust::raw_pointer_cast(m_bluestein_d.data()),
-        .score_mode     = m_cfg.get_score_mode(),
-        .double_c2      = resolve_double_c2(m_cfg),
+        .fft                = m_fft,
+        .score_mode         = m_cfg.get_score_mode(),
+        .double_c2          = resolve_double_c2(m_cfg),
         .wlse_priors    = wlse_active
                               ? thrust::raw_pointer_cast(m_wlse_priors_d.data())
                               : nullptr,

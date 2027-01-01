@@ -225,6 +225,26 @@ TEST_CASE("Lane FFT matches a double DFT for every n up to 256",
     CHECK(nfail == 0);
 }
 
+TEST_CASE("The mean of a variance row does not reach its signal row",
+          "[fft][lane]") {
+    // A Bluestein size: every output is a sum over rounded products.
+    const SizeType n  = 23;
+    const SizeType nf = (n / 2) + 1;
+    std::mt19937 rng(3);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    std::vector<ComplexType> spectra(2 * nf);
+    for (SizeType k = 1; k < nf; ++k) {
+        spectra[k] = {dist(rng), dist(rng)};
+    }
+    spectra[nf] = {1.0e6F, 0.0F};
+    std::vector<float> rows(2 * n);
+    lane_fft::inverse_batch(spectra.data(), rows.data(), 2, n, 1);
+    const auto ref = ref_inverse(spectra.data(), n);
+    for (SizeType j = 0; j < n; ++j) {
+        CHECK(std::abs(rows[j] - ref[j]) < 1e-6);
+    }
+}
+
 TEST_CASE("Lane FFT rejects n < 2", "[fft][lane]") {
     CHECK_FALSE(lane_fft::EVTransform::supports(0));
     CHECK_FALSE(lane_fft::EVTransform::supports(1));

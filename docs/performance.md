@@ -271,6 +271,19 @@ RTX 6000 Ada.
   level. 1.3-2.3 times faster from 256 bins (2^25 samples, 0.1-0.5 Hz: 0.287
   -> 0.174 s at 256, 2.10 -> 0.91 at 1024). `FFA::execute` uses the bands in
   the Fourier domain too, 2.2-2.6 times faster.
+- **CPU EP sweeps** (2027-01-01, 2^22 samples, 8 threads, `wtsp` 1.2, 16 runs):
+  every run goes straight into the result file, not through a file per run and
+  per chunk: 6.6 -> 3.5 s for 6 chunks on a network file system. The folds of
+  the first workers' trees lie in the idle internal FFA buffer: peak 1.08 ->
+  0.84 GB (jerk, 64 bins), 1.85 -> 1.44 GB (256 bins). Passing folds go
+  straight into the tree with `[ep.rfi]` too: 1.60 -> 1.37 s of pruning at 64
+  bins, 4.42 -> 3.93 s at 256.
+- **CUDA Fourier EP kernel with the mixed-radix FFT of the FFA** (2027-01-01,
+  shared RTX 6000 Ada): 0.67-0.99 of the kernel time in jerk searches of 2^24
+  samples (48-256 bins); with Kadane 0.59 at 144 bins, 0.95 at 256. A
+  micro-benchmark of 4000 leaves at 64 bins takes 1.15 times longer.
+- **Means out of the chirp transforms**: largest relative S/N error at 23 bins
+  5.5e-5 -> 1.7e-6, at 221, 365 and 1009 bins up to 2.1e-5 -> 7e-7.
 
 - The bound that skips final CPU FFA tiles is a true upper bound. With the
   last two levels fused, a tile is merged and scored only if a bound from its

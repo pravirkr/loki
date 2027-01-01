@@ -641,6 +641,14 @@ template <bool Inverse> void EVTransform::transform() noexcept {
     const SizeType m   = plan.fft_size;
     const float sign   = Inverse ? 1.0F : -1.0F;
     const float* chirp = plan.chirp.data();
+    // Of an inverse, harmonic 0 (the means) is added at the end: v is mostly
+    // mean, and its rounding would reach e.
+    alignas(64) std::array<float, kLanes> mean_re{};
+    alignas(64) std::array<float, kLanes> mean_im{};
+    if constexpr (Inverse) {
+        std::swap_ranges(mean_re.begin(), mean_re.end(), m_z_re);
+        std::swap_ranges(mean_im.begin(), mean_im.end(), m_z_im);
+    }
     for (SizeType k = 0; k < n; ++k) {
         for (SizeType h = 0; h < kLanes; h += kWidth) {
             const SizeType at = (k * kLanes) + h;
@@ -666,9 +674,9 @@ template <bool Inverse> void EVTransform::transform() noexcept {
     for (SizeType j = 0; j < n; ++j) {
         for (SizeType h = 0; h < kLanes; h += kWidth) {
             const SizeType at = (j * kLanes) + h;
-            store(rr, ri, at,
-                  cmul_scalar(load(rr, ri, at), chirp[2 * j],
-                              sign * chirp[(2 * j) + 1]));
+            const CBatch y    = cmul_scalar(load(rr, ri, at), chirp[2 * j],
+                                            sign * chirp[(2 * j) + 1]);
+            store(rr, ri, at, cadd(y, load(mean_re.data(), mean_im.data(), h)));
         }
     }
     m_res_re = rr;

@@ -19,12 +19,14 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include <thrust/device_vector.h>
 
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
 
 #include "lib/cuda/coord_cuda.cuh"
 #include "lib/cuda/ffa_level_window.cuh"
+#include "lib/cuda/ffa_mixed_fft.cuh"
 #include "lib/cuda/taylor_ffa_cuda.cuh"
 #include "lib/cuda/types_cuda.cuh"
 
@@ -146,6 +148,10 @@ void ffa_freq_final_score_cuda(const float* __restrict__ fold_in,
  */
 [[nodiscard]] std::vector<ComplexTypeCUDA>
 ffa_fourier_fft_table(SizeType nbins);
+
+/// The inverse FFT for @p nbins, with its table uploaded into @p table.
+[[nodiscard]] detail::MixedFFT
+ffa_fourier_fft(SizeType nbins, thrust::device_vector<ComplexTypeCUDA>& table);
 
 /// Whether the fused EP scorer needs a Bluestein table for @p nbins (every
 /// nbins except a power of two in [32, 1024], which has a direct on-chip C2R).

@@ -118,6 +118,16 @@ std::vector<ComplexTypeCUDA> ffa_fourier_fft_table(SizeType nbins) {
     return table;
 }
 
+detail::MixedFFT
+ffa_fourier_fft(SizeType nbins, thrust::device_vector<ComplexTypeCUDA>& table) {
+    const auto values = ffa_fourier_fft_table(nbins);
+    table.assign(values.begin(), values.end());
+    auto fft = detail::make_mixed_fft(static_cast<uint32_t>(nbins));
+    fft.table =
+        reinterpret_cast<const float2*>(thrust::raw_pointer_cast(table.data()));
+    return fft;
+}
+
 bool ffa_fourier_needs_bluestein(SizeType nbins) noexcept {
     return nbins < 32 || nbins > 1024 || !std::has_single_bit(nbins);
 }

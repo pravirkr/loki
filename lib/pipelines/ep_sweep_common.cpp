@@ -12,7 +12,6 @@
 #include <vector>
 
 #include <fmt/format.h>
-#include <hdf5.h>
 #include <highfive/highfive.hpp>
 
 #include "loki/algorithms/ep_regions.hpp"
@@ -117,99 +116,76 @@ void initialize_ep_results(
     main_h5.createAttribute("total_pruning_gflops", 0.0);
 }
 
-/// The merged file of merge_ep_sweep_results(), written in place.
-double merge_chunks(const std::filesystem::path& tmp_dir,
-                    const std::filesystem::path& result_file,
-                    const std::vector<algorithms::EPChunkConfig>& chunk_cfgs,
-                    const search::PulsarSearchConfig& base_cfg,
-                    float min_pd,
-                    std::string_view poly_basis,
-                    float ref_ducy,
-                    float total_runtime,
-                    bool copy_rfi_config) {
-    initialize_ep_results(result_file, chunk_cfgs, base_cfg, min_pd, poly_basis,
-                          ref_ducy, total_runtime, "cpu");
-    HighFive::File main_h5 = io::detail::open_result_file(
-        result_file.string(), HighFive::File::ReadWrite);
-    double accumulated_flops = 0.0;
-    for (SizeType i = 0; i < chunk_cfgs.size(); ++i) {
-        const auto& chunk              = chunk_cfgs[i];
-        const std::string chunk_prefix = fmt::format("chunk_{:04d}", i);
-        auto chunk_group = main_h5.getGroup("chunks/" + chunk_prefix);
-        const auto chunk_result_file =
-            tmp_dir / fmt::format("{}_pruning_nstages_{}_results.h5",
-                                  chunk_prefix, chunk.nsegments);
-
-        if (std::filesystem::exists(chunk_result_file)) {
-            HighFive::File const chunk_h5(chunk_result_file.string(),
-                                          HighFive::File::ReadOnly);
-            // The chunk's RFI control, with its own harvest scheme.
-            if (copy_rfi_config && chunk_h5.exist("rfi_config")) {
-                if (H5Ocopy(chunk_h5.getId(), "rfi_config", chunk_group.getId(),
-                            "rfi_config", H5P_DEFAULT, H5P_DEFAULT) < 0) {
-                    throw std::runtime_error(fmt::format(
-                        "EPFreqSweep: failed to copy rfi_config for chunk {}",
-                        i));
-                }
-            }
-            if (chunk_h5.exist("runs")) {
-                HighFive::Group const chunk_runs = chunk_h5.getGroup("runs");
-                HighFive::Group const dst_runs =
-                    chunk_group.createGroup("runs");
-                for (const auto& run_name : chunk_runs.listObjectNames()) {
-                    auto const run_grp = chunk_runs.getGroup(run_name);
-                    if (run_grp.hasAttribute("total_pruning_gflops")) {
-                        double run_gflops{};
-                        run_grp.getAttribute("total_pruning_gflops")
-                            .read(run_gflops);
-                        accumulated_flops += run_gflops;
-                    }
-                    herr_t const status = H5Ocopy(
-                        chunk_runs.getId(), run_name.c_str(), dst_runs.getId(),
-                        run_name.c_str(), H5P_DEFAULT, H5P_DEFAULT);
-                    if (status < 0) {
-                        throw std::runtime_error(fmt::format(
-                            "EPFreqSweep: failed to copy run '{}' for chunk {}",
-                            run_name, i));
-                    }
-                }
-            }
-        }
-    }
-
-    if (copy_rfi_config) {
-        search::write_harvested(main_h5);
-    }
-    main_h5.getAttribute("total_pruning_gflops").write(accumulated_flops);
-    main_h5.getAttribute("complete").write(1);
-    main_h5.flush(); // closing the file does not report a failed write
-    return accumulated_flops;
-}
 } // namespace
 
-double
-merge_ep_sweep_results(const std::filesystem::path& tmp_dir,
-                       const std::filesystem::path& result_file,
-                       const std::vector<algorithms::EPChunkConfig>& chunk_cfgs,
-                       const search::PulsarSearchConfig& base_cfg,
-                       float min_pd,
-                       std::string_view poly_basis,
-                       float ref_ducy,
-                       float total_runtime,
-                       bool copy_rfi_config) {
-    // Merged under another name, so that @p result_file is always complete.
-    const auto partial = std::filesystem::path(result_file) += ".partial";
-    try {
-        const double flops =
-            merge_chunks(tmp_dir, partial, chunk_cfgs, base_cfg, min_pd,
-                         poly_basis, ref_ducy, total_runtime, copy_rfi_config);
-        std::filesystem::rename(partial, result_file);
-        return flops;
-    } catch (...) {
-        std::error_code error;
-        std::filesystem::remove(partial, error);
-        throw;
+EPSweepFile::EPSweepFile(
+    const std::filesystem::path& result_file,
+    const std::vector<algorithms::EPChunkConfig>& chunks,
+    const search::PulsarSearchConfig& cfg,
+    float min_pd,
+    std::string_view poly_basis,
+    float ref_ducy,
+    std::string_view backend,
+    std::span<const algorithms::PruneRFIConfig> rfi_configs)
+    : m_file(result_file),
+      m_partial_file(std::filesystem::path(result_file) += ".partial"),
+      m_nchunks(chunks.size()),
+      m_rfi_active(!rfi_configs.empty() && rfi_configs.front().is_active()) {
+    if (!rfi_configs.empty() && rfi_configs.size() != chunks.size()) {
+        throw std::invalid_argument(
+            "EP writer: one RFI configuration per chunk is required");
     }
+    initialize_ep_results(m_partial_file, chunks, cfg, min_pd, poly_basis,
+                          ref_ducy, 0.0F, backend);
+    if (m_rfi_active) {
+        HighFive::File file = io::detail::open_result_file(
+            m_partial_file.string(), HighFive::File::ReadWrite);
+        for (SizeType i = 0; i < chunks.size(); ++i) {
+            auto rfi = file.createGroup(group(i) + "/rfi_config");
+            search::write_rfi_config(rfi, rfi_configs[i]);
+        }
+    }
+}
+
+EPSweepFile::~EPSweepFile() {
+    if (!m_published) {
+        std::error_code error;
+        std::filesystem::remove(m_partial_file, error);
+    }
+}
+
+std::string EPSweepFile::group(SizeType chunk_id) {
+    return fmt::format("chunks/chunk_{:04d}", chunk_id);
+}
+
+double EPSweepFile::finish(float runtime) {
+    double gflops = 0.0;
+    {
+        HighFive::File file = io::detail::open_result_file(
+            m_partial_file.string(), HighFive::File::ReadWrite);
+        for (SizeType i = 0; i < m_nchunks; ++i) {
+            const auto path = group(i) + "/runs";
+            if (!file.exist(path)) {
+                continue;
+            }
+            const auto runs = file.getGroup(path);
+            for (const auto& run : runs.listObjectNames()) {
+                gflops += runs.getGroup(run)
+                              .getAttribute("total_pruning_gflops")
+                              .read<double>();
+            }
+        }
+        file.getAttribute("total_runtime").write(runtime);
+        file.getAttribute("total_pruning_gflops").write(gflops);
+        if (m_rfi_active) {
+            search::write_harvested(file);
+        }
+        file.getAttribute("complete").write(1);
+        file.flush(); // closing the file does not report a failed write
+    }
+    std::filesystem::rename(m_partial_file, m_file);
+    m_published = true;
+    return gflops;
 }
 
 EPSweepWriter::EPSweepWriter(
@@ -221,34 +197,20 @@ EPSweepWriter::EPSweepWriter(
     float ref_ducy,
     std::optional<search::detail::LeafReductionSpec> reduction,
     std::span<const algorithms::PruneRFIConfig> rfi_configs)
-    : m_file(result_file),
-      m_partial_file(std::filesystem::path(result_file) += ".partial"),
+    : m_file(result_file,
+             chunks,
+             cfg,
+             min_pd,
+             poly_basis,
+             ref_ducy,
+             "cuda",
+             rfi_configs),
       m_nchunks(chunks.size()) {
     if (reduction) {
         for (const auto& chunk : chunks) {
             auto spec  = *reduction;
             spec.nbins = static_cast<std::uint32_t>(chunk.cfg.get_nbins());
             m_reductions.push_back(spec);
-        }
-    }
-    initialize_ep_results(m_partial_file, chunks, cfg, min_pd, poly_basis,
-                          ref_ducy, 0.0F, "cuda");
-    if (!rfi_configs.empty()) {
-        if (rfi_configs.size() != chunks.size()) {
-            throw std::invalid_argument(
-                "EP writer: one RFI configuration per chunk is required");
-        }
-        m_rfi_active = rfi_configs.front().is_active();
-    }
-    if (m_rfi_active) {
-        // The chunk's RFI control, with its own harvest scheme, as the CPU
-        // sweep's merge copies it.
-        HighFive::File file = io::detail::open_result_file(
-            m_partial_file.string(), HighFive::File::ReadWrite);
-        for (SizeType i = 0; i < chunks.size(); ++i) {
-            auto rfi = file.createGroup(
-                fmt::format("chunks/chunk_{:04d}/rfi_config", i));
-            search::write_rfi_config(rfi, rfi_configs[i]);
         }
     }
     m_thread = std::thread([this] { run(); });
@@ -277,10 +239,6 @@ EPSweepWriter::~EPSweepWriter() {
     m_ready.notify_all();
     if (m_thread.joinable()) {
         m_thread.join();
-    }
-    if (!m_published) {
-        std::error_code error;
-        std::filesystem::remove(m_partial_file, error);
     }
 }
 
@@ -315,8 +273,8 @@ void EPSweepWriter::run() {
                 throw std::invalid_argument("EP writer: invalid chunk id");
             }
             search::PruneResultWriter writer(
-                m_partial_file, search::PruneResultWriter::Mode::kAppend,
-                fmt::format("chunks/chunk_{:04d}", payload.chunk_id));
+                m_file.path(), search::PruneResultWriter::Mode::kAppend,
+                EPSweepFile::group(payload.chunk_id));
             const auto* reduction = m_reductions.empty()
                                         ? nullptr
                                         : &m_reductions[payload.chunk_id];
@@ -344,7 +302,6 @@ void EPSweepWriter::run() {
                     }
                 },
                 payload.harvest);
-            m_gflops += payload.gflops;
         }
     } catch (...) {
         {
@@ -371,20 +328,7 @@ double EPSweepWriter::finish(float runtime) {
     if (m_error) {
         std::rethrow_exception(m_error);
     }
-    {
-        HighFive::File file = io::detail::open_result_file(
-            m_partial_file.string(), HighFive::File::ReadWrite);
-        file.getAttribute("total_runtime").write(runtime);
-        file.getAttribute("total_pruning_gflops").write(m_gflops);
-        if (m_rfi_active) {
-            search::write_harvested(file);
-        }
-        file.getAttribute("complete").write(1);
-        file.flush(); // closing the file does not report a failed write
-    }
-    std::filesystem::rename(m_partial_file, m_file);
-    m_published = true;
-    return m_gflops;
+    return m_file.finish(runtime);
 }
 
 void check_ep_group_budget(const algorithms::detail::EPChunkGroup& group,

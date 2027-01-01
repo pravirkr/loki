@@ -236,7 +236,7 @@ TEST_CASE("EPRegionPlanner plan cache validates score_mode and records "
         std::string score_mode;
         file.getAttribute("ep_plan_cache_version").read(version);
         file.getAttribute("score_mode").read(score_mode);
-        REQUIRE(version.ends_with("-r4"));
+        REQUIRE(version.ends_with("-r5"));
         REQUIRE(score_mode == "boxcar_glrt");
         const auto chunk0 = file.getGroup("chunks").getGroup("chunk_0000");
         REQUIRE(chunk0.hasAttribute("profile_boxcar_s0"));

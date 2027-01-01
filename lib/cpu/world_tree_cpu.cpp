@@ -55,7 +55,8 @@ template <SupportedFoldType FoldType>
 WorldTree<FoldType>::WorldTree(SizeType capacity,
                                SizeType nparams,
                                SizeType nbins,
-                               SizeType max_batch_size)
+                               SizeType max_batch_size,
+                               std::span<FoldType> shared_folds)
     : m_capacity(capacity),
       m_nparams(nparams),
       m_nbins(nbins),
@@ -63,7 +64,9 @@ WorldTree<FoldType>::WorldTree(SizeType capacity,
       m_leaves_stride((nparams + 2) * kParamStride),
       m_folds_stride(2 * nbins),
       m_leaves(m_capacity * m_leaves_stride, 0.0),
-      m_folds(m_capacity * m_folds_stride, FoldType{}),
+      m_owned_folds(shared_folds.empty() ? m_capacity * m_folds_stride : 0,
+                    FoldType{}),
+      m_folds(shared_folds.empty() ? std::span(m_owned_folds) : shared_folds),
       m_scores(m_capacity, 0.0F),
       m_scores_ep(m_capacity, 0.0F),
       m_scratch_scores((m_capacity + max_batch_size), 0.0F),
@@ -79,6 +82,8 @@ WorldTree<FoldType>::WorldTree(SizeType capacity,
     error_check::check_greater(
         m_max_batch_size, 0,
         "WorldTree: max_batch_size must be greater than 0");
+    error_check::check_equal(m_folds.size(), m_capacity * m_folds_stride,
+                             "WorldTree: shared folds have the wrong size");
 }
 
 // Size and getters
@@ -186,7 +191,7 @@ CircularView<FoldType> WorldTree<FoldType>::get_folds_circular_view() noexcept {
 template <SupportedFoldType FoldType>
 CircularView<const FoldType>
 WorldTree<FoldType>::get_folds_circular_view() const noexcept {
-    return get_active_regions(std::span(m_folds), m_folds_stride);
+    return get_active_regions(get_folds(), m_folds_stride);
 }
 
 template <SupportedFoldType FoldType>

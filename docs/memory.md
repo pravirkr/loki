@@ -82,9 +82,9 @@ a noise evaluation; at most 2^17 signal and 2^15 noise trials, at least 2^13 and
 [performance.md](performance.md) for measured design timings and leaf counts).
 
 A chunk is sized from its own design's final noise evaluation: see [Planning](#planning). A
-chunk that does not fit first prunes its seeds in slices, then narrows; on
-CUDA the planner also lowers the parent batch where that forecasts a faster
-search, or when the minimum chunk cannot fit at all (see
+chunk that does not fit first prunes its seeds in slices, then narrows. The
+planner lowers the parent batch when the minimum chunk cannot fit at all and,
+on CUDA, where that forecasts a faster search (see
 [Seed slices](#seed-slices)). If even that cannot fit, planning fails with a
 required-memory diagnostic.
 
@@ -96,7 +96,7 @@ the group's maxima, and frees them before the next group. The peak of the sweep
 is the worst group:
 
 ```text
-peak = n_workers * thread_bytes(group) + shared_bytes + input_bytes
+peak = n_workers * thread_bytes(group) - shared_trees + shared_bytes + input_bytes
 ```
 
 | Term | Contents | Lifetime |
@@ -104,6 +104,11 @@ peak = n_workers * thread_bytes(group) + shared_bytes + input_bytes
 | `thread_bytes` | `ep_workspace_bytes` (world tree, prune and branch scratch, FFA seeds) + `ep_harvest_bytes` + `ep_late_archive_bytes`, on the CPU the final leaves a run holds between its seed slices (see Seed slices), and with a `boxcar_wlse_*` score mode and active RFI control the raw `M_max` of one branched batch (`batch_size * branch_max` floats). The pruning functors score in tiles of 16 leaves and hold no batch-sized scoring scratch | one group |
 | `shared_bytes` | FFA workspace fold buffer and coordinates + output fold buffer, sized from the global maxima of `buffer_size` and `coord_size` | whole sweep |
 | `input_bytes` | `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
+
+The internal FFA buffer is idle while a chunk is pruned, so a sweep keeps the
+tree folds of its first workers in it, as many whole trees as fit
+(`ep_n_shared_trees`). `shared_trees` are the bytes this saves: 7-30 % of the
+peak of plans with 4 to 16 workers.
 
 The formulas are in `ep_memory.hpp`; every term mirrors an allocation, and the
 tests in `tests/cpp/internal/ep_memory_t.cpp` compare them with the real
@@ -237,7 +242,7 @@ Differences from the CPU policy:
   A cached `branch_max` is trusted on load: every input of the forecast is
   part of the cache key, and a forecast change bumps the cache
   version (replaying the forecast on every load cost ~0.4 s). If a
-  minimum-width CUDA chunk cannot fit (after the group
+  minimum-width chunk cannot fit (after the group
   `branch_max` replan in [Width search](#width-search)), planning retries with
   successively halved batches, down to one parent. It never reduces forecast capacity
   to force a fit. The plan cache records the chosen batch of each chunk. On the GPU, a run that overflows the
