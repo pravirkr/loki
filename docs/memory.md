@@ -269,7 +269,7 @@ the brute-fold tables are already allocated).
 `FFAFreqSweep` on CUDA never stores the final fold. The last two levels
 (one when the plan has only two) are merged on chip and scored in the same
 kernel (`lib/cuda/ffa_score_cuda.cu`; Fourier folds add an on-chip inverse
-FFT for any `nbins` up to 1024, `ffa_score_fourier_impl.cuh` and
+FFT, `ffa_score_fourier_impl.cuh` and
 `ffa_mixed_fft.cuh`; see `docs/fft.md`). Accel searches also resolve the
 final level's coordinates on the fly instead of storing them. The plan is
 fitted to `max_process_memory_gb` less the reserve
@@ -284,11 +284,13 @@ and the planner models what the fused path allocates (`planner_memory.hpp`):
 | brute fold | the first sample of every phase bin, `nfreqs * gpu_brute_row_len` `uint32_t` |
 | inputs | `ts_e`, `ts_v` |
 
-A chunk the fused path cannot take (more than `kGpuFusedMaxWidths = 64` widths,
-a single level, or a Fourier `nbins` above 1024) is planned and run unfused,
-with full buffers and an uncapped scratch. The FFT tables (one per
-`nbins`, at most about 5100 complex values each) are uploaded once
-per sweep and covered by the reserve. A fused chunk whose passing (profile, width) pairs exceed the scratch
+A chunk the fused path cannot take (a single level, or the double boxcar with
+more than `kGpuFusedMaxWidths = 64` widths) is planned and run unfused,
+with full buffers and an uncapped scratch. Profiles of more bins than fit in
+shared memory are merged and scored through the free fold buffer instead. The
+FFT tables (one per `nbins`, at most about 10000 complex values each) are
+uploaded once per sweep and covered by the reserve, like the buffer and work
+area of cuFFT for profiles of more than 4096 bins (odd: 2048). A fused chunk whose passing (profile, width) pairs exceed the scratch
 slot drops the excess, counts it, and is scored again after the sweep in
 profile ranges that fit. The signed fold-stride index limit no longer applies
 to fused chunks (the final fold is never indexed). The brute-fold tables are

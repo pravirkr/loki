@@ -144,7 +144,8 @@ __global__ __launch_bounds__(kThreads) void kernel_ep_shift_add_score_c2c(
                    });
     }
     __syncthreads();
-    detail::mixed_inverse(fft, buf, rows, pitch, scale, nprof, tid, s_mean);
+    detail::mixed_inverse<kThreads>(fft, buf, rows, pitch, scale, nprof, tid,
+                                    s_mean);
     // The scorers read rows of every leaf.
     __syncthreads();
 

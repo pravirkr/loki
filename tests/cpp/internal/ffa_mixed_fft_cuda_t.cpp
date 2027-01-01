@@ -24,23 +24,24 @@ using namespace loki::core::detail; // NOLINT(google-build-using-namespace)
 
 namespace {
 
-__global__ __launch_bounds__(kMixedThreads) void kernel_inverse(
+template <uint32_t T>
+__global__ __launch_bounds__(T) void kernel_inverse(
     MixedFFT f, const float2* __restrict__ spectra, float* __restrict__ out) {
     extern __shared__ __align__(16) unsigned char smem[]; // NOLINT
     auto* buf            = reinterpret_cast<float2*>(smem);
     auto* rows           = reinterpret_cast<float*>(smem);
     const uint32_t nf    = (f.n / 2) + 1;
     const uint32_t pitch = f.n | 1U;
-    for (uint32_t t = threadIdx.x; t < f.fit * nf; t += kMixedThreads) {
+    for (uint32_t t = threadIdx.x; t < f.fit * nf; t += T) {
         const uint32_t q = t / nf;
         const uint32_t k = t % nf;
         const float2* x  = spectra + (q * 2 * nf);
         mixed_put(f, buf + (q * f.size), k, x[k], x[nf + k]);
     }
     __syncthreads();
-    mixed_inverse(f, buf, rows, pitch, 1.0F, f.fit, threadIdx.x);
+    mixed_inverse<T>(f, buf, rows, pitch, 1.0F, f.fit, threadIdx.x);
     __syncthreads();
-    for (uint32_t t = threadIdx.x; t < f.fit * 2 * f.n; t += kMixedThreads) {
+    for (uint32_t t = threadIdx.x; t < f.fit * 2 * f.n; t += T) {
         out[t] = rows[((t / f.n) * pitch) + (t % f.n)];
     }
 }
@@ -58,9 +59,9 @@ TEST_CASE("The inverse FFT of the fused FFA kernels matches a DFT in double",
     std::normal_distribution<float> normal(0.0F, 1000.0F);
     // Every radix, one to three passes, and Bluestein's algorithm.
     for (const uint32_t n :
-         {2U,   3U,   4U,   5U,   6U,   7U,   8U,    9U,   10U,
-          11U,  12U,  13U,  14U,  15U,  16U,  17U,   48U,  54U,
-          121U, 182U, 243U, 365U, 500U, 547U, 1000U, 1024U}) {
+         {2U,   3U,   4U,   5U,   6U,    7U,    8U,    9U,    10U,  11U,
+          12U,  13U,  14U,  15U,  16U,   17U,   48U,   54U,   121U, 182U,
+          243U, 365U, 500U, 547U, 1000U, 1024U, 1500U, 2039U, 4096U}) {
         MixedFFT f       = make_mixed_fft(n);
         const auto table = loki::core::ffa_fourier_fft_table(n);
         const thrust::device_vector<loki::ComplexTypeCUDA> table_d(
@@ -78,10 +79,12 @@ TEST_CASE("The inverse FFT of the fused FFA kernels matches a DFT in double",
         const thrust::device_vector<float2> spectra_d(spectra.begin(),
                                                       spectra.end());
         thrust::device_vector<float> out_d(std::size_t{2} * f.fit * n);
-        const auto kernel = kernel_inverse;
+        const auto kernel = f.threads == kMixedThreads
+                                ? kernel_inverse<kMixedThreads>
+                                : kernel_inverse<kMixedThreadsMany>;
         const auto smem   = static_cast<int>(f.fit * f.size * sizeof(float2));
         loki::cuda_utils::set_kernel_dynamic_smem(kernel, smem);
-        kernel<<<1, kMixedThreads, smem>>>(
+        kernel<<<1, f.threads, smem>>>(
             f, thrust::raw_pointer_cast(spectra_d.data()),
             thrust::raw_pointer_cast(out_d.data()));
         loki::cuda_utils::check_last_cuda_error("kernel_inverse failed");

@@ -275,6 +275,10 @@ void check_final_score(SizeType nbins,
         .counter    = counter.data(),
         .score_mode = mode,
         .double_c2  = double_c2};
+    // Used where the rows do not fit in shared memory: 3 profiles at a time.
+    thrust::device_vector<float> scratch_d(3 * stride);
+    args.scratch           = thrust::raw_pointer_cast(scratch_d.data());
+    args.scratch_bytes     = scratch_d.size() * sizeof(float);
     const auto score_fused = [&] {
         if (freq_only) {
             loki::core::ffa_freq_final_score_cuda(
@@ -394,9 +398,14 @@ void check_final_score_fourier(SizeType nbins,
     thrust::device_vector<float> scores_d(nscores);
     thrust::device_vector<uint32_t> indices_d(nscores);
     counter.reset(stream);
-    const auto table = loki::core::ffa_fourier_fft_table(nbins);
+    const bool on_chip = loki::core::ffa_final_score_fourier_supported(nbins);
+    const auto table   = on_chip ? loki::core::ffa_fourier_fft_table(nbins)
+                                 : std::vector<loki::ComplexTypeCUDA>{};
     const thrust::device_vector<loki::ComplexTypeCUDA> table_d(table.begin(),
                                                                table.end());
+    // Without a transform on chip: batches of 3 profiles in device memory.
+    thrust::device_vector<loki::ComplexTypeCUDA> scratch_d(6 * stride);
+    loki::math::GpuFFTManager fft(0);
     loki::core::FFAFinalScoreArgs args{
         .widths     = thrust::raw_pointer_cast(widths_d.data()),
         .nwidths    = static_cast<uint32_t>(widths.size()),
@@ -408,6 +417,9 @@ void check_final_score_fourier(SizeType nbins,
         .score_mode = mode,
         .double_c2  = double_c2};
     args.fft_table         = thrust::raw_pointer_cast(table_d.data());
+    args.scratch           = thrust::raw_pointer_cast(scratch_d.data());
+    args.scratch_bytes     = scratch_d.size() * sizeof(loki::ComplexTypeCUDA);
+    args.fft               = &fft;
     const auto score_fused = [&] {
         if (freq_only) {
             loki::core::ffa_freq_final_score_fourier_cuda(
@@ -479,7 +491,7 @@ TEST_CASE("Fused final FFA level and score match the unfused path bit for bit",
                           1.0F / static_cast<float>(nbins), freq_only, 2);
     }
     SECTION("warp regime (larger nbins, or few profiles)") {
-        const SizeType nbins = GENERATE(50, 64, 128, 256, 1024);
+        const SizeType nbins = GENERATE(50, 64, 128, 256, 1024, 7000);
         // Every width bucket of the warp scorer's multi-value reduction.
         const SizeType nwidth = GENERATE(6, 14, 20, 30);
         const auto widths     = geometric_widths(nbins, nwidth);
@@ -532,7 +544,7 @@ TEST_CASE("Fused Fourier final level and score match cuFFT C2R scoring",
     // Direct transforms and Bluestein.
     const SizeType nbins =
         GENERATE(32, 64, 128, 256, 512, 1024, 7, 16, 25, 50, 63, 100, 129, 200,
-                 333, 400, 800, 1000, 1023);
+                 333, 400, 800, 1000, 1023, 1999, 2048, 3001, 4096);
     const bool freq_only = GENERATE(false, true);
     const auto widths    = geometric_widths(nbins, 10);
     // Few profiles (warp regime) and, for nbins <= 64, >= 2^16 (thread);
@@ -823,7 +835,7 @@ TEST_CASE("The bound of the parents keeps every hit", "[ffa][cuda][score]") {
     }
     const loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
     check_parent_bound<float>(50);
-    for (const SizeType nbins : {16, 64, 96, 243, 256}) {
+    for (const SizeType nbins : {8, 16, 64, 96, 243, 256}) {
         check_parent_bound<loki::ComplexTypeCUDA>(nbins);
     }
     check_parent_bound<float>(50, 0.5F);

@@ -241,7 +241,7 @@ __global__ __launch_bounds__(kSerialProfiles) void kernel_final_score_serial(
     if constexpr (kDouble) {
         score_ev_double_glrt_serial_ffa(
             s_warp + (lane_id * pitch), s_v_warp + (lane_id * pitch), 1.0F,
-            static_cast<int>(nbins), s_wc, my_coord * args.nwidths, args,
+            static_cast<int>(nbins), s_wc, score_base(my_coord, args), args,
             eta_floor);
     } else if (!gate.on ||
                gate_lane(s_warp + (lane_id * pitch),
@@ -249,7 +249,7 @@ __global__ __launch_bounds__(kSerialProfiles) void kernel_final_score_serial(
         score_ev_serial<NW>(s_warp + (lane_id * pitch),
                             s_v_warp + (lane_id * pitch), 1.0F,
                             static_cast<int>(nbins), s_wc,
-                            my_coord * args.nwidths, args, eta_floor);
+                            score_base(my_coord, args), args, eta_floor);
     }
 }
 
@@ -285,17 +285,79 @@ __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
         score_ev_double_glrt_warp_ffa(
             s_e + (warp_id * nbins), s_v + (warp_id * nbins), args.fold_scale,
             static_cast<int>(nbins), s_wc,
-            tile_order(p0 + warp_id, args) * args.nwidths, args, lane_id,
+            score_base(tile_order(p0 + warp_id, args), args), args, lane_id,
             eta_floor);
     } else if (!gate.on ||
                gate_warp(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
                          nbins, lane_id, gate)) {
         score_ev_warp<NW>(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
                           args.fold_scale, static_cast<int>(nbins), s_wc,
-                          tile_order(p0 + warp_id, args) * args.nwidths, args,
-                          lane_id, eta_floor);
+                          score_base(tile_order(p0 + warp_id, args), args),
+                          args, lane_id, eta_floor);
     }
 }
+
+// Merges profiles into rows of device memory, a warp each.
+template <class Src>
+__global__ void kernel_final_rows(const float* __restrict__ fold_in,
+                                  Src src,
+                                  uint32_t begin,
+                                  uint32_t nprof,
+                                  uint32_t nbins,
+                                  FFAFinalScoreArgs args,
+                                  float* __restrict__ rows) {
+    const uint32_t p =
+        (blockIdx.x * (blockDim.x / kWarpSize)) + (threadIdx.x / kWarpSize);
+    if (p >= nprof) {
+        return;
+    }
+    const typename Src::Rows r = src.get(tile_order(begin + p, args), nbins);
+    float* e                   = rows + (static_cast<size_t>(p) * 2 * nbins);
+    for (uint32_t i = threadIdx.x % kWarpSize; i < nbins; i += kWarpSize) {
+        src.eval(fold_in, r, i, nbins, e[i], e[nbins + i]);
+    }
+}
+
+// kernel_final_score_warp for merged rows in device memory.
+template <bool kDouble>
+__global__ void kernel_score_rows(float* __restrict__ rows,
+                                  uint32_t begin,
+                                  uint32_t nprof,
+                                  uint32_t nbins,
+                                  FFAFinalScoreArgs args,
+                                  float eta_floor,
+                                  GateParams gate) {
+    __shared__ WidthConsts s_wc;
+    load_width_consts(args, static_cast<int>(nbins), s_wc);
+    __syncthreads();
+    const uint32_t p =
+        (blockIdx.x * (blockDim.x / kWarpSize)) + (threadIdx.x / kWarpSize);
+    if (p >= nprof) {
+        return;
+    }
+    const auto lane     = static_cast<int>(threadIdx.x % kWarpSize);
+    const uint32_t base = score_base(tile_order(begin + p, args), args);
+    float* e            = rows + (static_cast<size_t>(p) * 2 * nbins);
+    float* v            = e + nbins;
+    if constexpr (kDouble) {
+        score_ev_double_glrt_warp_ffa(e, v, args.fold_scale,
+                                      static_cast<int>(nbins), s_wc, base, args,
+                                      lane, eta_floor);
+    } else if (!gate.on || gate_warp(e, v, nbins, lane, gate)) {
+        score_ev_warp<8>(e, v, args.fold_scale, static_cast<int>(nbins), s_wc,
+                         base, args, lane, eta_floor);
+    }
+}
+
+// Shared memory of a profile, and that of a block next to the width table:
+// every architecture has 48 KiB.
+constexpr SizeType row_bytes(SizeType nbins) {
+    return 2 * nbins * sizeof(float);
+}
+constexpr SizeType kRowsBudget = (48U * 1024U) - sizeof(WidthConsts);
+
+// Blocks of 4 profiles.
+constexpr uint32_t kRowsBlock = 4 * kWarpSize;
 
 template <class Src, uint32_t NW, bool kDouble = false>
 void launch_final_score_nw(const float* fold_in,
@@ -333,10 +395,23 @@ void launch_final_score_nw(const float* fold_in,
     }
     // As many warps (profiles) per block as fit 48 KiB with the static
     // width table, at most 8.
-    const SizeType per_profile = 2 * nbins * sizeof(float);
-    const SizeType budget      = (48U * 1024U) - sizeof(WidthConsts);
-    const SizeType nwarps = std::clamp<SizeType>(budget / per_profile, 1, 8);
-    const SizeType smem   = nwarps * per_profile;
+    const SizeType per_profile = row_bytes(nbins);
+    if (!ffa_final_score_time_on_chip(nbins)) {
+        ffa_score_through_rows(
+            end, nbins, per_profile, args, stream,
+            [&](SizeType begin, SizeType count, float* rows) {
+                kernel_final_rows<Src>
+                    <<<(count + 3) / 4, kRowsBlock, 0, stream>>>(
+                        fold_in, src, static_cast<uint32_t>(begin),
+                        static_cast<uint32_t>(count), nb, args, rows);
+                cuda_utils::check_last_cuda_error(
+                    "kernel_final_rows launch failed");
+            });
+        return;
+    }
+    const SizeType nwarps =
+        std::clamp<SizeType>(kRowsBudget / per_profile, 1, 8);
+    const SizeType smem = nwarps * per_profile;
     const dim3 grid((nrange + nwarps - 1) / nwarps);
     const dim3 block(static_cast<uint32_t>(nwarps * kWarpSize));
     cuda_utils::check_kernel_launch_params(grid, block, smem);
@@ -437,6 +512,28 @@ void dispatch_final_score(const float* fold_in,
 }
 
 } // namespace
+
+bool ffa_final_score_time_on_chip(SizeType nbins) noexcept {
+    return row_bytes(nbins) <= kRowsBudget;
+}
+
+void ffa_score_rows_cuda(float* rows,
+                         SizeType begin,
+                         SizeType nprofiles,
+                         SizeType nbins,
+                         const FFAFinalScoreArgs& args,
+                         cudaStream_t stream) {
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
+    const bool two =
+        args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    const auto nb = static_cast<uint32_t>(nbins);
+    const auto kernel =
+        two ? kernel_score_rows<true> : kernel_score_rows<false>;
+    kernel<<<(nprofiles + 3) / 4, kRowsBlock, 0, stream>>>(
+        rows, static_cast<uint32_t>(begin), static_cast<uint32_t>(nprofiles),
+        nb, args, kEtaFloor, gate_params(args, args.fold_scale, nb, kEtaFloor));
+    cuda_utils::check_last_cuda_error("kernel_score_rows launch failed");
+}
 
 void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           coord::FFACoordDPtrs coords_final,

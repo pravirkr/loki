@@ -257,3 +257,49 @@ TEST_CASE("A chunk with one acceleration trial scores the same band on CUDA",
     CHECK(gpu.first == Approx(cpu.first).epsilon(1.0e-9));
     CHECK(gpu.second == Approx(cpu.second).epsilon(1.0e-9));
 }
+
+TEST_CASE("CUDA finds the hits of the CPU with many bins and widths",
+          "[ffa_sweep][cuda]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    // Profiles that do not fit in the shared memory of a block, and more boxcar
+    // widths than a launch of the scorer takes.
+    constexpr SizeType kNsamps = 1U << 17U;
+    const std::vector<ParamLimit> limits{{.min = -3000.0, .max = 3000.0},
+                                         {.min = 1.9, .max = 2.0}};
+    std::mt19937 rng(5);
+    std::normal_distribution<float> noise(0.0F, 1.0F);
+    std::vector<float> ts_e(kNsamps);
+    const std::vector<float> ts_v(kNsamps, 1.0F);
+    std::ranges::generate(ts_e, [&] { return noise(rng); });
+
+    const loki::test::TempDir outdir("loki-ffa-many-bins");
+    const auto run = [&](Exec exec, const std::string& prefix) {
+        const PulsarSearchConfig cfg(
+            kNsamps, /*tsamp=*/1.0e-4, /*nbins=*/3001, /*eta=*/20.0, limits,
+            /*ducy_max=*/0.5, /*wtsp=*/1.05, /*use_fourier=*/true,
+            /*nthreads=*/1, /*max_process_memory_gb=*/4.0,
+            /*region_growth_factor=*/1.5, /*nbins_max=*/3001,
+            /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/std::nullopt,
+            /*nsegments=*/std::nullopt, /*snr_min=*/3.5,
+            /*max_passing_candidates=*/1U << 20U);
+        REQUIRE(cfg.get_n_scoring_widths() > 64);
+        FFAFreqSweep sweep(cfg, /*show_progress=*/false, exec);
+        sweep.execute(ts_e, ts_v, outdir.path(), prefix);
+        const HighFive::File file(
+            (outdir / (prefix + "_ffa_results.h5")).string(),
+            HighFive::File::ReadOnly);
+        std::vector<float> snr;
+        file.getDataSet("detections/snr").read(snr);
+        std::ranges::sort(snr);
+        return snr;
+    };
+    const auto cpu = run(Exec::cpu(1), "cpu");
+    const auto gpu = run(Exec::cuda(0), "gpu");
+    REQUIRE_FALSE(cpu.empty());
+    REQUIRE(gpu.size() == cpu.size());
+    for (SizeType i = 0; i < cpu.size(); ++i) {
+        REQUIRE(gpu[i] == Approx(cpu[i]).epsilon(1.0e-4));
+    }
+}

@@ -29,12 +29,21 @@
 #include "lib/cuda/ffa_mixed_fft.cuh"
 #include "lib/cuda/taylor_ffa_cuda.cuh"
 #include "lib/cuda/types_cuda.cuh"
+#include "lib/detail/error_check.hpp"
+
+namespace loki::math {
+class GpuFFTManager;
+} // namespace loki::math
 
 namespace loki::core {
 
 struct FFAFinalScoreArgs {
     const uint32_t* widths{nullptr};
     uint32_t nwidths{0};
+    // With widths a part of those of the search (a launch takes up to 64): the
+    // index of the first and their number in the search (0: nwidths).
+    uint32_t width_first{0};
+    uint32_t width_stride{0};
     // Lossless first pass (kadane_gate_device.cuh) in front of the boxcar
     // scorer: the same output, faster where few profiles pass. Not used for
     // the double boxcar and for thresholds below 1.
@@ -78,14 +87,57 @@ struct FFAFinalScoreArgs {
     // Final profiles to score (FFAParentBound), or null for all of them in
     // traversal order; the profile range counts entries of this list.
     const uint32_t* survivors{nullptr};
+    // Device memory for profiles of more bins than fit in shared memory (at
+    // least one: its rows, for Fourier folds also their spectra), and the
+    // transforms for those.
+    void* scratch{nullptr};
+    SizeType scratch_bytes{0};
+    math::GpuFFTManager* fft{nullptr};
 };
 
 /// Number of score indices: those of the whole grid, not only of the columns
 /// that are scored. Hits hold them in 32 bits.
 [[nodiscard]] inline SizeType final_score_indices(SizeType ncoords,
                                                   const FFAFinalScoreArgs& a) {
-    const SizeType cols = a.col_stride != 0 ? a.col_stride : a.grid_cols;
-    return std::max(ncoords, a.grid_rows * cols) * a.nwidths;
+    const SizeType cols    = a.col_stride != 0 ? a.col_stride : a.grid_cols;
+    const SizeType nwidths = a.width_stride != 0 ? a.width_stride : a.nwidths;
+    return std::max(ncoords, a.grid_rows * cols) * nwidths;
+}
+
+/// Whether the rows of a time-domain profile of @p nbins fit in the shared
+/// memory of a block of the fused scorer.
+[[nodiscard]] bool ffa_final_score_time_on_chip(SizeType nbins) noexcept;
+
+/// Scores rows [nprofiles][e, v][nbins] in device memory, which it
+/// overwrites: the final profiles from position @p begin on.
+void ffa_score_rows_cuda(float* rows,
+                         SizeType begin,
+                         SizeType nprofiles,
+                         SizeType nbins,
+                         const FFAFinalScoreArgs& args,
+                         cudaStream_t stream);
+
+/**
+ * @brief The final profiles up to @p end that do not fit in shared memory:
+ * @p fill(begin, count, rows) writes the rows of as many as args.scratch
+ * holds with @p profile_bytes each, then they are scored.
+ */
+template <class Fill>
+void ffa_score_through_rows(SizeType end,
+                            SizeType nbins,
+                            SizeType profile_bytes,
+                            const FFAFinalScoreArgs& args,
+                            cudaStream_t stream,
+                            const Fill& fill) {
+    const SizeType batch = args.scratch_bytes / profile_bytes;
+    error_check::check_greater(batch, SizeType{0},
+                               "ffa_final_score: no room for a profile");
+    auto* rows = static_cast<float*>(args.scratch);
+    for (SizeType p = args.profile_begin; p < end; p += batch) {
+        const SizeType count = std::min(batch, end - p);
+        fill(p, count, rows);
+        ffa_score_rows_cuda(rows, p, count, nbins, args, stream);
+    }
 }
 
 /**
@@ -133,13 +185,14 @@ void ffa_freq_final_score_cuda(const float* __restrict__ fold_in,
                                const FFAFinalScoreArgs& args,
                                cudaStream_t stream);
 
-/// Whether the fused Fourier final level (on-chip inverse FFT, every
-/// architecture) handles @p nbins: any nbins in [2, 1024].
+/// Whether the inverse FFT of the fused Fourier final level runs on chip (every
+/// architecture): any nbins in [2, 2048], and above some up to 4096, such as
+/// 4096. Others go through device memory (args.scratch).
 [[nodiscard]] bool ffa_final_score_fourier_supported(SizeType nbins) noexcept;
 
 /**
  * @brief Table of the inverse FFT of the fused FFA scorer and of the parent
- * bound (ffa_mixed_fft.cuh) for @p nbins = n in [2, 1024], built in double.
+ * bound (ffa_mixed_fft.cuh) for @p nbins = n that has one, built in double.
  *
  * Layout: the roots exp(-2 pi i k / m), k < m. If the length m of the
  * transform is not n (Bluestein's algorithm), the chirp c[j] =

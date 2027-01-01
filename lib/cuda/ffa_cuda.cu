@@ -60,9 +60,6 @@ public:
           m_workspace_ptr(&m_workspace_storage),
           m_fft_storage(std::in_place, device_id),
           m_fft_ptr(&*m_fft_storage) {
-        if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-            math::check_gpu_fourier_nbins(m_cfg.get_nbins(), "FFA (CUDA)");
-        }
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         m_workspace_storage =
             memory::FFAWorkspaceCUDA<FoldTypeCUDA>(m_ffa_plan);
@@ -87,9 +84,6 @@ public:
           m_workspace_ptr(&workspace),
           m_fft_ptr(&fft_manager),
           m_band(band) {
-        if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-            math::check_gpu_fourier_nbins(m_cfg.get_nbins(), "FFA (CUDA)");
-        }
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         m_buffer_size = m_ffa_plan.get_buffer_size();
         if (m_band) {
@@ -442,8 +436,13 @@ public:
                            "FFACudaCore::score_final: execute_score first");
         auto& ws = get_workspace();
         if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-            args.fft_table = ws.fft_table(m_cfg.get_nbins());
+            if (core::ffa_final_score_fourier_supported(m_cfg.get_nbins())) {
+                args.fft_table = ws.fft_table(m_cfg.get_nbins());
+            }
         }
+        args.scratch              = m_score_free;
+        args.scratch_bytes        = m_buffer_size * sizeof(DeviceFoldT);
+        args.fft                  = &get_fft();
         const DeviceFoldT* in_ptr = m_score_parent;
         const SizeType last       = m_ffa_plan.get_n_levels() - 1;
         const auto ncoords        = m_ffa_plan.get_ncoords();
@@ -492,8 +491,22 @@ public:
         launch_final(args, stream);
     }
 
-    void launch_final(const core::FFAFinalScoreArgs& args,
-                      cudaStream_t stream) {
+    // Scores the profiles of @p all, up to kGpuFusedMaxWidths widths a launch.
+    void launch_final(const core::FFAFinalScoreArgs& all, cudaStream_t stream) {
+        constexpr auto kMost =
+            static_cast<uint32_t>(algorithms::detail::kGpuFusedMaxWidths);
+        core::FFAFinalScoreArgs args = all;
+        args.width_stride            = all.nwidths;
+        for (uint32_t iw = 0; iw < all.nwidths; iw += kMost) {
+            args.widths      = all.widths + iw;
+            args.nwidths     = std::min(kMost, all.nwidths - iw);
+            args.width_first = iw;
+            launch_final_widths(args, stream);
+        }
+    }
+
+    void launch_final_widths(const core::FFAFinalScoreArgs& args,
+                             cudaStream_t stream) {
         if (args.profile_end == 0) {
             return;
         }

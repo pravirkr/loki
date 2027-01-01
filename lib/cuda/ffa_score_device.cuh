@@ -248,6 +248,14 @@ __device__ __forceinline__ uint32_t tile_order(uint32_t s,
     return (a * stride) + args.col_first + f;
 }
 
+/// Score index of the first width of a launch for final coordinate @p icoord.
+__device__ __forceinline__ uint32_t score_base(uint32_t icoord,
+                                               const FFAFinalScoreArgs& args) {
+    return (icoord *
+            (args.width_stride != 0 ? args.width_stride : args.nwidths)) +
+           args.width_first;
+}
+
 __device__ __forceinline__ void
 emit(const FFAFinalScoreArgs& args, uint32_t index, float snr) {
     if (snr >= args.threshold) {

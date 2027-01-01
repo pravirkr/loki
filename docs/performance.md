@@ -2518,6 +2518,13 @@ searches the grid covers the band three times.
   Search C at 12 GB: 66 chunks instead of 87, same time (4.2 s). The CPU gains
   5-10 % on simulated searches: fewer coordinates are resolved. Planning D takes
   1.9 instead of 0.9 s.
+- **More than 1024 bins** (2027-01-01). The Fourier domain merges four segments
+  at once there too, which changes the trials on both backends. Injections at
+  1536 and 2048 bins, 2^22 samples of 128 us (537 s), |a| <= 20 m/s^2,
+  threshold 7: 257 of 288 weak pulsars found before and after (2 lost, 2
+  gained), 144 of 144 at S/N 16, with the mean S/N equal within 0.1 %. A sweep
+  on a shared GPU takes 21 -> 6 s at 1536 bins and 23 -> 8 s at 2048, in 21 and
+  19 chunks instead of 123 and 179.
 - **Uploads.** The tables of a chunk go through pinned memory also where they
   exceed the first 64 KiB. In B that leaves 23 uploads from pageable memory
   instead of 510, but the 510 took 2.6 ms in all: no gain in time.

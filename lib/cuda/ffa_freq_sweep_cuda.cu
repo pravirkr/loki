@@ -88,8 +88,6 @@ public:
             std::vector<SizeType> n_reals;
             n_reals.reserve(cfgs.size());
             for (const auto& cfg : cfgs) {
-                math::check_gpu_fourier_nbins(cfg.get_nbins(),
-                                              "FFAFreqSweep (CUDA)");
                 n_reals.push_back(cfg.get_nbins());
             }
             m_fft_manager.prepare_plans(n_reals);
@@ -126,10 +124,14 @@ public:
         // rescored); unfused chunks are planned to fit.
         m_copy_stream = cuda_utils::ScopedStream::create(m_device_id,
                                                          cudaStreamNonBlocking);
+        SizeType max_widths = 0;
+        for (const auto& widths : m_widths_u32) {
+            max_widths = std::max(max_widths, widths.size());
+        }
         for (auto& slot : m_slots) {
             slot.scores_d.resize(scratch_size);
             slot.indices_d.resize(scratch_size);
-            slot.widths_d.resize(algorithms::detail::kGpuFusedMaxWidths);
+            slot.widths_d.resize(max_widths);
             slot.done   = cuda_utils::create_event();
             slot.copied = cuda_utils::create_event();
         }
@@ -691,7 +693,7 @@ private:
             const SizeType n = m_passing_counter.value_sync(stream);
             timers["ffa"] += timer.stop();
             if (n > cap) {
-                // One profile has at most kGpuFusedMaxWidths pairs.
+                // One profile has at most a pair per width.
                 error_check::check_greater(
                     end - begin, SizeType{1},
                     "FfaFreqSweep: score scratch below one profile");

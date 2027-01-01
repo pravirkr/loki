@@ -1948,10 +1948,10 @@ private:
      *
      * Fusion processes tiles of 2^k adjacent brute-fold segments entirely in
      * a per-thread cache-resident scratch (see
-     * BruteFold::execute_fused_freq), saving the DRAM round trips of the first
-     * k merge levels. It is limited to the time-domain, frequency-only path;
-     * k is detail::cpu_fuse_levels (the planner counts its scratch), or the
-     * LOKI_FUSE_LEVELS benchmark override.
+     * core::brute_fold_ffa_fused_freq), saving the DRAM round trips of the
+     * first k merge levels. It is limited to the time-domain, frequency-only
+     * path; k is detail::cpu_fuse_levels (the planner counts its scratch), or
+     * the LOKI_FUSE_LEVELS benchmark override.
      *
      * @return 0 when fusion does not apply.
      */
@@ -1991,13 +1991,12 @@ private:
             for (SizeType j = 1; j <= fuse_levels; ++j) {
                 coords_levels[j] = ws.coords_freq.data() + ncoords_offsets[j];
             }
-            const SizeType nseg_out =
-                m_ffa_plan.get_fold_shapes_time()[0][0] >> fuse_levels;
-            const SizeType out_size =
-                nseg_out * ncoords[fuse_levels] * 2 * m_cfg.get_nbins();
-            m_the_bf->execute_fused_freq(
-                ts_e, ts_v, std::span<float>(level_out, out_size),
-                coords_levels, ncoords.first(fuse_levels + 1), fuse_levels);
+            core::brute_fold_ffa_fused_freq(
+                ts_e.data(), ts_v.data(), level_out, m_the_bf->runs().data(),
+                m_the_bf->run_offsets().data(), coords_levels.data(),
+                ncoords.data(), m_ffa_plan.get_fold_shapes_time()[0][0],
+                ncoords[0], m_ffa_plan.get_segment_lens()[0], m_cfg.get_nbins(),
+                fuse_levels, m_nthreads, ts_e.size());
             // Reported as brute-fold time: it covers the brute fold plus the
             // first `fuse_levels` merges.
             m_brutefold_time += timer.stop();

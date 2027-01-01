@@ -1,6 +1,7 @@
 #include "lib/cuda/fft_long_cuda.cuh"
 
 #include <algorithm>
+#include <cstddef>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -78,15 +79,21 @@ public:
 
     [[nodiscard]] cufftHandle get() const noexcept { return m_handle; }
 
-    /// Makes a single 1-D plan of @p type for length @p n; returns its work
-    /// area in bytes.
-    SizeType make(SizeType n, cufftType type) {
+    /// Makes a 1-D plan of @p type for length @p n; returns its work area in
+    /// bytes. With @p rows > 1: in place, rows 2 (n / 2 + 1) floats apart.
+    SizeType make(SizeType n, cufftType type, SizeType rows = 1) {
         check_cufft(cufftSetAutoAllocation(m_handle, 0),
                     "cufftSetAutoAllocation");
         auto len         = static_cast<long long>(n);
+        long long cplx   = (len / 2) + 1;
+        long long real   = 2 * cplx;
+        long long* in    = type == CUFFT_R2C ? &real : &cplx;
+        long long* out   = type == CUFFT_R2C ? &cplx : &real;
         std::size_t work = 0;
-        check_cufft(cufftMakePlanMany64(m_handle, 1, &len, nullptr, 1, 0,
-                                        nullptr, 1, 0, type, 1, &work),
+        check_cufft(cufftMakePlanMany64(m_handle, 1, &len,
+                                        rows > 1 ? in : nullptr, 1, *in,
+                                        rows > 1 ? out : nullptr, 1, *out, type,
+                                        static_cast<long long>(rows), &work),
                     fmt::format("cufftMakePlanMany64 (n = {})", n));
         return static_cast<SizeType>(work);
     }
@@ -113,6 +120,39 @@ __global__ void kernel_scale(float* __restrict__ x, SizeType n, float s) {
              (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
          i < n; i += stride) {
         x[i] = __fmul_rn(x[i], s);
+    }
+}
+
+/// Blocks of 256 threads that share @p n values, 32 per multiprocessor.
+unsigned int blocks_for(SizeType n) {
+    int dev = 0;
+    int sms = 1;
+    cuda_utils::check_cuda_call(cudaGetDevice(&dev));
+    cuda_utils::check_cuda_call(
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    return static_cast<unsigned int>(std::clamp<SizeType>(
+        (n + 255) / 256, 1, static_cast<SizeType>(32 * sms)));
+}
+
+// Copies rows of @p len floats, times @p scale. @p n: with half spectra of
+// that real length, the imaginary parts of DC and Nyquist become 0.
+__global__ void kernel_copy_rows(const float* __restrict__ in,
+                                 SizeType in_pitch,
+                                 float* __restrict__ out,
+                                 SizeType out_pitch,
+                                 SizeType len,
+                                 SizeType nrows,
+                                 SizeType n,
+                                 float s) {
+    const SizeType stride = static_cast<SizeType>(gridDim.x) * blockDim.x;
+    for (SizeType i =
+             (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         i < len * nrows; i += stride) {
+        const SizeType r         = i / len;
+        const SizeType j         = i - (r * len);
+        const bool zero          = n != 0 && (j == 1 || j == n + 1);
+        const float x            = in[(r * in_pitch) + j];
+        out[(r * out_pitch) + j] = zero ? 0.0F : __fmul_rn(x, s);
     }
 }
 
@@ -182,15 +222,7 @@ public:
                                  reinterpret_cast<cufftReal*>(x_d)),
                     "cufftExecC2R");
         const float s = 1.0F / static_cast<float>(m_n);
-        int dev       = 0;
-        int sms       = 1;
-        cuda_utils::check_cuda_call(cudaGetDevice(&dev));
-        cuda_utils::check_cuda_call(
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-        const SizeType blocks = std::clamp<SizeType>(
-            (m_n + 255) / 256, 1, static_cast<SizeType>(32 * sms));
-        kernel_scale<<<static_cast<unsigned int>(blocks), 256, 0, m_stream>>>(
-            x_d, m_n, s);
+        kernel_scale<<<blocks_for(m_n), 256, 0, m_stream>>>(x_d, m_n, s);
         cuda_utils::check_last_cuda_error("LongRealFFT: scale");
     }
 
@@ -234,6 +266,156 @@ void LongRealFFT::rfft(const float* x_d, ComplexTypeCUDA* spec_d) {
 
 void LongRealFFT::irfft(ComplexTypeCUDA* spec_d, float* x_d) {
     m_impl->irfft(spec_d, x_d);
+}
+
+class RowsRealFFT::Impl {
+public:
+    Impl(SizeType n, int device_id)
+        : m_n(n),
+          m_pitch(2 * ((n / 2) + 1)),
+          m_rows(
+              std::max<SizeType>(1, kBufferBytes / (m_pitch * sizeof(float)))),
+          m_device(device_id) {
+        const cuda_utils::CudaSetDeviceGuard guard(m_device);
+        try {
+            m_r2c.emplace();
+            m_c2r.emplace();
+            const SizeType work = std::max(m_r2c->make(n, CUFFT_R2C, m_rows),
+                                           m_c2r->make(n, CUFFT_C2R, m_rows));
+            const SizeType rows_bytes = m_rows * m_pitch * sizeof(float);
+            cuda_utils::check_cuda_call(
+                cudaMalloc(&m_work, rows_bytes + std::max<SizeType>(work, 1)),
+                "RowsRealFFT: work area allocation");
+            m_buf      = static_cast<float*>(m_work);
+            void* area = static_cast<std::byte*>(m_work) + rows_bytes;
+            check_cufft(cufftSetWorkArea(m_r2c->get(), area),
+                        "cufftSetWorkArea");
+            check_cufft(cufftSetWorkArea(m_c2r->get(), area),
+                        "cufftSetWorkArea");
+            m_last = cuda_utils::create_event();
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~Impl() {
+        cuda_utils::free_on_device(m_device, [this] { release(); });
+    }
+    Impl(const Impl&)            = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&)                 = delete;
+    Impl& operator=(Impl&&)      = delete;
+
+    void rfft(const float* real,
+              ComplexTypeCUDA* spec,
+              SizeType nrows,
+              cudaStream_t stream) {
+        run(*m_r2c, real, m_n, reinterpret_cast<float*>(spec), m_pitch, nrows,
+            1.0F, stream, [&] {
+                check_cufft(
+                    cufftExecR2C(m_r2c->get(), m_buf,
+                                 reinterpret_cast<cufftComplex*>(m_buf)),
+                    "cufftExecR2C");
+            });
+    }
+    void irfft(const ComplexTypeCUDA* spec,
+               float* real,
+               SizeType nrows,
+               float scale,
+               cudaStream_t stream) {
+        run(*m_c2r, reinterpret_cast<const float*>(spec), m_pitch, real, m_n,
+            nrows, scale, stream, [&] {
+                check_cufft(cufftExecC2R(m_c2r->get(),
+                                         reinterpret_cast<cufftComplex*>(m_buf),
+                                         m_buf),
+                            "cufftExecC2R");
+            });
+    }
+
+private:
+    static constexpr SizeType kBufferBytes = SizeType{8} << 20U;
+
+    /// Rows of @p in_len floats into the buffer, transformed by @p exec, and
+    /// out as rows of @p out_len.
+    template <class Exec>
+    void run(const Plan& plan,
+             const float* in,
+             SizeType in_len,
+             float* out,
+             SizeType out_len,
+             SizeType nrows,
+             float scale,
+             cudaStream_t stream,
+             const Exec& exec) {
+        const cuda_utils::CudaSetDeviceGuard guard(m_device);
+        cuda_utils::check_cuda_call(
+            cudaStreamWaitEvent(stream, m_last.get(), 0),
+            "RowsRealFFT: cudaStreamWaitEvent failed");
+        check_cufft(cufftSetStream(plan.get(), stream), "cufftSetStream");
+        const auto half = [&](SizeType len) { return len == m_n ? 0 : m_n; };
+        for (SizeType r = 0; r < nrows; r += m_rows) {
+            const SizeType count = std::min(m_rows, nrows - r);
+            kernel_copy_rows<<<blocks_for(count * in_len), 256, 0, stream>>>(
+                in + (r * in_len), in_len, m_buf, m_pitch, in_len, count,
+                half(in_len), 1.0F);
+            if (count < m_rows) { // the plan transforms them all
+                cuda_utils::check_cuda_call(
+                    cudaMemsetAsync(m_buf + (count * m_pitch), 0,
+                                    (m_rows - count) * m_pitch * sizeof(float),
+                                    stream),
+                    "RowsRealFFT: cudaMemsetAsync failed");
+            }
+            exec();
+            kernel_copy_rows<<<blocks_for(count * out_len), 256, 0, stream>>>(
+                m_buf, m_pitch, out + (r * out_len), out_len, out_len, count,
+                half(out_len), scale);
+        }
+        cuda_utils::check_last_cuda_error("RowsRealFFT: launch failed");
+        cuda_utils::check_cuda_call(cudaEventRecord(m_last.get(), stream),
+                                    "RowsRealFFT: cudaEventRecord failed");
+    }
+
+    void release() noexcept {
+        m_c2r.reset();
+        m_r2c.reset();
+        m_last.reset();
+        if (m_work != nullptr) {
+            cudaFree(m_work);
+            m_work = nullptr;
+        }
+    }
+
+    SizeType m_n;
+    SizeType m_pitch; // floats of a row in the buffer
+    SizeType m_rows;  // rows of a batch
+    int m_device;
+    std::optional<Plan> m_r2c;
+    std::optional<Plan> m_c2r;
+    void* m_work{nullptr}; // the buffer, then the work area of the plans
+    float* m_buf{nullptr};
+    cuda_utils::UniqueEvent m_last; // end of the last call
+};
+
+RowsRealFFT::RowsRealFFT(SizeType n, int device_id)
+    : m_impl(std::make_unique<Impl>(n, device_id)) {}
+
+RowsRealFFT::~RowsRealFFT()                                 = default;
+RowsRealFFT::RowsRealFFT(RowsRealFFT&&) noexcept            = default;
+RowsRealFFT& RowsRealFFT::operator=(RowsRealFFT&&) noexcept = default;
+
+void RowsRealFFT::rfft(const float* real,
+                       ComplexTypeCUDA* spec,
+                       SizeType nrows,
+                       cudaStream_t stream) {
+    m_impl->rfft(real, spec, nrows, stream);
+}
+
+void RowsRealFFT::irfft(const ComplexTypeCUDA* spec,
+                        float* real,
+                        SizeType nrows,
+                        float scale,
+                        cudaStream_t stream) {
+    m_impl->irfft(spec, real, nrows, scale, stream);
 }
 
 } // namespace loki::math

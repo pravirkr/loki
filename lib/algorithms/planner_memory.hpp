@@ -57,7 +57,8 @@ effective_memory_limit_gb(double max_process_memory_gb) noexcept {
     return ((turns + 3) * nbins) + 1;
 }
 
-/// Boxcar widths the fused GPU final-level scorers handle per launch.
+/// Boxcar widths the fused GPU final-level scorers handle per launch. A chunk
+/// with more takes several; only the double boxcar needs all in one.
 inline constexpr SizeType kGpuFusedMaxWidths = 64;
 
 /**
@@ -72,22 +73,16 @@ inline constexpr SizeType kGpuScoreScratchCap = SizeType{1} << 24U;
 
 /**
  * @brief Whether the GPU sweep scores this chunk with the fused final level
- * (the final fold is never stored). Time-domain folds take any nbins;
- * Fourier folds need nbins in [2, 1024] (on-chip inverse FFT).
+ * (the final fold is never stored): at any nbins, and with any number of
+ * widths but for the double boxcar.
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] bool
 gpu_fused_score_applies(const plans::FFAPlan<FoldType>& plan) {
     const auto& cfg = plan.get_config();
-    if (plan.get_n_levels() < 2 || plan.get_nsegments().back() != 1 ||
-        cfg.get_n_scoring_widths() > kGpuFusedMaxWidths) {
-        return false;
-    }
-    if constexpr (std::is_same_v<FoldType, ComplexType>) {
-        const SizeType nbins = cfg.get_nbins();
-        return nbins >= 2 && nbins <= 1024;
-    }
-    return true;
+    return plan.get_n_levels() >= 2 && plan.get_nsegments().back() == 1 &&
+           (cfg.get_score_mode() != detection::ScoreMode::kDoubleBoxcarGlrt ||
+            cfg.get_n_scoring_widths() <= kGpuFusedMaxWidths);
 }
 
 /**
@@ -372,7 +367,7 @@ inline constexpr SizeType kCpuFuseMaxLevels = 6;
 /**
  * @brief Merge levels a time-domain frequency-only FFA fuses into the brute
  * fold where its base segments are too long for the scratch of a cone band
- * (BruteFold::execute_fused_freq): the most, up to kCpuFuseMaxLevels, that
+ * (core::brute_fold_ffa_fused_freq): the most, up to kCpuFuseMaxLevels, that
  * keep a tile of 2^k segments per thread and each of whose two scratch tiles
  * fits kCpuFuseScratchBytes. 0 for other plans. The engine uses it (unless
  * LOKI_FUSE_LEVELS overrides) and the planner counts its prefix sums.

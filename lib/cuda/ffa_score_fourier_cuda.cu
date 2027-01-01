@@ -80,7 +80,7 @@ fft_forward(const std::vector<std::complex<double>>& x) {
 std::vector<ComplexTypeCUDA> ffa_fourier_fft_table(SizeType nbins) {
     if (!ffa_final_score_fourier_supported(nbins)) {
         throw std::invalid_argument(fmt::format(
-            "ffa_fourier_fft_table: nbins must be in [2, 1024], got {}",
+            "ffa_fourier_fft_table: no transform of {} bins fits on chip",
             nbins));
     }
     const auto f     = detail::make_mixed_fft(static_cast<uint32_t>(nbins));
@@ -134,11 +134,11 @@ bool ffa_fourier_needs_bluestein(SizeType nbins) noexcept {
 
 std::vector<ComplexTypeCUDA> ffa_fourier_bluestein_table(SizeType nbins) {
     // The fused scorers take nbins up to 1024, the batched GPU FFTs up to
-    // math::kGpuFFTMaxN (M up to 4096).
-    if (nbins < 2 || nbins > math::kGpuFFTMaxN) {
+    // math::kGpuFFTMaxChipN (M up to 4096).
+    if (nbins < 2 || nbins > math::kGpuFFTMaxChipN) {
         throw std::invalid_argument(
             fmt::format("ffa_fourier_bluestein_table: nbins must be in [2, {}]",
-                        math::kGpuFFTMaxN));
+                        math::kGpuFFTMaxChipN));
     }
     const SizeType n = nbins;
     const SizeType m = std::max<SizeType>(32, std::bit_ceil((2 * n) - 1));
@@ -171,7 +171,8 @@ std::vector<ComplexTypeCUDA> ffa_fourier_bluestein_table(SizeType nbins) {
 }
 
 bool ffa_final_score_fourier_supported(SizeType nbins) noexcept {
-    return nbins >= 2 && nbins <= 1024;
+    return nbins >= 2 && nbins <= 4096 &&
+           detail::make_mixed_fft(static_cast<uint32_t>(nbins)).m != 0;
 }
 
 void ffa_final_score_fourier_cuda(const ComplexTypeCUDA* __restrict__ fold_in,

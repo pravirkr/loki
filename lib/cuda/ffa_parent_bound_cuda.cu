@@ -18,8 +18,7 @@ namespace {
 
 using namespace detail; // NOLINT(google-build-using-namespace): device helpers
 
-constexpr uint32_t kThreads = kMixedThreads;
-constexpr float kUlp        = 0x1p-24F; // half an ulp of 1
+constexpr float kUlp = 0x1p-24F; // half an ulp of 1
 // Width ranges [1, L^(1/3)], [L^(1/3), L^(2/3)], [L^(2/3), L], one kappa each.
 constexpr uint32_t kSlopes = 3;
 // The bound assumes bins of V within this fraction of their mean, which costs
@@ -44,12 +43,19 @@ struct BoundConsts {
     // each folds the same samples. The bound relies on it, and has no term for
     // profiles whose own ratio differs, which only invented folds have.
     float mean;
+    // Rounding of the merges and transforms, in units of kUlp of a row's l1.
+    float err;
     // Smallest and largest total of V of the rows of each source segment
     // (floats >= 0, which order as integers).
     int t_min[4], t_max[4];
-    // Per grid of 1/2 and 1/4 bin: [kSlopes][nbins / 2 + 1], times the moduli
-    // of the spectrum.
-    float secant[2][kSlopes * 513];
+    // Behind it, for Fourier folds (kernel_secant): per grid of 1/2 and 1/4
+    // bin [kSlopes][nbins / 2 + 1], times the moduli of the spectrum.
+    __device__ __forceinline__ float* secant() {
+        return reinterpret_cast<float*>(this + 1);
+    }
+    __device__ __forceinline__ const float* secant() const {
+        return reinterpret_cast<const float*>(this + 1);
+    }
 };
 
 // Coordinates of the parents' level, resolved here or stored.
@@ -238,6 +244,8 @@ __global__ void kernel_bound_consts(const float* __restrict__ fold,
     // Rounding of v, less its mean, that reaches e in their common complex
     // transform.
     const double leak = 16.0 * fft_steps * u * sqrt(n) * r * v1;
+    // Two transforms (this bound's and the scorer's) and the merges.
+    c->err = static_cast<float>(fmax((2.0 * 16.0 * fft_steps) + 60.0, 400.0));
     double e[kSlopes + 1];
     range_ends(static_cast<double>(wmax), e);
     for (uint32_t i = 0; i < kSlopes; ++i) {
@@ -300,17 +308,18 @@ __global__ void kernel_secant(const uint32_t* __restrict__ widths,
         most = (most + 1.0e-5F) * 1.0001F * (2 * k == nbins ? 1.0F : 2.0F) /
                static_cast<float>(nbins);
         for (int g = 0; g < 2; ++g) {
-            const float x   = sinpif(a / (g == 0 ? 4.0F : 8.0F));
-            c->secant[g][t] = most * 2.0F * x * x; // 1 - cos
+            const float x = sinpif(a / (g == 0 ? 4.0F : 8.0F));
+            c->secant()[(g * kSlopes * nf) + t] =
+                most * 2.0F * x * x; // 1 - cos
         }
     } else {
-        c->secant[0][t] = 0.0F;
-        c->secant[1][t] = 0.0F;
+        c->secant()[t]                  = 0.0F;
+        c->secant()[(kSlopes * nf) + t] = 0.0F;
     }
 }
 
 // Shared arrays of a block of kP parents, G rows of e at sub-bin shifts each.
-struct ParentShared {
+template <uint32_t kThreads> struct ParentShared {
     float* seg;  // [4][kThreads]
     float* slot; // [kSlopes][kP G]
     float* sec;  // [kP][kSlopes]
@@ -379,8 +388,9 @@ __device__ __forceinline__ ParentRows load_parent(const ParentPlan& pl,
 // Largest arc sums of the rows and the bounds of the parents from them. Tr
 // lanes share a (row, kappa), a run of S bins each, joined over two laps; if
 // there are more of these tasks than threads, they take turns.
+template <uint32_t kThreads>
 __device__ __forceinline__ void finish_parents(const ParentPlan& pl,
-                                               const ParentShared& s,
+                                               const ParentShared<kThreads>& s,
                                                const ParentRows* s_par,
                                                uint32_t kP,
                                                uint32_t np,
@@ -429,15 +439,17 @@ __device__ __forceinline__ void finish_parents(const ParentPlan& pl,
         __syncthreads();
     }
     // Rounding, in units of l1 (at least the sum of |e - mean(e)| at any
-    // shift): 3 n for the scorer's prefix sums, 3 n for the runs above, 400
-    // for the merges and transforms. Rows less their mean are summed: `base`,
-    // their sum before the series mean was taken off, counts only for the
-    // merges and transforms. The runs also add up to n times kappa, S at a
-    // time and 2 Tr of those.
-    const float err = ((6.0F * n_f) + 400.0F) * kUlp;
-    const float err_run =
-        n_f * static_cast<float>((3 * S) + (6 * Tr) + 3) * kUlp;
-    const float err0 = 2.0F * 200.0F * kUlp;
+    // shift): three of the scorer's prefix sums, which a lane adds up (up to 64
+    // bins) or a warp 32 bins at a time; the runs above, S bins at a time and
+    // 2 Tr of those; the merges and transforms. Rows less their mean are
+    // summed: `base`, their sum before the series mean was taken off, counts
+    // only for the merges and transforms. The runs also add up to n times
+    // kappa.
+    const auto runs     = static_cast<float>((3 * S) + (6 * Tr) + 3);
+    const float prefix  = n <= 64 ? n_f + 2.0F : (n_f / 32.0F) + 8.0F;
+    const float err     = ((3.0F * prefix) + runs + c.err) * kUlp;
+    const float err_run = n_f * runs * kUlp;
+    const float err0    = 2.0F * 200.0F * kUlp;
     for (uint32_t p = tid; p < np; p += kThreads) {
         if (!(s_par[p].total > 0.0F)) { // uneven, or no such parent
             pl.bound[s_par[p].out] = kKeep;
@@ -469,7 +481,8 @@ __host__ __device__ constexpr uint32_t fourier_parents(const MixedFFT& fft,
 }
 
 // Fourier: G / 2 complex transforms of a parent's e give its rows at G
-// shifts of 1 / G bin.
+// shifts of 1 / G bin. kThreads: fft.threads.
+template <uint32_t kThreads>
 __global__ __launch_bounds__(kThreads) void kernel_parent_bound_fourier(
     ParentPlan pl, MixedFFT fft, uint32_t G) {
     extern __shared__ __align__(16) unsigned char smem[]; // NOLINT
@@ -478,7 +491,7 @@ __global__ __launch_bounds__(kThreads) void kernel_parent_bound_fourier(
     const uint32_t pairs = G / 2;
     const uint32_t kP    = fourier_parents(fft, G);
     auto* s_par          = reinterpret_cast<ParentRows*>(smem);
-    const ParentShared s(smem + (kP * sizeof(ParentRows)), kP, G, n);
+    const ParentShared<kThreads> s(smem + (kP * sizeof(ParentRows)), kP, G, n);
     auto* buf          = reinterpret_cast<float2*>(s.rows);
     const uint32_t tid = threadIdx.x;
     const uint32_t p0  = blockIdx.x * kP;
@@ -509,7 +522,7 @@ __global__ __launch_bounds__(kThreads) void kernel_parent_bound_fourier(
                 fmaf(-pl.consts->mean, at[nf].real(), at[0].real()),
                 fmaf(-pl.consts->mean, at[nf].imag(), at[0].imag())};
         };
-        const float* sec = pl.consts->secant[G / 4];
+        const float* sec = pl.consts->secant() + ((G / 4) * kSlopes * nf);
         for (uint32_t k = lane; k < nf; k += lanes) {
             auto m = less_mean(tail + k);
             if (pl.parts == 0) {
@@ -566,15 +579,16 @@ __global__ __launch_bounds__(kThreads) void kernel_parent_bound_fourier(
         }
     }
     for (uint32_t r = 0; r < np * pairs; r += fft.fit) {
-        mixed_inverse(fft, buf + (r * fft.size), s.rows + (2 * r * s.pitch),
-                      s.pitch, pl.fold_scale, min(fft.fit, (np * pairs) - r),
-                      tid);
+        mixed_inverse<kThreads>(
+            fft, buf + (r * fft.size), s.rows + (2 * r * s.pitch), s.pitch,
+            pl.fold_scale, min(fft.fit, (np * pairs) - r), tid);
         __syncthreads();
     }
     finish_parents(pl, s, s_par, kP, np, G, tid);
 }
 
 // Time domain: whole-bin shifts, one row per parent.
+constexpr uint32_t kThreadsTime = kMixedThreads;
 __host__ __device__ constexpr uint32_t time_parents(uint32_t nbins) {
     uint32_t p = 32;
     while (p > 1 && p * (nbins | 1U) * 4U > 12U * 1024U) {
@@ -584,7 +598,7 @@ __host__ __device__ constexpr uint32_t time_parents(uint32_t nbins) {
 }
 
 __global__
-__launch_bounds__(kThreads) void kernel_parent_bound_time(ParentPlan pl) {
+__launch_bounds__(kThreadsTime) void kernel_parent_bound_time(ParentPlan pl) {
     extern __shared__ __align__(16) unsigned char smem[]; // NOLINT
     __shared__ ParentRows s_par[32];
     const uint32_t n   = pl.nbins;
@@ -593,12 +607,12 @@ __launch_bounds__(kThreads) void kernel_parent_bound_time(ParentPlan pl) {
     const uint32_t p0  = blockIdx.x * kP;
     const uint32_t np  = min(kP, pl.nparents - p0);
     const auto* fold   = static_cast<const float*>(pl.fold);
-    const ParentShared s(smem, kP, 1, n);
+    const ParentShared<kThreadsTime> s(smem, kP, 1, n);
     if (tid < np) {
         s_par[tid] = load_parent(pl, p0 + tid);
     }
     __syncthreads();
-    for (uint32_t t = tid; t < np * n; t += kThreads) {
+    for (uint32_t t = tid; t < np * n; t += kThreadsTime) {
         const uint32_t p   = t / n;
         const uint32_t j   = t - (p * n);
         const TailHeadF th = s_par[p].th;
@@ -899,29 +913,42 @@ __global__ void kernel_add_sources(ParentCoords coords,
                          rows[source.at((2 * seg) + 1, th.i_head)];
 }
 
+// Shared memory of a block of kernel_parent_bound_fourier.
+SizeType fourier_smem(const MixedFFT& fft, uint32_t grid) {
+    const uint32_t kp = fourier_parents(fft, grid);
+    const uint32_t at =
+        fft.threads == kMixedThreads
+            ? ParentShared<kMixedThreads>::rows_at(kp, grid)
+            : ParentShared<kMixedThreadsMany>::rows_at(kp, grid);
+    return (kp * sizeof(ParentRows)) + at +
+           (SizeType{kp} * (grid / 2) * fft.size * sizeof(float2));
+}
+
 void launch_parents(const ParentPlan& pl,
                     const ComplexTypeCUDA* fft_table,
                     uint32_t grid,
                     cudaStream_t stream) {
     if (fft_table == nullptr) {
         const uint32_t kp   = time_parents(pl.nbins);
-        const uint32_t smem = ParentShared::rows_at(kp, 1) +
+        const uint32_t smem = ParentShared<kThreadsTime>::rows_at(kp, 1) +
                               (kp * (pl.nbins | 1U) * sizeof(float));
         const auto kernel   = kernel_parent_bound_time;
         cuda_utils::set_kernel_dynamic_smem(kernel, smem);
-        kernel<<<(pl.nparents + kp - 1) / kp, kThreads, smem, stream>>>(pl);
+        kernel<<<(pl.nparents + kp - 1) / kp, kThreadsTime, smem, stream>>>(pl);
         return;
     }
-    MixedFFT fft        = make_mixed_fft(pl.nbins);
-    fft.table           = reinterpret_cast<const float2*>(fft_table);
-    const uint32_t kp   = fourier_parents(fft, grid);
-    const uint32_t smem = (kp * sizeof(ParentRows)) +
-                          ParentShared::rows_at(kp, grid) +
-                          (kp * (grid / 2) * fft.size * sizeof(float2));
-    const auto kernel   = kernel_parent_bound_fourier;
-    cuda_utils::set_kernel_dynamic_smem(kernel, smem);
-    kernel<<<(pl.nparents + kp - 1) / kp, kThreads, smem, stream>>>(pl, fft,
-                                                                    grid);
+    MixedFFT fft      = make_mixed_fft(pl.nbins);
+    fft.table         = reinterpret_cast<const float2*>(fft_table);
+    const uint32_t kp = fourier_parents(fft, grid);
+    const auto smem   = static_cast<uint32_t>(fourier_smem(fft, grid));
+    const auto launch = [&]<uint32_t T>() {
+        const auto kernel = kernel_parent_bound_fourier<T>;
+        cuda_utils::set_kernel_dynamic_smem(kernel, smem);
+        kernel<<<(pl.nparents + kp - 1) / kp, T, smem, stream>>>(pl, fft, grid);
+    };
+    fft.threads == kMixedThreads
+        ? launch.template operator()<kMixedThreads>()
+        : launch.template operator()<kMixedThreadsMany>();
 }
 
 template <class Run>
@@ -1000,8 +1027,8 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
     if (args.fold_scale != unit ||
         args.score_mode != detection::ScoreMode::kBoxcarGlrt ||
         args.threshold < 4.0F || args.wmax == 0 || args.wmax >= nbins ||
-        nbins > 1024 ||
-        (levels.fourier && (nbins < 16 || args.fft_table == nullptr))) {
+        (levels.fourier ? args.fft_table == nullptr
+                        : !ffa_final_score_time_on_chip(nbins))) {
         return;
     }
     // constants | totals of V | bounds | list of the profiles that remain
@@ -1011,7 +1038,9 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
         at += ((bytes + 255) / 256) * 256;
         return p;
     };
-    m_consts = take(sizeof(BoundConsts));
+    m_consts = take(sizeof(BoundConsts) +
+                    (levels.fourier ? 2 * kSlopes * ((nbins / 2) + 1) : 0U) *
+                        sizeof(float));
     m_count  = reinterpret_cast<uint32_t*>(take(4 * sizeof(uint32_t)));
     m_totals = reinterpret_cast<float*>(
         take(SizeType{4} * levels.ncoords_src * sizeof(float)));
@@ -1045,7 +1074,7 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
     BoundConsts init{};
     std::fill_n(init.t_min, 4, 0x7f000000);
     cuda_utils::check_cuda_call(cudaMemcpyAsync(m_consts, &init,
-                                                offsetof(BoundConsts, secant),
+                                                sizeof(BoundConsts),
                                                 cudaMemcpyHostToDevice, stream),
                                 "FFAParentBound: constants copy failed");
     cuda_utils::check_cuda_call(
@@ -1065,15 +1094,22 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
             fold, levels.ncoords_src, nbins, args.source, consts, m_totals);
     }
     // Radix-2 steps of the scorer's inverse transform. Bluestein's algorithm:
-    // two transforms and 5 for the products and the gain of its kernel, which
+    // two transforms and 7 for the products and the gain of its kernel, which
     // covers the worst case of every length (docs/fft.md).
     double fft_steps = 0.0;
+    int ngrids       = 1;
     if (levels.fourier) {
         const MixedFFT fft = make_mixed_fft(nbins);
         fft_steps          = std::log2(static_cast<double>(fft.m));
         if (fft.chirp()) {
-            fft_steps = (2.0 * fft_steps) + 5.0;
+            fft_steps = (2.0 * fft_steps) + 7.0;
         }
+        // The finer grid needs more shared memory: above 1024 bins more than
+        // some devices have.
+        ngrids =
+            fourier_smem(fft, 4) <= cuda_utils::get_max_shared_memory_optin()
+                ? 2
+                : 1;
     }
     kernel_bound_consts<<<1, 1, 0, stream>>>(
         fold, levels.fourier, levels.ncoords_src, nbins, args.wmax,
@@ -1089,8 +1125,6 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
     kernel_sample_sources<<<2 * kSample / 256, 256, 0, stream>>>(
         parent_coords(levels), levels.prev, args.source, levels.ncoords_prev,
         m_list, rows_l);
-    // Shifts in the time domain are whole bins: no finer grid.
-    const int ngrids = levels.fourier ? 2 : 1;
     for (int p = 0; p < 2; ++p) {
         for (int g = 0; g < ngrids; ++g) {
             m_parts = static_cast<uint32_t>(p);

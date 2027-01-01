@@ -2,10 +2,11 @@
 
 /**
  * @file ffa_mixed_fft.cuh
- * @brief Inverse FFT of the fused FFA and EP kernels, any length from 2 to 1024
- * at run time: up to three passes of radix 2 to 16 over transforms in shared
- * memory, or Bluestein's algorithm for a length with another factor. Plain
- * CUDA (no library). See docs/fft.md. CUDA only.
+ * @brief Inverse FFT of the fused FFA and EP kernels, any length from 2 to 2048
+ * (and those up to 4096 that are a product of three radices) at run time: up
+ * to three passes of radix 2 to 16 over transforms in shared memory, or
+ * Bluestein's algorithm for a length with another factor. Plain CUDA (no
+ * library). See docs/fft.md. CUDA only.
  *
  * A length m = r0 r1 r2 is the array [r0][r1][r2] in shared memory, with odd
  * pitches so that the lanes of a warp reach distinct banks. The passes go
@@ -27,8 +28,10 @@
 namespace loki::core::detail {
 
 inline constexpr uint32_t kMixedMaxRadix = 16;
-/// Threads of the blocks that use it.
-inline constexpr uint32_t kMixedThreads = 128;
+/// Threads of the blocks that use it: the second where a transform has more
+/// butterflies in its last pass than the first has threads.
+inline constexpr uint32_t kMixedThreads     = 128;
+inline constexpr uint32_t kMixedThreadsMany = 256;
 
 /// b / d as (2 b * magic) >> 32, exact for b < 2^31 / d.
 struct FastDiv {
@@ -60,7 +63,8 @@ struct MixedFFT {
         FastDiv by_count{};
     };
     uint32_t n{0}; // points of a row
-    uint32_t m{0}; // points of the transform: n or >= 2 n - 1
+    uint32_t m{0}; // points of the transform: n or >= 2 n - 1, 0: none fits
+    uint32_t threads{kMixedThreads};
     uint32_t r0{1}, r1{1}, r2{1};
     uint32_t p0{0}, p1{0}; // pitches of the axes 0 and 1
     uint32_t size{0};      // complex values stored per transform
@@ -74,7 +78,8 @@ struct MixedFFT {
     }
 };
 
-/// The transform of rows of @p n points, 2 to 1024.
+/// The transform of rows of @p n >= 2 points, without one (m = 0) where @p n
+/// is too long.
 constexpr MixedFFT make_mixed_fft(uint32_t n) {
     MixedFFT f;
     f.n               = n;
@@ -88,7 +93,7 @@ constexpr MixedFFT make_mixed_fft(uint32_t n) {
     std::array<uint32_t, 3> least{UINT32_MAX};
     const auto search = [&](uint32_t m, bool chirp) {
         for (uint32_t c = std::min(m, kMixedMaxRadix); c >= 2; --c) {
-            const uint32_t fit = kMixedThreads * c / m;
+            const uint32_t fit = f.threads * c / m;
             for (uint32_t b = 1; b <= c && m % c == 0 && fit > 0; ++b) {
                 const uint32_t a = m / c / b;
                 if (m / c % b != 0 || a > c || (a == 1 && b > 1)) {
@@ -111,10 +116,20 @@ constexpr MixedFFT make_mixed_fft(uint32_t n) {
             }
         }
     };
-    search(n, false);
-    for (uint32_t m = (2 * n) - 1; f.m != n && m <= std::bit_ceil((2 * n) - 1);
-         ++m) {
-        search(m, true);
+    for (const uint32_t threads : {kMixedThreads, kMixedThreadsMany}) {
+        f.threads = threads;
+        search(n, false);
+        const uint32_t most =
+            std::min(std::bit_ceil((2 * n) - 1), threads * kMixedMaxRadix);
+        for (uint32_t m = (2 * n) - 1; f.m != n && m <= most; ++m) {
+            search(m, true);
+        }
+        if (f.m != 0) {
+            break;
+        }
+    }
+    if (f.m == 0) {
+        return f;
     }
     f.p1     = f.r2 | 1U;
     f.p0     = (f.r1 | 1U) * f.p1;
@@ -325,6 +340,7 @@ struct LastButterfly {
 };
 
 // DFTs along an axis, then the twiddles; elements from @p live on are zero.
+template <uint32_t T>
 __device__ __forceinline__ void mixed_pass_down(const MixedFFT& f,
                                                 const MixedFFT::Axis& x,
                                                 float2* buf,
@@ -332,7 +348,7 @@ __device__ __forceinline__ void mixed_pass_down(const MixedFFT& f,
                                                 uint32_t live,
                                                 uint32_t tid) {
     with_radix(x.radix, [&]<uint32_t R>() {
-        for (uint32_t t = tid; t < count * x.count; t += kMixedThreads) {
+        for (uint32_t t = tid; t < count * x.count; t += T) {
             const Butterfly s(f, x, t);
             float2* at = buf + s.at;
             float2 v[R];
@@ -390,9 +406,10 @@ __device__ __forceinline__ float2 row_offsets(const float* offset, uint32_t q) {
  * rows 2 q (spectrum e) and 2 q + 1 (v), @p pitch floats apart. The rows may
  * overlap the buffer. @p offset, if given, holds a value per row to add: a
  * mean left out of the transform, whose rounding it would dominate. Every
- * thread of the block calls it, after a barrier; the rows are complete after
- * the next one.
+ * thread of the block (T = f.threads) calls it, after a barrier; the rows are
+ * complete after the next one.
  */
+template <uint32_t T>
 __device__ __forceinline__ void mixed_inverse(const MixedFFT& f,
                                               float2* buf,
                                               float* rows,
@@ -403,10 +420,10 @@ __device__ __forceinline__ void mixed_inverse(const MixedFFT& f,
                                               const float* offset = nullptr) {
     const uint32_t r01 = f.r0 * f.r1;
     if (f.r0 > 1) {
-        mixed_pass_down(f, f.axis0, buf, count, f.n, tid);
+        mixed_pass_down<T>(f, f.axis0, buf, count, f.n, tid);
     }
     if (f.r1 > 1) {
-        mixed_pass_down(f, f.axis1, buf, count, UINT32_MAX, tid);
+        mixed_pass_down<T>(f, f.axis1, buf, count, UINT32_MAX, tid);
     }
     if (!f.chirp()) {
         with_radix(f.r2, [&]<uint32_t R>() {
@@ -433,7 +450,7 @@ __device__ __forceinline__ void mixed_inverse(const MixedFFT& f,
     // Bluestein: the convolution with the kernel. Its transform stays in the
     // order of the passes, which run backwards for the way back.
     with_radix(f.r2, [&]<uint32_t R>() {
-        for (uint32_t t = tid; t < count * r01; t += kMixedThreads) {
+        for (uint32_t t = tid; t < count * r01; t += T) {
             const LastButterfly s(f, t);
             float2* at         = buf + s.at;
             const float2* kern = f.table + f.m + f.n + s.k;
@@ -460,8 +477,7 @@ __device__ __forceinline__ void mixed_inverse(const MixedFFT& f,
     };
     if (f.r1 > 1) {
         with_radix(f.r1, [&]<uint32_t R>() {
-            for (uint32_t t = tid; t < count * f.axis1.count;
-                 t += kMixedThreads) {
+            for (uint32_t t = tid; t < count * f.axis1.count; t += T) {
                 const Butterfly s(f, f.axis1, t);
                 float2 v[R];
                 pass_up(f.axis1, s, v);

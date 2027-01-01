@@ -33,8 +33,7 @@ public:
                         double tsamp,
                         double t_ref,
                         int device_id)
-        : detail::BruteFoldEngine<FoldType>(loki::detail::kGPUBackend),
-          m_freq_arr(freq_arr.begin(), freq_arr.end()),
+        : m_freq_arr(freq_arr.begin(), freq_arr.end()),
           m_segment_len(segment_len),
           m_nbins(nbins),
           m_nsamps(nsamps),

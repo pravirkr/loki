@@ -35,12 +35,13 @@ FFA sweeps work. Read it before changing `lib/cpu/fft_cpu.cpp`,
 | --- | --- | --- |
 | CPU, batched rows up to 1024 points | lane FFT (`lib/cpu/lane_fft.hpp`) | FFA lossy brute fold (R2C), `FFA::execute` and the fused final level (C2R), EP pruning (C2R, fused with the scorer), `CpuFFT` for these lengths. |
 | CPU, longer rows (`lib/cpu/fft_cpu.cpp`) | pocketfft | Preprocessing's whole-series transforms; `CpuFFT` for lengths above 1024. |
-| GPU, batched (`lib/cuda/fft_cuda.cu`) | `PortableFFT` (`GpuFFTManager`) | Lossy brute fold (R2C), unfused FFA chunks and `FFA::execute` (C2R). |
+| GPU, batched (`lib/cuda/fft_cuda.cu`) | `PortableFFT` (`GpuFFTManager`), cuFFT for long rows | Lossy brute fold (R2C), `FFA::execute` and final levels too long for shared memory (C2R). |
 | GPU, fused FFA Fourier scorer and parent bound, fused EP step | `mixed_inverse` (`ffa_mixed_fft.cuh`) | On chip, inside the kernels. |
 | GPU, whole series (`lib/cuda/fft_long_cuda.cu`) | cuFFT (`LongRealFFT`) | Preprocessing's whole-series transforms on a CUDA `Exec`. |
 
 The search kernels use no vendor FFT library: their transforms are short and
-fuse into device code. cuFFT is used only for whole-series transforms; see below.
+fuse into device code. cuFFT is used for whole-series transforms and for
+profiles of more bins than a block holds; see below.
 pocketfft (C++ branch, header-only, BSD-3-Clause) is pinned in
 `cmake/LokiDependencies.cmake` and included by `lib/cpu/fft_cpu.cpp` only;
 the C++ tests also use it as their reference.
@@ -148,14 +149,16 @@ on a GPU `Exec` wraps one.
 - The complex length is transformed directly when it is a power of two
   `>= 32`, and with Bluestein's algorithm otherwise (the table of
   `ffa_fourier_bluestein_table`).
-- **Lengths:** 2 to `kGpuFFTMaxN = 2048`. Bluestein then needs `M <= 4096`
-  points, 32 KiB of shared memory per block, which every supported
-  architecture has. Fourier-domain GPU searches with a larger `nbins` are
-  rejected when they are built (`check_gpu_fourier_nbins`).
+- **Lengths:** any. Complex lengths up to `kGpuFFTMaxChipN = 2048` (even rows
+  up to 4096, odd ones up to 2048) run on chip: Bluestein then needs
+  `M <= 4096` points, 32 KiB of shared memory per block, which every supported
+  architecture has. Longer rows go through cuFFT in batches of a fixed size
+  (`RowsRealFFT`, `lib/cuda/fft_long_cuda.cuh`: a buffer of 8 MiB and the
+  plans' work area), with the same conventions.
 - **Speed:** memory-bound, on par with cuFFT (L40S, W2L sweep R2C: 52.4
   against 52.8 ms).
 - **Accuracy:** float level against the host FFT for every length tested,
-  2 to 2048 (`tests/cpp/internal/fft_t.cpp`).
+  2 to 5000 (`tests/cpp/internal/fft_cuda_t.cpp`).
 
 ## Fused Fourier final level (CUDA FFA sweep)
 
@@ -220,12 +223,15 @@ The parent bound (`ffa_parent_bound_cuda.cu`) uses the same plan and table.
 - The plan takes the fewest passes, then the fewest points per transform that a
   block finishes at once.
 - **Table:** `m` roots; for Bluestein also the chirp and the transform of its
-  kernel (at most about 5100 complex values). The workspace
+  kernel (at most about 10000 complex values). The workspace
   (`FFAWorkspaceCUDA::fft_table`) keeps one per `nbins`, uploaded before the
   pipeline starts. The kernels read it through the L1 cache.
-- **`nbins > 1024`** (up to 2048): the chunk is planned unfused and goes
-  through the batched C2R of `GpuFFTManager` (`gpu_fused_score_applies` in
-  `planner_memory.hpp`).
+- **Many bins:** blocks have 128 threads, or 256 where the last pass has more
+  butterflies than that. This covers every `nbins` up to 2048 and, without
+  Bluestein's algorithm, some up to 4096 (4096 itself). For other lengths
+  batches of final profiles are merged into the free fold buffer, transformed
+  by `GpuFFTManager` and scored there (`ffa_score_through_rows`), like
+  time-domain profiles whose rows exceed 48 KiB.
 
 **Accuracy.** Relative to a DFT in double, the L2 error of `e` is about 1e-7
 for a direct transform and 2e-7 with Bluestein. In a search `v` is far above `e`
@@ -235,14 +241,14 @@ Bluestein's algorithm leaks about 1e-7 of `v`, which moves S/N by up to 1e-5 to
 2e-5.
 
 **The margin of the parent bound** is `16 u` per radix-2 step, relative to the L2
-norm (`u = 2^-24`), with `log2(m)` steps, or `2 log2(m) + 5` for Bluestein's
-algorithm. It covers the first-order worst case of every length up to 1024. The
+norm (`u = 2^-24`), with `log2(m)` steps, or `2 log2(m) + 7` for Bluestein's
+algorithm. It covers the first-order worst case of every length. The
 roundings that each input meets, weighted with the coefficients, give the norm
 of the error of a DFT of prime length: 1, 6.7, 11.4, 15.8, 25.2 and `30.1 u` for
 2, 3, 5, 7, 11 and 13. Each prime factor adds a rotation (`4 u`), and
 Bluestein's kernel amplifies the error of the first transform by at most 2.2.
-The largest sum is 58 % of the margin for a direct transform and 97 % for
-Bluestein's algorithm. The largest measured error over all lengths is `0.53 u`
+The largest sum is 58 % of the margin for a direct transform and stays below it
+for Bluestein's algorithm. The largest measured error over all lengths is `0.53 u`
 per step.
 
 ### Kernel shape and occupancy
@@ -263,8 +269,9 @@ per step.
   instead of 96, three times slower), so idle threads repeat a butterfly
   instead of skipping it. The boxcars take four widths at a time for the same
   reason.
-- The largest configuration uses about 42 KiB of shared memory (parent bound,
-  1009 bins), so every kernel fits the 48 KiB per-block limit of pre-Volta GPUs.
+- Every kernel has a configuration within the 48 KiB per-block limit of
+  pre-Volta GPUs. Above 1024 bins the finer grid of the parent bound needs more
+  and is left out where the device does not allow it.
   `cuda_utils::set_kernel_dynamic_smem` fails with a clear message if a
   future configuration does not fit the device.
 
@@ -355,7 +362,8 @@ boxcar scores are bit-identical between them. Fourier scores agree to
 about 1e-6 in S/N. A fractional shift makes the Nyquist harmonic's imaginary
 part nonzero; the on-chip C2R always drops it, as `numpy.fft.irfft` does, so
 the result does not depend on the batch size. Against the CPU, matched EP
-Fourier scores agree within about 1e-5 (2^25 jerk benchmark).
+Fourier scores agree within about 1e-5 (2^25 jerk benchmark). FFA scores drift
+further apart with very many bins: by up to 2.3e-5 at 8192.
 
 ## PortableFFT
 
