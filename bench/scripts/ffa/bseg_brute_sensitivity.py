@@ -121,7 +121,7 @@ def run_search(
     (out / "c.toml").write_text(cfg)
     t0 = time.perf_counter()
     r = subprocess.run(
-        [app, "search", "ffa", "-c", "c.toml"],
+        [app, "search", "ffa", "-v", "-c", "c.toml"],
         cwd=out,
         capture_output=True,
         text=True,

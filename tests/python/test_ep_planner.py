@@ -98,7 +98,7 @@ def test_ep_region_planner_rejects_unknown_backend() -> None:
 
 
 @pytest.mark.skipif(not _cuda_built(), reason="CUDA backend not built")
-def test_ep_freq_sweep_cuda_runs_and_rejects_the_veto(tmp_path: Path) -> None:
+def test_ep_freq_sweep_cuda_runs(tmp_path: Path) -> None:
     cfg = _search_config(nthreads=1)
     rng = np.random.default_rng(0)
     ts_e = rng.standard_normal(1 << 16).astype(np.float32)

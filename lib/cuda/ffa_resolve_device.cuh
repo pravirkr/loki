@@ -23,6 +23,20 @@ struct AccelCoord {
     float shift_head;
 };
 
+// get_nearest_idx_analytical_device in the frequencies of the level below,
+// with the same bits: x / range from x * inv_range and one correction, which
+// rounds as the division does (Markstein) at a fraction of its cost.
+__device__ __forceinline__ uint32_t
+nearest_freq_idx(const FFAAccelResolveLevel& lvl, double inv_range, double f) {
+    const double range = lvl.f_max - lvl.f_min;
+    const double x     = static_cast<double>(lvl.n_freq_prev) * (f - lvl.f_min);
+    const double q     = x * inv_range;
+    const double y     = fma(fma(-q, range, x), inv_range, q);
+    const int idx      = static_cast<int>(y + utils::kFloatEps);
+    return static_cast<uint32_t>(
+        max(0, min(idx, static_cast<int>(lvl.n_freq_prev) - 1)));
+}
+
 // Coordinate `local` of a level (f fast moving): the parent index and phase
 // shift of each half, as ffa_taylor_resolve_accel_batch_device defines them.
 __device__ __forceinline__ AccelCoord
@@ -35,8 +49,7 @@ resolve_accel_coord(const FFAAccelResolveLevel& lvl, uint32_t local) {
 #pragma unroll
     for (int latter = 0; latter < 2; ++latter) {
         const double f_new   = f_cur * row.w[latter];
-        const uint32_t idx_f = utils::get_nearest_idx_analytical_device(
-            f_new, lvl.f_min, lvl.f_max, lvl.n_freq_prev);
+        const uint32_t idx_f = nearest_freq_idx(lvl, row.inv_range, f_new);
         // get_phase_idx_device with (proper_time - delay) precomputed.
         const double total_phase = row.u[latter] * f_cur;
         const double norm_phase  = total_phase - floor(total_phase);

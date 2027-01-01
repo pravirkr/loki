@@ -20,7 +20,9 @@ search. FFA writes a flat detection file `<prefix>_ffa_results.h5` with one
 root row per passing trial (`snr`, `param_sets`, `width`, `nbins`,
 `detection_id`), `/regions`, and the search attributes at the root. This flat
 file is also the spool candidate processing starts from, so `loki publish`
-(or `FFAFreqSweep.publish_candidates`) can publish it later. EP writes its
+(or `FFAFreqSweep.publish_candidates`) can publish it later. It holds every
+passing trial; the spool of a search with processing on and `max_per_cell` only
+the strongest of each frequency cell. EP writes its
 run groups; Taylor runs still save their winning `width`. A Taylor EP search
 reduces each run as it writes it, as with processing on (below), and reserves
 `memory_gb` for that on the CPU: `loki publish` of the result then gives the
@@ -623,8 +625,10 @@ kept. Set exactly one cell width with `max_per_cell` (EP sets `cell_bins`):
 - `cell_log_width`: a trial is in cell `floor(ln(f) / cell_log_width)`, a
   constant fractional width.
 
-The cap is applied as the spool is read, before the external sort, so the
-sort and the grouping see at most `max_per_cell` trials per cell. EP runs are
+An FFA search applies the cap to its detections before it writes them, so its
+spool holds only what the cap keeps. Publication applies it again as the spool
+is read, before the external sort, so the sort and the grouping see at most
+`max_per_cell` trials per cell. EP runs are
 capped one at a time, so the cap holds the kept trials of a single run. Dropped
 trials are not detections of the product: they are not in `/detections`, and
 the root attribute `n_cell_dropped` counts them (`n_detections` counts the
@@ -750,7 +754,9 @@ rethrown. Publish them without searching again with
 `loki publish out/run_ffa_spool.h5 --memory-gb 8` (see
 [Publishing a kept spool](#publishing-a-kept-spool)), or in Python, with
 larger budgets if needed, passing the same observation metadata as the
-search:
+search. After a search with `max_per_cell`, the spool holds only the
+detections the cap keeps: publish it with the same cells and no larger
+`max_per_cell` (`loki publish` takes both from the spool).
 
 ```python
 options = libloki.configs.CandidateOptions()

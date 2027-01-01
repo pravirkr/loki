@@ -354,6 +354,12 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   frequency derivatives (lower first, frequency first), then the narrower
   duty cycle, then the larger `nbins`, then the identity `(run << 32) | leaf`
   (`candidate_brighter`).
+- An acceleration `FFAFreqSweep` in the Fourier domain merges four segments at
+  once below the two levels it scores, and scores only the profiles in a
+  chunk's own band (`sweep_levels`, `final_columns`; both backends walk the
+  same tree and return the same hits for the same chunk). `FFA::execute`, `compute_ffa*`, the FFA
+  stage of EP and every other search merge level by level, so an acceleration
+  sweep and `compute_ffa*` round the parameters of a trial differently.
 - The CUDA `FFAFreqSweep` merges the last FFA level(s) on chip with the
   boxcar scorer. In the time domain this is bit-identical to storing the
   levels and calling `score_and_filter_cuda_d`
@@ -361,8 +367,8 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   sweep forms phase rotations in FP32 (`fourier_phasor`: an exact `fmaf` split
   of k * shift, reduced by an exact multiple of nbins, then `sincospif`;
   within 3.3e-7 for any `nbins`, `fourier_phasor_cuda_t.cpp`) and inverts
-  on chip with the portable block FFT (Bluestein's algorithm for a `nbins`
-  that is not a power of two; `docs/fft.md`).
+  on chip (Bluestein's algorithm for a `nbins` with a large prime factor;
+  `docs/fft.md`).
   `FFA::execute`, `compute_ffa*`, the FFA stage of EP and the EP Fourier
   shift-adds (`ep_phasor`) use the same phasor, so on the GPU every Fourier
   rotation is FP32 with no `__sincosf`. The CPU computes its phase steps in
@@ -373,7 +379,8 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   level relative to the CPU reference.
 - Scoring contract (`detection::ScoreMode`): `kBoxcarGlrt` (default) and
   `kDoubleBoxcarGlrt` (opt-in) define the single scoring statistic shared across
-  FFA, EP, DTS, `refold`, `inject`, and `simulate`. All 3D `(E, V)` scorers
+  FFA, EP, DTS, `refold`, `inject`, and `simulate` (the WLSE modes,
+  `boxcar_wlse_*`, are for EP only: `docs/dts.md`). All 3D `(E, V)` scorers
   evaluate the centered-E + centered-V heteroscedastic GLRT with relative
   exposure floor `eta_floor = 0.1` over mirrored log-odds `floor`-stepped widths
   (`ducy_max` in `(0, 1]`) via canonical dual-extrema scans (`k <= nbins / 2`,

@@ -112,7 +112,7 @@ void run_ffa(detail::FFAFreqSweepEngine& engine,
     observation.validate();
     if (!candidates.enabled) {
         // The flat detection file of earlier versions, written in place.
-        engine.execute(input, outdir, file_prefix, config_toml);
+        engine.execute(input, outdir, file_prefix, config_toml, candidates);
         if (hooks.product) {
             hooks.product(outdir /
                           (std::string(file_prefix) + "_ffa_results.h5"));
@@ -122,7 +122,7 @@ void run_ffa(detail::FFAFreqSweepEngine& engine,
     detail::run_staged_search(
         "ffa", outdir, file_prefix, hooks,
         [&](const std::filesystem::path& staging) {
-            engine.execute(input, staging, "spool", config_toml);
+            engine.execute(input, staging, "spool", config_toml, candidates);
         },
         [&](const std::filesystem::path& spool,
             const std::filesystem::path& output) {

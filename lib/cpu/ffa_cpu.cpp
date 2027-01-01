@@ -28,6 +28,7 @@
 #include "loki/search/configs.hpp"
 
 #include "lib/algorithms/ffa_engine.hpp"
+#include "lib/algorithms/ffa_windows.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/common/dispatch.hpp"
 #include "lib/core/kernels.hpp"
@@ -61,6 +62,10 @@ struct ConeScoreCtx {
     /// Reject profiles with a Kadane scan first (same detections). Not used
     /// for thresholds below 1 and for the double boxcar.
     bool gate{true};
+    /// Accel plans: the scored columns of each final row, and the row length.
+    /// Hits count scored profiles until drain_sorted numbers them by @p row.
+    detail::FinalColumns columns;
+    SizeType row_len{0};
 
     ConeScoreCtx() = default;
     ConeScoreCtx(
@@ -107,6 +112,16 @@ struct ConeScoreCtx {
     void drain_sorted(const detail::HitSink& sink) {
         constexpr SizeType kStage = 4096;
         for (auto& part : hits) {
+            if (columns.count != row_len) {
+                for (auto& hit : part) {
+                    const SizeType coord = hit.score_index / widths.size();
+                    const SizeType row   = coord / columns.count;
+                    const SizeType shift =
+                        (row * (row_len - columns.count)) + columns.first;
+                    hit.score_index +=
+                        static_cast<uint32_t>(shift * widths.size());
+                }
+            }
             std::ranges::sort(part, {}, &detection::SnrHit::score_index);
         }
         std::vector<SizeType> next(hits.size(), 0);
@@ -489,7 +504,7 @@ public:
             [&hits](std::span<const detection::SnrHit> batch) {
                 hits.insert(hits.end(), batch.begin(), batch.end());
             },
-            owned);
+            owned, std::nullopt);
     }
 
     void execute_scored(std::span<const float> ts_e,
@@ -497,7 +512,8 @@ public:
                         float threshold,
                         std::span<const SizeType> widths,
                         const detail::HitSink& sink,
-                        std::span<FoldType> scratch) override {
+                        std::span<FoldType> scratch,
+                        std::optional<ParamLimit> band) override {
         error_check::check_equal(
             ts_e.size(), m_cfg.get_nsamps(),
             "FFA::execute_scored: ts_e must have size nsamps");
@@ -546,7 +562,11 @@ public:
             m_ffa_plan.resolve_coordinates_freq(ws.coords_freq);
         } else if (fused && detail::cpu_final_coords_on_the_fly(m_ffa_plan)) {
             // run_final_scored resolves the final level batch by batch.
-            resolve_coordinates_but_final(ws.coords);
+            // Merges of four segments find their parents themselves.
+            resolve_coordinates_but_final(
+                ws.coords, band && detail::sweep_merges_four(m_ffa_plan)
+                               ? m_ffa_plan.get_n_levels() - 2
+                               : 1);
         } else {
             ws.validate_coords(m_ffa_plan);
             m_ffa_plan.resolve_coordinates(ws.coords);
@@ -569,7 +589,8 @@ public:
             }
         }
         if (fused) {
-            run_final_scored(ts_e, ts_v, scratch, threshold, widths, sink);
+            run_final_scored(ts_e, ts_v, scratch, threshold, widths, sink,
+                             band);
             return;
         }
         // Store the final fold and scan it (the reference path).
@@ -659,17 +680,25 @@ public:
                           std::span<FoldType> scratch,
                           float threshold,
                           std::span<const SizeType> widths,
-                          const detail::HitSink& sink) {
+                          const detail::HitSink& sink,
+                          std::optional<ParamLimit> band) {
         const SizeType levels = m_cfg.get_niters_ffa() + 1;
         const SizeType final  = levels - 1;
         // Accel: levels L-1 and L both merged in scratch (two_levels).
         const bool two_levels =
             detail::cpu_scored_fused_levels(m_ffa_plan) == 2;
         // Levels merged in scratch and never stored (reported per chunk).
-        m_last_fuse_levels = two_levels ? 2 : 1;
-        const FoldType* src =
-            execute_unified(ts_e, ts_v, scratch, false,
-                            /*end_level=*/two_levels ? final - 1 : final);
+        m_last_fuse_levels  = two_levels ? 2 : 1;
+        const FoldType* src = nullptr;
+        if constexpr (std::is_same_v<FoldType, ComplexType>) {
+            if (band && detail::sweep_merges_four(m_ffa_plan)) {
+                src = execute_merges(ts_e, ts_v, scratch, *band);
+            }
+        }
+        if (src == nullptr) {
+            src = execute_unified(ts_e, ts_v, scratch, false,
+                                  /*end_level=*/two_levels ? final - 1 : final);
+        }
         const auto nbins       = m_cfg.get_nbins();
         const auto ncoords_cur = m_ffa_plan.get_ncoords()[final];
         const auto offset      = m_ffa_plan.get_ncoords_offsets()[final];
@@ -714,6 +743,14 @@ public:
             }
         } else {
             const SizeType nrows = ncoords_cur / row_len;
+            // Scored columns of every row: those of the band, or all.
+            const detail::FinalColumns columns =
+                band && m_ffa_plan.get_n_params() == 2
+                    ? detail::final_columns(m_ffa_plan, *band)
+                    : detail::FinalColumns{.first = 0, .count = row_len};
+            const SizeType ncols = columns.count;
+            score_ctx.columns    = columns;
+            score_ctx.row_len    = row_len;
             const SizeType coord_rows =
                 on_the_fly ? final_coord_batch_rows() : nrows;
             const SizeType group_rows =
@@ -727,11 +764,18 @@ public:
                 } else {
                     coords += row0 * row_len;
                 }
+                if (ncols != row_len) {
+                    for (SizeType r = 0; r < row1 - row0; ++r) {
+                        const auto* from =
+                            coords + (r * row_len) + columns.first;
+                        std::copy(from, from + ncols, coords + (r * ncols));
+                    }
+                }
                 // Rows [r, end) of this coordinate batch: whole row groups,
                 // up to hit_coords coordinates (at least one group).
                 const auto group_end = [&](SizeType r) {
                     const auto key = [&](SizeType row) {
-                        const auto& c = coords[(row - row0) * row_len];
+                        const auto& c = coords[(row - row0) * ncols];
                         return std::pair<SizeType, SizeType>{
                             c.i_tail / row_len_prev, c.i_head / row_len_prev};
                     };
@@ -748,15 +792,14 @@ public:
                     }
                     while (end < row1) {
                         const SizeType next = group_end(end);
-                        if ((next - r) * row_len > hit_coords) {
+                        if ((next - r) * ncols > hit_coords) {
                             break;
                         }
                         end = next;
                     }
-                    run_final_batch(src, coords + ((r - row0) * row_len),
-                                    (end - r) * row_len, r * row_len,
-                                    two_levels, row_len, row_len_prev,
-                                    score_ctx, fctx);
+                    run_final_batch(src, coords + ((r - row0) * ncols),
+                                    (end - r) * ncols, r * ncols, two_levels,
+                                    ncols, row_len_prev, score_ctx, fctx);
                     // Accel tiles are visited row group by row group.
                     score_ctx.drain_sorted(sink);
                     r = end;
@@ -770,6 +813,52 @@ public:
                          wall);
         m_last_score_time =
             static_cast<float>(std::min(wall, score_ctx.max_seconds()));
+    }
+
+    /// The brute fold and the merges of 2 or 4 segments of a sweep
+    /// (detail::sweep_merges), up to the level the final one is merged from.
+    /// Only what the final profiles in @p band need is computed.
+    const ComplexType* execute_merges(std::span<const float> ts_e,
+                                      std::span<const float> ts_v,
+                                      std::span<ComplexType> scratch,
+                                      ParamLimit band)
+        requires(std::is_same_v<FoldType, ComplexType>)
+    {
+        ComplexType* in  = get_workspace().fold_internal.data();
+        ComplexType* out = scratch.data();
+        initialize(ts_e, ts_v, in, out);
+        const auto windows = detail::plan_level_windows(m_ffa_plan, band);
+        const auto& counts = m_ffa_plan.get_param_counts();
+        for (const auto& merge : detail::sweep_merges(m_ffa_plan)) {
+            loki::check_interrupt();
+            timing::SimpleTimer timer;
+            timer.start();
+            const SizeType nsegments = m_ffa_plan.get_nsegments()[merge.level];
+            const auto& window       = windows.levels[merge.level];
+            core::FFAMergeLevel level{.rows      = merge.rows,
+                                      .ways      = merge.ways,
+                                      .nsegments = nsegments,
+                                      .freq      = m_cfg.get_param_limits()[1],
+                                      .cols      = counts[merge.level][1],
+                                      .rows_prev = counts[merge.below][0],
+                                      .cols_prev = counts[merge.below][1],
+                                      .wanted    = {}};
+            if (window.width > 0) {
+                level.wanted =
+                    std::span(windows.wanted)
+                        .subspan(window.offset, nsegments * merge.rows.size());
+            }
+            core::ffa_complex_merge(in, out, level, m_cfg.get_nbins_f(),
+                                    m_cfg.get_nbins(), m_nthreads);
+            log_level_timing(
+                "merge", merge.level,
+                static_cast<double>(nsegments) *
+                    static_cast<double>(m_ffa_plan.get_ncoords()[merge.level]) *
+                    2.0 * static_cast<double>(m_cfg.get_nbins()),
+                static_cast<double>(timer.stop()));
+            std::swap(in, out);
+        }
+        return in;
     }
 
     /// A final-level row group larger than the planner's bound
@@ -812,9 +901,10 @@ public:
                             m_ffa_plan, static_cast<SizeType>(kb) << 10U));
     }
 
-    /// Resolve every level's coordinates except the final one (accel plans
-    /// that resolve the final level on the fly).
-    void resolve_coordinates_but_final(std::span<coord::FFACoord> coords) {
+    /// Resolve the coordinates of every level from @p first on except the
+    /// final one (accel plans that resolve the final level on the fly).
+    void resolve_coordinates_but_final(std::span<coord::FFACoord> coords,
+                                       SizeType first) {
         const SizeType final = m_ffa_plan.get_n_levels() - 1;
         error_check::check_greater_equal(
             coords.size(), detail::cpu_scored_coord_size(m_ffa_plan),
@@ -824,7 +914,7 @@ public:
         const auto ncoords  = m_ffa_plan.get_ncoords();
         const auto offsets  = m_ffa_plan.get_ncoords_offsets();
         const auto n_params = m_ffa_plan.get_n_params();
-        for (SizeType i_level = 1; i_level < final; ++i_level) {
+        for (SizeType i_level = first; i_level < final; ++i_level) {
             const auto level_coords =
                 coords.subspan(offsets[i_level], ncoords[i_level]);
             core::ffa_taylor_resolve_poly_batch(

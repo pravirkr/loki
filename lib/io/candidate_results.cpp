@@ -407,6 +407,9 @@ std::vector<Candidate> read_candidates(const HighFive::File& file,
     }
     for (std::size_t i = 0; i < count; ++i) {
         auto& c = records[i];
+        c       = search::detail::ffa_candidate(
+            std::span<const double>(params).subspan(i * nparams, nparams),
+            ids[i], scores[i], widths[i], bins[i]);
         if (!bases.empty()) {
             if (!search::is_known_leaf_basis(bases[i])) {
                 throw std::invalid_argument("unknown candidate leaf basis");
@@ -419,19 +422,6 @@ std::vector<Candidate> read_candidates(const HighFive::File& file,
             std::copy_n(errors.begin() +
                             static_cast<std::ptrdiff_t>(i * nparams),
                         nparams, c.parameter_errors.begin());
-        }
-        c.id            = ids[i];
-        c.source_region = static_cast<std::uint32_t>(c.id >> 32U);
-        c.source_index  = static_cast<std::uint32_t>(c.id);
-        c.snr           = scores[i];
-        c.width         = widths[i];
-        c.nbins         = bins[i];
-        std::copy_n(params.begin() + static_cast<std::ptrdiff_t>(i * nparams),
-                    nparams, c.parameters.begin());
-        c.derivatives[0] = c.parameters[nparams - 1];
-        for (std::size_t k = 1; k < nparams; ++k) {
-            c.derivatives[k] = -c.derivatives[0] *
-                               c.parameters[nparams - 1 - k] * utils::kInvCval;
         }
         c.validate();
     }
@@ -1017,6 +1007,26 @@ void check_reduced_run(const HighFive::Group& run,
     }
 }
 
+/// An FFA search with a cell cap keeps only the trials it passes, so
+/// publication cannot use other cells or keep more of each.
+void check_reduced_sweep(const HighFive::File& raw,
+                         const search::CandidateOptions& options) {
+    const auto cap =
+        raw.getAttribute("reduced_max_per_cell").read<std::uint64_t>();
+    const auto bins = raw.getAttribute("reduced_cell_bins").read<double>();
+    const auto log_width =
+        raw.getAttribute("reduced_cell_log_width").read<double>();
+    if (options.max_per_cell == 0 || options.max_per_cell > cap ||
+        options.cell_bins != bins || options.cell_log_width != log_width) {
+        throw std::invalid_argument(fmt::format(
+            "the search kept the {} strongest detections of each frequency "
+            "cell (cell_bins = {}, cell_log_width = {}); publish with the same "
+            "cells and at most that max_per_cell, or search again with "
+            "max_per_cell = 0 to keep every detection",
+            cap, bins, log_width));
+    }
+}
+
 /// Warns, before the slow grouping and writing, that nothing reduces a large
 /// number of trials.
 void warn_if_unreduced(const search::CandidateOptions& options,
@@ -1209,6 +1219,10 @@ void publish_candidate_results(const std::filesystem::path& spool,
             }
         }
     } else {
+        if (raw.hasAttribute("reduced_max_per_cell")) {
+            check_reduced_sweep(raw, options);
+            raw.getAttribute("n_cell_dropped").read(spool_cell_dropped);
+        }
         const auto count = raw.getDataSet("snr").getDimensions()[0];
         warn_if_unreduced(options, count);
         progress.phase("reading and sorting detections", count);
@@ -1334,9 +1348,10 @@ void publish_candidate_results(const std::filesystem::path& spool,
             result.createAttribute("tsamp", tsamp);
             auto search_group = result.createGroup("search");
             // How the search was run stays at the root, as in its own result.
-            copy_attributes(
-                raw.getGroup("/"), search_group,
-                {"config_effective", "command_line", "loki_version"});
+            copy_attributes(raw.getGroup("/"), search_group,
+                            {"config_effective", "command_line", "loki_version",
+                             "n_cell_dropped", "reduced_max_per_cell",
+                             "reduced_cell_bins", "reduced_cell_log_width"});
             for (const char* name :
                  {"config_effective", "command_line", "loki_version"}) {
                 if (raw.hasAttribute(name)) {

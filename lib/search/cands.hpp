@@ -341,6 +341,8 @@ public:
                        SizeType n_param_sets,
                        SizeType n_params,
                        std::span<const std::uint64_t> detection_ids = {});
+    /// The cell cap the sweep applied to its rows and how many it dropped.
+    void write_cell_cap(const CandidateOptions& options, std::uint64_t dropped);
     void write_ffa_stats(const FFAStatsCollection& ffa_stats,
                          float total_runtime);
     /// Commit the temporary file and atomically rename to the final path.

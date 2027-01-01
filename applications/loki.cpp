@@ -3053,8 +3053,9 @@ struct PublishSource {
     std::optional<std::string> config_effective;
     std::optional<std::string> config_toml;
     std::optional<std::string> command_line;
-    /// The options a search that reduced its EP runs used (its first
-    /// reduced run's `reduced_*` attributes; publish must match them).
+    /// The options a search that reduced its detections used (`reduced_*`
+    /// attributes; EP: of its first reduced run). EP must be published with
+    /// the same, FFA with the same cells and at most that max_per_cell.
     std::optional<loki::search::CandidateOptions> reduced;
     std::optional<double> reduced_snr_min;
 };
@@ -3130,6 +3131,15 @@ PublishSource read_publish_source(const std::filesystem::path& path) {
                 return src;
             }
         }
+    } else if (file.hasAttribute("reduced_max_per_cell")) {
+        loki::search::CandidateOptions options;
+        options.max_per_cell =
+            file.getAttribute("reduced_max_per_cell").read<std::uint64_t>();
+        options.cell_bins =
+            file.getAttribute("reduced_cell_bins").read<double>();
+        options.cell_log_width =
+            file.getAttribute("reduced_cell_log_width").read<double>();
+        src.reduced = options;
     }
     return src;
 }
@@ -3299,7 +3309,11 @@ int publish_as(const PublishCli& cli, const PublishSource& src) {
     auto options                  = cfg.candidate_options();
     options.enabled               = true;
     std::optional<double> snr_min = cli.snr_min;
-    if (src.reduced && !cli.max_per_cell) {
+    if (!kEp && src.reduced) {
+        options.max_per_cell   = src.reduced->max_per_cell;
+        options.cell_bins      = src.reduced->cell_bins;
+        options.cell_log_width = src.reduced->cell_log_width;
+    } else if (src.reduced && !cli.max_per_cell) {
         // The search reduced its runs: publish exactly as it did.
         options.max_per_cell    = src.reduced->max_per_cell;
         options.cell_bins       = src.reduced->cell_bins;
@@ -4572,8 +4586,9 @@ int main(int argc, char** argv) {
         "Maximum folding candidates; zero is unlimited");
     grp_publish_cand->add_option(
         "--max-per-cell", publish_cli.max_per_cell,
-        "Strongest trials kept per frequency cell (default: as the search; "
-        "an EP search that reduced its runs needs the same)");
+        "Strongest trials kept per frequency cell (default: as the search; at "
+        "most that for an FFA search, the same for an EP search that reduced "
+        "its runs)");
     grp_publish_cand->add_option(
         "--snr-min", publish_cli.snr_min,
         "EP: candidate S/N minimum (default: the search's)");

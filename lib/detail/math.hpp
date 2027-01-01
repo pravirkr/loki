@@ -150,7 +150,7 @@ private:
 using StatTables = StatLookupTables<float>;
 
 /**
- * @brief Normal and bounded-uniform samples drawn from a caller-owned PCG32.
+ * @brief Normal samples drawn from a caller-owned PCG32.
  *
  * Stateless: the caller owns the stream, so results depend only on how the
  * stream was seeded, never on which thread runs the code or on earlier

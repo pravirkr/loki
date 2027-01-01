@@ -211,3 +211,49 @@ TEST_CASE("FFAFreqSweep CUDA matches the CPU sweep across regions",
     REQUIRE(std::abs(gpu.f0[gpu_best] - kInjectedF0) < 1.0);
     CHECK(cpu.snr[cpu_best] > 8.0F);
 }
+
+TEST_CASE("A chunk with one acceleration trial scores the same band on CUDA",
+          "[ffa_sweep][cuda]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    // The drift widens the chunk by a column, but is below one step of the
+    // acceleration grid: one row, scored from column 1 on.
+    constexpr SizeType kNsamps = 1U << 14U;
+    const std::vector<ParamLimit> limits{{.min = -17000.0, .max = 17000.0},
+                                         {.min = 10.0, .max = 13.0}};
+    std::mt19937 rng(5);
+    std::normal_distribution<float> noise(0.0F, 1.0F);
+    std::vector<float> ts_e(kNsamps);
+    const std::vector<float> ts_v(kNsamps, 1.0F);
+    std::ranges::generate(ts_e, [&] { return noise(rng); });
+
+    const loki::test::TempDir outdir("loki-ffa-one-row");
+    // Lowest and highest frequency; at this threshold every column has a hit.
+    const auto band = [&](Exec exec, const std::string& prefix) {
+        const PulsarSearchConfig cfg(
+            kNsamps, /*tsamp=*/1.0e-3, /*nbins=*/32, /*eta=*/1.0, limits,
+            /*ducy_max=*/0.2, /*wtsp=*/1.5, /*use_fourier=*/false,
+            /*nthreads=*/1, /*max_process_memory_gb=*/4.0,
+            /*region_growth_factor=*/1.5, /*nbins_max=*/32,
+            /*nbins_min_lossy_bf=*/32, /*bseg_brute=*/std::nullopt,
+            /*nsegments=*/std::nullopt, /*snr_min=*/0.5,
+            /*max_passing_candidates=*/1U << 20U);
+        FFAFreqSweep sweep(cfg, /*show_progress=*/false, exec);
+        sweep.execute(ts_e, ts_v, outdir.path(), prefix);
+        const HighFive::File file(
+            (outdir / (prefix + "_ffa_results.h5")).string(),
+            HighFive::File::ReadOnly);
+        std::vector<std::vector<double>> rows;
+        file.getDataSet("detections/param_sets").read(rows);
+        REQUIRE_FALSE(rows.empty());
+        const auto [lo, hi] =
+            std::ranges::minmax(rows, {}, [](const auto& r) { return r[1]; });
+        CHECK(lo[0] == hi[0]); // one acceleration
+        return std::pair{lo[1], hi[1]};
+    };
+    const auto cpu = band(Exec::cpu(1), "cpu");
+    const auto gpu = band(Exec::cuda(0), "gpu");
+    CHECK(gpu.first == Approx(cpu.first).epsilon(1.0e-9));
+    CHECK(gpu.second == Approx(cpu.second).epsilon(1.0e-9));
+}

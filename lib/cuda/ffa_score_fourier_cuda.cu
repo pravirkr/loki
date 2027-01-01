@@ -47,7 +47,76 @@ void fft_forward_pow2(std::vector<std::complex<double>>& x) {
     }
 }
 
+// Forward DFT of any length, a factor at a time.
+std::vector<std::complex<double>>
+fft_forward(const std::vector<std::complex<double>>& x) {
+    const SizeType n = x.size();
+    SizeType p       = 2;
+    while (p < n && n % p != 0) {
+        ++p;
+    }
+    if (n < 2) {
+        return x;
+    }
+    std::vector<std::complex<double>> out(n);
+    for (SizeType j = 0; j < p; ++j) {
+        std::vector<std::complex<double>> part(n / p);
+        for (SizeType i = 0; i < part.size(); ++i) {
+            part[i] = x[(i * p) + j];
+        }
+        part = fft_forward(part);
+        for (SizeType k = 0; k < n; ++k) {
+            out[k] += part[k % part.size()] *
+                      std::polar(1.0, -2.0 * std::numbers::pi *
+                                          static_cast<double>(j * k % n) /
+                                          static_cast<double>(n));
+        }
+    }
+    return out;
+}
+
 } // namespace
+
+std::vector<ComplexTypeCUDA> ffa_fourier_fft_table(SizeType nbins) {
+    if (!ffa_final_score_fourier_supported(nbins)) {
+        throw std::invalid_argument(fmt::format(
+            "ffa_fourier_fft_table: nbins must be in [2, 1024], got {}",
+            nbins));
+    }
+    const auto f     = detail::make_mixed_fft(static_cast<uint32_t>(nbins));
+    const SizeType n = f.n;
+    const SizeType m = f.m;
+    std::vector<ComplexTypeCUDA> table;
+    const auto push = [&](std::complex<double> z) {
+        table.emplace_back(static_cast<float>(z.real()),
+                           static_cast<float>(z.imag()));
+    };
+    for (SizeType k = 0; k < m; ++k) {
+        push(std::polar(1.0, -2.0 * std::numbers::pi * static_cast<double>(k) /
+                                 static_cast<double>(m)));
+    }
+    if (!f.chirp()) {
+        return table;
+    }
+    std::vector<std::complex<double>> kern(m);
+    for (SizeType j = 0; j < n; ++j) {
+        // j^2 is reduced mod 2n exactly first.
+        const auto c = std::polar(
+            1.0, std::numbers::pi * static_cast<double>((j * j) % (2 * n)) /
+                     static_cast<double>(n));
+        push(c);
+        kern[j] = kern[(m - j) % m] = std::conj(c) / static_cast<double>(m);
+    }
+    kern = fft_forward(kern);
+    for (SizeType i0 = 0; i0 < f.r0; ++i0) {
+        for (SizeType i1 = 0; i1 < f.r1; ++i1) {
+            for (SizeType i2 = 0; i2 < f.r2; ++i2) {
+                push(kern[i0 + (f.r0 * (i1 + (f.r1 * i2)))]);
+            }
+        }
+    }
+    return table;
+}
 
 bool ffa_fourier_needs_bluestein(SizeType nbins) noexcept {
     return nbins < 32 || nbins > 1024 || !std::has_single_bit(nbins);

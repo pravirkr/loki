@@ -287,6 +287,33 @@ TEST_CASE("publish CLI publishes a kept spool as the search would", "[cli]") {
               std::string::npos);
     }
 
+    SECTION("FFA: a capped spool without a configuration, as the API leaves") {
+        const auto config = write_case(dir, "ffa");
+        const auto search = [&](const char* out, const std::string& extra) {
+            return run_cli(
+                fmt::format(
+                    R"(search ffa -c "{}" -o "{}" -p run --max-per-cell 4 {})",
+                    config.string(), (dir / out).string(), extra),
+                log);
+        };
+        REQUIRE(search("ok", "").first == 0);
+        REQUIRE(search("kept", fmt::format(R"(--candidate-tempdir "{}")",
+                                           bad_tempdir.string()))
+                    .first != 0);
+        const auto spool = dir / "kept" / "run_ffa_spool.h5";
+        {
+            HighFive::File file(spool.string(), HighFive::File::ReadWrite);
+            file.deleteAttribute("config_effective");
+            file.deleteAttribute("config_toml");
+        }
+        const auto [status, text] =
+            run_cli(fmt::format(R"(publish "{}")", spool.string()), log);
+        INFO(text);
+        REQUIRE(status == 0);
+        check_candidates(read_product(dir / "kept" / "run_ffa_results.h5"),
+                         read_product(dir / "ok" / "run_ffa_results.h5"));
+    }
+
     SECTION("EP: publish keeps the spool with --keep-spool") {
         const auto config = write_case(dir, "ep");
         const auto [ok, ok_log] =

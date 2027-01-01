@@ -14,6 +14,7 @@
  * slot claim, as in score_and_filter_cuda_d.
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -23,6 +24,7 @@
 #include "loki/detection/score.hpp"
 
 #include "lib/cuda/coord_cuda.cuh"
+#include "lib/cuda/ffa_level_window.cuh"
 #include "lib/cuda/taylor_ffa_cuda.cuh"
 #include "lib/cuda/types_cuda.cuh"
 
@@ -56,20 +58,33 @@ struct FFAFinalScoreArgs {
     // grid_rows x grid_cols coordinates (row-major): tile_rows consecutive
     // accel rows are visited together, freq-major within a tile, so final
     // coordinates that share ancestors run together and their source rows
-    // stay in L2. grid_rows = 1 (or tile_rows <= 1) is the identity. The
+    // stay in L2. grid_rows = 1 (or tile_rows <= 1) only adds col_first. The
     // emitted indices are the true coordinates either way.
     uint32_t grid_rows{1};
     uint32_t grid_cols{0};
     uint32_t tile_rows{1};
-    // Fourier scorers whose nbins is not a power of two in [32, 1024]: the
-    // Bluestein table of ffa_fourier_bluestein_table(nbins) on the device.
-    const ComplexTypeCUDA* bluestein{nullptr};
+    // With a grid of which only grid_cols columns are scored: the first of
+    // them and the columns of the whole grid (0: grid_cols).
+    uint32_t col_first{0};
+    uint32_t col_stride{0};
+    // Rows of the source level that are stored (without `first`: all).
+    FFALevelWindow source{};
+    // Fourier scorers: ffa_fourier_fft_table(nbins) on the device.
+    const ComplexTypeCUDA* fft_table{nullptr};
     detection::ScoreMode score_mode{detection::ScoreMode::kBoxcarGlrt};
     float double_c2{0.0F};
     // Final profiles to score (FFAParentBound), or null for all of them in
     // traversal order; the profile range counts entries of this list.
     const uint32_t* survivors{nullptr};
 };
+
+/// Number of score indices: those of the whole grid, not only of the columns
+/// that are scored. Hits hold them in 32 bits.
+[[nodiscard]] inline SizeType final_score_indices(SizeType ncoords,
+                                                  const FFAFinalScoreArgs& a) {
+    const SizeType cols = a.col_stride != 0 ? a.col_stride : a.grid_cols;
+    return std::max(ncoords, a.grid_rows * cols) * a.nwidths;
+}
 
 /**
  * @brief Final level(s) of a time-domain FFA fused with the scorer.
@@ -116,17 +131,28 @@ void ffa_freq_final_score_cuda(const float* __restrict__ fold_in,
                                const FFAFinalScoreArgs& args,
                                cudaStream_t stream);
 
-/// Whether the fused Fourier final level (on-chip inverse FFT, portable
-/// block FFT, every architecture) handles @p nbins: any nbins in [2, 1024].
+/// Whether the fused Fourier final level (on-chip inverse FFT, every
+/// architecture) handles @p nbins: any nbins in [2, 1024].
 [[nodiscard]] bool ffa_final_score_fourier_supported(SizeType nbins) noexcept;
 
-/// Whether the fused Fourier scorer needs a Bluestein table for @p nbins
-/// (every nbins except a power of two in [32, 1024], which has a direct
-/// on-chip C2R).
+/**
+ * @brief Table of the inverse FFT of the fused FFA scorer and of the parent
+ * bound (ffa_mixed_fft.cuh) for @p nbins = n in [2, 1024], built in double.
+ *
+ * Layout: the roots exp(-2 pi i k / m), k < m. If the length m of the
+ * transform is not n (Bluestein's algorithm), the chirp c[j] =
+ * exp(i pi j^2 / n), j < n, and the m-point forward DFT of conj(c[|j|])
+ * (wrapped circularly) divided by m, in the order of the passes.
+ */
+[[nodiscard]] std::vector<ComplexTypeCUDA>
+ffa_fourier_fft_table(SizeType nbins);
+
+/// Whether the fused EP scorer needs a Bluestein table for @p nbins (every
+/// nbins except a power of two in [32, 1024], which has a direct on-chip C2R).
 [[nodiscard]] bool ffa_fourier_needs_bluestein(SizeType nbins) noexcept;
 
 /**
- * @brief Bluestein table of the fused Fourier scorer and of the batched GPU
+ * @brief Bluestein table of the fused EP scorer and of the batched GPU
  * FFTs (fft_cuda.cuh) for @p nbins = N in [2, math::kGpuFFTMaxN].
  *
  * The inverse DFT of length N runs on chip as a circular convolution of
@@ -154,10 +180,10 @@ void ffa_final_score_fourier_cuda(const ComplexTypeCUDA* __restrict__ fold_in,
                                   cudaStream_t stream);
 
 /// Accel variant of ffa_final_score_fourier_cuda with the final-level
-/// coordinates resolved on the fly.
+/// coordinates, and with depth 2 those below, resolved on the fly.
 void ffa_final_score_fourier_cuda(const ComplexTypeCUDA* __restrict__ fold_in,
                                   const FFAAccelResolveLevel& final_level,
-                                  coord::FFACoordDPtrs coords_prev,
+                                  const FFAAccelResolveLevel& prev_level,
                                   SizeType ncoords_cur,
                                   SizeType ncoords_prev,
                                   SizeType ncoords_src,
@@ -178,6 +204,27 @@ void ffa_freq_final_score_fourier_cuda(
     SizeType nbins,
     const FFAFinalScoreArgs& args,
     cudaStream_t stream);
+
+/// Parents of a merge of @p ways segments at once (FFAMergeRow). @p level:
+/// the output level's tables (its frequencies and the parents' count).
+void ffa_merge_resolve_cuda(const FFAMergeRow* rows,
+                            const FFAAccelResolveLevel& level,
+                            SizeType ways,
+                            const FFAMergeCoords& coords,
+                            cudaStream_t stream);
+
+/// One complex accel merge of @p ways (2 or 4) segments at once, between
+/// levels that store windows of columns. @p nsegments: of the output.
+void ffa_complex_merge_cuda(const ComplexTypeCUDA* __restrict__ fold_in,
+                            ComplexTypeCUDA* __restrict__ fold_out,
+                            const FFAMergeRow* rows,
+                            const FFAMergeCoords& coords,
+                            const FFALevelWindow& in,
+                            const FFALevelWindow& out,
+                            SizeType ways,
+                            SizeType nsegments,
+                            SizeType nbins_f,
+                            cudaStream_t stream);
 
 /// One complex merge level for the frequency sweep: FP32 phasors computed
 /// once per (coordinate, harmonic) and reused across segments. Same layout

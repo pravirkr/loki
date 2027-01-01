@@ -13,7 +13,6 @@
 #include "lib/cuda/ep_score_device.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
-#include "lib/cuda/ffa_score_fourier_impl.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detection/canonical_widths.hpp"
 #include "lib/detection/glrt_constants.hpp"

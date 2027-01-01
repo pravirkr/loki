@@ -573,22 +573,27 @@ CellCap::CellCap(const CandidateOptions& options,
     }
 }
 
-void CellCap::add(const Candidate& c) {
-    c.validate();
-    const double cell = std::floor(
-        (m_log ? std::log(c.derivatives[0]) : c.derivatives[0]) * m_scale);
+CellCap::Key CellCap::key_of(std::uint32_t region, double f0) const {
+    const double cell = std::floor((m_log ? std::log(f0) : f0) * m_scale);
     if (!(std::abs(cell) <
           static_cast<double>(std::numeric_limits<std::int64_t>::max()))) {
         throw std::invalid_argument(
             "candidate frequency cell exceeds the cell index range");
     }
-    auto& kept = m_cells[{c.source_region, static_cast<std::int64_t>(cell)}];
+    return {region, static_cast<std::int64_t>(cell)};
+}
+
+float CellCap::floor_snr(std::uint32_t region, double f0) const {
+    const auto it = m_cells.find(key_of(region, f0));
+    return it == m_cells.end() || it->second.size() < m_cap
+               ? std::numeric_limits<float>::lowest()
+               : it->second.front().snr;
+}
+
+void CellCap::add(const Candidate& c) {
+    c.validate();
+    auto& kept = m_cells[key_of(c.source_region, c.derivatives[0])];
     if (kept.size() < m_cap) {
-        // A kept trial is held by its cell, whose growth may double it, and
-        // once more by take(); a cell adds its hash node and buckets.
-        constexpr std::size_t kBytesPerTrial = 3 * sizeof(Candidate);
-        constexpr std::size_t kBytesPerCell =
-            sizeof(std::vector<Candidate>) + 128;
         const auto required = [&] {
             const std::size_t extra = kept.size() < m_cap ? 1U : 0U;
             return (static_cast<double>(m_kept + extra) * kBytesPerTrial) +
@@ -705,6 +710,27 @@ std::uint64_t DominanceReducer::reduce(std::vector<Candidate>& trials) const {
     }
     trials = std::move(kept);
     return absorbed;
+}
+
+Candidate ffa_candidate(std::span<const double> params,
+                        std::uint64_t id,
+                        float snr,
+                        std::uint32_t width,
+                        std::uint32_t nbins) {
+    Candidate c;
+    c.id            = id;
+    c.source_region = static_cast<std::uint32_t>(id >> 32U);
+    c.source_index  = static_cast<std::uint32_t>(id);
+    c.snr           = snr;
+    c.width         = width;
+    c.nbins         = nbins;
+    std::ranges::copy(params, c.parameters.begin());
+    c.derivatives[0] = params.back();
+    for (std::size_t k = 1; k < params.size(); ++k) {
+        c.derivatives[k] =
+            -c.derivatives[0] * params[params.size() - 1 - k] * utils::kInvCval;
+    }
+    return c;
 }
 
 Candidate ep_leaf_candidate(std::span<const double> leaf,

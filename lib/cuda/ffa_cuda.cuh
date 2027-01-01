@@ -75,13 +75,20 @@ public:
      * @p work (buffer_size elements). The last level is merged in shared
      * memory and scored; passing (profile, width) pairs are appended to
      * args.scores / args.indices through args.counter, which the caller
-     * resets. Requires a final level with one segment.
+     * resets. Requires a final level with one segment. With @p band, only the
+     * final profiles with a frequency in it are scored (and, for accel
+     * searches in the Fourier domain, only what they need is computed).
      */
     void execute_score(cuda::std::span<const float> ts_e,
                        cuda::std::span<const float> ts_v,
                        cuda::std::span<DeviceFoldT> work,
                        const core::FFAFinalScoreArgs& args,
-                       cudaStream_t stream);
+                       cudaStream_t stream,
+                       std::optional<ParamLimit> band = std::nullopt);
+
+    /// Final profiles the last execute_score looked at: the range that
+    /// args.profile_begin and args.profile_end count in.
+    [[nodiscard]] SizeType get_n_scored() const noexcept;
 
     /// Score the final level again (e.g. a profile range after a scratch
     /// overflow) from the parent level the last execute_score left behind.

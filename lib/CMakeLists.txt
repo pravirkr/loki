@@ -39,6 +39,9 @@ set_target_properties(
   ${LOKI_LIBRARY_NAME}
   PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
 )
+# An installed shared library finds its own libraries (HDF5, OpenMP, CUDA): its
+# users neither link nor look for them.
+set_target_properties(${LOKI_LIBRARY_NAME} PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
 
 # The backend macros are PRIVATE: they only select which engines the facades
 # can build. Installed headers are identical in every build; callers ask

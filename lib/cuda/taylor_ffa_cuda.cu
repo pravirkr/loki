@@ -277,6 +277,7 @@ kernel_ffa_resolve_accel_tables(const uint32_t* __restrict__ param_arr_count,
         const uint32_t idx_a = utils::get_nearest_idx_analytical_device(
             a_cur, param_limits[0].min, param_limits[0].max, n_accel_prev);
         row.idx_a_base = idx_a * n_freq_prev;
+        row.inv_range  = 1.0 / (param_limits[1].max - param_limits[1].min);
         rows[tid]      = row;
         return;
     }
@@ -365,6 +366,9 @@ void ffa_taylor_resolve_accel_tables_cuda(
             static_cast<uint32_t>(total_cols), tseg_brute, rows, cols);
         cuda_utils::check_last_cuda_error(
             "FFA accel resolve tables kernel launch failed");
+    }
+    if (ncoords_total == 0) {
+        return;
     }
     const dim3 grid((ncoords_total + kBlockSize - 1) / kBlockSize);
     cuda_utils::check_kernel_launch_params(grid, dim3(kBlockSize));

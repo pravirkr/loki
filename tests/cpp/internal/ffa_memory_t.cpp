@@ -23,6 +23,8 @@
 #include "loki/detection/score.hpp"
 #include "loki/search/configs.hpp"
 
+#include "lib/algorithms/ffa_engine.hpp"
+#include "lib/algorithms/ffa_windows.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/utils/workspace_impl.hpp"
@@ -192,6 +194,47 @@ TEST_CASE("Hit batches are bit-exact and in score-index order",
         const auto stored = run();
         const ScopedEnv batch("LOKI_HIT_BATCH_COORDS", "100");
         CHECK(same_hits(run(), stored));
+    }
+}
+
+TEST_CASE("Scoring a band keeps the hits of its columns only",
+          "[ffa][memory]") {
+    const auto series  = make_series(7);
+    const auto& ts_e   = series.first;
+    const auto& ts_v   = series.second;
+    const auto cfg     = make_cfg(/*nbins=*/32, /*accel=*/true,
+                                  /*fourier=*/true, /*nthreads=*/2);
+    const auto widths  = cfg.get_scoring_widths();
+    const auto engine  = detail::make_ffa_cpu<ComplexType>(cfg, false);
+    const auto& plan   = engine->get_plan();
+    const auto columns = detail::final_columns(plan, {.min = 8.0, .max = 9.0});
+    const SizeType row = plan.get_param_counts().back()[1];
+    REQUIRE(columns.count < row);
+
+    const auto run = [&](std::optional<ParamLimit> band) {
+        std::vector<SnrHit> hits;
+        std::vector<ComplexType> scratch(plan.get_buffer_size());
+        engine->execute_scored(
+            ts_e, ts_v, 1.0F, widths,
+            [&](std::span<const SnrHit> batch) {
+                hits.insert(hits.end(), batch.begin(), batch.end());
+            },
+            scratch, band);
+        return hits;
+    };
+    auto expected = run(ParamLimit{.min = 5.0, .max = 14.0});
+    std::erase_if(expected, [&](const SnrHit& hit) {
+        const SizeType column = (hit.score_index / widths.size()) % row;
+        return column < columns.first ||
+               column >= columns.first + columns.count;
+    });
+    REQUIRE(!expected.empty());
+    const auto hits = run(ParamLimit{.min = 8.0, .max = 9.0});
+    REQUIRE(hits.size() == expected.size());
+    for (SizeType i = 0; i < hits.size(); ++i) {
+        REQUIRE(hits[i].score_index == expected[i].score_index);
+        // The phasors restart with every tile, which begins elsewhere.
+        REQUIRE(std::abs(hits[i].snr - expected[i].snr) < 1.0e-4F);
     }
 }
 

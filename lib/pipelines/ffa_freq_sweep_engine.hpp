@@ -10,6 +10,7 @@
 #include <span>
 #include <string_view>
 
+#include "loki/search/candidates.hpp"
 #include "loki/search/configs.hpp"
 
 #include "lib/pipelines/sweep_input.hpp"
@@ -25,11 +26,14 @@ protected:
 public:
     virtual ~FFAFreqSweepEngine() = default;
 
-    /// Searches @p input: host arrays, or (CUDA) a resident series.
+    /// Searches @p input: host arrays, or (CUDA) a resident series. With
+    /// candidates and a cell cap in @p candidates, only the detections the cap
+    /// keeps are written.
     virtual void execute(const SweepInput& input,
                          const std::filesystem::path& outdir,
                          std::string_view file_prefix,
-                         std::string_view config_toml) = 0;
+                         std::string_view config_toml,
+                         const search::CandidateOptions& candidates) = 0;
 
     FFAFreqSweepEngine(const FFAFreqSweepEngine&)            = delete;
     FFAFreqSweepEngine& operator=(const FFAFreqSweepEngine&) = delete;

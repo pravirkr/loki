@@ -20,8 +20,10 @@
 #include "loki/common/backend.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
+#include "loki/search/candidates.hpp"
 #include "loki/search/configs.hpp"
 
+#include "lib/algorithms/ep_memory.hpp"
 #include "lib/algorithms/ep_memory_cuda.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/cuda/cuda_utils.cuh"
@@ -71,6 +73,18 @@ public:
             planner_stats.get_max_buffer_size(),
             planner_stats.get_max_coord_size(),
             planner_stats.get_max_ffa_levels(), m_base_cfg.get_nparams());
+        // And the brute-fold tables: grown in the loop, the old and the new
+        // one would exist at once, which the plan does not count.
+        algorithms::detail::EPBruteTableSizes tables;
+        for (const auto& cfg : m_region_planner.get_cfgs()) {
+            const auto t = algorithms::detail::ep_cuda_brute_table_sizes(
+                plans::FFAPlan<HostFoldT>(cfg));
+            tables.nfreqs = std::max(tables.nfreqs, t.nfreqs);
+            tables.phase_map_entries =
+                std::max(tables.phase_map_entries, t.phase_map_entries);
+        }
+        m_ffa_workspace.reserve_brute_tables(tables.nfreqs,
+                                             tables.phase_map_entries);
         if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
             const auto& cfgs = m_region_planner.get_cfgs();
             std::vector<SizeType> n_reals;
@@ -83,13 +97,12 @@ public:
             m_fft_manager.prepare_plans(n_reals);
         }
         if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-            // The fused Fourier scorer needs a Bluestein table for most
-            // nbins; every chunk's is uploaded here, before the pipeline.
+            // The FFT tables of the fused Fourier scorer, uploaded before the
+            // pipeline.
             for (const auto& cfg : m_region_planner.get_cfgs()) {
                 const auto nbins = cfg.get_nbins();
-                if (core::ffa_final_score_fourier_supported(nbins) &&
-                    core::ffa_fourier_needs_bluestein(nbins)) {
-                    (void)m_ffa_workspace.bluestein_table(nbins);
+                if (core::ffa_final_score_fourier_supported(nbins)) {
+                    (void)m_ffa_workspace.fft_table(nbins);
                 }
             }
         }
@@ -162,7 +175,8 @@ public:
     void execute(const detail::SweepInput& input,
                  const std::filesystem::path& outdir,
                  std::string_view file_prefix,
-                 std::string_view config_toml) override {
+                 std::string_view config_toml,
+                 const search::CandidateOptions& candidates) override {
         const nvtx::Range range("ffa sweep (cuda)");
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         timing::SimpleTimer sweep_timer;
@@ -177,6 +191,10 @@ public:
         m_ffa_stats = std::make_unique<search::FFAStatsCollection>();
         m_cands.clear();
         m_total_passing_scores = 0;
+        m_cap.reset();
+        if (candidates.enabled && candidates.max_per_cell != 0) {
+            m_cap.emplace(candidates, m_base_cfg.get_tobs());
+        }
         // An earlier call that threw may have left a slot selected.
         m_ffa_workspace.select_staging_slot(-1);
 
@@ -313,9 +331,7 @@ public:
         bar.mark_as_completed();
         // Drain whatever is still in RAM
         timer.start();
-        search::flush_candidates(m_cands, m_region_decode, writer,
-                                 m_write_param_sets_batch, m_width_batch,
-                                 m_nbins_batch, m_base_cfg.get_nparams());
+        flush(writer, /*last=*/true);
         timers["io"] += timer.stop();
         m_ffa_stats->update_stats(timers,
                                   static_cast<float>(accumulated_flops));
@@ -336,6 +352,7 @@ private:
     std::vector<search::RegionDecode> m_region_decode;
     // Fixed-capacity accumulator; drained to disk whenever it fills up.
     search::CandidateBuffer m_cands;
+    std::optional<search::SweepCellCap> m_cap;
 
     memory::FFAWorkspaceCUDA<FoldTypeCUDA> m_ffa_workspace;
     math::GpuFFTManager m_fft_manager;
@@ -358,8 +375,6 @@ private:
     thrust::device_vector<float> m_fold_time_d;
     thrust::device_vector<uint32_t> m_widths_d;
 
-    // Host rows buffered before a write while the GPU runs the next chunk.
-    static constexpr SizeType kFlushRows = SizeType{1} << 16U;
     struct ScoreSlot {
         explicit ScoreSlot(int device_id) : counter(device_id) {}
         cuda_utils::DeviceVectorNoInit<float> scores_d;
@@ -392,6 +407,12 @@ private:
         std::unique_ptr<algorithms::FFACudaCore<FoldTypeCUDA>> core;
         int slot{};
     };
+
+    /// The part of a chunk's band that no other chunk covers.
+    [[nodiscard]] ParamLimit nominal_band(SizeType region) const {
+        const auto& chunk = m_region_planner.get_chunk_stats()[region];
+        return {.min = chunk.nominal_f_start, .max = chunk.nominal_f_end};
+    }
 
     /// Queue a fused chunk on `stream`. Only frequency-only plans wait for the
     /// GPU here: they read back which merge levels fuse
@@ -451,7 +472,8 @@ private:
             reinterpret_cast<DeviceFoldT*>(
                 thrust::raw_pointer_cast(m_fold_time_d.data())),
             algorithms::detail::gpu_sweep_buffer_size(f.core->get_plan()));
-        f.core->execute_score(m_in_e, m_in_v, work, slot.args, stream);
+        f.core->execute_score(m_in_e, m_in_v, work, slot.args, stream,
+                              nominal_band(f.region));
         cuda_utils::check_cuda_call(
             cudaMemcpyAsync(slot.counter.h_ptr, slot.counter.d_ptr,
                             sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
@@ -516,12 +538,19 @@ private:
         }
         stage_candidates(n_passing, f.region, writer);
         m_total_passing_scores += n_passing;
-        if (m_cands.get_size() >= kFlushRows) {
-            search::flush_candidates(m_cands, m_region_decode, writer,
-                                     m_write_param_sets_batch, m_width_batch,
-                                     m_nbins_batch, m_base_cfg.get_nparams());
+        if (m_cands.get_size() >= search::kFlushRows) {
+            flush(writer);
         }
         timers["io"] += timer.stop();
+    }
+
+    /// Applies the cell cap, if any, and writes the buffered candidates out;
+    /// with a cap, only if many remain or @p last.
+    void flush(search::FFAResultWriter& writer, bool last = false) {
+        search::flush_candidates(m_cands, m_region_decode, writer,
+                                 m_write_param_sets_batch, m_width_batch,
+                                 m_nbins_batch, m_base_cfg.get_nparams(),
+                                 m_cap ? &*m_cap : nullptr, last);
     }
 
     void execute_ffa_region(algorithms::FFACudaCore<FoldTypeCUDA>& the_ffa,
@@ -582,7 +611,8 @@ private:
                     thrust::raw_pointer_cast(m_fold_time_d.data())),
                 algorithms::detail::gpu_sweep_buffer_size(ffa_plan));
             m_passing_counter.reset(stream);
-            the_ffa.execute_score(m_in_e, m_in_v, work, args, stream);
+            the_ffa.execute_score(m_in_e, m_in_v, work, args, stream,
+                                  nominal_band(region_id));
             const SizeType n_passing = m_passing_counter.value_sync(stream);
             timers["ffa"] += timer.stop();
 
@@ -591,8 +621,8 @@ private:
                 copy_candidates_to_host(n_passing, region_id, writer, stream);
                 timers["io"] += timer.stop();
             } else {
-                rescore_in_ranges(the_ffa, args, dec.ncoords, n_passing,
-                                  region_id, writer, timers, stream);
+                rescore_in_ranges(the_ffa, args, the_ffa.get_n_scored(),
+                                  n_passing, region_id, writer, timers, stream);
             }
             m_total_passing_scores += n_passing;
             return;
@@ -723,9 +753,7 @@ private:
         SizeType copied = 0;
         while (copied < n_passing) {
             if (m_cands.is_full()) {
-                search::flush_candidates(
-                    m_cands, m_region_decode, writer, m_write_param_sets_batch,
-                    m_width_batch, m_nbins_batch, m_base_cfg.get_nparams());
+                flush(writer);
             }
             const SizeType chunk =
                 std::min(m_cands.get_space(), n_passing - copied);

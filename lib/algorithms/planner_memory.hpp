@@ -12,6 +12,7 @@
 #include <functional>
 #include <numeric>
 #include <type_traits>
+#include <vector>
 
 #include "loki/common/coord.hpp"
 #include "loki/common/plans.hpp"
@@ -57,8 +58,7 @@ inline constexpr SizeType kGpuScoreScratchCap = SizeType{1} << 24U;
 /**
  * @brief Whether the GPU sweep scores this chunk with the fused final level
  * (the final fold is never stored). Time-domain folds take any nbins;
- * Fourier folds need nbins in [2, 1024] (on-chip inverse FFT: a direct
- * C2R for powers of two from 32, Bluestein otherwise).
+ * Fourier folds need nbins in [2, 1024] (on-chip inverse FFT).
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] bool
@@ -89,6 +89,37 @@ template <SupportedFoldType FoldType>
 }
 
 /**
+ * @brief Whether the sweep of this chunk merges four segments at once below
+ * the two levels it scores (both backends): accel searches in the Fourier
+ * domain. Every other level then has no grid of its own, so trials are
+ * rounded less often and less is stored. Other searches, and the folds of
+ * FFA::execute, merge every level on its own.
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] bool sweep_merges_four(const plans::FFAPlan<FoldType>& plan) {
+    return std::is_same_v<FoldType, ComplexType> && plan.get_n_params() == 2 &&
+           plan.get_n_levels() >= 3 && gpu_fused_score_applies(plan);
+}
+
+/**
+ * @brief The levels the sweep of a chunk goes through, from the last one down
+ * to 0 (see sweep_merges_four).
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] std::vector<SizeType>
+sweep_levels(const plans::FFAPlan<FoldType>& plan) {
+    const SizeType last = plan.get_n_levels() - 1;
+    const bool four     = sweep_merges_four(plan);
+    std::vector<SizeType> levels{last};
+    while (levels.back() > 0) {
+        const SizeType level = levels.back();
+        levels.push_back(level -
+                         (four && level + 2 <= last && level >= 2 ? 2 : 1));
+    }
+    return levels;
+}
+
+/**
  * @brief Ping-pong buffer size (fold elements) of the GPU sweep for a chunk:
  * the largest level the sweep stores. The last gpu_fused_score_depth levels
  * are merged and scored on chip; an unfused chunk stores every level.
@@ -114,11 +145,22 @@ gpu_sweep_buffer_size(const plans::FFAPlan<FoldType>& plan) {
 /**
  * @brief Coordinates the GPU sweep stores for a chunk: accel searches whose
  * final level the fused scorer takes resolve that level on the fly, so it
- * is not stored.
+ * is not stored. Merges of four segments have twice as many parents per
+ * coordinate, and only those of one merge are stored at a time.
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] SizeType
 gpu_sweep_coord_size(const plans::FFAPlan<FoldType>& plan) {
+    if (sweep_merges_four(plan)) {
+        const auto ncoords = plan.get_ncoords();
+        SizeType size      = 1;
+        for (const SizeType level : sweep_levels(plan)) {
+            if (level > 0 && level + 2 < plan.get_n_levels()) {
+                size = std::max(size, 2 * SizeType{ncoords[level]});
+            }
+        }
+        return size;
+    }
     if (plan.get_n_params() == 2 && gpu_fused_score_depth(plan) > 0) {
         return plan.get_coord_size() - plan.get_ncoords().back();
     }

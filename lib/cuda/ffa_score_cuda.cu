@@ -358,7 +358,7 @@ void launch_final_score(const float* fold_in,
         SizeType{args.nwidths}, SizeType{kMaxWidths},
         "ffa_final_score_cuda: too many boxcar widths");
     error_check::check_less_equal(
-        ncoords_cur * args.nwidths, SizeType{UINT32_MAX},
+        final_score_indices(ncoords_cur, args), SizeType{UINT32_MAX},
         "ffa_final_score_cuda: score index exceeds 32 bits");
     constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     if (args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt) {

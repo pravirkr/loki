@@ -1,5 +1,5 @@
 # Substituted at configure time: ON when loki was built with CUDA, otherwise OFF.
 # As for the other libraries, only a static loki needs the toolkit to link.
-if(@LOKI_USE_CUDA@ AND NOT "@BUILD_SHARED_LIBS@")
+if("@LOKI_USE_CUDA@" AND NOT "@BUILD_SHARED_LIBS@")
   find_dependency(CUDAToolkit)
 endif()

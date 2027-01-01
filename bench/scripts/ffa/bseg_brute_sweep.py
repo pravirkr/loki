@@ -78,7 +78,7 @@ def run_one(args: argparse.Namespace, bseg: str) -> dict:
     t0 = time.perf_counter()
     with log.open("w") as fh:
         rc = subprocess.run(
-            [args.app, "search", "ffa", "--config", str(cfg)],
+            [args.app, "search", "ffa", "-v", "--config", str(cfg)],
             stdout=fh,
             stderr=subprocess.STDOUT,
             check=False,

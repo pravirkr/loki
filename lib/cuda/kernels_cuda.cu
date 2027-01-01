@@ -404,11 +404,50 @@ __device__ __forceinline__ uint32_t fold_part_len(size_t ipart,
             nsamps - seg_base));
 }
 
+// Adds a series to a profile in index order. Neighbours mostly share a bin: its
+// sum stays in a register until the bin changes. Several samples are read at
+// once, so that the loads overlap.
+__device__ __forceinline__ void
+fold_samples(const float* ts, const uint32_t* map, uint32_t len, float* prof) {
+    constexpr uint32_t R = 8;
+    if (len == 0) {
+        return;
+    }
+    uint32_t bin   = map[0];
+    float sum      = prof[bin];
+    const auto add = [&](uint32_t next, float x) {
+        if (next != bin) {
+            prof[bin] = sum;
+            bin       = next;
+            sum       = prof[bin];
+        }
+        sum += x;
+    };
+    uint32_t i = 0;
+    for (; i + R <= len; i += R) {
+        uint32_t next[R];
+        float x[R];
+#pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            next[r] = map[i + r];
+            x[r]    = ts[i + r];
+        }
+#pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            add(next[r], x[r]);
+        }
+    }
+    for (; i < len; ++i) {
+        add(map[i], ts[i]);
+    }
+    prof[bin] = sum;
+}
+
 // Time-domain brute fold, one block per segment part (the whole segment
 // unless it is split). The block's profiles for up to freqs_per_pass
-// frequencies accumulate in shared memory, one thread per frequency adding
-// the part's samples in index order (a fixed summation order, so the fold is
-// reproducible run to run), and are written out contiguously: fold is
+// frequencies accumulate in shared memory, one thread per frequency and series
+// adding the part's samples in index order (a fixed summation order, so the
+// fold is reproducible run to run), and are written out contiguously: fold is
 // [part][freq][e, v][nbins].
 __global__ void kernel_fold_time_segment(const float* __restrict__ ts_e,
                                          const float* __restrict__ ts_v,
@@ -437,14 +476,12 @@ __global__ void kernel_fold_time_segment(const float* __restrict__ ts_e,
             s_prof[j] = 0.0F;
         }
         __syncthreads();
-        for (uint32_t f = threadIdx.x; f < nf; f += blockDim.x) {
-            const uint32_t* map = phase_map + ((f0 + f) * segment_len) + offset;
-            float* prof         = s_prof + (f * stride);
-            for (uint32_t i = 0; i < valid_len; ++i) {
-                const uint32_t bin = map[i];
-                prof[bin] += ts_e[seg_base + i];
-                prof[nbins + bin] += ts_v[seg_base + i];
-            }
+        // A thread per frequency and series.
+        for (uint32_t t = threadIdx.x; t < 2 * nf; t += blockDim.x) {
+            const uint32_t* map =
+                phase_map + ((f0 + (t / 2)) * segment_len) + offset;
+            fold_samples((t % 2 == 0 ? ts_e : ts_v) + seg_base, map, valid_len,
+                         s_prof + (t * nbins));
         }
         __syncthreads();
         float* out = fold + (((ipart * nfreqs) + f0) * stride);
@@ -482,11 +519,8 @@ __global__ void kernel_fold_time_global(const float* __restrict__ ts_e,
                                              sub_len, nsamps, seg_base, offset);
     const uint32_t* map      = phase_map + (ifreq * segment_len) + offset;
     float* prof              = fold + (tid * 2U * nbins);
-    for (uint32_t i = 0; i < valid_len; ++i) {
-        const uint32_t bin = map[i];
-        prof[bin] += ts_e[seg_base + i];
-        prof[nbins + bin] += ts_v[seg_base + i];
-    }
+    fold_samples(ts_e + seg_base, map, valid_len, prof);
+    fold_samples(ts_v + seg_base, map, valid_len, prof + nbins);
 }
 
 // Sums the parts of each split segment in index order: fold[seg][i] =
@@ -512,15 +546,15 @@ __global__ void kernel_fold_time_sum_parts(const float* __restrict__ parts,
 }
 
 // =============================================================================
-// Fourier brute fold: one block per (segment, frequency), one thread per
-// harmonic (looping over groups when nbins_f > blockDim). The segment
-// streams through shared memory in tiles, so any segment length works. The
-// phasor of sample k, exp(2 pi i f m (t_ref - k tsamp)), comes from the
-// double phase reduced to a fraction of a cycle and sincospif, re-seeded
-// every kFoldReseed samples; in between it advances by an exact step
-// phasor. Sums are two-level (per run of kFoldReseed samples, then total).
+// Fourier brute fold: one thread per harmonic, counted over the (segment,
+// frequency) pairs, so that no lane is idle whatever the number of bins. The
+// harmonics of a pair read the same samples, from the cache. The phasor of
+// sample k, exp(2 pi i f m (t_ref - k tsamp)), comes from the double phase
+// reduced to a fraction of a cycle and sincospif, re-seeded every kFoldReseed
+// samples; in between it advances by an exact step phasor. Sums are two-level
+// (per run of kFoldReseed samples, then total: error growth
+// ~ (kFoldReseed + n / kFoldReseed) eps instead of n eps).
 // =============================================================================
-constexpr uint32_t kFoldTile   = 2048;
 constexpr uint32_t kFoldReseed = 64;
 
 __device__ __forceinline__ float2 cycles_phasor(double cycles) {
@@ -530,93 +564,57 @@ __device__ __forceinline__ float2 cycles_phasor(double cycles) {
     return p;
 }
 
-__global__ void kernel_fold_complex_tiled(const float* __restrict__ ts_e,
-                                          const float* __restrict__ ts_v,
-                                          ComplexTypeCUDA* __restrict__ fold,
-                                          const double* __restrict__ freqs,
-                                          uint32_t nfreqs,
-                                          SizeType npairs,
-                                          SizeType segment_len,
-                                          uint32_t nbins_f,
-                                          double tsamp,
-                                          double t_ref,
-                                          SizeType nsamps) {
-    // Tiles of tile_len <= kFoldTile samples (dynamic: short segments keep
-    // shared memory small and occupancy high).
-    extern __shared__ float sh[];
-    const auto tile_len =
-        static_cast<uint32_t>(min(SizeType{kFoldTile}, segment_len));
-    float* sh_e = sh;
-    float* sh_v = sh + tile_len;
-    for (SizeType pair = blockIdx.x; pair < npairs; pair += gridDim.x) {
-        const SizeType iseg      = pair / nfreqs;
-        const SizeType ifreq     = pair % nfreqs;
-        const SizeType seg_start = iseg * segment_len;
-        const SizeType valid_len = (seg_start >= nsamps)
-                                       ? SizeType{0}
-                                       : min(segment_len, nsamps - seg_start);
-        const float* e_seg       = ts_e + seg_start;
-        const float* v_seg       = ts_v + seg_start;
-        ComplexTypeCUDA* out     = fold + (pair * 2 * nbins_f);
-        const double f           = freqs[ifreq];
-        for (uint32_t m0 = 0; m0 < nbins_f; m0 += blockDim.x) {
-            const uint32_t m  = m0 + threadIdx.x;
-            const bool active = m < nbins_f;
-            const double fm   = f * static_cast<double>(m);
-            const float2 step = cycles_phasor(-fm * tsamp);
-            // Cycles at sample k: fm t_ref - k (fm tsamp), one FMA per run.
-            const double c_ref  = fm * t_ref;
-            const double c_step = -fm * tsamp;
-            float2 acc_e{0.0F, 0.0F};
-            float2 acc_v{0.0F, 0.0F};
-            for (SizeType t0 = 0; t0 < valid_len; t0 += tile_len) {
-                const auto len = static_cast<uint32_t>(
-                    min(SizeType{tile_len}, valid_len - t0));
-                __syncthreads(); // the previous tile is consumed
-                for (uint32_t i = threadIdx.x; i < len; i += blockDim.x) {
-                    sh_e[i] = e_seg[t0 + i];
-                    sh_v[i] = v_seg[t0 + i];
-                }
-                __syncthreads();
-                if (!active) {
-                    continue;
-                }
-                // Two-level sums: each run of kFoldReseed samples is summed
-                // on its own, then added to the total (error growth
-                // ~ (kFoldReseed + n / kFoldReseed) eps instead of n eps).
-                for (uint32_t k0 = 0; k0 < len; k0 += kFoldReseed) {
-                    const uint32_t k_end = min(k0 + kFoldReseed, len);
-                    float2 pe{0.0F, 0.0F};
-                    float2 pv{0.0F, 0.0F};
-                    if (m == 0) {
-                        for (uint32_t k = k0; k < k_end; ++k) {
-                            pe.x += sh_e[k];
-                            pv.x += sh_v[k];
-                        }
-                    } else {
-                        float2 ph = cycles_phasor(
-                            fma(static_cast<double>(t0 + k0), c_step, c_ref));
-                        for (uint32_t k = k0; k < k_end; ++k) {
-                            const float xe = sh_e[k];
-                            const float xv = sh_v[k];
-                            pe.x           = fmaf(xe, ph.x, pe.x);
-                            pe.y           = fmaf(xe, ph.y, pe.y);
-                            pv.x           = fmaf(xv, ph.x, pv.x);
-                            pv.y           = fmaf(xv, ph.y, pv.y);
-                            ph = {fmaf(ph.x, step.x, -ph.y * step.y),
-                                  fmaf(ph.x, step.y, ph.y * step.x)};
-                        }
-                    }
-                    acc_e = {acc_e.x + pe.x, acc_e.y + pe.y};
-                    acc_v = {acc_v.x + pv.x, acc_v.y + pv.y};
-                }
-            }
-            if (active) {
-                out[m]           = {acc_e.x, acc_e.y};
-                out[nbins_f + m] = {acc_v.x, acc_v.y};
-            }
-        }
+__global__ void kernel_fold_complex(const float* __restrict__ ts_e,
+                                    const float* __restrict__ ts_v,
+                                    ComplexTypeCUDA* __restrict__ fold,
+                                    const double* __restrict__ freqs,
+                                    uint32_t nfreqs,
+                                    SizeType npairs,
+                                    SizeType segment_len,
+                                    uint32_t nbins_f,
+                                    double tsamp,
+                                    double t_ref,
+                                    SizeType nsamps) {
+    const SizeType tid =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const SizeType pair = tid / nbins_f;
+    if (pair >= npairs) {
+        return;
     }
+    const auto m             = static_cast<uint32_t>(tid - (pair * nbins_f));
+    const SizeType iseg      = pair / nfreqs;
+    const SizeType seg_start = iseg * segment_len;
+    const SizeType len =
+        seg_start >= nsamps ? 0 : min(segment_len, nsamps - seg_start);
+    const float* e    = ts_e + seg_start;
+    const float* v    = ts_v + seg_start;
+    const double fm   = freqs[pair - (iseg * nfreqs)] * static_cast<double>(m);
+    const float2 step = cycles_phasor(-fm * tsamp);
+    // Cycles at sample k: fm t_ref - k (fm tsamp), one FMA per run.
+    const double c_ref  = fm * t_ref;
+    const double c_step = -fm * tsamp;
+    float2 acc_e{0.0F, 0.0F};
+    float2 acc_v{0.0F, 0.0F};
+    for (SizeType k0 = 0; k0 < len; k0 += kFoldReseed) {
+        const auto run =
+            static_cast<uint32_t>(min(SizeType{kFoldReseed}, len - k0));
+        float2 pe{0.0F, 0.0F};
+        float2 pv{0.0F, 0.0F};
+        float2 ph = cycles_phasor(fma(static_cast<double>(k0), c_step, c_ref));
+        for (uint32_t k = 0; k < run; ++k) {
+            const float xe = e[k0 + k];
+            const float xv = v[k0 + k];
+            pe             = {fmaf(xe, ph.x, pe.x), fmaf(xe, ph.y, pe.y)};
+            pv             = {fmaf(xv, ph.x, pv.x), fmaf(xv, ph.y, pv.y)};
+            ph             = {fmaf(ph.x, step.x, -ph.y * step.y),
+                              fmaf(ph.x, step.y, ph.y * step.x)};
+        }
+        acc_e = {acc_e.x + pe.x, acc_e.y + pe.y};
+        acc_v = {acc_v.x + pv.x, acc_v.y + pv.y};
+    }
+    ComplexTypeCUDA* out = fold + (pair * 2 * nbins_f);
+    out[m]               = {acc_e.x, acc_e.y};
+    out[nbins_f + m]     = {acc_v.x, acc_v.y};
 }
 
 struct FreqLvl {
@@ -900,9 +898,9 @@ void brute_fold_ts_cuda(const float* __restrict__ ts_e,
     if (per_freq <= kSmemBudget) {
         const SizeType freqs_per_pass =
             std::clamp<SizeType>(kSmemBudget / per_freq, 1, nfreqs);
-        const SizeType smem = freqs_per_pass * per_freq;
-        const SizeType threads =
-            std::clamp<SizeType>(((freqs_per_pass + 31) / 32) * 32, 32, 256);
+        const SizeType smem    = freqs_per_pass * per_freq;
+        const SizeType threads = std::clamp<SizeType>(
+            (((2 * freqs_per_pass) + 31) / 32) * 32, 32, 256);
         error_check::check_less_equal(
             nparts, kU32Max,
             "kernel_fold_time_segment: grid size exceeds 32-bit limit");
@@ -969,19 +967,18 @@ void brute_fold_ts_complex_cuda(const float* __restrict__ ts_e,
     }
     const SizeType total_samps =
         (nsamps == 0) ? (nsegments * segment_len) : nsamps;
-    // A warp-multiple of threads, one harmonic each, at most 256 per group.
-    const SizeType threads =
-        std::clamp<SizeType>(((nbins_f + 31) / 32) * 32, 32, 256);
-    const SizeType blocks = std::min<SizeType>(npairs, SizeType{1} << 30U);
-    const dim3 block_dim(static_cast<uint32_t>(threads));
-    const dim3 grid_dim(static_cast<uint32_t>(blocks));
-    const SizeType smem =
-        2 * std::min<SizeType>(segment_len, kFoldTile) * sizeof(float);
-    cuda_utils::check_kernel_launch_params(grid_dim, block_dim, smem);
-    kernel_fold_complex_tiled<<<grid_dim, block_dim, smem, stream>>>(
+    constexpr SizeType kThreadsPerBlock = 256;
+    const SizeType blocks =
+        ((npairs * nbins_f) + kThreadsPerBlock - 1) / kThreadsPerBlock;
+    error_check::check_less_equal(
+        blocks, SizeType{std::numeric_limits<uint32_t>::max()},
+        "kernel_fold_complex: grid size exceeds 32-bit limit");
+    const dim3 grid(static_cast<uint32_t>(blocks));
+    cuda_utils::check_kernel_launch_params(grid, dim3(kThreadsPerBlock));
+    kernel_fold_complex<<<grid, kThreadsPerBlock, 0, stream>>>(
         ts_e, ts_v, fold, freqs, static_cast<uint32_t>(nfreqs), npairs,
         segment_len, static_cast<uint32_t>(nbins_f), tsamp, t_ref, total_samps);
-    cuda_utils::check_last_cuda_error("kernel_fold_complex_tiled failed");
+    cuda_utils::check_last_cuda_error("kernel_fold_complex failed");
 }
 
 void ffa_iter_cuda(const float* __restrict__ fold_in,

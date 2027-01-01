@@ -27,6 +27,7 @@
 #include "lib/cpu/lane_fft.hpp"
 #include "lib/cpu/xsimd.hpp"
 #include "lib/detail/error_check.hpp"
+#include "lib/detail/psr_utils.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/glrt_constants.hpp"
 
@@ -935,6 +936,127 @@ void ffa_complex_iter_standard(const ComplexType* __restrict__ fold_in,
                     &fold_in[tail_offset], steps_tail[ib],
                     &fold_in[head_offset], steps_head[ib],
                     &fold_out[out_offset], nbins_f);
+            }
+        }
+    }
+}
+
+/// out[k] = sum over q of data[q][k] * d_q^k, for E and V.
+template <SizeType kWays>
+void shift_add_complex_ways(const std::array<const ComplexType*, kWays>& data,
+                            const std::array<const PhaseStep*, kWays>& steps,
+                            ComplexType* __restrict__ out,
+                            SizeType nbins_f) noexcept {
+    using BatchType                  = xsimd::batch<ComplexType>;
+    static constexpr auto kBatchSize = BatchType::size;
+    std::array<BatchType, kWays> in_block;
+    std::array<ComplexType, kWays> start;
+    for (SizeType q = 0; q < kWays; ++q) {
+        in_block[q] = in_block_phases(*steps[q]);
+        start[q]    = {1.0F, 0.0F};
+    }
+    SizeType k = 0;
+    for (; k + kBatchSize <= nbins_f; k += kBatchSize) {
+        BatchType phase = xsimd::broadcast(start[0]) * in_block[0];
+        BatchType e     = xsimd::load_unaligned(data[0] + k) * phase;
+        BatchType v     = xsimd::load_unaligned(data[0] + nbins_f + k) * phase;
+        start[0] *= steps[0]->block;
+        for (SizeType q = 1; q < kWays; ++q) {
+            phase = xsimd::broadcast(start[q]) * in_block[q];
+            e     = xsimd::fma(xsimd::load_unaligned(data[q] + k), phase, e);
+            v = xsimd::fma(xsimd::load_unaligned(data[q] + nbins_f + k), phase,
+                           v);
+            start[q] *= steps[q]->block;
+        }
+        e.store_unaligned(out + k);
+        v.store_unaligned(out + nbins_f + k);
+    }
+    for (; k < nbins_f; ++k) {
+        ComplexType e{};
+        ComplexType v{};
+        for (SizeType q = 0; q < kWays; ++q) {
+            e += data[q][k] * start[q];
+            v += data[q][nbins_f + k] * start[q];
+            start[q] *= steps[q]->step;
+        }
+        out[k]           = e;
+        out[nbins_f + k] = v;
+    }
+}
+
+template <SizeType kWays>
+void ffa_complex_merge_ways(const ComplexType* __restrict__ fold_in,
+                            ComplexType* __restrict__ fold_out,
+                            const FFAMergeLevel& level,
+                            SizeType nbins_f,
+                            SizeType nbins,
+                            int nthreads) {
+    nthreads                   = std::max(nthreads, 1);
+    constexpr SizeType kBlock  = kMergeStepBlock;
+    const SizeType stride      = 2 * nbins_f;
+    const SizeType nrows       = level.rows.size();
+    const SizeType nblocks     = (level.cols + kBlock - 1) / kBlock;
+    const SizeType seg_stride  = nrows * level.cols * stride;
+    const SizeType prev_stride = level.rows_prev * level.cols_prev * stride;
+    const auto nb              = static_cast<double>(nbins);
+
+#pragma omp parallel for collapse(2) num_threads(nthreads)                     \
+    schedule(dynamic) default(none)                                            \
+    shared(fold_in, fold_out, level, nbins_f, nbins, stride, nrows, nblocks,   \
+               seg_stride, prev_stride, nb)
+    for (SizeType row = 0; row < nrows; ++row) {
+        for (SizeType block = 0; block < nblocks; ++block) {
+            const SizeType c0     = block * kBlock;
+            const SizeType c1     = std::min(c0 + kBlock, level.cols);
+            const FFAMergeRow& at = level.rows[row];
+            // Parents and phase steps of the block, for every segment; made
+            // at the first segment that wants one of its columns.
+            std::array<std::array<SizeType, kBlock>, kWays> parent;
+            std::array<std::array<PhaseStep, kBlock>, kWays> steps;
+            bool ready = false;
+            for (SizeType iseg = 0; iseg < level.nsegments; ++iseg) {
+                SizeType lo = c0;
+                SizeType hi = c1;
+                if (!level.wanted.empty()) {
+                    const auto& span = level.wanted[(iseg * nrows) + row];
+                    lo               = std::max<SizeType>(lo, span.lo);
+                    hi = std::min<SizeType>(hi, SizeType{span.hi} + 1);
+                }
+                if (lo >= hi) {
+                    continue;
+                }
+                for (SizeType q = 0; q < kWays && !ready; ++q) {
+                    std::array<double, kBlock> shift{};
+                    for (SizeType c = c0; c < c1; ++c) {
+                        const double f = psr_utils::get_param_val_at_idx(
+                            level.freq, level.cols, c);
+                        parent[q][c - c0] =
+                            (at.parent * level.cols_prev) +
+                            psr_utils::get_nearest_idx_analytical(
+                                f * at.w[q], level.freq, level.cols_prev);
+                        const double turns = f * at.u[q];
+                        shift[c - c0]      = (turns - std::floor(turns)) * nb;
+                    }
+                    fill_merge_phase_steps(
+                        [&shift](SizeType i) { return shift[i]; }, c1 - c0,
+                        nbins, steps[q].data());
+                }
+                ready = true;
+                for (SizeType c = lo; c < hi; ++c) {
+                    std::array<const ComplexType*, kWays> data;
+                    std::array<const PhaseStep*, kWays> step;
+                    for (SizeType q = 0; q < kWays; ++q) {
+                        data[q] = fold_in +
+                                  (((iseg * kWays) + q) * prev_stride) +
+                                  (parent[q][c - c0] * stride);
+                        step[q] = &steps[q][c - c0];
+                    }
+                    shift_add_complex_ways<kWays>(
+                        data, step,
+                        fold_out + (iseg * seg_stride) +
+                            (((row * level.cols) + c) * stride),
+                        nbins_f);
+                }
             }
         }
     }
@@ -2985,6 +3107,46 @@ void ffa_complex_iter(const ComplexType* __restrict__ fold_in,
         ffa_complex_iter_standard(fold_in, fold_out, coords, ncoords_cur,
                                   ncoords_prev, nsegments, nbins_f, nbins,
                                   nthreads);
+    }
+}
+
+void ffa_complex_merge(const ComplexType* __restrict__ fold_in,
+                       ComplexType* __restrict__ fold_out,
+                       const FFAMergeLevel& level,
+                       SizeType nbins_f,
+                       SizeType nbins,
+                       int nthreads) {
+    const auto merge =
+        level.ways == 4 ? ffa_complex_merge_ways<4> : ffa_complex_merge_ways<2>;
+    const SizeType nrows = level.rows.size();
+    const SizeType nblocks =
+        (level.cols + kMergeStepBlock - 1) / kMergeStepBlock;
+    const SizeType nworkers = static_cast<SizeType>(std::max(nthreads, 1));
+    constexpr SizeType kMinSegments = 64; // per thread: the phase steps pay
+    if (nworkers == 1 || nrows * nblocks >= 4 * nworkers ||
+        level.nsegments < kMinSegments * nworkers) {
+        merge(fold_in, fold_out, level, nbins_f, nbins, nthreads);
+        return;
+    }
+    // A low level: many segments, but too few blocks to keep the threads busy.
+    // Each thread merges all blocks of its share of the segments.
+    const SizeType stride = 2 * nbins_f;
+    const SizeType in_stride =
+        level.ways * level.rows_prev * level.cols_prev * stride;
+    const SizeType out_stride = nrows * level.cols * stride;
+#pragma omp parallel for num_threads(nthreads) schedule(static) default(none)  \
+    shared(merge, fold_in, fold_out, level, nbins_f, nbins, nrows, nworkers,   \
+               in_stride, out_stride)
+    for (SizeType i = 0; i < nworkers; ++i) {
+        const SizeType first = i * level.nsegments / nworkers;
+        FFAMergeLevel share  = level;
+        share.nsegments      = ((i + 1) * level.nsegments / nworkers) - first;
+        if (!level.wanted.empty()) {
+            share.wanted =
+                level.wanted.subspan(first * nrows, share.nsegments * nrows);
+        }
+        merge(fold_in + (first * in_stride), fold_out + (first * out_stride),
+              share, nbins_f, nbins, 1);
     }
 }
 

@@ -230,8 +230,10 @@ __device__ __forceinline__ uint32_t tile_order(uint32_t s,
         return args.survivors[s];
     }
     if (args.grid_rows <= 1 || args.tile_rows <= 1) {
-        return s;
+        return args.col_first + s;
     }
+    const uint32_t stride =
+        args.col_stride != 0 ? args.col_stride : args.grid_cols;
     const uint32_t per_group = args.tile_rows * args.grid_cols;
     const uint32_t g         = s / per_group;
     uint32_t r               = s - (g * per_group);
@@ -243,7 +245,7 @@ __device__ __forceinline__ uint32_t tile_order(uint32_t s,
     }
     const uint32_t f = r / h;
     const uint32_t a = row0 + (r - (f * h));
-    return (a * args.grid_cols) + f;
+    return (a * stride) + args.col_first + f;
 }
 
 __device__ __forceinline__ void

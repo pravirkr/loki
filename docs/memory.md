@@ -201,7 +201,7 @@ Differences from the CPU policy:
   rechecked under that run's own memory limit, worker count and threads (which
   are part of the key only for a plan from the same backend). Plan once on the
   GPU, then run on the CPU with the same cache.
-- The Bluestein tables (under 64 KiB per size), CUB temporaries and the few
+- The FFT tables of the kernels (under 64 KiB per size), CUB temporaries and the few
   small FFA arrays (counts, offsets, limits) are not in the exact model.
   The unmodelled reserve (0.5 GB) covers the CUDA context, kernel images and
   those arrays.
@@ -263,10 +263,8 @@ the brute-fold tables are already allocated).
 `FFAFreqSweep` on CUDA never stores the final fold. The last two levels
 (one when the plan has only two) are merged on chip and scored in the same
 kernel (`lib/cuda/ffa_score_cuda.cu`; Fourier folds add an on-chip inverse
-FFT, `ffa_score_fourier_impl.cuh`: a direct transform for a power-of-two
-`nbins` from 32, Bluestein's algorithm through power-of-two transforms for
-any other `nbins` up to 1024, both on the portable block FFT
-`ffa_portable_fft.cuh`; see `docs/fft.md`). Accel searches also resolve the
+FFT for any `nbins` up to 1024, `ffa_score_fourier_impl.cuh` and
+`ffa_mixed_fft.cuh`; see `docs/fft.md`). Accel searches also resolve the
 final level's coordinates on the fly instead of storing them. The plan is
 fitted to `max_process_memory_gb` less the reserve
 (`FFARegionPlanner(cfg, Exec)`, which `loki search ffa --dry-run` also uses),
@@ -275,27 +273,30 @@ and the planner models what the fused path allocates (`planner_memory.hpp`):
 | Term | Contents |
 | --- | --- |
 | fold buffers | two ping-pong buffers of `gpu_sweep_buffer_size(plan)`: the largest level the sweep stores, i.e. every level but the last `gpu_fused_score_depth` ones |
-| coordinates | `gpu_sweep_coord_size(plan)`: every level's resolved coordinates, minus the final level for accel searches |
+| coordinates | `gpu_sweep_coord_size(plan)`: every level's resolved coordinates, minus the final level for accel searches. In the Fourier domain those merge four segments at once (`sweep_merges_four`) and hold the coordinates of one merge at a time |
 | score scratch | two slots (the GPU fills one while the host copies the other) of `min(ncoords * n_widths, kGpuScoreScratchCap)` scores and indices; `kGpuScoreScratchCap = 2^24` |
 | brute fold | the phase-bin map, `nfreqs * segment_len` `uint32_t` |
 | inputs | `ts_e`, `ts_v` |
 
-A chunk the fused path cannot take (more than `kGpuFusedMaxWidths = 32` widths,
+A chunk the fused path cannot take (more than `kGpuFusedMaxWidths = 64` widths,
 a single level, or a Fourier `nbins` above 1024) is planned and run unfused,
-with full buffers and an uncapped scratch. The Bluestein tables (one per
-non-power-of-two `nbins`, at most 3072 complex values each) are uploaded once
+with full buffers and an uncapped scratch. The FFT tables (one per
+`nbins`, at most about 5100 complex values each) are uploaded once
 per sweep and covered by the reserve. A fused chunk whose passing (profile, width) pairs exceed the scratch
 slot drops the excess, counts it, and is scored again after the sweep in
 profile ranges that fit. The signed fold-stride index limit no longer applies
-to fused chunks (the final fold is never indexed). The small per-chunk tables
-(frequencies, accel resolve tables, pinned staging) grow on demand and are
-covered by the reserves.
+to fused chunks (the final fold is never indexed). The brute-fold tables are
+allocated before the sweep, at the size of its largest chunk. The small tables
+of an accel chunk (resolve tables, level windows, merge rows) and the pinned
+staging grow on demand and are covered by the reserves.
 
 The chunks run as a two-slot pipeline: chunk i's kernels are queued while the
 host copies chunk i - 1's candidates and appends them to the result file. Every
-per-chunk upload goes through pinned staging, and no per-chunk device
-allocation or legacy-stream operation is left on the fused path, so the queue
-never drains between chunks.
+per-chunk upload goes through the pinned staging of its slot, and nothing else
+on the fused path waits for the GPU, so the queue does not drain between chunks.
+The exceptions are few: a slot too small for its chunk copies the rest from
+pageable memory and has grown when it is used again, and a small table that
+grows is an allocation.
 
 ### FFA frequency sweep on the CPU
 
@@ -315,7 +316,7 @@ by the maximum of each term over the chunks:
 | Term | Contents |
 | --- | --- |
 | fold buffers | two ping-pong buffers of `cpu_scored_buffer_size(plan)`: the largest stored level (every level but the last two for accel searches; the full buffer for frequency-only searches). The sweep allocates both once (`FFAWorkspaceCPU::fold_internal` and the sweep's second buffer, passed as `scratch`); pages a chunk never uses are never touched |
-| coordinates | `cpu_scored_coord_size(plan)`: every level's resolved coordinates, except that accel searches keep one batch of final-level rows (`kCpuFinalCoordBatchBytes`, 32 MiB) in place of the final level, which `run_final_scored` resolves batch by batch |
+| coordinates | `cpu_scored_coord_size(plan)`: every level's resolved coordinates, except that accel searches keep one batch of final-level rows (`kCpuFinalCoordBatchBytes`, 32 MiB) in place of the final level, which `run_final_scored` resolves batch by batch. Merges of four segments at once (accel, Fourier) find their parents on the fly and keep full-width levels |
 | brute fold | phase-run table (time domain, and Fourier plans above `nbins_min_lossy_bf`, which fold in time and transform), three times the runs while it is built; or phasor table (Fourier), see `estimate_brutefold_table_bytes` |
 | scratch | `nthreads * cpu_ffa_thread_scratch_bytes(plan)` + `cpu_hit_buffer_bytes(plan)` + the phase-step table (`cpu_phase_step_table_bytes`, the largest chunk's) |
 | extra | write staging and the `max_passing_candidates` accumulator (12 B per candidate) |

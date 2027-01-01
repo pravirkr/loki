@@ -24,6 +24,7 @@
 #include "loki/common/types.hpp"
 
 #include "lib/cuda/coord_cuda.cuh"
+#include "lib/cuda/ffa_level_window.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/taylor_ffa_cuda.cuh"
 
@@ -35,12 +36,13 @@ struct FFAParentLevels {
     bool fourier;                            ///< complex half spectra
     const FFAAccelResolveLevel* final_level; ///< or null: coords_final
     coord::FFACoordDPtrs coords_final;
+    const FFAAccelResolveLevel* prev_level; ///< or null: coords_prev
     coord::FFACoordDPtrs coords_prev;
-    uint32_t ncoords_cur;
-    uint32_t ncoords_prev;
-    uint32_t ncoords_src;
+    uint32_t ncoords_cur;  ///< final profiles to score
+    uint32_t ncoords_prev; ///< parents per segment (of `prev`)
+    uint32_t ncoords_src;  ///< source rows per segment (of args.source)
     uint32_t nbins;
-    uint32_t prev_cols; ///< frequencies of the level below the final one
+    FFALevelWindow prev; ///< columns that the parents are taken from
 };
 
 /// Final profiles left by the bound, listed in pieces.
@@ -55,7 +57,9 @@ public:
                    cudaStream_t stream);
     /// False if the bound does not apply or would leave too many profiles.
     [[nodiscard]] bool active() const noexcept { return m_active; }
-    /// Profiles per piece (positions of the traversal order).
+    /// Positions of the traversal, some without a profile, and how many of
+    /// them make a piece.
+    [[nodiscard]] uint32_t positions() const noexcept { return m_positions; }
     [[nodiscard]] uint32_t piece() const noexcept { return m_piece; }
     /// Lists the profiles at positions [begin, begin + piece()) that remain;
     /// waits for the count.
@@ -71,8 +75,11 @@ private:
     bool m_active{false};
     uint32_t m_grid{1};
     uint32_t m_piece{0};
+    uint32_t m_positions{0};
     void* m_consts{nullptr};
+    uint32_t m_parts{0};
     float* m_totals{nullptr};
+    float* m_rows{nullptr};
     float* m_bound{nullptr};
     uint32_t* m_list{nullptr};
     uint32_t* m_count{nullptr};

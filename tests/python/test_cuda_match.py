@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import h5py
 import numpy as np
 import pytest
 
@@ -14,6 +15,7 @@ if "cuda" not in libloki.available_backends():
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 # Jerk, acceleration and frequency around 143.5 Hz over 2^23 samples.
 JERK_LIMITS = [
@@ -383,3 +385,36 @@ def test_snr_boxcar_3d_max_score_mode_cuda_vs_cpu() -> None:
         folds, widths, score_mode="double_boxcar_glrt", double_c2=1e6, backend="cpu"
     )
     np.testing.assert_allclose(big, single, atol=1e-5)
+
+
+@pytest.mark.parametrize("use_fourier", [False, True])
+def test_ffa_accel_sweep_cuda_vs_cpu(tmp_path: Path, *, use_fourier: bool) -> None:
+    """Both backends keep the same hits of a chunk: those of its own band."""
+    rng = np.random.default_rng(3)
+    ts_e = rng.normal(size=2**19).astype(np.float32)
+    ts_v = np.ones_like(ts_e)
+    cfg = libloki.configs.PulsarSearchConfig(
+        nsamps=ts_e.size,
+        tsamp=64e-6,
+        nbins=54,
+        eta=0.5,
+        param_limits=np.array([[-9000.0, 9000.0], [99.0, 101.0]]),
+        ducy_max=0.2,
+        wtsp=1.2,
+        use_fourier=use_fourier,
+        nthreads=1,
+        max_process_memory_gb=4.0,
+        snr_min=4.5,
+    )
+    found = {}
+    for backend in ("cpu", "cuda"):
+        sweep = libloki.ffa.FFAFreqSweep(cfg, show_progress=False, backend=backend)
+        sweep.execute(ts_e, ts_v, str(tmp_path), backend)
+        with h5py.File(tmp_path / f"{backend}_ffa_results.h5", "r") as handle:
+            hits = handle["detections"]
+            keys = np.column_stack([hits["param_sets"][:], hits["width"][:]])
+            order = np.lexsort(keys.T)
+            found[backend] = (keys[order], hits["snr"][:][order])
+    assert len(found["cpu"][1]) > 0
+    np.testing.assert_array_equal(found["cuda"][0], found["cpu"][0])
+    np.testing.assert_allclose(found["cuda"][1], found["cpu"][1], rtol=1e-5)

@@ -64,14 +64,17 @@ public:
      * collecting them, so they never take more than a batch of memory
      * (`cpu_hit_buffer_bytes`). @p scratch is the caller's second ping-pong
      * buffer, at least `cpu_scored_buffer_size` elements; this overload
-     * allocates no fold-sized memory (the CPU sweep).
+     * allocates no fold-sized memory (the CPU sweep). With @p band, accel
+     * plans do what the sweep does: score only the final profiles with a
+     * frequency in it, on the tree of sweep_levels.
      */
     virtual void execute_scored(std::span<const float> /*ts_e*/,
                                 std::span<const float> /*ts_v*/,
                                 float /*threshold*/,
                                 std::span<const SizeType> /*widths*/,
                                 const HitSink& /*sink*/,
-                                std::span<FoldType> /*scratch*/) {
+                                std::span<FoldType> /*scratch*/,
+                                std::optional<ParamLimit> /*band*/) {
         loki::detail::throw_unimplemented("FFA::execute_scored", m_backend);
     }
 

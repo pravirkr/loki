@@ -7,6 +7,8 @@
 #include "loki/common/coord.hpp"
 #include "loki/common/types.hpp"
 
+#include "lib/core/ffa_merge.hpp"
+
 namespace loki::core {
 
 using coord::PhaseRun;
@@ -408,6 +410,30 @@ void ffa_complex_iter(const ComplexType* __restrict__ fold_in,
                       SizeType nbins,
                       std::span<std::byte> step_table,
                       int nthreads);
+
+/// A merge of several segments at once (ffa_complex_merge).
+struct FFAMergeLevel {
+    std::span<const FFAMergeRow> rows; ///< per accel trial of the output
+    SizeType ways;                     ///< segments merged into one: 2 or 4
+    SizeType nsegments;                ///< of the output
+    ParamLimit freq;                   ///< frequencies of both levels
+    SizeType cols;                     ///< frequencies of the output
+    SizeType rows_prev;
+    SizeType cols_prev;
+    /// The columns wanted, per [segment * rows + row]. Empty: all columns.
+    std::span<const FFAColumnSpan> wanted;
+};
+
+/**
+ * @brief Merge 2 or 4 segments of a complex accel level at once. The parents
+ * are found on the fly. Columns that are not wanted are left as they are.
+ */
+void ffa_complex_merge(const ComplexType* __restrict__ fold_in,
+                       ComplexType* __restrict__ fold_out,
+                       const FFAMergeLevel& level,
+                       SizeType nbins_f,
+                       SizeType nbins,
+                       int nthreads);
 
 /// Frequency-only counterpart of ffa_complex_iter.
 void ffa_complex_iter_freq(const ComplexType* __restrict__ fold_in,

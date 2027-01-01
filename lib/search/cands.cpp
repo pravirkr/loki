@@ -829,6 +829,15 @@ void FFAResultWriter::finalize() {
     m_finalized = true;
 }
 
+void FFAResultWriter::write_cell_cap(const CandidateOptions& options,
+                                     std::uint64_t dropped) {
+    const std::scoped_lock lock(m_hdf5_mutex);
+    h5_file().createAttribute("n_cell_dropped", dropped);
+    h5_file().createAttribute("reduced_max_per_cell", options.max_per_cell);
+    h5_file().createAttribute("reduced_cell_bins", options.cell_bins);
+    h5_file().createAttribute("reduced_cell_log_width", options.cell_log_width);
+}
+
 void FFAResultWriter::write_ffa_stats(const FFAStatsCollection& ffa_stats,
                                       float total_runtime) {
     const std::scoped_lock lock(m_hdf5_mutex);

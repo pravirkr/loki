@@ -1,5 +1,6 @@
 #include "lib/cuda/ffa_cuda.cuh"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,7 @@
 #include "loki/utils/workspace.hpp"
 
 #include "lib/algorithms/ffa_engine.hpp"
+#include "lib/algorithms/ffa_windows.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_parent_bound_cuda.cuh"
@@ -240,7 +242,8 @@ public:
                          cuda::std::span<const float> ts_v_d,
                          cuda::std::span<DeviceFoldT> work_d,
                          const core::FFAFinalScoreArgs& args,
-                         cudaStream_t stream) {
+                         cudaStream_t stream,
+                         std::optional<ParamLimit> band) {
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         error_check::check_equal(
             ts_e_d.size(), m_cfg.get_nsamps(),
@@ -263,15 +266,20 @@ public:
             m_ffa_plan.get_nsegments().back(), SizeType{1},
             "FFACudaCore::execute_score_d: final level must have one segment");
 
-        auto& ws = get_workspace();
+        auto& ws        = get_workspace();
+        const int depth = algorithms::detail::gpu_fused_score_depth(m_ffa_plan);
         // Accel: the final level is resolved on the fly by the fused scorer.
         m_final_computed = m_ffa_plan.get_n_params() == 2;
         if (m_is_freq_only) {
             ws.resolve_coordinates_freq(m_ffa_plan, stream);
         } else {
-            ws.resolve_coordinates(m_ffa_plan, stream,
-                                   /*skip_final_accel=*/m_final_computed);
+            // Merges of four segments have their own coordinates.
+            const bool four = detail::sweep_merges_four(m_ffa_plan);
+            ws.resolve_coordinates(
+                m_ffa_plan, stream,
+                four ? levels : static_cast<SizeType>(m_final_computed));
         }
+        set_windows(band, stream);
         DeviceFoldT* in_ptr  = ws.internal_folds().data();
         DeviceFoldT* out_ptr = work_d.data();
         {
@@ -283,7 +291,6 @@ public:
         // The last `depth` levels are merged on chip with the scorer. Run
         // levels 1 .. levels - 1 - depth; afterwards in_ptr holds level
         // levels - 1 - depth (the source of the fused kernel).
-        const int depth = algorithms::detail::gpu_fused_score_depth(m_ffa_plan);
         const SizeType last = levels - static_cast<SizeType>(depth);
         if (m_is_freq_only) {
             auto coords_base   = ws.coords_freq_d.get_raw_ptrs();
@@ -296,6 +303,10 @@ public:
                 if (groups.size() % 2 == 1) {
                     std::swap(in_ptr, out_ptr);
                 }
+            }
+        } else if (detail::sweep_merges_four(m_ffa_plan)) {
+            if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
+                execute_merges(in_ptr, out_ptr, stream);
             }
         } else {
             auto coords_base = ws.coords_d.get_raw_ptrs();
@@ -325,53 +336,56 @@ public:
         if (m_ffa_plan.get_n_params() == 2) {
             const auto& counts = m_ffa_plan.get_param_counts().back();
             args.grid_rows     = static_cast<uint32_t>(counts[0]);
-            args.grid_cols     = static_cast<uint32_t>(counts[1]);
+            args.grid_cols     = static_cast<uint32_t>(m_final_count);
+            args.col_first     = static_cast<uint32_t>(m_final_first);
+            args.col_stride    = static_cast<uint32_t>(counts[1]);
             args.tile_rows     = kFinalTileRows;
         }
         error_check::check(m_score_parent != nullptr,
                            "FFACudaCore::score_final: execute_score first");
         auto& ws = get_workspace();
         if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-            if (core::ffa_fourier_needs_bluestein(m_cfg.get_nbins())) {
-                args.bluestein = ws.bluestein_table(m_cfg.get_nbins());
-            }
+            args.fft_table = ws.fft_table(m_cfg.get_nbins());
         }
         const DeviceFoldT* in_ptr = m_score_parent;
         const SizeType last       = m_ffa_plan.get_n_levels() - 1;
         const auto ncoords        = m_ffa_plan.get_ncoords();
         const auto offsets        = m_ffa_plan.get_ncoords_offsets();
         const auto depth          = static_cast<SizeType>(m_score_depth);
-        const auto ncoords_cur    = ncoords[last];
-        const auto ncoords_prev   = ncoords[last - 1];
-        const auto ncoords_src    = ncoords[last - depth];
+        const auto ncoords_cur    = m_n_scored;
         const auto nbins          = m_cfg.get_nbins();
+        args.source               = m_windows.empty() ? core::FFALevelWindow{}
+                                                      : m_windows[last - depth];
         // Final profiles that their two parents rule out are never merged. A
         // frequency-only level has as many parents as profiles: no gain.
         if (args.first_pass && !m_is_freq_only && depth == 2 &&
             args.profile_begin == 0 && args.profile_end >= ncoords_cur) {
             const auto base = ws.coords_d.get_raw_ptrs();
             core::FFAAccelResolveLevel final_level{};
+            core::FFAAccelResolveLevel prev_level{};
             if (m_final_computed) {
                 final_level = ws.accel_resolve_level(m_ffa_plan, last);
+                prev_level  = ws.accel_resolve_level(m_ffa_plan, last - 1);
             }
             const core::FFAParentLevels levels{
                 .fold_in      = in_ptr,
                 .fourier      = std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>,
                 .final_level  = m_final_computed ? &final_level : nullptr,
                 .coords_final = base.offset(offsets[last]),
+                .prev_level   = m_final_computed ? &prev_level : nullptr,
                 .coords_prev  = base.offset(offsets[last - 1]),
                 .ncoords_cur  = static_cast<uint32_t>(ncoords_cur),
-                .ncoords_prev = static_cast<uint32_t>(ncoords_prev),
-                .ncoords_src  = static_cast<uint32_t>(ncoords_src),
+                .ncoords_prev = m_windows[last - 1].per_segment(),
+                .ncoords_src  = m_windows[last - 2].per_segment(),
                 .nbins        = static_cast<uint32_t>(nbins),
-                .prev_cols    = static_cast<uint32_t>(
-                    m_ffa_plan.get_param_counts()[last - 1].back())};
+                .prev         = m_windows[last - 1]};
             const SizeType free_bytes =
                 required_buffer_size() * sizeof(DeviceFoldT);
             core::FFAParentBound bound(levels, args, m_score_free, free_bytes,
                                        stream);
             if (bound.active()) {
-                for (SizeType i = 0; i < ncoords_cur; i += bound.piece()) {
+                for (SizeType i = 0; i < bound.positions();
+                     i += bound.piece()) {
                     args.survivors   = bound.list();
                     args.profile_end = bound.select(static_cast<uint32_t>(i));
                     launch_final(args, stream);
@@ -392,7 +406,7 @@ public:
         const SizeType last       = m_ffa_plan.get_n_levels() - 1;
         const auto ncoords        = m_ffa_plan.get_ncoords();
         const auto offsets        = m_ffa_plan.get_ncoords_offsets();
-        const auto ncoords_cur    = ncoords[last];
+        const auto ncoords_cur    = m_n_scored;
         const auto ncoords_prev   = ncoords[last - 1];
         const auto ncoords_src =
             ncoords[last - static_cast<SizeType>(m_score_depth)];
@@ -425,11 +439,14 @@ public:
                     base.offset(offsets[last - 1]), ncoords_cur, ncoords_prev,
                     ncoords_src, m_score_depth, nbins, args, stream);
             } else if (m_final_computed) {
-                const auto base = ws.coords_d.get_raw_ptrs();
+                const auto level = ws.accel_resolve_level(m_ffa_plan, last);
                 core::ffa_final_score_fourier_cuda(
-                    in_ptr, ws.accel_resolve_level(m_ffa_plan, last),
-                    base.offset(offsets[last - 1]), ncoords_cur, ncoords_prev,
-                    ncoords_src, m_score_depth, nbins, args, stream);
+                    in_ptr, level,
+                    m_score_depth == 2
+                        ? ws.accel_resolve_level(m_ffa_plan, last - 1)
+                        : level,
+                    ncoords_cur, ncoords_prev, ncoords_src, m_score_depth,
+                    nbins, args, stream);
             } else {
                 const auto base = ws.coords_d.get_raw_ptrs();
                 core::ffa_final_score_fourier_cuda(
@@ -457,6 +474,122 @@ private:
     // Accel: the final level's coordinates were not stored.
     bool m_final_computed{false};
 
+    // Columns stored per level (searches with derivatives), the final columns
+    // scored and the number of final profiles they make.
+    std::vector<core::FFALevelWindow> m_windows;
+    SizeType m_final_first{0};
+    SizeType m_final_count{0};
+    SizeType m_n_scored{0};
+
+    // Restricts an accel search to what the final profiles in @p band need.
+    void set_windows(std::optional<ParamLimit> band, cudaStream_t stream) {
+        const auto& counts  = m_ffa_plan.get_param_counts();
+        const auto ncoords  = m_ffa_plan.get_ncoords();
+        const SizeType last = m_ffa_plan.get_n_levels() - 1;
+        m_final_first       = 0;
+        m_final_count       = counts[last].back();
+        m_n_scored          = ncoords[last];
+        m_windows.clear();
+        if (m_is_freq_only) {
+            return;
+        }
+        for (SizeType i = 0; i <= last; ++i) {
+            const auto cols = static_cast<uint32_t>(counts[i].back());
+            m_windows.push_back(
+                {.first = nullptr,
+                 .rows  = static_cast<uint32_t>(ncoords[i] / cols),
+                 .cols  = cols,
+                 .width = cols});
+        }
+        if (!band || m_ffa_plan.get_n_params() != 2) {
+            return;
+        }
+        m_level_windows = detail::plan_level_windows(m_ffa_plan, *band);
+        m_final_first   = m_level_windows.final.first;
+        m_final_count   = m_level_windows.final.count;
+        m_n_scored      = counts[last][0] * m_final_count;
+        if (std::is_same_v<FoldTypeCUDA, float> || last < 2) {
+            return; // the time-domain kernels read whole levels
+        }
+        auto& ws         = get_workspace();
+        const auto& from = m_level_windows.first;
+        if (from.empty()) {
+            return;
+        }
+        if (ws.windows_d.size() < from.size()) {
+            ws.windows_d.resize(from.size());
+        }
+        uint32_t* first_d  = thrust::raw_pointer_cast(ws.windows_d.data());
+        const void* staged = ws.stage(from.data(), from.size() * 4);
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(first_d, staged != nullptr ? staged : from.data(),
+                            from.size() * 4, cudaMemcpyHostToDevice, stream),
+            "FFACudaCore: windows upload failed");
+        for (SizeType i = 0; i < last; ++i) {
+            const auto& w = m_level_windows.levels[i];
+            if (w.width > 0) {
+                m_windows[i].first = first_d + w.offset;
+                m_windows[i].width = static_cast<uint32_t>(w.width);
+            }
+        }
+    }
+    detail::LevelWindows m_level_windows; // host source of the upload
+
+    std::vector<core::FFAMergeRow> m_merge_rows; // likewise
+
+    // Merges of 2 or 4 segments up to the level the fused scorer reads. The
+    // four arrays of coords_d hold two parents per element.
+    void execute_merges(DeviceFoldT*& in_ptr,
+                        DeviceFoldT*& out_ptr,
+                        cudaStream_t stream)
+        requires(std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>)
+    {
+        const auto merges = detail::sweep_merges(m_ffa_plan);
+        if (merges.empty()) {
+            return;
+        }
+        m_merge_rows.clear();
+        for (const auto& m : merges) {
+            m_merge_rows.insert(m_merge_rows.end(), m.rows.begin(),
+                                m.rows.end());
+        }
+        auto& ws = get_workspace();
+        if (ws.merge_rows_d.size() < m_merge_rows.size()) {
+            ws.merge_rows_d.resize(m_merge_rows.size());
+        }
+        const auto bytes   = m_merge_rows.size() * sizeof(core::FFAMergeRow);
+        const void* staged = ws.stage(m_merge_rows.data(), bytes);
+        auto* rows         = thrust::raw_pointer_cast(ws.merge_rows_d.data());
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(rows,
+                            staged != nullptr ? staged : m_merge_rows.data(),
+                            bytes, cudaMemcpyHostToDevice, stream),
+            "FFACudaCore: merge rows upload failed");
+
+        const auto base = ws.coords_d.get_raw_ptrs();
+        core::FFAMergeCoords coords{
+            .cols  = {reinterpret_cast<uint2*>(base.i_tail),
+                      reinterpret_cast<uint2*>(base.i_head)},
+            .turns = {reinterpret_cast<uint2*>(base.shift_tail),
+                      reinterpret_cast<uint2*>(base.shift_head)}};
+        for (const auto& m : merges) {
+            auto level        = ws.accel_resolve_level(m_ffa_plan, m.level);
+            level.n_freq_prev = static_cast<uint32_t>(
+                m_ffa_plan.get_param_counts()[m.below][1]);
+            core::ffa_merge_resolve_cuda(rows, level, m.ways, coords, stream);
+            core::ffa_complex_merge_cuda(
+                in_ptr, out_ptr, rows, coords, m_windows[m.below],
+                m_windows[m.level], m.ways, m_ffa_plan.get_nsegments()[m.level],
+                m_cfg.get_nbins_f(), stream);
+            std::swap(in_ptr, out_ptr);
+            rows += m.rows.size();
+        }
+    }
+
+public:
+    [[nodiscard]] SizeType get_n_scored() const noexcept { return m_n_scored; }
+
+private:
     [[nodiscard]] SizeType required_buffer_size() const {
         return m_sweep_buffers
                    ? algorithms::detail::gpu_sweep_buffer_size(m_ffa_plan)
@@ -914,8 +1047,14 @@ void FFACudaCore<FoldTypeCUDA>::execute_score(
     cuda::std::span<const float> ts_v,
     cuda::std::span<typename FFACudaCore<FoldTypeCUDA>::DeviceFoldT> work,
     const core::FFAFinalScoreArgs& args,
-    cudaStream_t stream) {
-    m_impl->execute_score_d(ts_e, ts_v, work, args, stream);
+    cudaStream_t stream,
+    std::optional<ParamLimit> band) {
+    m_impl->execute_score_d(ts_e, ts_v, work, args, stream, band);
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+SizeType FFACudaCore<FoldTypeCUDA>::get_n_scored() const noexcept {
+    return m_impl->get_n_scored();
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>

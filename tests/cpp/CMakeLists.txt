@@ -88,6 +88,7 @@ if(LOKI_USE_CUDA)
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ep_score_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_fused_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_final_score_cuda_t.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_mixed_fft_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/kadane_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_resolve_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/fourier_phasor_cuda_t.cpp

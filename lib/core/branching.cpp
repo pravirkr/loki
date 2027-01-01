@@ -7,7 +7,6 @@
 #include <functional>
 #include <limits>
 #include <numeric>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -425,11 +424,6 @@ branching_pattern_of_leaf(BranchingBasis basis,
             poly_taylor_transform_batch(leaf, indices, coord_next, coord_cur, 1,
                                         n_params, use_conservative_tile);
         }
-    }
-    if (std::ranges::find(pattern, static_cast<double>(kBranchMax)) !=
-        pattern.end()) {
-        throw std::runtime_error("Branching pattern is truncated due to "
-                                 "branch_max. Increase branch_max.");
     }
     return pattern;
 }

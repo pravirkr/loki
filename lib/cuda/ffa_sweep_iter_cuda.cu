@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include "lib/cuda/cuda_utils.cuh"
+#include "lib/cuda/ffa_level_window.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
 #include "lib/cuda/ffa_score_device.cuh"
 #include "lib/cuda/kernel_utils.cuh"
@@ -67,6 +68,124 @@ kernel_ffa_complex_iter_sweep(const ComplexTypeCUDA* __restrict__ fold_in,
         out[0] = merge_c<Parents::kTailShift>(tail[0], head[0], pt, ph);
         out[nbins_f] =
             merge_c<Parents::kTailShift>(tail[nbins_f], head[nbins_f], pt, ph);
+    }
+}
+
+// Parents of a merge of several segments at once (FFAMergeRow).
+__global__ void kernel_ffa_merge_resolve(const FFAMergeRow* __restrict__ rows,
+                                         FFAAccelResolveLevel lvl,
+                                         uint32_t ways,
+                                         FFAMergeCoords coords) {
+    const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (tid >= lvl.n_accel_cur * lvl.n_freq_cur) {
+        return;
+    }
+    const uint32_t accel   = tid / lvl.n_freq_cur;
+    const FFAMergeRow& row = rows[accel];
+    const double f         = lvl.cols[tid - (accel * lvl.n_freq_cur)];
+    uint32_t col[FFAMergeRow::kMaxWays]  = {};
+    uint32_t turn[FFAMergeRow::kMaxWays] = {};
+    for (uint32_t q = 0; q < ways; ++q) {
+        col[q] = utils::get_nearest_idx_analytical_device(
+            f * row.w[q], lvl.f_min, lvl.f_max, lvl.n_freq_prev);
+        const double turns = row.u[q] * f;
+        turn[q]            = static_cast<uint32_t>(
+            static_cast<uint64_t>((turns - floor(turns)) * 0x1p32));
+    }
+    for (uint32_t i = 0; i < ways / 2; ++i) {
+        coords.cols[i][tid]  = {col[2 * i], col[(2 * i) + 1]};
+        coords.turns[i][tid] = {turn[2 * i], turn[(2 * i) + 1]};
+    }
+}
+
+// exp(-2 pi i k turn), turn in units of 2^-32 turns: k * turn wraps exactly.
+__device__ __forceinline__ Phasor turn_phasor(uint32_t k, uint32_t turn) {
+    Phasor p;
+    sincospif(static_cast<float>(static_cast<int32_t>(k * turn)) * -0x1p-31F,
+              &p.s, &p.c);
+    return p;
+}
+
+// One complex accel merge of WAYS segments at once. A thread owns one harmonic
+// and a run of neighbouring frequencies of one output (segment, accel row).
+// Its phasors advance by a constant factor from one frequency to the next, and
+// a parent that the next frequency shares is not loaded again.
+template <int WAYS>
+__global__ void
+kernel_ffa_complex_merge(const ComplexTypeCUDA* __restrict__ fold_in,
+                         ComplexTypeCUDA* __restrict__ fold_out,
+                         const FFAMergeRow* __restrict__ rows,
+                         FFAMergeCoords coords,
+                         FFALevelWindow in,
+                         FFALevelWindow out,
+                         uint32_t run,
+                         uint32_t nsegments,
+                         uint32_t nbins_f) {
+    const size_t tid =
+        (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const uint32_t runs  = (out.width + run - 1) / run;
+    const size_t item    = tid / nbins_f;
+    const auto k         = static_cast<uint32_t>(tid - (item * nbins_f));
+    const auto seg_row   = static_cast<uint32_t>(item / runs);
+    const uint32_t begin = static_cast<uint32_t>(item % runs) * run;
+    const uint32_t iseg  = seg_row / out.rows;
+    const uint32_t row   = seg_row - (iseg * out.rows);
+    if (iseg >= nsegments || (out.first != nullptr &&
+                              out.first[seg_row] == FFALevelWindow::kUnused)) {
+        return;
+    }
+    const uint32_t first  = out.first == nullptr ? 0U : out.first[seg_row];
+    const uint32_t end    = min(begin + run, out.width);
+    const size_t stride   = 2 * nbins_f;
+    const uint32_t icoord = (row * out.cols) + first;
+    const FFAMergeRow& r  = rows[row];
+
+    Phasor p[WAYS];
+    Phasor step[WAYS];
+    uint32_t in_first[WAYS];
+    uint32_t loaded[WAYS];
+    const ComplexTypeCUDA* src[WAYS];
+    ComplexTypeCUDA e[WAYS];
+    ComplexTypeCUDA v[WAYS];
+#pragma unroll
+    for (int q = 0; q < WAYS; ++q) {
+        const uint2 turn      = coords.turns[q / 2][icoord + begin];
+        p[q]                  = turn_phasor(k, q % 2 == 0 ? turn.x : turn.y);
+        step[q]               = turn_phasor(k, r.step[q]);
+        const uint32_t parent = (((WAYS * iseg) + q) * in.rows) + r.parent;
+        in_first[q]           = in.first == nullptr ? 0U : in.first[parent];
+        src[q] =
+            fold_in + (static_cast<size_t>(parent) * in.width * stride) + k;
+        loaded[q] = UINT32_MAX;
+    }
+    auto* dst =
+        fold_out +
+        (((static_cast<size_t>(seg_row) * out.width) + begin) * stride) + k;
+    for (uint32_t i = begin; i < end; ++i, dst += stride) {
+        uint2 cols[WAYS / 2];
+#pragma unroll
+        for (int q = 0; q < WAYS / 2; ++q) {
+            cols[q] = coords.cols[q][icoord + i];
+        }
+        ComplexTypeCUDA se{0.0F, 0.0F};
+        ComplexTypeCUDA sv{0.0F, 0.0F};
+#pragma unroll
+        for (int q = 0; q < WAYS; ++q) {
+            const uint32_t col = q % 2 == 0 ? cols[q / 2].x : cols[q / 2].y;
+            if (col != loaded[q]) {
+                loaded[q] = col;
+                // Columns outside the window belong to unread output.
+                const auto* from =
+                    src[q] + (min(col - in_first[q], in.width - 1U) * stride);
+                e[q] = from[0];
+                v[q] = from[nbins_f];
+            }
+            se   = merge_c<false>(se, e[q], p[q], p[q]);
+            sv   = merge_c<false>(sv, v[q], p[q], p[q]);
+            p[q] = phasor_mul(p[q], step[q]);
+        }
+        dst[0]       = se;
+        dst[nbins_f] = sv;
     }
 }
 
@@ -431,6 +550,59 @@ void ffa_complex_iter_sweep_cuda(const ComplexTypeCUDA* __restrict__ fold_in,
     launch_complex_iter_sweep(fold_in, fold_out, detail::AccelParentsC{coords},
                               ncoords_cur, ncoords_prev, nsegments, nbins_f,
                               nbins, stream);
+}
+
+void ffa_merge_resolve_cuda(const FFAMergeRow* rows,
+                            const FFAAccelResolveLevel& level,
+                            SizeType ways,
+                            const FFAMergeCoords& coords,
+                            cudaStream_t stream) {
+    constexpr SizeType kThreads = 256;
+    const SizeType n = SizeType{level.n_accel_cur} * level.n_freq_cur;
+    const dim3 grid((n + kThreads - 1) / kThreads);
+    cuda_utils::check_kernel_launch_params(grid, dim3(kThreads));
+    kernel_ffa_merge_resolve<<<grid, kThreads, 0, stream>>>(
+        rows, level, static_cast<uint32_t>(ways), coords);
+    cuda_utils::check_last_cuda_error("kernel_ffa_merge_resolve launch failed");
+}
+
+void ffa_complex_merge_cuda(const ComplexTypeCUDA* __restrict__ fold_in,
+                            ComplexTypeCUDA* __restrict__ fold_out,
+                            const FFAMergeRow* rows,
+                            const FFAMergeCoords& coords,
+                            const FFALevelWindow& in,
+                            const FFALevelWindow& out,
+                            SizeType ways,
+                            SizeType nsegments,
+                            SizeType nbins_f,
+                            cudaStream_t stream) {
+    // Enough threads to fill the GPU; the rest of the work is the run loop.
+    constexpr SizeType kTargetThreads = SizeType{1} << 20U;
+    constexpr SizeType kMaxRun        = 16;
+    constexpr SizeType kThreads       = 256;
+    const SizeType seg_rows           = nsegments * out.rows;
+    const SizeType run                = std::clamp<SizeType>(
+        seg_rows * out.width * nbins_f / kTargetThreads, 1, kMaxRun);
+    const SizeType threads = seg_rows * ((out.width + run - 1) / run) * nbins_f;
+    const SizeType blocks  = (threads + kThreads - 1) / kThreads;
+    error_check::check_less_equal(
+        std::max({seg_rows * out.width, ways * nsegments * in.per_segment(),
+                  blocks}),
+        SizeType{UINT32_MAX}, "ffa_complex_merge_cuda: a size exceeds 32 bits");
+    const dim3 grid(static_cast<uint32_t>(blocks));
+    cuda_utils::check_kernel_launch_params(grid, dim3(kThreads));
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid, kThreads, 0, stream>>>(
+            fold_in, fold_out, rows, coords, in, out,
+            static_cast<uint32_t>(run), static_cast<uint32_t>(nsegments),
+            static_cast<uint32_t>(nbins_f));
+    };
+    if (ways == 4) {
+        launch(kernel_ffa_complex_merge<4>);
+    } else {
+        launch(kernel_ffa_complex_merge<2>);
+    }
+    cuda_utils::check_last_cuda_error("kernel_ffa_complex_merge launch failed");
 }
 
 void ffa_complex_iter_freq_sweep_cuda(

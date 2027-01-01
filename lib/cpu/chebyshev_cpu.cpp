@@ -717,7 +717,7 @@ void poly_taylor_to_cheby_batch(std::span<double> seed_leaves,
                                         coord_init);
         break;
     default:
-        throw std::invalid_argument("Unsupported Taylor order");
+        throw std::invalid_argument("Unsupported polynomial order");
     }
 }
 
@@ -763,7 +763,7 @@ SizeType poly_chebyshev_branch_batch(std::span<double> leaves_tree,
     case 4:
         return run.template operator()<4>();
     default:
-        throw std::invalid_argument("Unsupported Taylor order");
+        throw std::invalid_argument("Unsupported polynomial order");
     }
 }
 
@@ -795,7 +795,7 @@ void poly_chebyshev_resolve_batch(std::span<const double> leaves_branch,
         run(poly_chebyshev_resolve_snap_batch);
         break;
     default:
-        throw std::invalid_argument("Unsupported Taylor order");
+        throw std::invalid_argument("Unsupported polynomial order");
     }
 }
 
