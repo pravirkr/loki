@@ -125,6 +125,12 @@ RTX 6000 Ada.
 | CUDA: pin the host arrays that receive the detections | All copies to the host take 34 ms of a 32.5 s sweep with 97 million detections; writing them is the cost |
 | CUDA: coordinates of the final level of a jerk search from tables per row instead of stored ones | It works: 3.5-4.4 times faster at 64 bins, 1.6 at 256, a third or less of the memory, rows identical (2026-12-31, RTX 6000 Ada, `wtsp` 1.2). Not built, because jerk searches are the task of EP, not of the FFA |
 | Finer low levels (`eta_ladder`) in time-domain FFA acceleration searches, with merges of four segments | Measured 2027-01-01, CUDA, 2^24 samples, 576 injections: 403 found instead of 368, but `eta = 0.4` instead of 0.5 on all levels also finds 403 and takes 0.5-0.6 s instead of 0.8-0.9 s per search (default 0.4 s) |
+| Z-score preprocessing on the device | Measured 2027-01-01: 0.37 s on the host for 2^27 samples, while the robust method takes 2.0 s on the device. |
+| A shift allowance per range of harmonics in the CPU's Fourier parent bound | Measured 2027-01-01: 4 % off an acceleration sweep at 256 bins, nothing at fewer bins. |
+| CUDA frequency-only search with the brute fold and the first merges in one kernel (time domain) | Measured 2027-01-01, kernel time: -5 % at 64 bins, -2 % at 32, no clear gain at 256, +6 % at 1024. |
+| CPU direct Fourier brute fold inside the first cone band | Measured 2027-01-01: at most 2-4 % of a sweep at 32-64 bins. |
+| Smaller CPU fold buffers of a frequency-only search by not storing its final level | Measured 2027-01-01: no memory saved. |
+| Reading 8 samples at once in the CUDA brute fold by phase bin | Measured 2027-01-01: 457 against 462 ms at 1024 bins. |
 | CUDA: z-score preprocessing on the device | Measured 2027-01-01, 2^27 samples: 0.37 s on the host (8 threads); the robust method takes 2.0 s on the device |
 | CPU: in the parent bound of Fourier searches, the allowance for shifts between grid points per range of widths instead of one for all | Measured 2027-01-01: 4 % at 256 bins, nothing at 64, for 40 more lines. At 256 bins the sums of the source profiles rule out 6 % of a sample with the single allowance and would rule out 90 % without any |
 | CUDA: one thread per row of V in the totals of the parent bound | 2.5 -> 3.4 s of a 31 s search |
@@ -250,19 +256,21 @@ RTX 6000 Ada.
   automatic 32–128 samples, up to 2.4× the time); without it, 16384-sample
   segments give +1.3 S/N for +40 % time.
   Result files record the schedule in `eta_schedule` (`{1}` = uniform).
-- **Reproducible CUDA brute fold** (2026-12, RTX 6000 Ada): the time-domain
-  brute fold (`BruteFold`, and the FFA searches' time-domain folds and
-  Fourier chunks above `nbins_min_lossy_bf`) added samples with float
-  atomics, so repeated FFA runs differed by up to 2e-5 relative S/N. One
-  thread per frequency now adds the segment's samples in index order (in
-  global memory above 4096 bins): repeated runs are bit-identical, and the
-  sweep's kernel goes from
-  10.7 to 34.9 ms of 1149 ms of kernel time in a 2^23 acceleration sweep
-  (sweep wall 1.83 vs 1.87 s). In standalone `BruteFold`, long segments
-  with few segments are folded in parts of at least 4096 samples, summed in
-  a fixed order: one 2^22-sample segment at 4 frequencies takes 4.8 ms (8.7
-  ms with atomics, 215 ms serial), at 64 frequencies and 256 bins 29.9 ms
-  (22.7 ms with atomics).
+- **CUDA brute fold by phase bin** (2027-01-01, shared RTX 6000 Ada): one
+  thread adds the samples of one phase bin in index order, found in a table of
+  the first sample of every bin. The order is fixed, so repeated runs are
+  bit-identical (float atomics, used before 2026-12, moved S/N by up to 2e-5).
+  Until now one thread per frequency walked a whole segment, which was 90-98 %
+  of the GPU time of searches of slow pulsars. Searches of 2^25 samples at
+  0.1-2 Hz with `wtsp` 1.2 in the time domain: 0.27 -> 0.22 s at 64 bins,
+  0.79 -> 0.37 at 256, 3.65 -> 0.89 at 1024; in the Fourier domain 1.30, 2.15
+  and 4.17 times faster; unchanged at 20-480 Hz, same bits. `BruteFold` folds
+  few long segments in parts, summed in a fixed order.
+- **CPU slow pulsars, frequency-only, time domain** (2027-01-01): base segments
+  too long for a cone band are folded first and the bands start from that
+  level. 1.3-2.3 times faster from 256 bins (2^25 samples, 0.1-0.5 Hz: 0.287
+  -> 0.174 s at 256, 2.10 -> 0.91 at 1024). `FFA::execute` uses the bands in
+  the Fourier domain too, 2.2-2.6 times faster.
 
 - The bound that skips final CPU FFA tiles is a true upper bound. With the
   last two levels fused, a tile is merged and scored only if a bound from its

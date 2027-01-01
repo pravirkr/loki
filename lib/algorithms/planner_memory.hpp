@@ -42,6 +42,21 @@ effective_memory_limit_gb(double max_process_memory_gb) noexcept {
     return max_process_memory_gb - kUnmodelledReserveGB;
 }
 
+/**
+ * @brief Entries per frequency (up to @p f_max) of the bin table of the GPU
+ * time-domain brute fold: the first sample of every phase bin over the turns
+ * of a segment, with a partial turn at each end and one more that the last
+ * sample may round up to.
+ */
+[[nodiscard]] constexpr SizeType gpu_brute_row_len(SizeType segment_len,
+                                                   SizeType nbins,
+                                                   double tsamp,
+                                                   double f_max) noexcept {
+    const auto turns =
+        static_cast<SizeType>(static_cast<double>(segment_len) * tsamp * f_max);
+    return ((turns + 3) * nbins) + 1;
+}
+
 /// Boxcar widths the fused GPU final-level scorers handle per launch.
 inline constexpr SizeType kGpuFusedMaxWidths = 64;
 
@@ -356,11 +371,11 @@ inline constexpr SizeType kCpuFuseMaxLevels = 6;
 
 /**
  * @brief Merge levels a time-domain frequency-only FFA fuses into the brute
- * fold on its plain (non-cone) path (BruteFold::execute_fused_freq): the
- * most, up to kCpuFuseMaxLevels, that keep a tile of 2^k segments per
- * thread and each of whose two scratch tiles fits kCpuFuseScratchBytes. 0
- * for other plans. The engine uses it (unless LOKI_FUSE_LEVELS overrides)
- * and the planner counts its prefix sums.
+ * fold where its base segments are too long for the scratch of a cone band
+ * (BruteFold::execute_fused_freq): the most, up to kCpuFuseMaxLevels, that
+ * keep a tile of 2^k segments per thread and each of whose two scratch tiles
+ * fits kCpuFuseScratchBytes. 0 for other plans. The engine uses it (unless
+ * LOKI_FUSE_LEVELS overrides) and the planner counts its prefix sums.
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] SizeType cpu_fuse_levels(const plans::FFAPlan<FoldType>& plan) {
@@ -525,8 +540,8 @@ cpu_ffa_thread_scratch_bytes(const plans::FFAPlan<FoldType>& plan) {
         const SizeType budget = cpu_cone_scratch_budget_bytes();
         merge = std::max(merge, (kFourier && !lossy) ? budget : 2 * budget);
         if (!kFourier) {
-            // Fused brute fold of the plain path (execute_unified): two
-            // tiles and the prefix sums of up to four segments.
+            // Fused brute fold below the bands (cpu_fuse_levels): two tiles
+            // and the prefix sums of up to four segments.
             const SizeType nseg =
                 std::min(SizeType{4}, SizeType{1} << cpu_fuse_levels(plan));
             merge = std::max(merge, (2 * kCpuFuseScratchBytes) +

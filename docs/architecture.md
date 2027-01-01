@@ -222,10 +222,9 @@ Domains are `algorithms`, `common`, `detection`, `io`, `pipelines`, `search`,
   (the `*_cuda_t.cpp` files, which nvcc compiles).
 - GPU results are compared to an owning instance bit for bit where the
   kernel is deterministic, and to the CPU within floating-point accumulation
-  tolerance. The GPU time-domain brute fold adds each frequency's samples in
-  a fixed order and is bit-reproducible run to run (the CPU folds phase runs
-  via `double` prefix sums, and the standalone GPU engine folds long segments
-  in ordered parts).
+  tolerance. The GPU time-domain brute fold adds each bin's samples in index
+  order and is bit-reproducible run to run (the CPU folds phase runs via
+  `double` prefix sums).
 
 ### 7. Namespaces
 

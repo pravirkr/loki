@@ -263,31 +263,6 @@ void ffa_complex_iter_freq_sweep_cuda(
     SizeType nbins,
     cudaStream_t stream);
 
-/// Phase-bin map of the time-domain brute fold ([freq][sample]), the same
-/// values BruteFoldCudaEngine computes.
-void brute_fold_phase_map_cuda(const double* freqs,
-                               SizeType nfreqs,
-                               SizeType segment_len,
-                               SizeType nbins,
-                               double tsamp,
-                               double t_ref,
-                               uint32_t* phase_map,
-                               cudaStream_t stream);
-
-/// Time-domain brute fold (brute_fold_ts_cuda without splitting long
-/// segments, so no memory beyond the fold): reproducible run to run. Writes
-/// every element of the fold.
-void brute_fold_segment_cuda(const float* ts_e,
-                             const float* ts_v,
-                             const uint32_t* phase_map,
-                             float* fold,
-                             SizeType nsegments,
-                             SizeType nfreqs,
-                             SizeType segment_len,
-                             SizeType nbins,
-                             cudaStream_t stream,
-                             SizeType nsamps = 0);
-
 /// Whether a k-level complex frequency-only fused tile fits the per-block
 /// (opt-in) shared memory.
 [[nodiscard]] bool ffa_complex_freq_fuse_fits_smem(int k, SizeType nbins_f);

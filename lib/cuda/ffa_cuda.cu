@@ -727,25 +727,26 @@ private:
                 return;
             }
         }
-        if (ws.bf_phase_map_d.size() < nfreqs * seg_len) {
-            ws.bf_phase_map_d.resize(nfreqs * seg_len);
+        const SizeType row_len = detail::gpu_brute_row_len(
+            seg_len, nbins, m_cfg.get_tsamp(), std::ranges::max(m_bf_freqs));
+        if (ws.bf_starts_d.size() < nfreqs * row_len) {
+            ws.bf_starts_d.resize(nfreqs * row_len);
         }
-        uint32_t* phase_map =
-            thrust::raw_pointer_cast(ws.bf_phase_map_d.data());
-        core::brute_fold_phase_map_cuda(freqs_d, nfreqs, seg_len, nbins,
-                                        m_cfg.get_tsamp(), t_ref, phase_map,
-                                        stream);
+        uint32_t* starts = thrust::raw_pointer_cast(ws.bf_starts_d.data());
+        core::brute_fold_bin_starts_cuda(freqs_d, nfreqs, seg_len, nbins,
+                                         row_len, m_cfg.get_tsamp(), t_ref,
+                                         starts, stream);
         if constexpr (std::is_same_v<FoldTypeCUDA, float>) {
-            core::brute_fold_segment_cuda(
-                ts_e_d.data(), ts_v_d.data(), phase_map, init_buffer_d, nsegs,
-                nfreqs, seg_len, nbins, stream, nsamps);
+            core::brute_fold_ts_cuda(ts_e_d.data(), ts_v_d.data(),
+                                     init_buffer_d, starts, nsegs, nfreqs,
+                                     seg_len, nbins, row_len, stream, nsamps);
         } else {
             // Lossy: time-domain fold into the other buffer, then R2C.
             auto* real_temp = reinterpret_cast<float*>(temp_buffer_d);
             const SizeType fold_size_time = nsegs * nfreqs * 2 * nbins;
-            core::brute_fold_segment_cuda(ts_e_d.data(), ts_v_d.data(),
-                                          phase_map, real_temp, nsegs, nfreqs,
-                                          seg_len, nbins, stream, nsamps);
+            core::brute_fold_ts_cuda(ts_e_d.data(), ts_v_d.data(), real_temp,
+                                     starts, nsegs, nfreqs, seg_len, nbins,
+                                     row_len, stream, nsamps);
             const auto nfft = fold_size_time / nbins;
             get_fft().rfft_batch(
                 cuda::std::span<float>(real_temp, fold_size_time),

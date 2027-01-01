@@ -457,6 +457,9 @@ public:
                                                  nullptr, 0.0F, {})) {
                 return;
             }
+        } else if (run_cone_bands_fourier(ts_e, ts_v, fold, fold.data(),
+                                          nullptr, 0.0F, {})) {
+            return;
         }
 
         // Execute the FFA plan
@@ -555,16 +558,9 @@ public:
         error_check::check_greater_equal(
             scratch.size(), buffer_size,
             "FFA::execute_scored: scratch is smaller than the fold buffer");
-        scratch = scratch.first(buffer_size);
-        // Time-domain frequency-only plans that the cone bands decline (e.g.
-        // base segments too long for the cone scratch) have no fused final
-        // kernel: run_final_scored reads accel coordinates. Use the stored
-        // fold; the planner already sizes the full buffer for these plans.
-        const bool freq_only_time =
-            std::is_same_v<FoldType, float> && m_is_freq_only;
-        const bool fused =
-            m_cfg.get_niters_ffa() >= 1 && !fusion_off() && !freq_only_time;
-        auto& ws = get_workspace();
+        scratch          = scratch.first(buffer_size);
+        const bool fused = m_cfg.get_niters_ffa() >= 1 && !fusion_off();
+        auto& ws         = get_workspace();
         if (m_is_freq_only) {
             m_ffa_plan.resolve_coordinates_freq(ws.coords_freq);
         } else if (m_windows) {
@@ -588,9 +584,8 @@ public:
         // cpu_scored_buffer_size, which the sweep planner also uses).
         ws.validate_buffer(buffer_size);
         if constexpr (std::is_same_v<FoldType, ComplexType>) {
-            if (m_is_freq_only &&
-                run_cone_bands_fourier(ts_e, ts_v, scratch, threshold, widths,
-                                       sink)) {
+            if (run_cone_bands_fourier(ts_e, ts_v, scratch, nullptr, &sink,
+                                       threshold, widths)) {
                 return;
             }
         }
@@ -1165,8 +1160,12 @@ public:
                 reinterpret_cast<ComplexType*>(fold.data()),
                 buffer_size_fourier);
             // Execute the FFA plan
-            execute_unified(ts_e, ts_v, fold_complex,
-                            /*output_in_internal_buffer=*/true);
+            if (!run_cone_bands_fourier(ts_e, ts_v, fold_complex,
+                                        ws.fold_internal.data(), nullptr, 0.0F,
+                                        {})) {
+                execute_unified(ts_e, ts_v, fold_complex,
+                                /*output_in_internal_buffer=*/true);
+            }
             // IRFFT
             timing::SimpleTimer irfft_timer;
             irfft_timer.start();
@@ -1319,8 +1318,10 @@ private:
      *
      * Each band keeps one frequency tile's dependency cone in per-thread
      * scratch for K merge levels. `coords[i].idx` must be monotone; otherwise
-     * the band falls back to a plain level. Returns false when the first
-     * level cannot use a cone, so the caller runs the ping-pong path.
+     * the band falls back to a plain level. Base segments too long for the
+     * scratch of a band are folded first (fused with the first merges where
+     * those fit, get_fuse_levels), and the bands start from that stored level.
+     * Returns false when fusion is off or there is no merge.
      * A null `fold_result` with a non-null `sink` scores the top tile in
      * scratch, hands the hits to `sink` batch by batch, and stores the
      * levels below in the workspace and `secondary` (at least the full
@@ -1360,19 +1361,17 @@ private:
             std::vector<ConeChoice> steps;
             SizeType done = 0;
             while (done < n_merge) {
-                const ConeChoice step = choose_cone_step(
+                ConeChoice step = choose_cone_step(
                     done, n_merge - done, ncoords, offsets, shapes, nbins,
-                    seg_len, budget, tile_forced, ws.coords_freq.data());
+                    steps.empty() ? seg_len : 0, budget, tile_forced,
+                    ws.coords_freq.data());
                 if (!step.cone && steps.empty()) {
-                    return false;
+                    step.k = get_fuse_levels(levels);
                 }
                 steps.push_back(step);
                 done += step.k;
             }
-            if (steps.empty()) {
-                return false;
-            }
-            m_last_fuse_levels = steps.front().cone ? steps.front().k : 0;
+            m_last_fuse_levels = steps.front().k;
 
             const bool scoring     = sink != nullptr;
             const SizeType n_steps = steps.size();
@@ -1437,7 +1436,7 @@ private:
                         coords[j] =
                             ws.coords_freq.data() + offsets[step.done + j];
                     }
-                    const bool bottom = step.done == 0;
+                    const bool bottom = istep == 0;
                     core::ConeBandThreadSeconds stats;
                     core::ffa_cone_band_freq(
                         bottom ? nullptr : current, ts_e.data(), ts_v.data(),
@@ -1452,6 +1451,12 @@ private:
                         m_cfg.get_nsamps());
                     drain.rethrow();
                     account_cone_band(step_timer.stop(), stats);
+                } else if (istep == 0) {
+                    if (step.k > 0) {
+                        initialize_fused(ts_e, ts_v, dest, step.k);
+                    } else {
+                        initialize(ts_e, ts_v, dest, nullptr);
+                    }
                 } else {
                     execute_iter_freq(current, dest, step.done + 1);
                     (void)step_timer.stop();
@@ -1467,7 +1472,7 @@ private:
                     log_level_timing(step.cone ? "cone" : "merge", step.done,
                                      floats,
                                      static_cast<double>(step_timer.stop()));
-                    if (step.done == 0) {
+                    if (istep == 0) {
                         const double brute_floats =
                             static_cast<double>(shapes[0][0]) *
                             static_cast<double>(ncoords[0]) * 2.0 *
@@ -1522,6 +1527,8 @@ private:
         SizeType done{0};
     };
 
+    /// The next band, from level @p done. @p seg_len is the length of the base
+    /// segments when it starts from the time series, 0 from a stored level.
     [[nodiscard]] ConeChoice
     choose_cone_step(SizeType done,
                      SizeType remain,
@@ -1545,7 +1552,7 @@ private:
         if (k_cap == 0) {
             return plain;
         }
-        const bool bottom = done == 0;
+        const bool bottom = seg_len > 0;
         constexpr std::array<SizeType, 5> kTiles{512, 256, 128, 64, 32};
         const SizeType ntiles = tile_forced == 0 ? kTiles.size() : 1;
         for (SizeType k = k_cap; k >= 1; --k) {
@@ -1591,19 +1598,22 @@ private:
     }
 
     /**
-     * @brief Fourier frequency-only scored execution by cone bands (temporal
-     * tiling): the brute fold is stored, then groups of levels are merged
-     * tile by tile in cache and the top band is scored in place. Same merges
-     * and phase steps as the level-by-level path (bit-identical). Returns
-     * false (nothing done) when no band fits the scratch budget or the top
+     * @brief Fourier frequency-only execution by cone bands (temporal tiling):
+     * the brute fold is stored, then groups of levels are merged tile by tile
+     * in cache. Same merges and phase steps as the level-by-level path
+     * (bit-identical). The final level goes to @p result (the workspace buffer
+     * or `scratch`), or with a @p sink the top band is scored in place. Returns
+     * false (nothing done) when no band fits the scratch budget or the scoring
      * band would not reach the final level.
      */
-    [[nodiscard]] bool run_cone_bands_fourier(std::span<const float> ts_e,
-                                              std::span<const float> ts_v,
-                                              std::span<FoldType> scratch,
-                                              float threshold,
-                                              std::span<const SizeType> widths,
-                                              const detail::HitSink& sink) {
+    [[nodiscard]] bool
+    run_cone_bands_fourier(std::span<const float> ts_e,
+                           std::span<const float> ts_v,
+                           std::span<FoldType> scratch,
+                           FoldType* result,
+                           const detail::HitSink* sink,
+                           float threshold,
+                           std::span<const SizeType> widths) {
         if constexpr (!std::is_same_v<FoldType, ComplexType>) {
             return false;
         } else {
@@ -1631,17 +1641,27 @@ private:
             const std::span<std::byte> step_table = phase_step_table();
 
             std::vector<ConeChoice> steps;
-            SizeType done = 0;
+            // Whether the first band starts from the time series.
+            bool fuse_lossy_bottom = m_use_lossy_init;
+            SizeType done          = 0;
             while (done < n_merge) {
-                const ConeChoice step = choose_cone_step_complex(
-                    done, n_merge - done, ncoords, offsets, shapes, nbins_f,
-                    seg_len, budget, step_table.size(), tile_forced,
-                    ws.coords_freq.data());
+                const auto choose = [&](bool from_series) {
+                    return choose_cone_step_complex(
+                        done, n_merge - done, ncoords, offsets, shapes, nbins_f,
+                        from_series ? seg_len : 0, budget, step_table.size(),
+                        tile_forced, ws.coords_freq.data());
+                };
+                ConeChoice step = choose(fuse_lossy_bottom && steps.empty());
+                if (fuse_lossy_bottom && steps.empty() && !step.cone) {
+                    fuse_lossy_bottom = false;
+                    step              = choose(false);
+                }
                 steps.push_back(step);
                 done += step.k;
             }
-            // The top band scores the final level in cache.
-            if (!steps.back().cone ||
+            // A scoring top band has the final level in cache.
+            const bool scoring = sink != nullptr;
+            if ((scoring && !steps.back().cone) ||
                 std::ranges::none_of(steps, &ConeChoice::cone)) {
                 return false;
             }
@@ -1650,21 +1670,30 @@ private:
             ConeScoreCtx score_ctx(widths, threshold, m_nthreads,
                                    /*timed=*/true, m_cfg.get_score_mode());
             FourierScoreCtx ctx(&score_ctx, nbins, nbins_f, m_nthreads);
-            HitDrain drain{.score = &score_ctx, .sink = &sink, .error = {}};
-            ComplexType* buf_a           = ws.fold_internal.data();
-            ComplexType* buf_b           = scratch.data();
-            const bool fuse_lossy_bottom = m_use_lossy_init &&
-                                           steps.front().cone &&
-                                           m_the_bf_float != nullptr;
-            if (!fuse_lossy_bottom) {
-                initialize(ts_e, ts_v, buf_a, buf_b);
+            HitDrain drain{.score = &score_ctx, .sink = sink, .error = {}};
+            // Each step writes the buffer its next one reads, the last one
+            // `result`.
+            std::array<ComplexType*, 2> bufs{ws.fold_internal.data(),
+                                             scratch.data()};
+            if (result == bufs[1]) {
+                std::swap(bufs[0], bufs[1]);
             }
-            const ComplexType* current = fuse_lossy_bottom ? nullptr : buf_a;
+            const SizeType first = steps.size() % 2;
+            if (!fuse_lossy_bottom) {
+                initialize(ts_e, ts_v, bufs[first], bufs[1 - first]);
+            }
+            const ComplexType* current =
+                fuse_lossy_bottom ? nullptr : bufs[first];
+            progress::ProgressTracker bar("Computing FFA", n_merge,
+                                          m_show_progress,
+                                          progress::ProgressBar::Kind::kFFA);
             for (SizeType istep = 0; istep < steps.size(); ++istep) {
+                loki::check_interrupt();
                 const ConeChoice& step = steps[istep];
                 const bool last        = istep + 1 == steps.size();
+                const bool score_last  = last && scoring;
                 ComplexType* dest =
-                    last ? nullptr : (current == buf_a ? buf_b : buf_a);
+                    score_last ? nullptr : bufs[(steps.size() - 1 - istep) % 2];
                 timing::SimpleTimer step_timer;
                 step_timer.start();
                 if (step.cone) {
@@ -1681,11 +1710,13 @@ private:
                     core::ffa_complex_cone_band_freq(
                         bottom_lossy ? nullptr : current, dest, coords.data(),
                         counts.data(), shapes[step.done][0], nbins_f, nbins,
-                        step.k, step.tile, last ? &fourier_score_tile : nullptr,
-                        last ? &ctx : nullptr, step_table,
-                        last ? hit_batch_coords() : 0,
-                        last ? &drain_batch : nullptr, last ? &drain : nullptr,
-                        m_nthreads, bottom_lossy ? ts_e.data() : nullptr,
+                        step.k, step.tile,
+                        score_last ? &fourier_score_tile : nullptr,
+                        score_last ? &ctx : nullptr, step_table,
+                        score_last ? hit_batch_coords() : 0,
+                        score_last ? &drain_batch : nullptr,
+                        score_last ? &drain : nullptr, m_nthreads,
+                        bottom_lossy ? ts_e.data() : nullptr,
                         bottom_lossy ? ts_v.data() : nullptr,
                         bottom_lossy ? m_the_bf_float->runs().data() : nullptr,
                         bottom_lossy ? m_the_bf_float->run_offsets().data()
@@ -1721,18 +1752,21 @@ private:
                                      floats,
                                      static_cast<double>(step_timer.stop()));
                 }
-                if (dest != nullptr) {
-                    current = dest;
+                current = dest;
+                if (m_show_progress) {
+                    const SizeType level = step.done + step.k;
+                    bar.set_leaves(m_ffa_plan.get_ncoords_lb()[level]);
+                    bar.set_progress(level);
                 }
             }
+            bar.mark_as_completed();
             m_last_score_time = static_cast<float>(score_ctx.max_seconds());
             return true;
         }
     }
 
-    /// choose_cone_step for complex folds: the band starts from a stored
-    /// level (or, for the bottom band of a lossy-init plan, from the segment
-    /// prefix sums), and the phase steps of one tile must fit the step table.
+    /// choose_cone_step for complex folds: the phase steps of one tile must
+    /// also fit the step table.
     [[nodiscard]] ConeChoice
     choose_cone_step_complex(SizeType done,
                              SizeType remain,
@@ -1774,7 +1808,7 @@ private:
                 }
                 SizeType bytes    = 2 * elems * sizeof(ComplexType);
                 SizeType step_cap = tile;
-                if (done == 0 && m_use_lossy_init) {
+                if (seg_len > 0) {
                     if ((tile >> k) < 4) {
                         continue;
                     }
@@ -2017,36 +2051,18 @@ private:
             current_out_ptr = fold_internal_ptr;
         }
 
-        // Level to resume the plain level-by-level merge from.
-        SizeType first_level       = 1;
-        const SizeType fuse_levels = get_fuse_levels(levels);
-        m_last_fuse_levels         = fuse_levels;
-        if (fuse_levels > 0) {
-            // Fused brute fold + first `fuse_levels` merges. In the plain flow
-            // level i writes to `out_i = (i odd) ? out0 : in0`, so the fused
-            // result must land there for level fuse_levels + 1 to read it.
-            FoldType* fused_out =
-                (fuse_levels % 2 == 1) ? current_out_ptr : current_in_ptr;
-            FoldType* fused_other = (fused_out == current_in_ptr)
-                                        ? current_out_ptr
-                                        : current_in_ptr;
-            initialize_fused(ts_e, ts_v, fused_out, fuse_levels);
-            current_in_ptr  = fused_out;
-            current_out_ptr = fused_other;
-            first_level     = fuse_levels + 1;
-        } else {
-            // Initialize in the current buffer (using optional temp buffer)
-            const float brute_before = m_brutefold_time;
-            initialize(ts_e, ts_v, current_in_ptr, current_out_ptr);
-            if (m_level_timing) {
-                const auto nseg0    = m_ffa_plan.get_fold_shapes_time()[0][0];
-                const auto ncoord0  = m_ffa_plan.get_ncoords().front();
-                const double floats = static_cast<double>(nseg0) * ncoord0 *
-                                      2.0 * m_cfg.get_nbins();
-                log_level_timing(
-                    "brute", 0, floats,
-                    static_cast<double>(m_brutefold_time - brute_before));
-            }
+        m_last_fuse_levels = 0;
+        // Initialize in the current buffer (using optional temp buffer)
+        const float brute_before = m_brutefold_time;
+        initialize(ts_e, ts_v, current_in_ptr, current_out_ptr);
+        if (m_level_timing) {
+            const auto nseg0   = m_ffa_plan.get_fold_shapes_time()[0][0];
+            const auto ncoord0 = m_ffa_plan.get_ncoords().front();
+            const double floats =
+                static_cast<double>(nseg0) * ncoord0 * 2.0 * m_cfg.get_nbins();
+            log_level_timing(
+                "brute", 0, floats,
+                static_cast<double>(m_brutefold_time - brute_before));
         }
 
         progress::ProgressTracker bar("Computing FFA", levels - 1,
@@ -2054,7 +2070,7 @@ private:
                                       progress::ProgressBar::Kind::kFFA);
 
         FoldType* last_written = current_in_ptr;
-        for (SizeType i_level = first_level; i_level < end_level; ++i_level) {
+        for (SizeType i_level = 1; i_level < end_level; ++i_level) {
             loki::check_interrupt();
             timing::SimpleTimer level_timer;
             level_timer.start();

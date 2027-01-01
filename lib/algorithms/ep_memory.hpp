@@ -593,14 +593,15 @@ SizeType ep_cuda_shared_bytes(SizeType nparams,
 
 /// Entries of the brute-fold tables of one chunk's FFA (CUDA policy).
 struct EPBruteTableSizes {
-    SizeType nfreqs{0};            ///< Level-0 frequencies (double each).
-    SizeType phase_map_entries{0}; ///< uint32 phase-bin map, 0 when unused.
+    SizeType nfreqs{0}; ///< Level-0 frequencies (double each).
+    SizeType starts{0}; ///< uint32 first samples of the bins, 0 when unused.
 };
 
 /**
  * @brief Brute-fold tables of one chunk (BruteFoldCudaEngine): the frequency
  * grid and, for time-domain folds (and the lossy Fourier start of large
- * nbins), a uint32 phase map of nfreqs * segment_len entries.
+ * nbins), the first sample of every phase bin (gpu_brute_row_len entries per
+ * frequency).
  *
  * The CUDA sweep sizes the tables of its FFA workspace from these once, at
  * the maxima over its chunks, so no chunk grows them mid-sweep.
@@ -608,14 +609,17 @@ struct EPBruteTableSizes {
 template <SupportedFoldType FoldType>
 EPBruteTableSizes
 ep_cuda_brute_table_sizes(const plans::FFAPlan<FoldType>& plan) {
-    const SizeType nfreqs  = plan.get_param_counts().front().back();
-    const SizeType seg_len = plan.get_segment_lens().front();
-    const SizeType nbins   = plan.get_config().get_nbins();
-    const bool has_phase_map =
-        !std::is_same_v<FoldType, ComplexType> ||
-        nbins > plan.get_config().get_nbins_min_lossy_bf();
-    return {.nfreqs            = nfreqs,
-            .phase_map_entries = has_phase_map ? nfreqs * seg_len : 0};
+    const auto& cfg       = plan.get_config();
+    const SizeType nfreqs = plan.get_param_counts().front().back();
+    const bool time_fold  = !std::is_same_v<FoldType, ComplexType> ||
+                            cfg.get_nbins() > cfg.get_nbins_min_lossy_bf();
+    return {.nfreqs = nfreqs,
+            .starts = time_fold
+                          ? nfreqs * gpu_brute_row_len(
+                                         plan.get_segment_lens().front(),
+                                         cfg.get_nbins(), cfg.get_tsamp(),
+                                         cfg.get_param_limits().back().max)
+                          : 0};
 }
 
 /**
@@ -633,7 +637,7 @@ SizeType ep_ffa_transient_bytes(const EPMemoryContext& ctx,
     }
     const auto tables = ep_cuda_brute_table_sizes(plan);
     return (tables.nfreqs * sizeof(double)) +
-           (tables.phase_map_entries * sizeof(std::uint32_t));
+           (tables.starts * sizeof(std::uint32_t));
 }
 
 /**

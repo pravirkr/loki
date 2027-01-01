@@ -64,9 +64,9 @@ public:
     coord::FFACoordD coords_d;
     coord::FFACoordFreqD coords_freq_d;
     // Brute-fold tables of the frequency sweep (reserve_brute_tables): the
-    // level-0 frequencies and the time-domain phase-bin map.
+    // level-0 frequencies and the first samples of the time-domain bins.
     cuda_utils::DeviceVectorNoInit<double> bf_freqs_d;
-    cuda_utils::DeviceVectorNoInit<uint32_t> bf_phase_map_d;
+    cuda_utils::DeviceVectorNoInit<uint32_t> bf_starts_d;
     // First columns of the level windows of an accel sweep (grown on demand).
     cuda_utils::DeviceVectorNoInit<uint32_t> windows_d;
     // Accel trials of the merges of an accel sweep (grown on demand). Their
@@ -75,7 +75,7 @@ public:
     /// Size the brute-fold tables once, to the largest chunk of a sweep: a
     /// grown table is a cudaMalloc (an implicit sync) in the chunk loop, and
     /// thrust holds the old and the new storage at once while it grows.
-    void reserve_brute_tables(SizeType nfreqs, SizeType phase_map_entries);
+    void reserve_brute_tables(SizeType nfreqs, SizeType starts);
     /// Bytes of the brute-fold tables (not part of get_buffers_bytes()).
     [[nodiscard]] SizeType get_brute_table_bytes() const noexcept;
 

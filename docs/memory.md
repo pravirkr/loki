@@ -178,7 +178,7 @@ limit the plan was fitted to.
 | inputs | the device copy of `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
 | RFI control | with an active `[ep.rfi]`, `ep_cuda_rfi_bytes`: the device mask bitset and seed index list (one cell per FFA coordinate) and, with harvesting enabled, the staging of one batch's harvest candidates (reported leaves and scores, at most `batch_size * branch_max`) and of the recorded folds. Zero without RFI control, so default plans do not change. The run's harvest store is host memory and not counted | one group |
 | late archive | with `late_archive_top_k > 0`, `ep_cuda_late_archive_bytes`: the selection of a level's top leaves (about `8 * max(8 k, 8192)` bytes), their gather (`k` rows) and the two replay buffers of up to 4096 rows. 5 MB at 64 bins and 17 MB at 256 with the default `k = 64` | one chunk |
-| FFA brute-fold tables | the level-0 frequencies and the phase-bin map of the brute fold, `ep_ffa_transient_bytes` (CUDA; sizes from `ep_cuda_brute_table_sizes`). The engine sizes them once in its constructor, at the largest chunk, so no chunk grows them mid-sweep. The frequency and phase-map maxima may come from different chunks; the excess is the frequency table, 8 bytes per frequency, inside the unmodelled reserve | whole sweep |
+| FFA brute-fold tables | the level-0 frequencies and the first sample of every phase bin of the brute fold, `ep_ffa_transient_bytes` (CUDA; sizes from `ep_cuda_brute_table_sizes`). The engine sizes them once in its constructor, at the largest chunk, so no chunk grows them mid-sweep. The maxima of the two tables may come from different chunks; the excess is the frequency table, 8 bytes per frequency, inside the unmodelled reserve | whole sweep |
 
 The CUB temporary storage is not a formula: `ep_cuda_cub_scratch_bytes`
 (`lib/cuda/ep_memory_cuda.cu`) asks CUB for the size, so the model follows the
@@ -276,7 +276,7 @@ and the planner models what the fused path allocates (`planner_memory.hpp`):
 | fold buffers | two ping-pong buffers of the largest level the sweep stores, i.e. every level but the last `gpu_fused_score_depth` ones (`gpu_sweep_buffer_size(plan)`). Accel searches store of a level only the columns that the final profiles of the chunk's own band need (`plan_level_windows`, `sweep_buffer_size`) |
 | coordinates | `gpu_sweep_coord_size(plan)`: every level's resolved coordinates, minus the final level for accel searches. Those merge four segments at once (`sweep_merges_four`) and hold the coordinates of one merge at a time |
 | score scratch | two slots (the GPU fills one while the host copies the other) of `min(ncoords * n_widths, kGpuScoreScratchCap)` scores and indices; `kGpuScoreScratchCap = 2^24` |
-| brute fold | the phase-bin map, `nfreqs * segment_len` `uint32_t` |
+| brute fold | the first sample of every phase bin, `nfreqs * gpu_brute_row_len` `uint32_t` |
 | inputs | `ts_e`, `ts_v` |
 
 A chunk the fused path cannot take (more than `kGpuFusedMaxWidths = 64` widths,

@@ -151,8 +151,7 @@ public:
             const auto tables =
                 algorithms::detail::ep_cuda_brute_table_sizes(plan);
             max_tables.nfreqs = std::max(max_tables.nfreqs, tables.nfreqs);
-            max_tables.phase_map_entries = std::max(
-                max_tables.phase_map_entries, tables.phase_map_entries);
+            max_tables.starts = std::max(max_tables.starts, tables.starts);
         }
 
         // Shared buffers, held for the whole sweep.
@@ -160,7 +159,7 @@ public:
             stats.get_max_buffer_size(), stats.get_max_coord_size(), max_levels,
             m_base_cfg.get_nparams(), false);
         m_ffa_workspace.reserve_brute_tables(max_tables.nfreqs,
-                                             max_tables.phase_map_entries);
+                                             max_tables.starts);
         m_fold_d.resize(stats.get_max_buffer_size(), DeviceFoldT{});
         check_shared_allocation(stats.get_max_buffer_size(),
                                 stats.get_max_coord_size());

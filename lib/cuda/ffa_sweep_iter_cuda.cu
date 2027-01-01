@@ -285,30 +285,6 @@ void launch_complex_iter_sweep(const ComplexTypeCUDA* fold_in,
         "kernel_ffa_complex_iter_sweep launch failed");
 }
 
-// Phase-bin map of the time-domain brute fold, as ComputePhase
-// (fold_cuda.cu) computes it.
-__global__ void kernel_brute_fold_phase_map(const double* __restrict__ freqs,
-                                            uint32_t nfreqs,
-                                            uint32_t segment_len,
-                                            uint32_t nbins,
-                                            double tsamp,
-                                            double t_ref,
-                                            uint32_t* __restrict__ phase_map) {
-    const size_t idx =
-        (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-    if (idx >= static_cast<size_t>(nfreqs) * segment_len) {
-        return;
-    }
-    const auto ifreq = static_cast<uint32_t>(idx / segment_len);
-    const auto isamp =
-        static_cast<uint32_t>(idx - (static_cast<size_t>(ifreq) * segment_len));
-    const double proper_time = (static_cast<double>(isamp) * tsamp) - t_ref;
-    const float phase =
-        utils::get_phase_idx_device(proper_time, freqs[ifreq], nbins, 0.0);
-    const uint32_t shift = __float2uint_rz(phase + 0.5F);
-    phase_map[idx]       = (shift == nbins) ? 0 : shift;
-}
-
 struct FreqLvlC {
     const uint32_t* idx;
     const float* shift;
@@ -554,45 +530,6 @@ void ffa_complex_freq_fused_sweep_cuda(const ComplexTypeCUDA* fold_in,
         throw std::invalid_argument(
             "ffa_complex_freq_fused_sweep_cuda: k must be 2 to 5");
     }
-}
-
-void brute_fold_phase_map_cuda(const double* freqs,
-                               SizeType nfreqs,
-                               SizeType segment_len,
-                               SizeType nbins,
-                               double tsamp,
-                               double t_ref,
-                               uint32_t* phase_map,
-                               cudaStream_t stream) {
-    const SizeType total = nfreqs * segment_len;
-    if (total == 0) {
-        return;
-    }
-    constexpr SizeType kThreads = 256;
-    const dim3 grid((total + kThreads - 1) / kThreads);
-    cuda_utils::check_kernel_launch_params(grid, dim3(kThreads));
-    kernel_brute_fold_phase_map<<<grid, kThreads, 0, stream>>>(
-        freqs, static_cast<uint32_t>(nfreqs),
-        static_cast<uint32_t>(segment_len), static_cast<uint32_t>(nbins), tsamp,
-        t_ref, phase_map);
-    cuda_utils::check_last_cuda_error(
-        "kernel_brute_fold_phase_map launch failed");
-}
-
-void brute_fold_segment_cuda(const float* ts_e,
-                             const float* ts_v,
-                             const uint32_t* phase_map,
-                             float* fold,
-                             SizeType nsegments,
-                             SizeType nfreqs,
-                             SizeType segment_len,
-                             SizeType nbins,
-                             cudaStream_t stream,
-                             SizeType nsamps) {
-    // No split: the searches' memory plan has no room for partial folds.
-    brute_fold_ts_cuda(ts_e, ts_v, fold, phase_map, nsegments, nfreqs,
-                       segment_len, nbins, stream, nsamps,
-                       /*split_long_segments=*/false);
 }
 
 void ffa_complex_iter_sweep_cuda(const ComplexTypeCUDA* __restrict__ fold_in,

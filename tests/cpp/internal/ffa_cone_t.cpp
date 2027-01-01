@@ -219,12 +219,10 @@ TEST_CASE("execute_scored matches a threshold scan of snr_boxcar_3d",
     }
 }
 
-TEST_CASE("execute_scored without cone bands matches a threshold scan",
+TEST_CASE("execute_scored with a stored brute fold matches a threshold scan",
           "[ffa][cone][score]") {
-    // Base segments too long for the cone scratch (here forced with a 1 KiB
-    // budget) make the cone path decline; the time-domain frequency-only
-    // plan must then score the stored fold (it used to read accel
-    // coordinates that frequency-only workspaces never allocate).
+    // Base segments too long for the scratch of a cone band: the brute fold is
+    // stored, and the bands start from it (18 KiB) or none fits (1 KiB).
     constexpr SizeType kNsamps = 1U << 14U;
     constexpr double kTsamp    = 1.0e-3;
     std::mt19937 rng(23);
@@ -255,15 +253,18 @@ TEST_CASE("execute_scored without cone bands matches a threshold scan",
     }
 
     FFATime scored(cfg, /*show_progress=*/false);
-    std::vector<loki::detection::SnrHit> hits;
-    // NOLINTNEXTLINE(misc-include-cleaner): POSIX setenv
-    REQUIRE(setenv("LOKI_CONE_SCRATCH_KB", "1", 1) == 0);
-    scored.execute_scored(ts_e, ts_v, kThreshold, widths, hits);
-    unsetenv("LOKI_CONE_SCRATCH_KB"); // NOLINT(misc-include-cleaner): POSIX
-    REQUIRE(hits.size() == expected.size());
-    for (SizeType i = 0; i < hits.size(); ++i) {
-        CHECK(hits[i].score_index == expected[i].score_index);
-        CHECK(hits[i].snr == expected[i].snr);
+    for (const char* budget_kb : {"1", "18"}) {
+        std::vector<loki::detection::SnrHit> hits;
+        // NOLINTNEXTLINE(misc-include-cleaner): POSIX setenv
+        REQUIRE(setenv("LOKI_CONE_SCRATCH_KB", budget_kb, 1) == 0);
+        scored.execute_scored(ts_e, ts_v, kThreshold, widths, hits);
+        unsetenv("LOKI_CONE_SCRATCH_KB"); // NOLINT(misc-include-cleaner): POSIX
+        INFO("budget " << budget_kb << " KiB");
+        REQUIRE(hits.size() == expected.size());
+        for (SizeType i = 0; i < hits.size(); ++i) {
+            CHECK(hits[i].score_index == expected[i].score_index);
+            CHECK(hits[i].snr == expected[i].snr);
+        }
     }
 }
 
@@ -301,16 +302,25 @@ TEST_CASE("Lossy-Fourier cone bands are bit-exact with unfused lossy init",
             unfused.execute_scored(ts_e, ts_v, kThreshold, widths, expected);
 
             loki::algorithms::FFAFourier fused(cfg, /*show_progress=*/false);
-            std::vector<loki::detection::SnrHit> got;
-            fused.execute_scored(ts_e, ts_v, kThreshold, widths, got);
+            // 39 KiB: at 64 bins the prefix sums do not fit, so the fold is
+            // stored.
+            for (const char* budget_kb : {"2048", "39"}) {
+                std::vector<loki::detection::SnrHit> got;
+                // NOLINTNEXTLINE(misc-include-cleaner): POSIX setenv
+                REQUIRE(setenv("LOKI_CONE_SCRATCH_KB", budget_kb, 1) == 0);
+                fused.execute_scored(ts_e, ts_v, kThreshold, widths, got);
+                // NOLINTNEXTLINE(misc-include-cleaner): POSIX unsetenv
+                unsetenv("LOKI_CONE_SCRATCH_KB");
 
-            INFO("nbins=" << nbins << " nthreads=" << nthreads);
-            CHECK(fused.get_last_fuse_levels() >= 1);
-            REQUIRE(got.size() == expected.size());
-            for (SizeType i = 0; i < got.size(); ++i) {
-                CHECK(got[i].score_index == expected[i].score_index);
-                CHECK(std::memcmp(&got[i].snr, &expected[i].snr,
-                                  sizeof(float)) == 0);
+                INFO("nbins=" << nbins << " nthreads=" << nthreads
+                              << " budget=" << budget_kb << " KiB");
+                CHECK(fused.get_last_fuse_levels() >= 1);
+                REQUIRE(got.size() == expected.size());
+                for (SizeType i = 0; i < got.size(); ++i) {
+                    CHECK(got[i].score_index == expected[i].score_index);
+                    CHECK(std::memcmp(&got[i].snr, &expected[i].snr,
+                                      sizeof(float)) == 0);
+                }
             }
         }
     }

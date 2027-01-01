@@ -125,7 +125,7 @@ template <typename FoldTypeCUDA> struct SharedChunk {
             loki::cuda_utils::as_span(arena).first(plan.get_buffer_size());
         const auto tables =
             loki::algorithms::detail::ep_cuda_brute_table_sizes(plan);
-        ffa.reserve_brute_tables(tables.nfreqs, tables.phase_map_entries);
+        ffa.reserve_brute_tables(tables.nfreqs, tables.starts);
     }
 
     std::vector<RunResults> run(SizeType n_slices, const PruneRFIConfig& rfi) {

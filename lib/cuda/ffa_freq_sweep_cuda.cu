@@ -80,11 +80,9 @@ public:
             const auto t = algorithms::detail::ep_cuda_brute_table_sizes(
                 plans::FFAPlan<HostFoldT>(cfg));
             tables.nfreqs = std::max(tables.nfreqs, t.nfreqs);
-            tables.phase_map_entries =
-                std::max(tables.phase_map_entries, t.phase_map_entries);
+            tables.starts = std::max(tables.starts, t.starts);
         }
-        m_ffa_workspace.reserve_brute_tables(tables.nfreqs,
-                                             tables.phase_map_entries);
+        m_ffa_workspace.reserve_brute_tables(tables.nfreqs, tables.starts);
         if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
             const auto& cfgs = m_region_planner.get_cfgs();
             std::vector<SizeType> n_reals;

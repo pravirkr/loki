@@ -74,11 +74,6 @@ SizeType estimate_brutefold_table_bytes(bool use_fourier,
            (sizeof(SizeType) * (nfreqs + 1ULL));
 }
 
-SizeType estimate_gpu_brutefold_bytes(SizeType nfreqs,
-                                      SizeType segment_len) noexcept {
-    return sizeof(std::uint32_t) * nfreqs * segment_len;
-}
-
 // Cached evaluation of a candidate chunk. Holds the plan-derived sizes
 // so the chunk can be finalized without re-simulating.
 struct ChunkEval {
@@ -600,7 +595,10 @@ private:
         const SizeType seg0    = plan.get_segment_lens().front();
         const SizeType nfreqs0 = plan.get_param_counts().front().back();
         const SizeType bf_bytes =
-            m_use_gpu ? estimate_gpu_brutefold_bytes(nfreqs0, seg0)
+            m_use_gpu ? sizeof(std::uint32_t) * nfreqs0 *
+                            detail::gpu_brute_row_len(
+                                seg0, cfg.get_nbins(), cfg.get_tsamp(),
+                                cfg.get_param_limits().back().max)
                       : estimate_brutefold_table_bytes(
                             m_base_cfg.get_use_fourier(), nfreqs0, seg0,
                             cfg.get_nbins(), cfg.get_nbins_min_lossy_bf(),

@@ -262,17 +262,13 @@ TEST_CASE("BruteFold CUDA time domain is reproducible and matches the CPU",
     if (!loki::is_available(Backend::kCUDA)) {
         SKIP("needs a CUDA build");
     }
-    // 8192 bins are too large for the shared-memory profiles, so they take the
-    // global-memory path; 4096-sample segments test an unsplit partial tail,
-    // 10000-sample segments a split partial tail, and 13288 a single split
-    // segment.
+    // With 8192 bins some bins get no sample; segments of 4096 and 10000
+    // samples leave a partial one at the end, 13288 is a single one.
     constexpr double kTsamp    = 64e-6;
     constexpr SizeType kNsamps = (3 * 4096) + 1000;
     const SizeType seg_len =
         GENERATE(SizeType{4096}, SizeType{10000}, SizeType{13288});
     const SizeType nbins = GENERATE(SizeType{32}, SizeType{8192});
-    // At 32 bins, 32 KiB shared memory fits 128 frequencies per pass; 300
-    // frequencies exercise multi-pass shared-memory folding across split parts.
     const SizeType nfreqs =
         (nbins == 32) ? GENERATE(SizeType{40}, SizeType{300}) : SizeType{40};
     std::vector<double> freqs;
