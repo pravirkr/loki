@@ -3153,8 +3153,6 @@ EPSearchConfig
 EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
                                   std::optional<double> override_tsamp) const {
     validate_ep_config(*this);
-    // Checked here, not on parse: the command line may still set the backend.
-    check_rfi_backend();
     // Checked here, not on parse: the command line may still set the runs.
     if (n_runs.has_value() && ref_segs.has_value()) {
         throw std::invalid_argument(
@@ -3283,7 +3281,5 @@ algorithms::PruneRFIConfig EPTomlConfig::prune_rfi_config() const {
     return rfi.has_value() ? rfi->to_prune_rfi_config()
                            : algorithms::PruneRFIConfig{};
 }
-
-void EPTomlConfig::check_rfi_backend() const {}
 
 } // namespace loki::search

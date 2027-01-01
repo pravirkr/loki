@@ -561,8 +561,6 @@ struct EPTomlConfig : FFATomlConfig {
 
     /// @brief The pruning's RFI control: inactive without [ep.rfi].
     [[nodiscard]] algorithms::PruneRFIConfig prune_rfi_config() const;
-    /// @brief Every backend supports all of [ep.rfi]: does nothing.
-    void check_rfi_backend() const;
 
     // [output]
     /// Plan cache file. Used by `search ep --plan-only` and by a search that

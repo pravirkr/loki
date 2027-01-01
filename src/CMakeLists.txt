@@ -13,7 +13,8 @@ else()
   CPMAddPackage(
     NAME pybind11
     VERSION 3.0.0
-    GITHUB_REPOSITORY pybind/pybind11
+    URL https://github.com/pybind/pybind11/archive/refs/tags/v3.0.0.tar.gz
+    URL_HASH SHA256=453b1a3e2b266c3ae9da872411cadb6d693ac18063bd73226d96cfb7015a200c
     OPTIONS "PYBIND11_INSTALL OFF"
   )
 endif()
@@ -28,9 +29,6 @@ set(LOKI_PYMODULE_NAME lib${LOKI_LIBRARY_NAME})
 # in bindings/bind_<submodule>.cpp, using the public headers only.
 file(GLOB LOKI_PYBIND_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/bindings/*.cpp)
 pybind11_add_module(${LOKI_PYMODULE_NAME} loki_python.cpp ${LOKI_PYBIND_SOURCES})
-# libloki.__version__, and so loki.__version__: the project version.
-set_property(SOURCE loki_python.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-             LOKI_VERSION="${PROJECT_VERSION}")
 target_include_directories(${LOKI_PYMODULE_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # set_log_level: the module uses the spdlog compiled into loki (one registry).
 target_link_libraries(${LOKI_PYMODULE_NAME} PRIVATE $<BUILD_INTERFACE:loki_spdlog>)

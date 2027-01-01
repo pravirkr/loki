@@ -54,8 +54,8 @@ set(LOKI_BACKEND_DEFINITIONS
 )
 target_compile_definitions(${LOKI_LIBRARY_NAME} PRIVATE ${LOKI_BACKEND_DEFINITIONS})
 
-# The release that writes a result file or a plan cache.
-set_property(SOURCE algorithms/ep_regions.cpp io/candidate_results.cpp
+# loki::version(), and the release that writes a result file or a plan cache.
+set_property(SOURCE algorithms/ep_regions.cpp common/build_info.cpp io/candidate_results.cpp
                     pipelines/ep_sweep_common.cpp search/cands.cpp search/provenance.cpp
              APPEND PROPERTY COMPILE_DEFINITIONS LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
 

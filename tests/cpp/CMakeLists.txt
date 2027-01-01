@@ -7,7 +7,8 @@ else()
   CPMFindPackage(
     NAME Catch2
     VERSION 3.16.0
-    GITHUB_REPOSITORY catchorg/Catch2
+    URL https://github.com/catchorg/Catch2/archive/refs/tags/v3.16.0.tar.gz
+    URL_HASH SHA256=0957cae5821b17ce07f0833aaa52b5137643a8382203221f363a8303c109af34
     OPTIONS "CATCH_INSTALL_DOCS OFF" "CATCH_INSTALL_EXTRAS OFF"
   )
 endif()

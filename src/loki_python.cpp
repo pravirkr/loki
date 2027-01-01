@@ -23,7 +23,7 @@ PYBIND11_MODULE(libloki, m) {
     m.doc() = "Python bindings for the loki library";
     // The project version, which pip's metadata also reads: loki.__version__
     // comes from here, so a build on PYTHONPATH needs no install.
-    m.attr("__version__") = LOKI_VERSION;
+    m.attr("__version__") = std::string(loki::version());
 
     // A long call stopped by Ctrl-C (see LongCall in pybind_utils.hpp).
     // NOLINTNEXTLINE(performance-unnecessary-value-param): pybind11's signature

@@ -163,7 +163,6 @@ TEST_CASE("[ep.rfi] is absent by default and writes nothing",
     CHECK_FALSE(cfg.rfi.has_value());
     CHECK_FALSE(cfg.prune_rfi_config().is_active());
     CHECK(cfg.to_toml_string().find("rfi") == std::string::npos);
-    CHECK_NOTHROW(cfg.check_rfi_backend());
 }
 
 TEST_CASE("[ep.rfi] round-trips every key", "[config][ep][rfi]") {

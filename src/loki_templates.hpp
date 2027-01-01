@@ -104,7 +104,9 @@ void bind_ffa_region_planner(py::module& m, const std::string& name) {
              py::arg("device") = 0)
         .def_property_readonly("cfgs", &FFARegionPlanner<T>::get_cfgs)
         .def_property_readonly("nregions", &FFARegionPlanner<T>::get_nregions)
-        .def_property_readonly("stats", &FFARegionPlanner<T>::get_stats);
+        .def_property_readonly("stats", &FFARegionPlanner<T>::get_stats)
+        .def_property_readonly("chunk_stats",
+                               &FFARegionPlanner<T>::get_chunk_stats);
 }
 
 // Template function to bind EPRegionPlanner<T>

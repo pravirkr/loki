@@ -42,12 +42,14 @@ CPMAddPackage(
   NAME fmt
   VERSION 12.1.0
   URL https://github.com/fmtlib/fmt/archive/refs/tags/12.1.0.tar.gz
+  URL_HASH SHA256=ea7de4299689e12b6dddd392f9896f08fb0777ac7168897a244a6d6085043fea
   DOWNLOAD_ONLY YES
 )
 CPMAddPackage(
   NAME spdlog
   VERSION 1.17.0
   URL https://github.com/gabime/spdlog/archive/refs/tags/v1.17.0.tar.gz
+  URL_HASH SHA256=d8862955c6d74e5846b3f580b1605d2428b11d97a410d86e2fb13e857cd3a744
   DOWNLOAD_ONLY YES
 )
 
@@ -101,6 +103,7 @@ CPMAddPackage(
   NAME psrio
   VERSION 0.4.0
   URL https://github.com/pravirkr/psrio/archive/refs/tags/v0.4.0.tar.gz
+  URL_HASH SHA256=bef6bbdca34f22a03d6d2b86a5fe18b4ce6064250214c56aec22a47cdd68217c
   OPTIONS "PSRIO_BUILD_TESTS OFF"
   EXCLUDE_FROM_ALL YES
   SYSTEM YES
@@ -117,6 +120,7 @@ CPMAddPackage(
   NAME HighFive
   VERSION 3.3.0
   URL https://github.com/highfive-devs/highfive/archive/refs/tags/v3.3.0.tar.gz
+  URL_HASH SHA256=325cfbcf0c0296a6dd26f3b088801b7ebb8d6f109c0565c11d2d8c4af3253bff
   OPTIONS "HIGHFIVE_FIND_HDF5 ON"
   EXCLUDE_FROM_ALL YES
   SYSTEM YES
@@ -130,6 +134,7 @@ CPMAddPackage(
   NAME xsimd
   VERSION 14.0.0
   URL https://github.com/xtensor-stack/xsimd/archive/refs/tags/14.0.0.tar.gz
+  URL_HASH SHA256=17de0236954955c10c09d6938d4c5f3a3b92d31be5dadd1d5d09fc1b15490dce
   DOWNLOAD_ONLY YES
   EXCLUDE_FROM_ALL YES
   SYSTEM YES
@@ -172,6 +177,7 @@ CPMAddPackage(
   NAME BS_thread_pool
   VERSION 5.0.0
   URL https://github.com/bshoshany/thread-pool/archive/refs/tags/v5.0.0.tar.gz
+  URL_HASH SHA256=617a8fbc2c360577f498998f336777c73d581810831d4ce9c920f11ec680b07b
   DOWNLOAD_ONLY YES
   EXCLUDE_FROM_ALL YES
   SYSTEM YES
@@ -187,6 +193,7 @@ CPMAddPackage(
   NAME tomlplusplus
   VERSION 3.4.0
   URL https://github.com/marzer/tomlplusplus/archive/refs/tags/v3.4.0.tar.gz
+  URL_HASH SHA256=8517f65938a4faae9ccf8ebb36631a38c1cadfb5efa85d9a72e15b9e97d25155
   DOWNLOAD_ONLY YES
   EXCLUDE_FROM_ALL YES
   SYSTEM YES
@@ -204,6 +211,7 @@ if(LOKI_BUILD_APPLICATIONS)
     NAME CLI11
     VERSION 2.7.0
     URL https://github.com/CLIUtils/CLI11/archive/refs/tags/v2.7.0.tar.gz
+    URL_HASH SHA256=7828464fabc29d361e1ccb2d8721e6e00e73ff5c5fad5135408a8c236508398a
     DOWNLOAD_ONLY YES
     EXCLUDE_FROM_ALL YES
     SYSTEM YES
@@ -220,6 +228,7 @@ CPMAddPackage(
   NAME BoostMath
   VERSION 1.92.0
   URL https://github.com/boostorg/math/archive/refs/tags/boost-1.92.0.tar.gz
+  URL_HASH SHA256=aa84eec67402a51cb98172ece53b82f0500e95a80656de109074a71920cd2c48
   DOWNLOAD_ONLY YES
   EXCLUDE_FROM_ALL YES
   SYSTEM YES

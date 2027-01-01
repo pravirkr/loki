@@ -24,6 +24,7 @@ if(NOT curanddx_FOUND)
     NAME mathdx
     VERSION ${MATHDX_VERSION}
     URL "${MATHDX_REDIST_URL}"
+    URL_HASH SHA256=d905fb32e4baafe7f6cd3ad94ac194d86dcf463481f37221da972b2784fa73ac
     DOWNLOAD_ONLY YES
   )
   if(mathdx_ADDED)

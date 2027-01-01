@@ -39,6 +39,7 @@
 #include "loki/algorithms/injection_truth.hpp"
 #include "loki/algorithms/regions.hpp"
 #include "loki/common/backend.hpp"
+#include "loki/common/build_info.hpp"
 #include "loki/common/interrupt.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/progress.hpp"
@@ -66,10 +67,6 @@ namespace {
 
 using loki::SizeType;
 
-#ifndef LOKI_VERSION
-#define LOKI_VERSION "unknown"
-#endif
-
 /// Console and log-file settings shared by every subcommand.
 struct OutputOptions {
     int verbose{0}; // -v: debug, -vv: trace
@@ -77,13 +74,20 @@ struct OutputOptions {
     std::string log_file;
 };
 
+/// A search replaces the result of an earlier one with the same prefix.
+void warn_replaced_result(const std::filesystem::path& file) {
+    if (std::filesystem::exists(file)) {
+        SPDLOG_WARN("'{}' exists; this search replaces it", file.string());
+    }
+}
+
 std::string version_text() {
     std::string backends;
     for (const auto b : loki::available_backends()) {
         backends += backends.empty() ? "" : ", ";
         backends += loki::to_string(b);
     }
-    return fmt::format("loki {} (backends: {})", LOKI_VERSION, backends);
+    return fmt::format("loki {} (backends: {})", loki::version(), backends);
 }
 
 /// The command line of this run, set by configure_output().
@@ -190,7 +194,7 @@ void record_provenance(const std::filesystem::path& result_file,
     loki::search::write_run_provenance(
         result_file, {.config_effective     = cfg.to_toml_string(),
                       .command_line         = run_command_line(),
-                      .loki_version         = LOKI_VERSION,
+                      .loki_version         = std::string(loki::version()),
                       .config_toml          = std::string(config_toml),
                       .publish_command_line = {}});
 }
@@ -709,6 +713,8 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
 
     const std::filesystem::path outdir_path = toml_cfg.outdir;
     std::filesystem::create_directories(outdir_path);
+    warn_replaced_result(outdir_path /
+                         fmt::format("{}_ffa_results.h5", toml_cfg.prefix));
 
     SPDLOG_INFO("Starting FFA search: f0=[{:.3f}, {:.3f}] Hz, nbins={}, "
                 "eta={:.2f}, snr_min={:.2f}",
@@ -1223,7 +1229,6 @@ int run_plan_ep(loki::search::EPTomlConfig toml_cfg,
                 const PlanDims& cli_dims,
                 bool clamp_default_runs = false) {
     check_frequency_range(toml_cfg);
-    toml_cfg.check_rfi_backend();
     const loki::Exec exec = search_exec(toml_cfg);
     if ((!cli_dims.nsamps.has_value() || !cli_dims.tsamp.has_value()) &&
         !toml_cfg.timeseries_path.empty() &&
@@ -1525,8 +1530,6 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
                   bool dry_run,
                   bool clamp_default_runs = false) {
     check_frequency_range(toml_cfg);
-    // Before any data is read, in a dry run too.
-    toml_cfg.check_rfi_backend();
     const loki::Exec exec = search_exec(toml_cfg);
     if (dry_run) {
         const auto dims = dry_run_dims(toml_cfg);
@@ -1571,6 +1574,8 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
 
     const std::filesystem::path outdir_path = toml_cfg.outdir;
     std::filesystem::create_directories(outdir_path);
+    warn_replaced_result(outdir_path /
+                         fmt::format("{}_ep_results.h5", toml_cfg.prefix));
 
     SPDLOG_INFO("Starting EP search: f0=[{:.3f}, {:.3f}] Hz, nbins={}, "
                 "eta={:.2f}, poly_basis={}, target_snr={:.2f}, min_pd={:.3f}",
@@ -1947,7 +1952,6 @@ int run_inject(loki::search::EPTomlConfig toml_cfg,
             "inject: per-level tracking requires poly_basis == 'taylor'");
     }
     check_frequency_range(toml_cfg);
-    toml_cfg.check_rfi_backend();
     const loki::Exec exec = search_exec(toml_cfg);
 
     // Load real background on CPU (so injection modifies host ts_e cleanly) or
@@ -3368,7 +3372,7 @@ int publish_as(const PublishCli& cli, const PublishSource& src) {
     loki::search::write_run_provenance(
         staging, {.config_effective     = effective,
                   .command_line         = src.command_line.value_or(""),
-                  .loki_version         = LOKI_VERSION,
+                  .loki_version         = std::string(loki::version()),
                   .config_toml          = {}, // copied from the spool
                   .publish_command_line = run_command_line()});
 
@@ -4049,7 +4053,7 @@ int main(int argc, char** argv) {
 
     auto* grp_perf = ffa->add_option_group("Performance & Limits");
     grp_perf->add_option(
-        "--threads", ffa_cfg.nthreads,
+        "-t,--threads", ffa_cfg.nthreads,
         "OpenMP threads (0 = hardware concurrency, default: 0)");
     grp_perf->add_option(
         "--memory-gb", ffa_cfg.max_process_memory_gb,
@@ -4341,7 +4345,7 @@ int main(int argc, char** argv) {
 
     auto* ep_grp_perf = ep->add_option_group("Performance & Limits");
     ep_grp_perf->add_option(
-        "--threads", ep_cfg.nthreads,
+        "-t,--threads", ep_cfg.nthreads,
         "OpenMP threads (0 = hardware concurrency, default: 0)");
     ep_grp_perf->add_option(
         "--memory-gb", ep_cfg.max_process_memory_gb,

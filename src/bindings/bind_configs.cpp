@@ -372,6 +372,7 @@ void bind_configs(py::module_& m) {
         .def_readwrite("candidates", &FTC::candidates)
         .def_readwrite("preprocess", &FTC::preprocess)
         .def_readwrite("preprocessing", &FTC::preprocessing)
+        .def_readwrite("birdies_file", &FTC::birdies_file)
         .def_readwrite("min_window_periods", &FTC::min_window_periods)
         .def_readwrite("f_min", &FTC::f_min)
         .def_readwrite("f_max", &FTC::f_max)
@@ -472,7 +473,6 @@ void bind_configs(py::module_& m) {
         .def_readwrite("use_plan_cache", &ETC::use_plan_cache)
         .def_readwrite("rfi", &ETC::rfi)
         .def("prune_rfi_config", &ETC::prune_rfi_config)
-        .def("check_rfi_backend", &ETC::check_rfi_backend)
         .def("to_ep_search_config", &ETC::to_ep_search_config,
              py::arg("nsamps") = std::nullopt, py::arg("tsamp") = std::nullopt)
         .def("to_toml_string", &ETC::to_toml_string)

@@ -174,6 +174,17 @@ void bind_plans(py::module_& m) {
         .def_property_readonly("device_memory_usage",
                                &FFARegionStats::get_device_memory_usage);
 
+    using coord::FFAChunkStats;
+    py::class_<FFAChunkStats>(m_plans, "FFAChunkStats")
+        .def_readonly("nominal_f_start", &FFAChunkStats::nominal_f_start)
+        .def_readonly("nominal_f_end", &FFAChunkStats::nominal_f_end)
+        .def_readonly("actual_f_start", &FFAChunkStats::actual_f_start)
+        .def_readonly("actual_f_end", &FFAChunkStats::actual_f_end)
+        .def_readonly("nominal_width", &FFAChunkStats::nominal_width)
+        .def_readonly("actual_width", &FFAChunkStats::actual_width)
+        .def_readonly("total_memory_gb", &FFAChunkStats::total_memory_gb)
+        .def_readonly("overlap_fraction", &FFAChunkStats::overlap_fraction);
+
     bind_ffa_plan<float>(m_plans, "FFAPlanTime");
     bind_ffa_plan<ComplexType>(m_plans, "FFAPlanFourier");
     bind_ffa_region_planner<float>(m_plans, "FFARegionPlannerTime");
