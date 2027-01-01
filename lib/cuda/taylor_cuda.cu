@@ -2,12 +2,12 @@
 
 #include <cstdint>
 
-#include <cub/cub.cuh>
 #include <cuda/std/span>
 #include <cuda_runtime.h>
 
 #include "loki/common/types.hpp"
 
+#include "lib/cuda/branch_cuda.cuh"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/kernel_utils.cuh"
 #include "lib/detail/utils.hpp"
@@ -269,210 +269,6 @@ kernel_analyze_and_branch_snap(const double* __restrict__ leaves_tree,
     utils::flag_branch_overflow_device(branch_ws.scratch_counts, fb, kParams,
                                        branch_max, branch_flags);
     branch_ws.leaf_branch_count[ileaf] = c0 * c1 * c2 * c3;
-}
-
-template <uint32_t KThreadsPerBlock>
-__global__ void kernel_materialize_branches_accel(
-    const double* __restrict__ leaves_tree,
-    double* __restrict__ leaves_branch,
-    uint32_t* __restrict__ leaves_origins,
-    uint32_t n_leaves,
-    uint32_t n_leaves_branched,
-    uint32_t branch_max,
-    memory::BranchingWorkspaceCUDAView branch_ws) {
-    constexpr uint32_t kParams       = 2;
-    constexpr uint32_t kParamStride  = 2;
-    constexpr uint32_t kLeavesStride = (kParams + 2) * kParamStride;
-
-    // Strategy: Block-Cooperative Search
-    __shared__ uint32_t smem_offsets[KThreadsPerBlock + 2];
-    __shared__ uint32_t base_leaf_idx;
-
-    utils::load_block_cooperative_map_device<KThreadsPerBlock>(
-        smem_offsets, base_leaf_idx, branch_ws.leaf_output_offset, n_leaves);
-
-    const uint32_t tid          = threadIdx.x;
-    const uint32_t branch_ileaf = (blockIdx.x * blockDim.x) + tid;
-
-    if (branch_ileaf >= n_leaves_branched) {
-        return;
-    }
-
-    // Phase 3: Shared Memory Binary Search
-    const uint32_t search_len =
-        min(KThreadsPerBlock + 1, n_leaves - base_leaf_idx);
-    const uint32_t local_leaf_idx =
-        utils::binary_search_cartesian(smem_offsets, search_len, branch_ileaf);
-    // Resolve actual leaf index
-    const uint32_t tree_ileaf        = base_leaf_idx + local_leaf_idx;
-    const uint32_t leaf_start_offset = smem_offsets[local_leaf_idx];
-    const uint32_t flat_base         = tree_ileaf * kParams;
-
-    const uint32_t n_d1 = branch_ws.scratch_counts[flat_base + 1];
-
-    // Inverse mapping (Div/Mod)
-    const uint32_t rem = branch_ileaf - leaf_start_offset;
-    const uint32_t b   = rem % n_d1;
-    const uint32_t a   = rem / n_d1;
-
-    const uint32_t bo = branch_ileaf * kLeavesStride;
-    const uint32_t lo = tree_ileaf * kLeavesStride;
-
-    leaves_branch[bo + 0] =
-        branch_ws.scratch_params[((flat_base + 0) * branch_max) + a];
-    leaves_branch[bo + 1] = branch_ws.scratch_dparams[flat_base + 0];
-    leaves_branch[bo + 2] =
-        branch_ws.scratch_params[((flat_base + 1) * branch_max) + b];
-    leaves_branch[bo + 3] = branch_ws.scratch_dparams[flat_base + 1];
-// copy d0 + f0 + flag (4 doubles) from parent tree
-#pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        leaves_branch[bo + 4 + k] = leaves_tree[lo + 4 + k];
-    }
-    leaves_origins[branch_ileaf] = tree_ileaf;
-}
-
-template <uint32_t KThreadsPerBlock>
-__global__ void
-kernel_materialize_branches_jerk(const double* __restrict__ leaves_tree,
-                                 double* __restrict__ leaves_branch,
-                                 uint32_t* __restrict__ leaves_origins,
-                                 uint32_t n_leaves,
-                                 uint32_t n_leaves_branched,
-                                 uint32_t branch_max,
-                                 memory::BranchingWorkspaceCUDAView branch_ws) {
-    constexpr uint32_t kParams       = 3;
-    constexpr uint32_t kParamStride  = 2;
-    constexpr uint32_t kLeavesStride = (kParams + 2) * kParamStride;
-
-    // Strategy: Block-Cooperative Search
-    __shared__ uint32_t smem_offsets[KThreadsPerBlock + 2];
-    __shared__ uint32_t base_leaf_idx;
-
-    utils::load_block_cooperative_map_device<KThreadsPerBlock>(
-        smem_offsets, base_leaf_idx, branch_ws.leaf_output_offset, n_leaves);
-
-    const uint32_t tid          = threadIdx.x;
-    const uint32_t branch_ileaf = (blockIdx.x * blockDim.x) + tid;
-
-    if (branch_ileaf >= n_leaves_branched) {
-        return;
-    }
-
-    // Phase 3: SMEM Search
-    const uint32_t search_len =
-        min(KThreadsPerBlock + 1, n_leaves - base_leaf_idx);
-    const uint32_t local_leaf_idx =
-        utils::binary_search_cartesian(smem_offsets, search_len, branch_ileaf);
-
-    // Resolve actual leaf index
-    const uint32_t tree_ileaf        = base_leaf_idx + local_leaf_idx;
-    const uint32_t leaf_start_offset = smem_offsets[local_leaf_idx];
-    const uint32_t flat_base         = tree_ileaf * kParams;
-
-    const uint32_t n_d2 = branch_ws.scratch_counts[flat_base + 1];
-    const uint32_t n_d1 = branch_ws.scratch_counts[flat_base + 2];
-
-    // Inverse Mapping (Div/Mod)
-    uint32_t rem     = branch_ileaf - leaf_start_offset;
-    const uint32_t c = rem % n_d1;
-    rem /= n_d1;
-    const uint32_t b = rem % n_d2;
-    const uint32_t a = rem / n_d2; // remaining part is 'a'
-
-    const uint32_t bo = branch_ileaf * kLeavesStride;
-    const uint32_t lo = tree_ileaf * kLeavesStride;
-
-    leaves_branch[bo + 0] =
-        branch_ws.scratch_params[((flat_base + 0) * branch_max) + a];
-    leaves_branch[bo + 1] = branch_ws.scratch_dparams[flat_base + 0];
-    leaves_branch[bo + 2] =
-        branch_ws.scratch_params[((flat_base + 1) * branch_max) + b];
-    leaves_branch[bo + 3] = branch_ws.scratch_dparams[flat_base + 1];
-    leaves_branch[bo + 4] =
-        branch_ws.scratch_params[((flat_base + 2) * branch_max) + c];
-    leaves_branch[bo + 5] = branch_ws.scratch_dparams[flat_base + 2];
-// copy d0 + f0 + flag (4 doubles) from parent tree
-#pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        leaves_branch[bo + 6 + k] = leaves_tree[lo + 6 + k];
-    }
-    leaves_origins[branch_ileaf] = tree_ileaf;
-}
-
-template <uint32_t KThreadsPerBlock>
-__global__ void
-kernel_materialize_branches_snap(const double* __restrict__ leaves_tree,
-                                 double* __restrict__ leaves_branch,
-                                 uint32_t* __restrict__ leaves_origins,
-                                 uint32_t n_leaves,
-                                 uint32_t n_leaves_branched,
-                                 uint32_t branch_max,
-                                 memory::BranchingWorkspaceCUDAView branch_ws) {
-    constexpr uint32_t kParams       = 4;
-    constexpr uint32_t kParamStride  = 2;
-    constexpr uint32_t kLeavesStride = (kParams + 2) * kParamStride;
-
-    // Strategy: Block-Cooperative Search
-    __shared__ uint32_t smem_offsets[KThreadsPerBlock + 2];
-    __shared__ uint32_t base_leaf_idx;
-
-    utils::load_block_cooperative_map_device<KThreadsPerBlock>(
-        smem_offsets, base_leaf_idx, branch_ws.leaf_output_offset, n_leaves);
-
-    const uint32_t tid          = threadIdx.x;
-    const uint32_t branch_ileaf = (blockIdx.x * blockDim.x) + tid;
-
-    if (branch_ileaf >= n_leaves_branched) {
-        return;
-    }
-
-    // Phase 3: SMEM Search
-    const uint32_t search_len =
-        min(KThreadsPerBlock + 1, n_leaves - base_leaf_idx);
-    const uint32_t local_leaf_idx =
-        utils::binary_search_cartesian(smem_offsets, search_len, branch_ileaf);
-
-    // Resolve actual leaf index
-    const uint32_t tree_ileaf        = base_leaf_idx + local_leaf_idx;
-    const uint32_t leaf_start_offset = smem_offsets[local_leaf_idx];
-    const uint32_t flat_base         = tree_ileaf * kParams;
-
-    const uint32_t n_d3 = branch_ws.scratch_counts[flat_base + 1];
-    const uint32_t n_d2 = branch_ws.scratch_counts[flat_base + 2];
-    const uint32_t n_d1 = branch_ws.scratch_counts[flat_base + 3];
-
-    // Inverse Mapping (Div/Mod)
-    uint32_t rem     = branch_ileaf - leaf_start_offset;
-    const uint32_t d = rem % n_d1;
-    rem /= n_d1;
-    const uint32_t c = rem % n_d2;
-    rem /= n_d2;
-    const uint32_t b = rem % n_d3;
-    const uint32_t a = rem / n_d3; // remaining part is 'a'
-
-    const uint32_t bo = branch_ileaf * kLeavesStride;
-    const uint32_t lo = tree_ileaf * kLeavesStride;
-
-    leaves_branch[bo + 0] =
-        branch_ws.scratch_params[((flat_base + 0) * branch_max) + a];
-    leaves_branch[bo + 1] = branch_ws.scratch_dparams[flat_base + 0];
-    leaves_branch[bo + 2] =
-        branch_ws.scratch_params[((flat_base + 1) * branch_max) + b];
-    leaves_branch[bo + 3] = branch_ws.scratch_dparams[flat_base + 1];
-    leaves_branch[bo + 4] =
-        branch_ws.scratch_params[((flat_base + 2) * branch_max) + c];
-    leaves_branch[bo + 5] = branch_ws.scratch_dparams[flat_base + 2];
-    leaves_branch[bo + 6] =
-        branch_ws.scratch_params[((flat_base + 3) * branch_max) + d];
-    leaves_branch[bo + 7] = branch_ws.scratch_dparams[flat_base + 3];
-
-// copy d0 + f0 + flag (4 doubles) from parent tree
-#pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        leaves_branch[bo + 8 + k] = leaves_tree[lo + 8 + k];
-    }
-    leaves_origins[branch_ileaf] = tree_ileaf;
 }
 
 __device__ __forceinline__ void
@@ -916,47 +712,6 @@ kernel_poly_taylor_transform_batch(double* __restrict__ leaves_tree,
     }
 }
 
-// Resolve, then transform, each leaf (one thread per leaf, as the two
-// kernels). The transform only rewrites the leaf after its resolve read it.
-template <int NPARAMS, bool UseConservativeTile>
-__global__ void kernel_poly_taylor_resolve_transform_batch(
-    double* __restrict__ leaves,
-    const uint8_t* __restrict__ validation_mask,
-    uint32_t* __restrict__ param_indices,
-    float* __restrict__ phase_shift,
-    const ParamLimit* __restrict__ param_limits,
-    cuda::std::pair<double, double> coord_add,
-    cuda::std::pair<double, double> coord_cur,
-    cuda::std::pair<double, double> coord_init,
-    cuda::std::pair<double, double> coord_next,
-    SizeType n_accel_init,
-    SizeType n_freq_init,
-    SizeType nbins,
-    uint32_t n_leaves) {
-    if constexpr (NPARAMS == 2) {
-        resolve_taylor_accel(leaves, validation_mask, param_indices,
-                             phase_shift, param_limits, coord_add, coord_cur,
-                             coord_init, n_accel_init, n_freq_init, nbins,
-                             n_leaves);
-        transform_taylor_accel<UseConservativeTile>(
-            leaves, validation_mask, n_leaves, coord_next, coord_cur);
-    } else if constexpr (NPARAMS == 3) {
-        resolve_taylor_jerk(leaves, validation_mask, param_indices, phase_shift,
-                            param_limits, coord_add, coord_cur, coord_init,
-                            n_accel_init, n_freq_init, nbins, n_leaves);
-        transform_taylor_jerk<UseConservativeTile>(
-            leaves, validation_mask, n_leaves, coord_next, coord_cur);
-    } else if constexpr (NPARAMS == 4) {
-        resolve_taylor_snap(leaves, validation_mask, param_indices, phase_shift,
-                            param_limits, coord_add, coord_cur, coord_init,
-                            n_accel_init, n_freq_init, nbins, n_leaves);
-        transform_taylor_snap<UseConservativeTile>(
-            leaves, validation_mask, n_leaves, coord_next, coord_cur);
-    } else {
-        static_assert(NPARAMS <= 4, "Unsupported Taylor order");
-    }
-}
-
 __global__ void kernel_poly_taylor_report_batch(
     double* __restrict__ leaves_tree, uint32_t n_leaves, uint32_t n_params) {
     const uint32_t tid = (blockIdx.x * blockDim.x) + threadIdx.x;
@@ -989,137 +744,6 @@ __global__ void kernel_poly_taylor_report_batch(
         f0_batch * s_factor;
     leaves_tree[leaf_offset + ((n_params - 1) * kParamStride) + 1] =
         f0_batch * dv_final * utils::kInvCval;
-}
-
-template <SizeType NPARAMS>
-SizeType
-poly_taylor_branch_impl_cuda(cuda::std::span<const double> leaves_tree,
-                             cuda::std::span<double> leaves_branch,
-                             cuda::std::span<uint32_t> leaves_origins,
-                             cuda::std::span<uint8_t> validation_mask,
-                             std::pair<double, double> coord_cur,
-                             SizeType nbins,
-                             double eta,
-                             SizeType branch_max,
-                             SizeType n_leaves,
-                             memory::BranchingWorkspaceCUDAView branch_ws,
-                             memory::CUBScratchArena& scratch_ws,
-                             cudaStream_t stream) {
-    static_assert(NPARAMS >= 2 && NPARAMS <= 4);
-    constexpr SizeType kLeavesStride = (NPARAMS + 2) * 2;
-
-    // ---- Kernel 1: analyze + branch enumeration ----
-    constexpr SizeType kThreadsPerBlock = 256;
-    const auto blocks_per_grid =
-        (n_leaves + kThreadsPerBlock - 1) / kThreadsPerBlock;
-    const dim3 block_dim(kThreadsPerBlock);
-    const dim3 grid_dim(blocks_per_grid);
-    cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-
-    // Pack [n_leaves_branched, branch_flags] into the 8-byte d_minmax_out
-    // scratch slot (unused during branch) for a single 8-byte D2H copy.
-    auto* const d_branch_out =
-        reinterpret_cast<uint32_t*>(scratch_ws.d_minmax_out);
-    cuda_utils::check_cuda_call(
-        cudaMemsetAsync(d_branch_out + 1, 0, sizeof(uint32_t), stream),
-        "cudaMemsetAsync failed");
-    if constexpr (NPARAMS == 2) {
-        kernel_analyze_and_branch_accel<<<grid_dim, block_dim, 0, stream>>>(
-            leaves_tree.data(), n_leaves, coord_cur.second,
-            static_cast<double>(nbins), eta, branch_max, branch_ws,
-            d_branch_out + 1);
-    } else if constexpr (NPARAMS == 3) {
-        const dim3 grid_lanes(
-            ((n_leaves * kJerkBranchLanes) + kThreadsPerBlock - 1) /
-            kThreadsPerBlock);
-        cuda_utils::check_kernel_launch_params(grid_lanes, block_dim);
-        kernel_analyze_and_branch_jerk<<<grid_lanes, block_dim, 0, stream>>>(
-            leaves_tree.data(), n_leaves, coord_cur.second,
-            static_cast<double>(nbins), eta, branch_max, branch_ws,
-            d_branch_out + 1);
-    } else {
-        kernel_analyze_and_branch_snap<<<grid_dim, block_dim, 0, stream>>>(
-            leaves_tree.data(), n_leaves, coord_cur.second,
-            static_cast<double>(nbins), eta, branch_max, branch_ws,
-            d_branch_out + 1);
-    }
-    cuda_utils::check_last_cuda_error("Kernel 1 launch failed");
-
-    // compute output size and offsets (leaf_output_offset)
-    const utils::BranchOffsetOutIter offset_out{
-        branch_ws.leaf_output_offset, branch_ws.leaf_branch_count, d_branch_out,
-        0U, static_cast<uint32_t>(n_leaves - 1)};
-    cuda_utils::check_cuda_call(
-        cub::DeviceScan::ExclusiveSum(
-            scratch_ws.cub_temp_storage, scratch_ws.cub_temp_bytes,
-            branch_ws.leaf_branch_count, offset_out, n_leaves, stream),
-        "cub::DeviceScan::ExclusiveSum failed");
-    cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(scratch_ws.h_scalars, d_branch_out,
-                        2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
-        "cudaMemcpyAsync failed");
-    // Unavoidable sync
-    cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                "cudaStreamSynchronize branch kernel failed");
-    const SizeType n_leaves_branched = scratch_ws.h_scalars[0];
-    const uint32_t branch_flags      = scratch_ws.h_scalars[1];
-    // Nothing below writes a child past the workspace: reject the batch here.
-    utils::check_branch_fits(
-        branch_flags, n_leaves_branched,
-        utils::branch_capacity(leaves_branch, leaves_origins, validation_mask,
-                               kLeavesStride),
-        branch_max);
-    if (n_leaves_branched == 0) {
-        return n_leaves_branched;
-    }
-
-    if (n_leaves_branched == n_leaves) {
-        // FAST PATH: no branching. Copy, identity origins, all valid.
-        const dim3 grid_copy(
-            (std::max<SizeType>(n_leaves * kLeavesStride / 4, n_leaves) +
-             kThreadsPerBlock - 1) /
-            kThreadsPerBlock);
-        cuda_utils::check_kernel_launch_params(grid_copy, block_dim);
-        utils::kernel_copy_unbranched<double>
-            <<<grid_copy, block_dim, 0, stream>>>(
-                leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
-                validation_mask.data(), static_cast<uint32_t>(n_leaves),
-                static_cast<uint32_t>(kLeavesStride));
-        cuda_utils::check_last_cuda_error("kernel_copy_unbranched failed");
-        return n_leaves_branched;
-    }
-
-    // Set validation mask for produced outputs
-    cuda_utils::check_cuda_call(
-        cudaMemsetAsync(validation_mask.data(), 1,
-                        n_leaves_branched * sizeof(uint8_t), stream),
-        "cudaMemsetAsync failed");
-
-    // ---- Kernel 2: materialize ----
-    const auto blocks_per_grid_out =
-        (n_leaves_branched + kThreadsPerBlock - 1) / kThreadsPerBlock;
-    const dim3 grid_dim_out(blocks_per_grid_out);
-    cuda_utils::check_kernel_launch_params(grid_dim_out, block_dim);
-    if constexpr (NPARAMS == 2) {
-
-        kernel_materialize_branches_accel<kThreadsPerBlock>
-            <<<grid_dim_out, block_dim, 0, stream>>>(
-                leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
-                n_leaves, n_leaves_branched, branch_max, branch_ws);
-    } else if constexpr (NPARAMS == 3) {
-        kernel_materialize_branches_jerk<kThreadsPerBlock>
-            <<<grid_dim_out, block_dim, 0, stream>>>(
-                leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
-                n_leaves, n_leaves_branched, branch_max, branch_ws);
-    } else {
-        kernel_materialize_branches_snap<kThreadsPerBlock>
-            <<<grid_dim_out, block_dim, 0, stream>>>(
-                leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
-                n_leaves, n_leaves_branched, branch_max, branch_ws);
-    }
-    cuda_utils::check_last_cuda_error("Kernel 2 launch failed");
-    // No need to sync, the next kernel will do it
-    return n_leaves_branched;
 }
 
 } // namespace
@@ -1161,22 +785,33 @@ poly_taylor_branch_batch_cuda(cuda::std::span<const double> leaves_tree,
                               memory::BranchingWorkspaceCUDAView branch_ws,
                               memory::CUBScratchArena& scratch_ws,
                               cudaStream_t stream) {
-    auto dispatch = [&]<SizeType N>() {
-        return poly_taylor_branch_impl_cuda<N>(
+    constexpr SizeType kThreadsPerBlock = 256;
+    const dim3 block_dim(kThreadsPerBlock);
+    return detail::dispatch_poly_order(n_params, [&]<int N>() {
+        const auto analyze = [&](uint32_t* branch_flags) {
+            const SizeType n_threads =
+                n_leaves * (N == 3 ? kJerkBranchLanes : 1U);
+            const dim3 grid_dim((n_threads + kThreadsPerBlock - 1) /
+                                kThreadsPerBlock);
+            cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
+            const auto kernel = [] {
+                if constexpr (N == 2) {
+                    return kernel_analyze_and_branch_accel;
+                } else if constexpr (N == 3) {
+                    return kernel_analyze_and_branch_jerk;
+                } else {
+                    return kernel_analyze_and_branch_snap;
+                }
+            }();
+            kernel<<<grid_dim, block_dim, 0, stream>>>(
+                leaves_tree.data(), n_leaves, coord_cur.second,
+                static_cast<double>(nbins), eta, branch_max, branch_ws,
+                branch_flags);
+        };
+        return detail::branch_batch_cuda<N>(
             leaves_tree, leaves_branch, leaves_origins, validation_mask,
-            coord_cur, nbins, eta, branch_max, n_leaves, branch_ws, scratch_ws,
-            stream);
-    };
-    switch (n_params) {
-    case 2:
-        return dispatch.template operator()<2>();
-    case 3:
-        return dispatch.template operator()<3>();
-    case 4:
-        return dispatch.template operator()<4>();
-    default:
-        throw std::invalid_argument("Unsupported n_params");
-    }
+            branch_max, n_leaves, branch_ws, scratch_ws, stream, analyze);
+    });
 }
 
 void poly_taylor_resolve_batch_cuda(
@@ -1201,28 +836,12 @@ void poly_taylor_resolve_batch_cuda(
     const dim3 grid_dim(blocks_per_grid);
     cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
 
-    // Two-level dispatch for complete compile-time specialization
-    auto dispatch = [&]<int N>() {
+    detail::dispatch_poly_order(n_params, [&]<int N>() {
         kernel_poly_taylor_resolve_batch<N><<<grid_dim, block_dim, 0, stream>>>(
             leaves_branch.data(), validation_mask.data(), param_indices.data(),
             phase_shift.data(), param_limits.data(), coord_add, coord_cur,
             coord_init, n_accel_init, n_freq_init, nbins, n_leaves);
-    };
-
-    // Fully specialized dispatch{
-    switch (n_params) {
-    case 2:
-        dispatch.template operator()<2>();
-        break;
-    case 3:
-        dispatch.template operator()<3>();
-        break;
-    case 4:
-        dispatch.template operator()<4>();
-        break;
-    default:
-        throw std::invalid_argument("Unsupported n_params");
-    }
+    });
 
     cuda_utils::check_last_cuda_error("Taylor resolve kernel launch failed");
     // No need to sync, the next kernel will do it
@@ -1253,7 +872,7 @@ void poly_taylor_ascend_resolve_batch_cuda(
                         static_cast<uint32_t>(n_segments));
     cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
 
-    auto dispatch = [&]<int N>() {
+    detail::dispatch_poly_order(n_params, [&]<int N>() {
         kernel_poly_taylor_ascend_resolve_batch<N>
             <<<grid_dim, block_dim, 0, stream>>>(
                 leaves_branch.data(), param_indices.data(), phase_shift.data(),
@@ -1261,21 +880,7 @@ void poly_taylor_ascend_resolve_batch_cuda(
                 n_accel_init, n_freq_init, nbins,
                 static_cast<uint32_t>(n_leaves),
                 static_cast<uint32_t>(n_segments));
-    };
-
-    switch (n_params) {
-    case 2:
-        dispatch.template operator()<2>();
-        break;
-    case 3:
-        dispatch.template operator()<3>();
-        break;
-    case 4:
-        dispatch.template operator()<4>();
-        break;
-    default:
-        throw std::invalid_argument("Unsupported n_params");
-    }
+    });
 
     cuda_utils::check_last_cuda_error(
         "Taylor ascend resolve kernel launch failed");
@@ -1298,7 +903,6 @@ void poly_taylor_transform_batch_cuda(
     const dim3 grid_dim(blocks_per_grid);
     cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
 
-    // Two-level dispatch for complete compile-time specialization
     auto dispatch = [&]<int N, bool C>() {
         kernel_poly_taylor_transform_batch<N, C>
             <<<grid_dim, block_dim, 0, stream>>>(
@@ -1306,76 +910,12 @@ void poly_taylor_transform_batch_cuda(
                 coord_next, coord_cur);
     };
 
-    auto launch = [&](bool conservative) {
-        switch (n_params) {
-        case 2:
-            conservative ? dispatch.template operator()<2, true>()
-                         : dispatch.template operator()<2, false>();
-            break;
-        case 3:
-            conservative ? dispatch.template operator()<3, true>()
-                         : dispatch.template operator()<3, false>();
-            break;
-        case 4:
-            conservative ? dispatch.template operator()<4, true>()
-                         : dispatch.template operator()<4, false>();
-            break;
-        default:
-            throw std::invalid_argument("Unsupported n_params");
-        }
-    };
-    launch(use_conservative_tile);
+    detail::dispatch_poly_order(n_params, [&]<int N>() {
+        use_conservative_tile ? dispatch.template operator()<N, true>()
+                              : dispatch.template operator()<N, false>();
+    });
     cuda_utils::check_last_cuda_error("Taylor transform kernel launch failed");
     // No need to sync, the next kernel will do it
-}
-
-void poly_taylor_resolve_transform_batch_cuda(
-    cuda::std::span<double> leaves_branch,
-    cuda::std::span<const uint8_t> validation_mask,
-    cuda::std::span<uint32_t> param_indices,
-    cuda::std::span<float> phase_shift,
-    cuda::std::span<const ParamLimit> param_limits,
-    std::pair<double, double> coord_add,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> coord_init,
-    std::pair<double, double> coord_next,
-    SizeType n_accel_init,
-    SizeType n_freq_init,
-    SizeType nbins,
-    SizeType n_leaves,
-    SizeType n_params,
-    bool use_conservative_tile,
-    cudaStream_t stream) {
-    constexpr SizeType kThreadsPerBlock = 256;
-    const dim3 block_dim(kThreadsPerBlock);
-    const dim3 grid_dim((n_leaves + kThreadsPerBlock - 1) / kThreadsPerBlock);
-    cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-    auto dispatch = [&]<int N, bool C>() {
-        kernel_poly_taylor_resolve_transform_batch<N, C>
-            <<<grid_dim, block_dim, 0, stream>>>(
-                leaves_branch.data(), validation_mask.data(),
-                param_indices.data(), phase_shift.data(), param_limits.data(),
-                coord_add, coord_cur, coord_init, coord_next, n_accel_init,
-                n_freq_init, nbins, static_cast<uint32_t>(n_leaves));
-    };
-    switch (n_params) {
-    case 2:
-        use_conservative_tile ? dispatch.template operator()<2, true>()
-                              : dispatch.template operator()<2, false>();
-        break;
-    case 3:
-        use_conservative_tile ? dispatch.template operator()<3, true>()
-                              : dispatch.template operator()<3, false>();
-        break;
-    case 4:
-        use_conservative_tile ? dispatch.template operator()<4, true>()
-                              : dispatch.template operator()<4, false>();
-        break;
-    default:
-        throw std::invalid_argument("Unsupported n_params");
-    }
-    cuda_utils::check_last_cuda_error(
-        "Taylor resolve + transform kernel launch failed");
 }
 
 void poly_taylor_report_batch_cuda(cuda::std::span<double> leaves_tree,

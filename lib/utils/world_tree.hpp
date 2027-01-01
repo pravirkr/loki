@@ -8,7 +8,6 @@
 
 #include <cstdint>
 #include <span>
-#include <tuple>
 #include <vector>
 
 #include "loki/common/types.hpp"
@@ -100,9 +99,6 @@ public:
     [[nodiscard]] SizeType get_capacity() const noexcept { return m_capacity; }
     [[nodiscard]] SizeType get_nparams() const noexcept { return m_nparams; }
     [[nodiscard]] SizeType get_nbins() const noexcept { return m_nbins; }
-    [[nodiscard]] SizeType get_max_batch_size() const noexcept {
-        return m_max_batch_size;
-    }
     [[nodiscard]] SizeType get_leaves_stride() const noexcept {
         return m_leaves_stride;
     }
@@ -188,7 +184,6 @@ public:
     /// @brief Advance read consumed counter
     void consume_read(SizeType n);
 
-    /// @brief Convert logical indices to physical indices
     /**
      * @brief Convert logical indices to physical indices
      *
@@ -197,11 +192,6 @@ public:
      */
     void convert_to_physical_indices(std::span<SizeType> logical_indices,
                                      SizeType n_leaves) const;
-
-    // Get the best candidate (highest score)
-    [[nodiscard]] std::
-        tuple<std::span<const double>, std::span<const FoldType>, float>
-        get_best() const;
 
     /**
      * @brief Remove the current highest-score candidate.
@@ -446,8 +436,5 @@ private:
 
     void validate_circular_buffer_state();
 }; // End WorldTree definition
-
-using WorldTreeFloat   = WorldTree<float>;
-using WorldTreeComplex = WorldTree<ComplexType>;
 
 } // namespace loki::memory

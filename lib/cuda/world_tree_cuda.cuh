@@ -6,7 +6,6 @@
  */
 
 #include <cstdint>
-#include <tuple>
 
 #include <cuda/std/span>
 #include <cuda_runtime.h>
@@ -79,9 +78,6 @@ public:
     [[nodiscard]] SizeType get_capacity() const noexcept { return m_capacity; }
     [[nodiscard]] SizeType get_nparams() const noexcept { return m_nparams; }
     [[nodiscard]] SizeType get_nbins() const noexcept { return m_nbins; }
-    [[nodiscard]] SizeType get_max_batch_size() const noexcept {
-        return m_max_batch_size;
-    }
     [[nodiscard]] SizeType get_leaves_stride() const noexcept {
         return m_leaves_stride;
     }
@@ -101,19 +97,6 @@ public:
     /// estimated peak temporary allocations.
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
     [[nodiscard]] float get_memory_usage_gib() const noexcept;
-
-    /**
-     * @brief Get span over leaves for processing
-     *
-     * During updates, returns span over readable (old) region.
-     * The span may be truncated at buffer wrap point.
-     *
-     * @param n_leaves Number of leaves to access
-     * @return Pair of (span, actual_size), where actual_size <= requested
-     * n_leaves, limited to contiguous segment before wrap.
-     */
-    [[nodiscard]] std::pair<cuda::std::span<const double>, SizeType>
-    get_leaves_span(SizeType n_leaves) const;
 
     /**
      * @brief Get mutable span over leaves for processing
@@ -147,8 +130,6 @@ public:
 
     [[nodiscard]] CircularViewCUDA<float>
     get_scores_ep_circular_view() noexcept;
-    [[nodiscard]] CircularViewCUDA<const float>
-    get_scores_ep_circular_view() const noexcept;
 
     /// @brief Get physical start index
     [[nodiscard]] SizeType get_physical_start_idx() const;
@@ -366,8 +347,5 @@ private:
 
     void validate_circular_buffer_state();
 };
-
-using WorldTreeCUDAFloat   = WorldTreeCUDA<float>;
-using WorldTreeCUDAComplex = WorldTreeCUDA<ComplexTypeCUDA>;
 
 } // namespace loki::memory

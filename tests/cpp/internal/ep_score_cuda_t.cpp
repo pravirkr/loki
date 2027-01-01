@@ -237,8 +237,6 @@ Reference<FoldT> reference(const Batch<FoldT>& b,
         return scores;
     };
     thrust::device_vector<float> scores(b.n_leaves);
-    thrust::device_vector<uint8_t> filt(b.n_leaves);
-    loki::memory::CUBScratchArena scratch(b.n_leaves, 1, nullptr);
     if constexpr (Batch<FoldT>::kComplex) {
         loki::core::shift_add_linear_complex_batch_cuda(
             thrust::raw_pointer_cast(b.tree.data()),
@@ -256,10 +254,9 @@ Reference<FoldT> reference(const Batch<FoldT>& b,
         if (plan.nscans != 0) {
             return {to_host(folds), kadane(to_host(real))};
         }
-        (void)loki::detection::score_and_filter_max_cuda_d(
-            as_span(real), as_span(b.widths), as_span(scores), as_span(b.valid),
-            as_span(filt), 0.0F, b.n_leaves, b.nbins, scratch, nullptr, 1.0F,
-            mode, double_c2);
+        loki::detection::snr_boxcar_3d_max_cuda_d(
+            as_span(real), as_span(b.widths), as_span(scores), b.n_leaves,
+            b.nbins, nullptr, nullptr, mode, double_c2);
     } else {
         loki::core::shift_add_linear_batch_cuda(
             thrust::raw_pointer_cast(b.tree.data()),
@@ -273,10 +270,9 @@ Reference<FoldT> reference(const Batch<FoldT>& b,
         if (plan.nscans != 0) {
             return {to_host(folds), kadane(to_host(folds))};
         }
-        (void)loki::detection::score_and_filter_max_cuda_d(
-            as_span(folds), as_span(b.widths), as_span(scores),
-            as_span(b.valid), as_span(filt), 0.0F, b.n_leaves, b.nbins, scratch,
-            nullptr, 1.0F, mode, double_c2);
+        loki::detection::snr_boxcar_3d_max_cuda_d(
+            as_span(folds), as_span(b.widths), as_span(scores), b.n_leaves,
+            b.nbins, nullptr, nullptr, mode, double_c2);
     }
     return {to_host(folds), to_host(scores)};
 }
@@ -786,12 +782,9 @@ TEST_CASE("CUDA boxcar scorers accept no profiles and reject no bins",
     const loki::cuda_utils::CudaSetDeviceGuard guard(0);
     const thrust::device_vector<uint32_t> widths(std::vector<uint32_t>{1, 2});
     const thrust::device_vector<float> folds(128, 1.0F);
-    const thrust::device_vector<uint8_t> valid(1, uint8_t{1});
-    thrust::device_vector<uint8_t> mask(1);
     thrust::device_vector<float> scores(2);
     thrust::device_vector<uint32_t> indices(2);
     loki::memory::DeviceCounter counter;
-    loki::memory::CUBScratchArena scratch(1, 1, nullptr);
     for (const auto mode :
          std::array{ScoreMode::kBoxcarGlrt, ScoreMode::kDoubleBoxcarGlrt}) {
         const auto per_width = [&](SizeType nprofiles, SizeType nbins) {
@@ -800,16 +793,8 @@ TEST_CASE("CUDA boxcar scorers accept no profiles and reject no bins",
                 as_span(scores), as_span(indices), 0.0F, nprofiles, nbins,
                 nullptr, counter, 1.0F, mode, 1.0F);
         };
-        const auto best_width = [&](SizeType nprofiles, SizeType nbins) {
-            return loki::detection::score_and_filter_max_cuda_d(
-                as_span(folds), as_span(widths), as_span(scores),
-                as_span(valid), as_span(mask), 0.0F, nprofiles, nbins, scratch,
-                nullptr, 1.0F, mode, 1.0F);
-        };
         CHECK(per_width(0, 64) == 0);
-        CHECK(best_width(0, 64) == 0);
         CHECK_THROWS(per_width(1, 0));
-        CHECK_THROWS(best_width(1, 0));
         CHECK_NOTHROW(loki::detection::snr_boxcar_3d_max_cuda_d(
             as_span(folds), as_span(widths), as_span(scores, 0), 0, 64, nullptr,
             nullptr, mode, 1.0F));

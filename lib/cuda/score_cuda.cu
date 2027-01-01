@@ -6,23 +6,16 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <string_view>
 
-#include <cub/cub.cuh>
-#include <cuda/std/atomic>
-#include <cuda/std/climits>
 #include <cuda/std/limits>
 #include <cuda/std/span>
-#include <cuda/std/type_traits>
 #include <cuda_runtime.h>
-#include <spdlog/spdlog.h>
 #include <thrust/copy.h>
 #include <thrust/device_vector.h>
 
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
 
-#include "lib/cuda/cub_helpers.cuh"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/workspace_cuda.cuh"
 #include "lib/detail/error_check.hpp"
@@ -63,11 +56,9 @@ __device__ __forceinline__ size_t width_score_index(int profile_idx,
 }
 
 enum class OutputMode : uint8_t {
-    kMax          = 0, // Max SNR for each profile
-    kMaxAndFilter = 1, // Max SNR for each profile passing the threshold and the
-                       // index in unfiltered scores
-    kPerWidth     = 2, // SNR for each width for each profile
-    kPerWidthAndFilter = 3, // SNR for each width for each profile passing the
+    kMax               = 0, // Max SNR for each profile
+    kPerWidth          = 1, // SNR for each width for each profile
+    kPerWidthAndFilter = 2, // SNR for each width for each profile passing the
                             // threshold and the index in unfiltered scores
 };
 
@@ -126,12 +117,6 @@ emit_zero_scores(int profile_idx,
         scores[profile_idx] = 0.0F;
         if (winning_widths != nullptr) {
             winning_widths[profile_idx] = widths[0];
-        }
-    } else if constexpr (Mode == OutputMode::kMaxAndFilter) {
-        if (0.0F >= threshold) {
-            const uint32_t idx    = atomicAdd(nprofiles_passing, 1U);
-            indices_filtered[idx] = static_cast<uint32_t>(profile_idx);
-            scores[idx]           = 0.0F;
         }
     } else if constexpr (Mode == OutputMode::kPerWidth) {
         for (int iw = 0; iw < nwidths; ++iw) {
@@ -313,8 +298,7 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
             }
 
             if (lane_id == 0) {
-                if constexpr (Mode == OutputMode::kMax ||
-                              Mode == OutputMode::kMaxAndFilter) {
+                if constexpr (Mode == OutputMode::kMax) {
                     if (snr > max_snr) {
                         max_width = widths[iw];
                     }
@@ -336,21 +320,11 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
             }
         }
 
-        if constexpr (Mode == OutputMode::kMax ||
-                      Mode == OutputMode::kMaxAndFilter) {
+        if constexpr (Mode == OutputMode::kMax) {
             if (lane_id == 0) {
-                if constexpr (Mode == OutputMode::kMaxAndFilter) {
-                    if (max_snr >= threshold) {
-                        const uint32_t idx = atomicAdd(nprofiles_passing, 1U);
-                        indices_filtered[idx] =
-                            static_cast<uint32_t>(profile_idx);
-                        scores[idx] = max_snr;
-                    }
-                } else {
-                    scores[profile_idx] = max_snr;
-                    if (winning_widths != nullptr) {
-                        winning_widths[profile_idx] = max_width;
-                    }
+                scores[profile_idx] = max_snr;
+                if (winning_widths != nullptr) {
+                    winning_widths[profile_idx] = max_width;
                 }
             }
         }
@@ -436,8 +410,7 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
 
             if (lane_id == 0) {
                 const float snr = snr_base * inv_stdnoise;
-                if constexpr (Mode == OutputMode::kMax ||
-                              Mode == OutputMode::kMaxAndFilter) {
+                if constexpr (Mode == OutputMode::kMax) {
                     if (snr > max_snr) {
                         max_width = widths[iw];
                     }
@@ -460,27 +433,18 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
         }
 
         // Final reduction to get max SNR across all widths for this warp
-        if constexpr (Mode == OutputMode::kMax ||
-                      Mode == OutputMode::kMaxAndFilter) {
+        if constexpr (Mode == OutputMode::kMax) {
             if (lane_id == 0) {
-                if constexpr (Mode == OutputMode::kMaxAndFilter) {
-                    if (max_snr >= threshold) {
-                        const uint32_t idx = atomicAdd(nprofiles_passing, 1U);
-                        indices_filtered[idx] = profile_idx;
-                        scores[idx]           = max_snr;
-                    }
-                } else {
-                    scores[profile_idx] = max_snr;
-                    if (winning_widths != nullptr) {
-                        winning_widths[profile_idx] = max_width;
-                    }
+                scores[profile_idx] = max_snr;
+                if (winning_widths != nullptr) {
+                    winning_widths[profile_idx] = max_width;
                 }
             }
         }
     }
 }
 
-template <int MaxBins, int BlockThreads, bool Is3D, OutputMode Mode>
+template <int MaxBins, bool Is3D, OutputMode Mode>
 __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
     __global__ void kernel_snr_boxcar_thread(
         const float* __restrict__ folds,
@@ -615,8 +579,7 @@ __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
                 }
                 snr = (min_z < kValidHiThresh) ? (-min_z) : 0.0F;
             }
-            if constexpr (Mode == OutputMode::kMax ||
-                          Mode == OutputMode::kMaxAndFilter) {
+            if constexpr (Mode == OutputMode::kMax) {
                 if (snr > max_snr) {
                     max_width = widths[iw];
                 }
@@ -634,19 +597,10 @@ __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
                 }
             }
         }
-        if constexpr (Mode == OutputMode::kMax ||
-                      Mode == OutputMode::kMaxAndFilter) {
-            if constexpr (Mode == OutputMode::kMaxAndFilter) {
-                if (max_snr >= threshold) {
-                    const uint32_t idx    = atomicAdd(nprofiles_passing, 1U);
-                    indices_filtered[idx] = static_cast<uint32_t>(profile_idx);
-                    scores[idx]           = max_snr;
-                }
-            } else {
-                scores[profile_idx] = max_snr;
-                if (winning_widths != nullptr) {
-                    winning_widths[profile_idx] = max_width;
-                }
+        if constexpr (Mode == OutputMode::kMax) {
+            scores[profile_idx] = max_snr;
+            if (winning_widths != nullptr) {
+                winning_widths[profile_idx] = max_width;
             }
         }
     } else {
@@ -722,8 +676,7 @@ __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
                 snr_base = (b * total_sum) - ((h + b) * min_diff);
             }
             const float snr = snr_base * inv_stdnoise;
-            if constexpr (Mode == OutputMode::kMax ||
-                          Mode == OutputMode::kMaxAndFilter) {
+            if constexpr (Mode == OutputMode::kMax) {
                 if (snr > max_snr) {
                     max_width = widths[iw];
                 }
@@ -741,327 +694,13 @@ __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
                 }
             }
         }
-        if constexpr (Mode == OutputMode::kMax ||
-                      Mode == OutputMode::kMaxAndFilter) {
-            if constexpr (Mode == OutputMode::kMaxAndFilter) {
-                if (max_snr >= threshold) {
-                    const uint32_t idx    = atomicAdd(nprofiles_passing, 1U);
-                    indices_filtered[idx] = profile_idx;
-                    scores[idx]           = max_snr;
-                }
-            } else {
-                scores[profile_idx] = max_snr;
-                if (winning_widths != nullptr) {
-                    winning_widths[profile_idx] = max_width;
-                }
+        if constexpr (Mode == OutputMode::kMax) {
+            scores[profile_idx] = max_snr;
+            if (winning_widths != nullptr) {
+                winning_widths[profile_idx] = max_width;
             }
         }
     }
-}
-
-// Optimized kernel using warp strategy (Assigns one warp per profile)
-__global__ void
-kernel_snr_boxcar_filter_warp(const float* __restrict__ folds,
-                              int nprofiles,
-                              int nbins,
-                              const uint32_t* __restrict__ widths,
-                              int nwidths,
-                              float* __restrict__ scores,
-                              const uint8_t* __restrict__ validation_mask,
-                              uint8_t* __restrict__ filtered_mask,
-                              float threshold,
-                              float fold_scale,
-                              float eta_floor = detail::kGlrtDefaultEtaFloor) {
-    constexpr int kWarpSize   = 32;
-    const int warps_per_block = static_cast<int>(blockDim.x) / kWarpSize;
-
-    const int warp_id = static_cast<int>(threadIdx.x) / kWarpSize;
-    const int lane_id = static_cast<int>(threadIdx.x) % kWarpSize;
-    const int profile_idx =
-        (static_cast<int>(blockIdx.x) * warps_per_block) + warp_id;
-
-    if (profile_idx >= nprofiles) {
-        return;
-    }
-    if (validation_mask[profile_idx] == 0) {
-        filtered_mask[profile_idx] = 0;
-        return;
-    }
-
-    extern __shared__ float s_psum[]; // NOLINT
-
-    const int fold_stride = 2 * nbins;
-    const float* __restrict__ e_ptr =
-        fold_profile(folds, profile_idx, fold_stride);
-    const float* __restrict__ v_ptr = e_ptr + nbins;
-
-    const int num_chunks = (nbins + kWarpSize - 1) / kWarpSize;
-    const int half       = nbins / 2;
-
-    constexpr float kInvalidLo     = cuda::std::numeric_limits<float>::lowest();
-    constexpr float kInvalidHi     = cuda::std::numeric_limits<float>::max();
-    constexpr float kValidLoThresh = kInvalidLo * 0.5F;
-    constexpr float kValidHiThresh = kInvalidHi * 0.5F;
-
-    double e_tot_lane = 0.0;
-    double v_tot_lane = 0.0;
-    for (int idx = lane_id; idx < nbins; idx += kWarpSize) {
-        e_tot_lane += static_cast<double>(e_ptr[idx] * fold_scale);
-        v_tot_lane += static_cast<double>(v_ptr[idx] * fold_scale);
-    }
-    const double e_tot = warp_allreduce_sum_f64(e_tot_lane);
-    const double v_tot = warp_allreduce_sum_f64(v_tot_lane);
-    if (!(v_tot > static_cast<double>(detail::kGlrtEpsAbs32))) {
-        if (lane_id == 0) {
-            scores[profile_idx]        = 0.0F;
-            filtered_mask[profile_idx] = (0.0F >= threshold);
-        }
-        return;
-    }
-    const float mu_hat = static_cast<float>(e_tot / v_tot);
-    const float vtot_f = static_cast<float>(v_tot);
-    const float v_bar  = static_cast<float>(v_tot / static_cast<double>(nbins));
-    const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
-    const float nb_f      = static_cast<float>(nbins);
-    const float floor_base =
-        fmaxf(detail::kGlrtEpsAbs32, detail::kGlrtEpsRel32 * vtot_f);
-    const float eta_vbar = eta_floor * v_bar;
-
-    float* s_pc     = s_psum + (warp_id * 2 * nbins);
-    float* s_pd     = s_pc + nbins;
-    float running_c = 0.0F;
-    float running_d = 0.0F;
-    for (int chunk = 0; chunk < num_chunks; ++chunk) {
-        const int idx = (chunk * kWarpSize) + lane_id;
-        float c_val   = 0.0F;
-        float d_val   = 0.0F;
-        if (idx < nbins) {
-            const float e_val = e_ptr[idx] * fold_scale;
-            const float v_val = v_ptr[idx] * fold_scale;
-            c_val             = fmaf(-mu_hat, v_val, e_val);
-            d_val             = v_val - v_bar;
-        }
-        c_val = warp_inclusive_scan(c_val) + running_c;
-        d_val = warp_inclusive_scan(d_val) + running_d;
-        if (idx < nbins) {
-            s_pc[idx] = c_val;
-            s_pd[idx] = d_val;
-        }
-        running_c = __shfl_sync(0xFFFFFFFFU, c_val, kWarpSize - 1);
-        running_d = __shfl_sync(0xFFFFFFFFU, d_val, kWarpSize - 1);
-    }
-    __syncwarp();
-
-    const float tot_c = running_c;
-    const float tot_d = running_d;
-    float max_snr     = kInvalidLo;
-
-    for (int iw = 0; iw < nwidths; ++iw) {
-        const int w        = static_cast<int>(widths[iw]);
-        const bool is_wide = w > half;
-        const int k        = is_wide ? (nbins - w) : w;
-        const float fk     = static_cast<float>(k);
-        const float fnk    = nb_f - fk;
-        const float fl_w   = fmaxf(floor_base, fk * eta_vbar);
-        const float fl_off = fmaxf(floor_base, fnk * eta_vbar);
-        if (!is_wide) {
-            float thread_max_z = kInvalidLo;
-            for (int j = lane_id; j < nbins; j += kWarpSize) {
-                const int end_idx = j + k - 1;
-                const float lo_c  = (j > 0) ? s_pc[j - 1] : 0.0F;
-                const float lo_d  = (j > 0) ? s_pd[j - 1] : 0.0F;
-                const bool wrap   = end_idx >= nbins;
-                const int hidx    = wrap ? (end_idx - nbins) : end_idx;
-                const float hi_c  = s_pc[hidx];
-                const float hi_d  = s_pd[hidx];
-                const float c_w =
-                    wrap ? ((tot_c + hi_c) - lo_c) : (hi_c - lo_c);
-                const float d_w =
-                    wrap ? ((tot_d + hi_d) - lo_d) : (hi_d - lo_d);
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    const float z = (c_w * sqrt_vtot) * rsqrtf(v_w * v_off);
-                    thread_max_z  = fmaxf(thread_max_z, z);
-                }
-            }
-            thread_max_z = warp_reduce_max(thread_max_z);
-            if (lane_id == 0) {
-                const float snr =
-                    (thread_max_z > kValidLoThresh) ? thread_max_z : 0.0F;
-                max_snr = fmaxf(max_snr, snr);
-            }
-        } else {
-            float thread_min_z = kInvalidHi;
-            for (int j = lane_id; j < nbins; j += kWarpSize) {
-                const int end_idx = j + k - 1;
-                const float lo_c  = (j > 0) ? s_pc[j - 1] : 0.0F;
-                const float lo_d  = (j > 0) ? s_pd[j - 1] : 0.0F;
-                const bool wrap   = end_idx >= nbins;
-                const int hidx    = wrap ? (end_idx - nbins) : end_idx;
-                const float hi_c  = s_pc[hidx];
-                const float hi_d  = s_pd[hidx];
-                const float c_w =
-                    wrap ? ((tot_c + hi_c) - lo_c) : (hi_c - lo_c);
-                const float d_w =
-                    wrap ? ((tot_d + hi_d) - lo_d) : (hi_d - lo_d);
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    const float z = (c_w * sqrt_vtot) * rsqrtf(v_w * v_off);
-                    thread_min_z  = fminf(thread_min_z, z);
-                }
-            }
-            thread_min_z = warp_reduce_min(thread_min_z);
-            if (lane_id == 0) {
-                const float snr =
-                    (thread_min_z < kValidHiThresh) ? (-thread_min_z) : 0.0F;
-                max_snr = fmaxf(max_snr, snr);
-            }
-        }
-    }
-    if (lane_id == 0) {
-        scores[profile_idx]        = max_snr;
-        filtered_mask[profile_idx] = (max_snr >= threshold);
-    }
-}
-
-template <int MaxBins>
-__launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
-    __global__ void kernel_snr_boxcar_filter_thread(
-        const float* __restrict__ folds,
-        int nprofiles,
-        int nbins,
-        const uint32_t* __restrict__ widths,
-        int nwidths,
-        float* __restrict__ scores,
-        const uint8_t* __restrict__ validation_mask,
-        uint8_t* __restrict__ filtered_mask,
-        float threshold,
-        float fold_scale,
-        float eta_floor = detail::kGlrtDefaultEtaFloor) {
-    const int profile_idx = (blockIdx.x * blockDim.x) + threadIdx.x;
-    if (profile_idx >= nprofiles) {
-        return;
-    }
-    if (validation_mask[profile_idx] == 0) {
-        filtered_mask[profile_idx] = 0;
-        return;
-    }
-
-    const int fold_stride = 2 * nbins;
-    const float* __restrict__ e_ptr =
-        fold_profile(folds, profile_idx, fold_stride);
-    const float* __restrict__ v_ptr = e_ptr + nbins;
-    const int half                  = nbins / 2;
-
-    constexpr float kInvalidLo     = cuda::std::numeric_limits<float>::lowest();
-    constexpr float kInvalidHi     = cuda::std::numeric_limits<float>::max();
-    constexpr float kValidLoThresh = kInvalidLo * 0.5F;
-    constexpr float kValidHiThresh = kInvalidHi * 0.5F;
-
-    double e_tot = 0.0;
-    double v_tot = 0.0;
-#pragma unroll 8
-    for (int i = 0; i < nbins; ++i) {
-        e_tot += static_cast<double>(e_ptr[i] * fold_scale);
-        v_tot += static_cast<double>(v_ptr[i] * fold_scale);
-    }
-    if (!(v_tot > static_cast<double>(detail::kGlrtEpsAbs32))) {
-        scores[profile_idx]        = 0.0F;
-        filtered_mask[profile_idx] = (0.0F >= threshold);
-        return;
-    }
-    const float mu_hat = static_cast<float>(e_tot / v_tot);
-    const float vtot_f = static_cast<float>(v_tot);
-    const float v_bar  = static_cast<float>(v_tot / static_cast<double>(nbins));
-    const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
-    const float nb_f      = static_cast<float>(nbins);
-    const float floor_base =
-        fmaxf(detail::kGlrtEpsAbs32, detail::kGlrtEpsRel32 * vtot_f);
-    const float eta_vbar = eta_floor * v_bar;
-
-    float pc[MaxBins + 1];
-    float pd[MaxBins + 1];
-    pc[0]           = 0.0F;
-    pd[0]           = 0.0F;
-    float running_c = 0.0F;
-    float running_d = 0.0F;
-#pragma unroll 8
-    for (int i = 0; i < nbins; ++i) {
-        const float e_val = e_ptr[i] * fold_scale;
-        const float v_val = v_ptr[i] * fold_scale;
-        running_c += fmaf(-mu_hat, v_val, e_val);
-        running_d += v_val - v_bar;
-        pc[i + 1] = running_c;
-        pd[i + 1] = running_d;
-    }
-    const float tot_c = running_c;
-    const float tot_d = running_d;
-    float max_snr     = kInvalidLo;
-
-#pragma unroll 1
-    for (int iw = 0; iw < nwidths; ++iw) {
-        const int w          = static_cast<int>(widths[iw]);
-        const bool is_wide   = w > half;
-        const int k          = is_wide ? (nbins - w) : w;
-        const float fk       = static_cast<float>(k);
-        const float fnk      = nb_f - fk;
-        const float fl_w     = fmaxf(floor_base, fk * eta_vbar);
-        const float fl_off   = fmaxf(floor_base, fnk * eta_vbar);
-        const int wrap_start = nbins - k + 1;
-        float snr;
-        if (!is_wide) {
-            float max_z = kInvalidLo;
-            for (int j = 0; j < wrap_start; ++j) {
-                const float c_w   = pc[j + k] - pc[j];
-                const float d_w   = pd[j + k] - pd[j];
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    max_z =
-                        fmaxf(max_z, (c_w * sqrt_vtot) * rsqrtf(v_w * v_off));
-                }
-            }
-            for (int j = wrap_start; j < nbins; ++j) {
-                const float c_w   = (tot_c - pc[j]) + pc[j + k - nbins];
-                const float d_w   = (tot_d - pd[j]) + pd[j + k - nbins];
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    max_z =
-                        fmaxf(max_z, (c_w * sqrt_vtot) * rsqrtf(v_w * v_off));
-                }
-            }
-            snr = (max_z > kValidLoThresh) ? max_z : 0.0F;
-        } else {
-            float min_z = kInvalidHi;
-            for (int j = 0; j < wrap_start; ++j) {
-                const float c_w   = pc[j + k] - pc[j];
-                const float d_w   = pd[j + k] - pd[j];
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    min_z =
-                        fminf(min_z, (c_w * sqrt_vtot) * rsqrtf(v_w * v_off));
-                }
-            }
-            for (int j = wrap_start; j < nbins; ++j) {
-                const float c_w   = (tot_c - pc[j]) + pc[j + k - nbins];
-                const float d_w   = (tot_d - pd[j]) + pd[j + k - nbins];
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    min_z =
-                        fminf(min_z, (c_w * sqrt_vtot) * rsqrtf(v_w * v_off));
-                }
-            }
-            snr = (min_z < kValidHiThresh) ? (-min_z) : 0.0F;
-        }
-        max_snr = fmaxf(max_snr, snr);
-    }
-    scores[profile_idx]        = max_snr;
-    filtered_mask[profile_idx] = (max_snr >= threshold);
 }
 
 template <bool Is3D, OutputMode Mode>
@@ -1101,14 +740,14 @@ void launch_snr_boxcar(const float* folds,
         cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
 
         if (nbins <= 32) {
-            kernel_snr_boxcar_thread<32, kThreadsPerBlock, Is3D, Mode>
+            kernel_snr_boxcar_thread<32, Is3D, Mode>
                 <<<grid_dim, block_dim, 0, stream>>>(
                     folds, static_cast<int>(nprofiles), static_cast<int>(nbins),
                     widths, static_cast<int>(nwidths), scores, indices_filtered,
                     nprofiles_passing, threshold, stdnoise, fold_scale,
                     winning_widths, eta_floor);
         } else if (nbins <= 64) {
-            kernel_snr_boxcar_thread<64, kThreadsPerBlock, Is3D, Mode>
+            kernel_snr_boxcar_thread<64, Is3D, Mode>
                 <<<grid_dim, block_dim, 0, stream>>>(
                     folds, static_cast<int>(nprofiles), static_cast<int>(nbins),
                     widths, static_cast<int>(nwidths), scores, indices_filtered,
@@ -1144,84 +783,6 @@ void launch_snr_boxcar(const float* folds,
         static_cast<int>(nwidths), scores, indices_filtered, nprofiles_passing,
         threshold, stdnoise, fold_scale, winning_widths, eta_floor);
     cuda_utils::check_last_cuda_error("kernel_snr_boxcar_warp launch failed");
-}
-
-void launch_snr_boxcar_filter(const float* folds,
-                              SizeType nprofiles,
-                              SizeType nbins,
-                              const uint32_t* widths,
-                              SizeType nwidths,
-                              float* scores,
-                              const uint8_t* validation_mask,
-                              uint8_t* filtered_mask,
-                              float threshold,
-                              float fold_scale,
-                              float eta_floor,
-                              cudaStream_t stream) {
-    error_check::check(nwidths > 0,
-                       "launch_snr_boxcar_filter: widths must not be empty");
-    error_check::check(nbins > 0,
-                       "launch_snr_boxcar_filter: nbins must be > 0");
-    if (nprofiles == 0) {
-        return;
-    }
-    constexpr SizeType kWarpSize                = 32;
-    constexpr SizeType kThreadsPerBlock         = 256;
-    constexpr SizeType kThreadRegimeMaxBins     = 64;
-    constexpr SizeType kThreadRegimeMinProfiles = 1 << 16;
-
-    const bool use_thread_regime = (nbins <= kThreadRegimeMaxBins) &&
-                                   (nprofiles >= kThreadRegimeMinProfiles);
-
-    if (use_thread_regime) {
-        const SizeType blocks_per_grid =
-            (nprofiles + kThreadsPerBlock - 1) / kThreadsPerBlock;
-        const dim3 block_dim(kThreadsPerBlock);
-        const dim3 grid_dim(blocks_per_grid);
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-
-        if (nbins <= 32) {
-            kernel_snr_boxcar_filter_thread<32>
-                <<<grid_dim, block_dim, 0, stream>>>(
-                    folds, static_cast<int>(nprofiles), static_cast<int>(nbins),
-                    widths, static_cast<int>(nwidths), scores, validation_mask,
-                    filtered_mask, threshold, fold_scale, eta_floor);
-        } else if (nbins <= 64) {
-            kernel_snr_boxcar_filter_thread<64>
-                <<<grid_dim, block_dim, 0, stream>>>(
-                    folds, static_cast<int>(nprofiles), static_cast<int>(nbins),
-                    widths, static_cast<int>(nwidths), scores, validation_mask,
-                    filtered_mask, threshold, fold_scale, eta_floor);
-        } else {
-            throw std::runtime_error(
-                "thread regime: nbins exceeds limit of 64");
-        }
-        cuda_utils::check_last_cuda_error(
-            "kernel_snr_boxcar_filter_thread launch failed");
-        return;
-    }
-
-    const SizeType per_warp = 2U * nbins * sizeof(float);
-    const SizeType nwarps =
-        std::clamp<SizeType>((48U * 1024U) / per_warp, 1, 8);
-    const SizeType blocks_per_grid = (nprofiles + nwarps - 1) / nwarps;
-    const SizeType shmem_size      = nwarps * per_warp;
-    const dim3 block_dim(static_cast<uint32_t>(nwarps * kWarpSize));
-    const dim3 grid_dim(blocks_per_grid);
-    const auto kernel = kernel_snr_boxcar_filter_warp;
-    if (shmem_size > 48U * 1024U) {
-        // Past the default limit: the opt-in limit is checked here.
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-        cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
-    } else {
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
-    }
-    kernel<<<grid_dim, block_dim, shmem_size, stream>>>(
-        folds, static_cast<int>(nprofiles), static_cast<int>(nbins), widths,
-        static_cast<int>(nwidths), scores, validation_mask, filtered_mask,
-        threshold, fold_scale, eta_floor);
-    cuda_utils::check_last_cuda_error(
-        "kernel_snr_boxcar_filter_warp launch failed");
 }
 
 __device__ __forceinline__ uint32_t double_partner_stride_device(uint32_t nbins,
@@ -1609,12 +1170,6 @@ kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
             if (winning_widths != nullptr) {
                 winning_widths[profile_idx] = win_w;
             }
-        } else if constexpr (Mode == OutputMode::kMaxAndFilter) {
-            if (combined >= threshold) {
-                const uint32_t idx    = atomicAdd(nprofiles_passing, 1U);
-                indices_filtered[idx] = static_cast<uint32_t>(profile_idx);
-                scores[idx]           = combined;
-            }
         } else if constexpr (Mode == OutputMode::kPerWidth) {
             if (double_won) {
                 const uint32_t iw_map = map_double_width_to_iw(
@@ -1697,234 +1252,6 @@ kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
     }
 }
 
-__global__ void kernel_snr_boxcar_double_filter_warp(
-    const float* __restrict__ folds,
-    int nprofiles,
-    int nbins,
-    const uint32_t* __restrict__ widths,
-    int nwidths,
-    float* __restrict__ scores,
-    const uint8_t* __restrict__ validation_mask,
-    uint8_t* __restrict__ filtered_mask,
-    float threshold,
-    float fold_scale,
-    float double_c2,
-    float eta_floor = detail::kGlrtDefaultEtaFloor) {
-    constexpr int kWarpSize    = 32;
-    constexpr float kInvalidLo = cuda::std::numeric_limits<float>::lowest();
-    constexpr float kInvalidHi = cuda::std::numeric_limits<float>::max();
-    const int warps_per_block  = static_cast<int>(blockDim.x) / kWarpSize;
-    const int warp_id          = static_cast<int>(threadIdx.x) / kWarpSize;
-    const int lane_id          = static_cast<int>(threadIdx.x) % kWarpSize;
-    const int profile_idx =
-        (static_cast<int>(blockIdx.x) * warps_per_block) + warp_id;
-    if (profile_idx >= nprofiles) {
-        return;
-    }
-    if (validation_mask[profile_idx] == 0) {
-        filtered_mask[profile_idx] = 0;
-        return;
-    }
-
-    extern __shared__ float s_psum[]; // NOLINT
-    const float* __restrict__ e_ptr =
-        fold_profile(folds, profile_idx, 2 * nbins);
-    const float* __restrict__ v_ptr = e_ptr + nbins;
-
-    double e_tot_lane = 0.0;
-    double v_tot_lane = 0.0;
-    for (int idx = lane_id; idx < nbins; idx += kWarpSize) {
-        e_tot_lane += static_cast<double>(e_ptr[idx] * fold_scale);
-        v_tot_lane += static_cast<double>(v_ptr[idx] * fold_scale);
-    }
-    const double e_tot = warp_allreduce_sum_f64(e_tot_lane);
-    const double v_tot = warp_allreduce_sum_f64(v_tot_lane);
-    if (!(v_tot > static_cast<double>(detail::kGlrtEpsAbs32))) {
-        if (lane_id == 0) {
-            scores[profile_idx]        = 0.0F;
-            filtered_mask[profile_idx] = (0.0F >= threshold);
-        }
-        return;
-    }
-
-    const float mu_hat = static_cast<float>(e_tot / v_tot);
-    const float vtot_f = static_cast<float>(v_tot);
-    const float v_bar  = static_cast<float>(v_tot / static_cast<double>(nbins));
-    const float sqrt_vtot = static_cast<float>(sqrt(v_tot));
-    const float nb_f      = static_cast<float>(nbins);
-    const float floor_base =
-        fmaxf(detail::kGlrtEpsAbs32, detail::kGlrtEpsRel32 * vtot_f);
-    const float eta_vbar = eta_floor * v_bar;
-
-    float* s_pc          = s_psum + (warp_id * 2 * nbins);
-    float* s_pd          = s_pc + nbins;
-    const int num_chunks = (nbins + kWarpSize - 1) / kWarpSize;
-    float running_c      = 0.0F;
-    float running_d      = 0.0F;
-    for (int chunk = 0; chunk < num_chunks; ++chunk) {
-        const int idx = (chunk * kWarpSize) + lane_id;
-        float c_val   = 0.0F;
-        float d_val   = 0.0F;
-        if (idx < nbins) {
-            const float e_val = e_ptr[idx] * fold_scale;
-            const float v_val = v_ptr[idx] * fold_scale;
-            c_val             = fmaf(-mu_hat, v_val, e_val);
-            d_val             = v_val - v_bar;
-        }
-        c_val = warp_inclusive_scan(c_val) + running_c;
-        d_val = warp_inclusive_scan(d_val) + running_d;
-        if (idx < nbins) {
-            s_pc[idx] = c_val;
-            s_pd[idx] = d_val;
-        }
-        running_c = __shfl_sync(0xFFFFFFFFU, c_val, kWarpSize - 1);
-        running_d = __shfl_sync(0xFFFFFFFFU, d_val, kWarpSize - 1);
-    }
-    __syncwarp();
-
-    const float tot_c = running_c;
-    const float tot_d = running_d;
-    const int half    = nbins / 2;
-    float best_z1     = kInvalidLo;
-    bool has_z1       = false;
-    float best_s2     = 0.0F;
-
-    for (int iw = 0; iw < nwidths; ++iw) {
-        const int w        = static_cast<int>(widths[iw]);
-        const bool is_wide = w > half;
-        const int k        = is_wide ? (nbins - w) : w;
-        const float fk     = static_cast<float>(k);
-        const float fnk    = nb_f - fk;
-        const float fl_w   = fmaxf(floor_base, fk * eta_vbar);
-        const float fl_off = fmaxf(floor_base, fnk * eta_vbar);
-
-        if (!is_wide) {
-            float lane_max_z = kInvalidLo;
-            int lane_best_i  = -1;
-            float lane_c     = 0.0F;
-            float lane_v     = 0.0F;
-            for (int j = lane_id; j < nbins; j += kWarpSize) {
-                float c_w;
-                float d_w;
-                glrt_window_cd_warp(s_pc, s_pd, tot_c, tot_d, nbins, j, k, c_w,
-                                    d_w);
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    const float z = (c_w * sqrt_vtot) * rsqrtf(v_w * v_off);
-                    if (lane_best_i < 0 || z > lane_max_z) {
-                        lane_max_z  = z;
-                        lane_best_i = j;
-                        lane_c      = c_w;
-                        lane_v      = v_w;
-                    }
-                }
-            }
-            float max_z = lane_max_z;
-            int best_i  = lane_best_i;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                const float oz = __shfl_xor_sync(0xFFFFFFFFU, max_z, offset);
-                const int oi   = __shfl_xor_sync(0xFFFFFFFFU, best_i, offset);
-                if (double_argmax_better(oz, oi, max_z, best_i)) {
-                    max_z  = oz;
-                    best_i = oi;
-                }
-            }
-            if (best_i < 0) {
-                continue;
-            }
-            const int win_lane = best_i & 31;
-            const float c1     = __shfl_sync(0xFFFFFFFFU, lane_c, win_lane);
-            const float v1     = __shfl_sync(0xFFFFFFFFU, lane_v, win_lane);
-            if (lane_id == 0 && (!has_z1 || max_z > best_z1)) {
-                best_z1 = max_z;
-                has_z1  = true;
-            }
-            if ((2 * k) <= half && v1 > fl_w) {
-                const uint32_t sp = double_partner_stride_device(
-                    static_cast<uint32_t>(nbins), static_cast<uint32_t>(k));
-                const int arc = nbins - (2 * k) + 1;
-                const float fl_0 =
-                    fmaxf(floor_base, (nb_f - (2.0F * fk)) * eta_vbar);
-                const float c1_term = (c1 * c1) / v1;
-                const uint32_t npart =
-                    double_partner_count_device(static_cast<uint32_t>(arc), sp);
-                float lane_best_s2 = 0.0F;
-                for (uint32_t t = static_cast<uint32_t>(lane_id); t < npart;
-                     t += static_cast<uint32_t>(kWarpSize)) {
-                    const int offs =
-                        static_cast<int>(double_partner_offset_device(
-                            t, sp, static_cast<uint32_t>(arc)));
-                    int j = best_i + k + offs;
-                    if (j >= nbins) {
-                        j -= nbins;
-                    }
-                    if (j >= nbins) {
-                        j -= nbins;
-                    }
-                    float c2_sum;
-                    float d2;
-                    glrt_window_cd_warp(s_pc, s_pd, tot_c, tot_d, nbins, j, k,
-                                        c2_sum, d2);
-                    const float v2 = fmaf(fk, v_bar, d2);
-                    const float v0 = (vtot_f - v1) - v2;
-                    if (v2 > fl_w && v0 > fl_0) {
-                        const float csum = c1 + c2_sum;
-                        if (fmaf(c1, v0, csum * v1) > 0.0F &&
-                            fmaf(c2_sum, v0, csum * v2) > 0.0F) {
-                            const float s2 = c1_term +
-                                             ((c2_sum * c2_sum) / v2) +
-                                             ((csum * csum) / v0);
-                            lane_best_s2   = fmaxf(lane_best_s2, s2);
-                        }
-                    }
-                }
-                const float w_s2 = warp_reduce_max(lane_best_s2);
-                if (lane_id == 0 && w_s2 > best_s2) {
-                    best_s2 = w_s2;
-                }
-            }
-        } else {
-            float lane_min_z = kInvalidHi;
-            int lane_any     = 0;
-            for (int j = lane_id; j < nbins; j += kWarpSize) {
-                float c_w;
-                float d_w;
-                glrt_window_cd_warp(s_pc, s_pd, tot_c, tot_d, nbins, j, k, c_w,
-                                    d_w);
-                const float v_w   = fmaf(fk, v_bar, d_w);
-                const float v_off = fmaf(fnk, v_bar, -d_w);
-                if (v_w > fl_w && v_off > fl_off) {
-                    const float z = (c_w * sqrt_vtot) * rsqrtf(v_w * v_off);
-                    lane_min_z    = fminf(lane_min_z, z);
-                    lane_any      = 1;
-                }
-            }
-            if (__any_sync(0xFFFFFFFFU, lane_any) == 0) {
-                continue;
-            }
-            const float min_z = warp_reduce_min(lane_min_z);
-            if (lane_id == 0) {
-                const float z_neg = -min_z;
-                if (!has_z1 || z_neg > best_z1) {
-                    best_z1 = z_neg;
-                    has_z1  = true;
-                }
-            }
-        }
-    }
-
-    if (lane_id == 0) {
-        const float z1_pos = fmaxf(0.0F, has_z1 ? best_z1 : 0.0F);
-        const float d2_pen = best_s2 - double_c2;
-        const float combined =
-            (d2_pen > (z1_pos * z1_pos)) ? sqrtf(d2_pen) : z1_pos;
-        scores[profile_idx]        = combined;
-        filtered_mask[profile_idx] = (combined >= threshold);
-    }
-}
-
 template <OutputMode Mode>
 void launch_snr_boxcar_double(const float* folds,
                               SizeType nprofiles,
@@ -1969,51 +1296,6 @@ void launch_snr_boxcar_double(const float* folds,
         threshold, fold_scale, winning_widths, double_c2, eta_floor);
     cuda_utils::check_last_cuda_error(
         "kernel_snr_boxcar_double_warp launch failed");
-}
-
-void launch_snr_boxcar_double_filter(const float* folds,
-                                     SizeType nprofiles,
-                                     SizeType nbins,
-                                     const uint32_t* widths,
-                                     SizeType nwidths,
-                                     float* scores,
-                                     const uint8_t* validation_mask,
-                                     uint8_t* filtered_mask,
-                                     float threshold,
-                                     float fold_scale,
-                                     float double_c2,
-                                     float eta_floor,
-                                     cudaStream_t stream) {
-    error_check::check(
-        nwidths > 0,
-        "launch_snr_boxcar_double_filter: widths must not be empty");
-    error_check::check(nbins > 0,
-                       "launch_snr_boxcar_double_filter: nbins must be > 0");
-    if (nprofiles == 0) {
-        return;
-    }
-    constexpr SizeType kWarpSize = 32;
-    const SizeType per_warp      = 2U * nbins * sizeof(float);
-    const SizeType nwarps =
-        std::clamp<SizeType>((48U * 1024U) / per_warp, 1, 8);
-    const SizeType blocks_per_grid = (nprofiles + nwarps - 1) / nwarps;
-    const SizeType shmem_size      = nwarps * per_warp;
-    const dim3 block_dim(static_cast<uint32_t>(nwarps * kWarpSize));
-    const dim3 grid_dim(blocks_per_grid);
-    const auto kernel = kernel_snr_boxcar_double_filter_warp;
-    if (shmem_size > 48U * 1024U) {
-        // Past the default limit: the opt-in limit is checked here.
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-        cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
-    } else {
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
-    }
-    kernel<<<grid_dim, block_dim, shmem_size, stream>>>(
-        folds, static_cast<int>(nprofiles), static_cast<int>(nbins), widths,
-        static_cast<int>(nwidths), scores, validation_mask, filtered_mask,
-        threshold, fold_scale, double_c2, eta_floor);
-    cuda_utils::check_last_cuda_error(
-        "kernel_snr_boxcar_double_filter_warp launch failed");
 }
 
 // Unified launch function template
@@ -2294,60 +1576,6 @@ SizeType score_and_filter_cuda_d(cuda::std::span<const float> folds,
         scores.data(), indices_filtered.data(), counter.d_ptr, threshold, 1.0F,
         fold_scale, nullptr, kEtaFloor, stream);
     return counter.value_sync(stream);
-}
-
-SizeType
-score_and_filter_max_cuda_d(cuda::std::span<const float> folds,
-                            cuda::std::span<const uint32_t> widths,
-                            cuda::std::span<float> scores,
-                            cuda::std::span<const uint8_t> validation_mask,
-                            cuda::std::span<uint8_t> filtered_mask,
-                            float threshold,
-                            SizeType nprofiles,
-                            SizeType nbins,
-                            memory::CUBScratchArena& scratch_ws,
-                            cudaStream_t stream,
-                            float fold_scale,
-                            ScoreMode score_mode,
-                            float double_c2) {
-    constexpr float kEtaFloor = detail::kGlrtDefaultEtaFloor;
-    if (score_mode == ScoreMode::kDoubleBoxcarGlrt) {
-        launch_snr_boxcar_double_filter(
-            folds.data(), nprofiles, nbins, widths.data(), widths.size(),
-            scores.data(), validation_mask.data(), filtered_mask.data(),
-            threshold, fold_scale, double_c2, kEtaFloor, stream);
-    } else {
-        launch_snr_boxcar_filter(folds.data(), nprofiles, nbins, widths.data(),
-                                 widths.size(), scores.data(),
-                                 validation_mask.data(), filtered_mask.data(),
-                                 threshold, fold_scale, kEtaFloor, stream);
-    }
-    if (nprofiles == 0) {
-        return 0;
-    }
-    // Count number of passing profiles
-
-    auto transform_it = thrust::make_transform_iterator(
-        filtered_mask.data(), cub_helpers::Uint8ToUint32{});
-    cuda_utils::check_cuda_call(
-        cub::DeviceReduce::Sum(scratch_ws.cub_temp_storage,
-                               scratch_ws.cub_temp_bytes, transform_it,
-                               scratch_ws.d_reduce_out, nprofiles, stream),
-        "cub::DeviceReduce::Sum failed");
-
-    // Copy result back
-    uint32_t* const nprofiles_passing =
-        scratch_ws.h_scalars + memory::CUBScratchArena::kReduceOut;
-    cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(nprofiles_passing, scratch_ws.d_reduce_out,
-                        sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
-        "cudaMemcpyAsync failed");
-
-    // You already sync elsewhere usually, but if needed:
-    cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                "stream sync failed");
-
-    return *nprofiles_passing;
 }
 
 } // namespace loki::detection

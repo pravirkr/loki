@@ -1,12 +1,10 @@
 #pragma once
 
 #include <span>
-#include <vector>
+#include <utility>
 
-#include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 
-#include "lib/core/branching.hpp"
 #include "lib/utils/workspace_impl.hpp"
 
 namespace loki::core {
@@ -17,16 +15,6 @@ SizeType poly_taylor_seed(std::span<const SizeType> param_grid_count_init,
                           std::span<double> seed_leaves,
                           std::pair<double, double> coord_init,
                           SizeType n_params);
-
-std::vector<SizeType>
-poly_taylor_branch_batch_generic(std::span<const double> leaves_batch,
-                                 std::pair<double, double> coord_cur,
-                                 std::span<double> leaves_branch_batch,
-                                 SizeType nbins,
-                                 double eta,
-                                 SizeType branch_max,
-                                 SizeType n_leaves,
-                                 SizeType n_params);
 
 SizeType poly_taylor_branch_batch(std::span<const double> leaves_tree,
                                   std::span<double> leaves_branch,
@@ -82,32 +70,5 @@ void poly_taylor_report_batch(std::span<double> leaves_tree,
                               std::pair<double, double> coord_report,
                               SizeType n_leaves,
                               SizeType n_params);
-
-// Generate an approximate branching pattern for the pruning Taylor search.
-std::vector<double>
-generate_bp_poly_taylor_approx(std::span<const SizeType> param_grid_count_init,
-                               std::span<const double> dparams_init,
-                               std::span<const ParamLimit> param_limits,
-                               double tseg_ffa,
-                               SizeType nsegments,
-                               SizeType nbins,
-                               double eta,
-                               SizeType ref_seg,
-                               IndexType isuggest         = 0,
-                               bool use_conservative_tile = false,
-                               SizeType branch_max        = 256);
-
-// Generate an exact branching pattern for the pruning Taylor search.
-// mean is the weighted average; max_children is the worst frequency.
-plans::BranchingForecast
-generate_bp_poly_taylor(std::span<const std::vector<double>> param_arr,
-                        std::span<const double> dparams,
-                        double tseg_ffa,
-                        SizeType nsegments,
-                        SizeType nbins,
-                        double eta,
-                        SizeType ref_seg,
-                        bool use_conservative_tile       = false,
-                        const BranchingStageFn& on_stage = {});
 
 } // namespace loki::core

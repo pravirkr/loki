@@ -9,9 +9,9 @@ CPU sampling (needs `nsys profile -s cpu --backtrace=fp`).
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import sqlite3
-import sys
 from collections import Counter
 
 
@@ -72,7 +72,11 @@ def cpu_hot(c: sqlite3.Connection, top: int = 40) -> None:
 
 
 if __name__ == "__main__":
-    conn = sqlite3.connect(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", help="sqlite export of nsys")
+    parser.add_argument("--cpu", action="store_true", help="hottest host symbols")
+    args = parser.parse_args()
+    conn = sqlite3.connect(args.report)
     gpu_busy(conn)
-    if "--cpu" in sys.argv:
+    if args.cpu:
         cpu_hot(conn)

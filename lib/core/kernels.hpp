@@ -351,10 +351,6 @@ void ffa_complex_cone_band_freq(const ComplexType* level_in,
                                 ConeBandThreadSeconds* thread_seconds = nullptr,
                                 SizeType nsamps                       = 0);
 
-/// Bytes of one phase step of the complex merges (depends on the SIMD
-/// width of the build).
-[[nodiscard]] SizeType phase_step_bytes() noexcept;
-
 /**
  * @brief Phase-step table bytes a Fourier cone band needs at least: the
  * steps of one tile of `tile_coords` top coordinates (each level's range

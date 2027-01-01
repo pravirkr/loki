@@ -23,7 +23,6 @@
 #include <vector>
 
 #include <cuda/std/span>
-#include <cuda/std/utility>
 #include <cuda_runtime.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -2299,9 +2298,8 @@ private:
                 }
                 const SizeType n_val = m_prune_funcs->validate(
                     cuda_utils::as_span(prune_ws.branched_leaves_d),
-                    cuda_utils::as_span(prune_ws.branched_indices_d),
-                    cuda_utils::as_span(prune_ws.validation_mask_d), coord_cur,
-                    n_branch, scratch_ws, stream);
+                    cuda_utils::as_span(prune_ws.validation_mask_d), n_branch,
+                    scratch_ws, stream);
                 if (n_val == 0) {
                     continue;
                 }
@@ -2910,9 +2908,8 @@ private:
             // fused shift-add-score kernel and read back with its stats).
             m_prune_funcs->validate_async(
                 cuda_utils::as_span(prune_ws.branched_leaves_d),
-                cuda_utils::as_span(prune_ws.branched_indices_d),
-                cuda_utils::as_span(prune_ws.validation_mask_d), coord_cur,
-                n_leaves_batch, stream);
+                cuda_utils::as_span(prune_ws.validation_mask_d), n_leaves_batch,
+                stream);
 
             // Direct path: when even an all-passing batch fits the free
             // slots (add_batch_scattered's fast path), the fused kernel

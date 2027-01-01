@@ -1,15 +1,15 @@
+#include "lib/cuda/taylor_ffa_cuda.cuh"
+
 #include <algorithm>
 
 #include <cuda/std/span>
 #include <cuda_runtime.h>
 
-#include "loki/common/coord.hpp"
 #include "loki/common/types.hpp"
 
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_resolve_device.cuh"
 #include "lib/cuda/kernel_utils.cuh"
-#include "lib/cuda/taylor_cuda.cuh"
 #include "lib/detail/utils.hpp"
 
 namespace loki::core {

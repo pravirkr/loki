@@ -106,7 +106,7 @@ a vertical SIMD operation with no shuffles.
   equal a scan of the stored fold bit for bit
   (`tests/cpp/api/ffa_fused_t.cpp`).
 - **Fused EP pruning step (CPU).** The CPU prune functors
-  (`BasePruneDPFuncts::shift_add_score`, `lib/cpu/dynamic_cpu.cpp`) work in
+  (`PruneDPFuncts::shift_add_score`, `lib/cpu/dynamic_cpu.cpp`) work in
   tiles of 16 leaves: shift-add into an L1 tile, `EVTransform::inverse`, the
   maximum over widths straight from the lane layout
   (`BoxcarScorer3D::score_lanes_max`), and only passing folds are copied out,
@@ -268,7 +268,7 @@ time-domain folds. Their block bookkeeping is shared
 2. (Fourier) invert `X_e + i X_v` on chip, direct or Bluestein, as the FFA
    kernel does;
 3. score the profile with the same scorers and the same regime rule as
-   `score_and_filter_max_cuda_d` (the maximum over the widths), and
+   `snr_boxcar_3d_max_cuda_d` (the maximum over the widths), and
    compare it with the threshold. Any number of widths is supported: the
    width constants live in dynamic shared memory, and after one prefix sum
    the widths are scored in register groups of `kEPWidthGroup` = 8 (the
@@ -414,7 +414,7 @@ The algorithm is a Stockham FFT with register radix-E passes.
   - depth 1 and 2, freq-only and accel, both scorer regimes;
   - a sweep over every `nbins` from 2 to 1024.
 - `tests/cpp/internal/ep_score_cuda_t.cpp`: the fused EP step against the
-  unfused chain (shift-add, batched C2R, `score_and_filter_max_cuda_d`):
+  unfused chain (shift-add, batched C2R, `snr_boxcar_3d_max_cuda_d`):
   - Fourier: every `nbins` from 2 to 1024; both scorer regimes; more than
     32 widths;
   - time domain: bit for bit;

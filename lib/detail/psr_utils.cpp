@@ -55,21 +55,6 @@ std::vector<double> poly_taylor_step_d_f(SizeType nparams,
     return dparams_d;
 }
 
-std::vector<double> poly_taylor_step_d(SizeType nparams,
-                                       double tobs,
-                                       SizeType fold_bins,
-                                       double tol_bins,
-                                       double f_max,
-                                       double t_ref) {
-    const auto dparams_f =
-        poly_taylor_step_f(nparams, tobs, fold_bins, tol_bins, t_ref);
-    std::vector<double> dparams_d(nparams);
-    for (SizeType i = 0; i < nparams; ++i) {
-        dparams_d[i] = dparams_f[i] * utils::kCval / f_max;
-    }
-    return dparams_d;
-}
-
 void poly_taylor_step_d_vec(SizeType nparams,
                             double tobs,
                             SizeType nbins,
@@ -88,41 +73,6 @@ void poly_taylor_step_d_vec(SizeType nparams,
             dparams_batch[(i * nparams) + j] = dparams_f[j] * factor;
         }
     }
-}
-
-bool split_f(double df_old,
-             double df_new,
-             double tobs_new,
-             SizeType k,
-             double nbins,
-             double eta,
-             double t_ref) {
-    const auto dt         = tobs_new - t_ref;
-    const auto factor     = std::pow(dt, k + 1) * nbins /
-                            math::factorial(static_cast<double>(k + 1));
-    const auto factor_opt = factor / std::pow(2.0, k);
-    return (df_old - df_new) * factor_opt >
-           (eta * (1.0 - utils::kBranchShiftRelTol));
-}
-
-std::vector<double> poly_taylor_shift_d(std::span<const double> dparam_old,
-                                        std::span<const double> dparam_new,
-                                        double tobs_new,
-                                        SizeType nbins,
-                                        double f_cur,
-                                        double t_ref) {
-    const auto n_params = dparam_old.size();
-    const auto dt       = tobs_new - t_ref;
-    std::vector<double> shift(n_params);
-    for (SizeType i = 0; i < n_params; ++i) {
-        const auto orth_factor = std::pow(2.0, i);
-        const auto factor =
-            std::pow(dt, i + 1) * static_cast<double>(nbins) /
-            (math::factorial(static_cast<double>(i + 1)) * orth_factor);
-        shift[n_params - 1 - i] =
-            (dparam_old[i] - dparam_new[i]) * factor * (f_cur / utils::kCval);
-    }
-    return shift;
 }
 
 void poly_taylor_shift_d_vec(std::span<const double> dparam_old,
@@ -203,39 +153,6 @@ void poly_cheb_shift_vec(std::span<const double> dparam_old,
             shift_bins_batch[idx] = diff * scale_factor * f_cur[batch_idx];
         }
     }
-}
-
-std::tuple<std::vector<double>, double>
-branch_param(double param_cur, double dparam_cur, double dparam_new) {
-    if (dparam_cur <= 0.0 || dparam_new <= 0.0) {
-        throw std::invalid_argument(
-            fmt::format("Both dparam_cur and dparam_new must be positive (got "
-                        "{}, {})",
-                        dparam_cur, dparam_new));
-    }
-    // How many target spans fit inside the parent span?
-    // If dparam_new >= dparam_cur, then num_points = 1
-    const double ratio        = dparam_cur / dparam_new;
-    const SizeType num_points = std::max(
-        1UL, static_cast<SizeType>(std::ceil(ratio - utils::kFloatEps)));
-    if (num_points == 1) {
-        return {{param_cur}, dparam_cur};
-    }
-    // Exact physical span of the newly created child cells
-    const double dparam_new_actual =
-        dparam_cur / static_cast<double>(num_points);
-
-    // Find the absolute minimum boundary of the parent cell
-    const double parent_min = param_cur - (dparam_cur / 2.0);
-    // Place the center of the first child cell exactly half a sub-span inward
-    const double first_center = parent_min + (dparam_new_actual / 2.0);
-    // Generate all child centers
-    std::vector<double> out_values(num_points, 0.0);
-    for (SizeType i = 0; i < num_points; ++i) {
-        out_values[i] =
-            first_center + (static_cast<double>(i) * dparam_new_actual);
-    }
-    return {out_values, dparam_new_actual};
 }
 
 std::pair<double, SizeType> branch_param_padded(std::span<double> out_values,

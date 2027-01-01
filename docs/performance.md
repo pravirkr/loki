@@ -94,6 +94,7 @@ the FFA and EP workloads and the comparison tools).
 | Removing duplicate leaves before an overflowing tree is trimmed (also on the CPU) | None in jerk trees (4 dumps of 56,000-240,000 leaves). In an overflowing circular search 0-23 % of the leaves have the same parameters as another, about 8 % on average over 12 dumps. The tree is full with or without them, so this saves no time and only adds that much room |
 | Keeping exactly the K best leaves of an overflowing tree (`overflow_keep_fraction = 1`, also 0.9) | With the pruning floor, 1 finds 4 of 280 and 1 of 240 more simulated weak pulsars next to a bright one in jerk searches than 0.5, and 0.9 finds 5 and 1, with 4-5 times more trims. On a real overflowing circular search (S/N 105) the sweep goes from 57 to 74 s at 0.9 and to 97 s at 1, with the same S/N of the pulsar |
 | Accepting a leaf from a few boxcars around its parent's best one before scanning all of them | Measured 2026-12-30 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2, 128 segments, 16 runs) with an extra launch in which 63 % of the leaves take one window of 3 widths and 32 phases: at best 5.7 and 3.3 % of a wide-band sweep at 64 and 256 bins, 5.8 and 0 % in narrow bands. The prefix sums are needed either way. It also needs the parent's best window stored per leaf, and gives only a lower bound of the score, which the pruning floor, the trim and the late archive read. `use_boxcar_kadane` saves 26 % |
+| Pruning with the plain boxcar score after the first overflow of the tree in the `boxcar_wlse_*` modes | Measured 2026-12-31 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2, 128 segments, 16 runs, 2^25 samples, a simulated pulsar of S/N 20-100): 1-7 % faster in jerk searches at 256 bins and S/N 30 or more, otherwise 2.6 % faster to 0.6 % slower. The plain score throughout is no faster (-2 to +8 %): the time goes into the number of leaves around the source, which the score does not change. The pruning floor does, and now runs in these modes too |
 | Hoisting `PruneCUDAImpl` across chunks | Constructor 0.4–1.4 ms per chunk against 90–330 ms of pruning; it also depends on the chunk's grid and steps, so a hoist needs a re-initialise API |
 | Clamping the late archive's score histogram to the level threshold | No use: the first pass already collected in all 527 histogram selections of two searches |
 | Per-chunk CUDA batch ladder (halve only the batch of a chunk whose minimum width does not fit; the planner halves one batch cap for every chunk) | Plans that fit were unchanged, and a circular search that the global ladder took to batch 8 kept 51 of 54 chunks at their default batch. But a lowered chunk stops at the first batch at which its minimum width fits, so it is barely wider than the minimum: a full-band jerk search (2^26 samples, 1.5 GB) planned 191 chunks at batches 4096-32768 against 98 at 4096, and pruned in 37.6 s against 30.0 s (wall 46.1 against 35.8 s); a tighter circular plan had 531 chunks against 110 and planned in 1297 s against 297 s. Narrow chunks repeat the per-chunk setup and the `2 · max_drift · f` overlap. A fix needs the batch and the width chosen together from the search cost (deferred) |
@@ -105,7 +106,9 @@ the FFA and EP workloads and the comparison tools).
 | Non-temporal survivor stores | No gain |
 | Software prefetch | No gain |
 | AVX-512 16-column transpose in `BoxcarScorer3D::score_group` | 1–4 % **slower** than 8×8 blocks on Zen 4 (nbins 64–256, bit-identical, repeatable). Removed. Intel AVX-512 was not measured. `simd_utils::transpose16x16` stays for the lane FFT. |
-| Reusing member index vectors in `PruneCircTaylorDPFuncts` | Not worth it |
+| Reusing the index vectors of the circular branch, resolve and transform steps between batches | Not worth it |
+| Building each child leaf in a small array and copying it out | Branching up to 1.8 times slower |
+| Threads inside one EP run | Rejected by design: one CPU per run gives the most parallelism. Workers are `min(nthreads, n_runs)`; use more runs or more jobs to fill a node |
 
 ### FFA
 
@@ -328,15 +331,23 @@ RTX 6000 Ada.
   other cores. The peak memory of six searches at their
   limit (2^25 and 2^27 samples) is at most 0.02 GB above the plan and at least
   0.5 GB below the limit.
+- **One branching kernel for all leaf bases** (2026-12, CPU; EPYC 9654, 1 thread,
+  1024 leaves, 64 bins, 31 levels; bit-identical): `lib/cpu/branch_leaves.hpp`
+  replaced seven copies. The branch step takes 0.222, 0.333 and 0.364 ms instead of
+  0.246, 0.391 and 0.420 ms for 2, 3 and 4 Taylor parameters, 0.492 instead of
+  0.598 ms for circular orbits, and 0.260, 0.370 and 0.426 ms instead of 0.294,
+  0.418 and 0.512 ms in the Chebyshev basis. Whole searches take as long as before.
+  It computes all steps of a leaf before it stores any; storing them one by one
+  was slower.
 
 ## Deferred, with the reason
 
 | Item | Why deferred |
 |---|---|
 | Device-driven GPU batches (persistent kernel or CUDA graphs) | Large change for 0.2–0.3 s of a 1.5 s prune window; the whole GPU sweep is 0.38 s at 2^25 |
-| CPU intra-run threading | Workers are `min(nthreads, n_runs)`; with 16 runs a large node idles in the pruning stage. Medium effort, exact numerics required. Measure the pruning share of a CPU production run first. |
 | CUDA seed index list in the memory model (4 B per FFA coordinate, allocated by sliced or masked runs; counted only with RFI control) | About 100 kB per chunk at 25k coordinates, inside the 0.5 GiB unmodelled reserve. Counting it moves chunk edges wherever the limit binds (2026-11-26, 8 CUDA configs: identical at 30 GB; at 4 GB 8 and 11 of 27 chunks of two wide searches moved, edges by up to 3.7 Hz). Add it with the next memory-model version bump. |
 | S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | Measured and reduced for Fourier acceleration FFA searches and Fourier multi-parameter EP searches (see EP FFA tolerance ladder below, with residual retention and grid-free DTS `P_d` measurements for issue #39). Open: period-only searches (a bright pulsar still leaks 2 % into an alias); the 2.5-bin figure has no recorded reproduction. |
+| CUDA: E and V of the stored FFA folds in half precision | Measured 2026-12-31 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2) with copies of the kernels that store FP16. The merges of acceleration searches are limited by the memory (670 GB/s of stored folds, measured peak 820) and take half the time. Upper limits: 23-31 % of the sweep in acceleration searches at 64 and 256 bins or in wide bands with `region_growth_factor = 2.0`, 12-17 % in wide bands with 1.5, 10-14 % in frequency-only searches, 7-14 % in jerk searches, 10-11 % at 1024 bins. The halved memory gives at most 5.5 % from a limit of 4 GB on. Reading only the last stored level in FP16 already moves the S/N by 3e-5 to 1.3e-4 (median), above the 1e-5 of the numerics contract |
 
 ## Measured production profile (2026-11, L40, 2^25 samples, jerk, 16 runs)
 
@@ -1989,14 +2000,15 @@ Measured 2026-12-07 on an RTX 6000 Ada (sm_89, driver 550.54, CUDA
 
 ### Circular branching forecast and tree capacity
 
-`generate_bp_circ_taylor()` (`lib/cpu/circular_cpu.cpp`) previously multiplied
-`n_branches[i]` by `0.5` on each frequency's first `snap` split (`L = 11–12`),
-assuming `circ_taylor_validate_batch` immediately rejects half the leaves.
-Because validation only kills unphysical `snap` once `|snap| > k * dsnap`
-(`k = 5`, roughly 9–10 levels later), the forecast underestimated the live tree
-by `~2x` across the tree's peak (`L = 11–20`), causing pure-noise trims in
-circular searches. Removing the premature `0.5x` makes the forecast conservative
-through the peak and absorbs the early crackle-hole bump as well.
+The circular branching forecast (`simulate_branching_cells()` in
+`lib/core/branching.cpp`) previously multiplied `n_branches[i]` by `0.5` on each
+frequency's first `snap` split (`L = 11–12`), assuming
+`circ_taylor_validate_batch` immediately rejects half the leaves. Because
+validation only kills unphysical `snap` once `|snap| > k * dsnap` (`k = 5`,
+roughly 9–10 levels later), the forecast underestimated the live tree by `~2x`
+across the tree's peak (`L = 11–20`), causing pure-noise trims in circular
+searches. Removing the premature `0.5x` makes the forecast conservative through
+the peak and absorbs the early crackle-hole bump as well.
 
 Measured 2026-12-08 on an RTX 6000 Ada (sm_89, driver 550.54, CUDA
 12.4, Release build) on `2^26`-sample white noise (`eta = 1.5`, 44 GB limit,

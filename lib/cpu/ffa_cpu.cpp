@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1844,57 +1843,31 @@ private:
                                       progress::ProgressBar::Kind::kFFA);
 
         FoldType* last_written = current_in_ptr;
-        if (m_is_freq_only) {
-            for (SizeType i_level = first_level; i_level < end_level;
-                 ++i_level) {
-                loki::check_interrupt();
-                timing::SimpleTimer level_timer;
-                level_timer.start();
+        for (SizeType i_level = first_level; i_level < end_level; ++i_level) {
+            loki::check_interrupt();
+            timing::SimpleTimer level_timer;
+            level_timer.start();
+            if (m_is_freq_only) {
                 execute_iter_freq(current_in_ptr, current_out_ptr, i_level);
-                if (m_level_timing) {
-                    const auto nseg =
-                        m_ffa_plan.get_fold_shapes_time()[i_level][0];
-                    const auto ncoord   = m_ffa_plan.get_ncoords()[i_level];
-                    const double floats = static_cast<double>(nseg) * ncoord *
-                                          2.0 * m_cfg.get_nbins();
-                    log_level_timing("merge", i_level, floats,
-                                     static_cast<double>(level_timer.stop()));
-                }
-                last_written = current_out_ptr;
-                // Ping-pong buffers (unless it's the final iteration)
-                if (i_level < levels - 1) {
-                    std::swap(current_in_ptr, current_out_ptr);
-                }
-                if (m_show_progress) {
-                    bar.set_leaves(m_ffa_plan.get_ncoords_lb()[i_level]);
-                    bar.set_progress(i_level);
-                }
-            }
-        } else {
-            for (SizeType i_level = first_level; i_level < end_level;
-                 ++i_level) {
-                loki::check_interrupt();
-                timing::SimpleTimer level_timer;
-                level_timer.start();
+            } else {
                 execute_iter(current_in_ptr, current_out_ptr, i_level);
-                if (m_level_timing) {
-                    const auto nseg =
-                        m_ffa_plan.get_fold_shapes_time()[i_level][0];
-                    const auto ncoord   = m_ffa_plan.get_ncoords()[i_level];
-                    const double floats = static_cast<double>(nseg) * ncoord *
-                                          2.0 * m_cfg.get_nbins();
-                    log_level_timing("merge", i_level, floats,
-                                     static_cast<double>(level_timer.stop()));
-                }
-                last_written = current_out_ptr;
-                // Ping-pong buffers (unless it's the final iteration)
-                if (i_level < levels - 1) {
-                    std::swap(current_in_ptr, current_out_ptr);
-                }
-                if (m_show_progress) {
-                    bar.set_leaves(m_ffa_plan.get_ncoords_lb()[i_level]);
-                    bar.set_progress(i_level);
-                }
+            }
+            if (m_level_timing) {
+                const auto nseg = m_ffa_plan.get_fold_shapes_time()[i_level][0];
+                const auto ncoord   = m_ffa_plan.get_ncoords()[i_level];
+                const double floats = static_cast<double>(nseg) * ncoord * 2.0 *
+                                      m_cfg.get_nbins();
+                log_level_timing("merge", i_level, floats,
+                                 static_cast<double>(level_timer.stop()));
+            }
+            last_written = current_out_ptr;
+            // Ping-pong buffers (unless it's the final iteration)
+            if (i_level < levels - 1) {
+                std::swap(current_in_ptr, current_out_ptr);
+            }
+            if (m_show_progress) {
+                bar.set_leaves(m_ffa_plan.get_ncoords_lb()[i_level]);
+                bar.set_progress(i_level);
             }
         }
         bar.mark_as_completed();

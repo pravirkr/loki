@@ -1,7 +1,6 @@
 #include "loki/detection/thresholds.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cfloat>
 #include <cmath>

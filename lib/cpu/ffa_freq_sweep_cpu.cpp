@@ -11,7 +11,6 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include "loki/algorithms/regions.hpp"

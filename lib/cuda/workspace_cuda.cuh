@@ -209,7 +209,6 @@ struct BranchingWorkspaceCUDA {
 
     [[nodiscard]] BranchingWorkspaceCUDAView get_view() noexcept;
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
-    [[nodiscard]] float get_memory_usage_gib() const noexcept;
     void
     validate(SizeType batch_size, SizeType branch_max, SizeType nparams) const;
 };
@@ -263,10 +262,8 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct PruneWorkspaceCUDA {
 struct CUBScratchArena {
     /// Pinned host slots for the scalars the host reads back each batch.
     enum HostSlot : std::uint8_t {
-        kBranchLastOffset = 0,
-        kBranchLastCount  = 1,
-        kReduceOut        = 2,
-        kNumHostSlots     = 4,
+        kReduceOut    = 2,
+        kNumHostSlots = 4,
     };
 
     void* cub_temp_storage    = nullptr;
@@ -299,7 +296,6 @@ struct CUBScratchArena {
 
     /// Returns the size of the CUB temp-storage allocation in gibibytes.
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
-    [[nodiscard]] float get_memory_usage_gib() const noexcept;
 
     void convert_mask_to_indices(cuda::std::span<const uint8_t> validation_mask,
                                  cuda::std::span<uint32_t> indices,
@@ -350,10 +346,6 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct EPWorkspaceCUDA {
 
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
     [[nodiscard]] float get_memory_usage_gib() const noexcept;
-
-    [[nodiscard]] float get_seed_memory_usage_gib() const noexcept;
-
-    [[nodiscard]] float get_segment_coords_memory_usage_gib() const noexcept;
 
     void validate(SizeType batch_size,
                   SizeType branch_max,

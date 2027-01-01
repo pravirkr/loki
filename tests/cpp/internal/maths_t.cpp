@@ -38,15 +38,6 @@ TEST_CASE("factorial", "[math]") {
     }
 }
 
-TEST_CASE("is_power_of_two", "[math]") {
-    REQUIRE(loki::math::is_power_of_two(1));
-    REQUIRE(loki::math::is_power_of_two(2));
-    REQUIRE(loki::math::is_power_of_two(16384));
-    REQUIRE_FALSE(loki::math::is_power_of_two(0));
-    REQUIRE_FALSE(loki::math::is_power_of_two(3));
-    REQUIRE_FALSE(loki::math::is_power_of_two(1023));
-}
-
 TEST_CASE("StatLookupTables exact reference", "[math]") {
     // Full table construction can overflow in Boost for extreme tail values;
     // smoke-test the exact reference helpers used to build the LUT.
@@ -283,13 +274,5 @@ TEST_CASE("NormalSampler", "[math]") {
         CHECK(asymmetric == 0);
         CHECK(decreasing == 0);
         CHECK(previous < 0.0F);
-    }
-
-    SECTION("uniform_index stays within bounds") {
-        loki::math::PCG32 rng(99U);
-        for (int i = 0; i < 100; ++i) {
-            const auto idx = loki::math::NormalSampler::uniform_index(rng, 7);
-            REQUIRE(idx <= 7);
-        }
     }
 }

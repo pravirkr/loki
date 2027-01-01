@@ -116,7 +116,7 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 /**
  * @brief Shift-add, (Fourier: on-chip inverse real FFT,) and boxcar or Kadane
  * score of the branched leaves of one pruning batch. Equivalent to the
- * shift-add kernel, (a normalized C2R,) and score_and_filter_max_cuda_d; bit
+ * shift-add kernel, (a normalized C2R,) and snr_boxcar_3d_max_cuda_d; bit
  * for bit in the time domain, up to the rounding of the inverse FFT in the
  * Fourier domain. With EPScoreArgs::kadane the score is that of
  * kadane_glrt_device.cuh. Does not synchronize.

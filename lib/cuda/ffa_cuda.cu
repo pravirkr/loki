@@ -71,28 +71,6 @@ public:
     }
 
     explicit Impl(memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
-                  search::FFASearchConfig cfg,
-                  int device_id)
-        : m_cfg(std::move(cfg)),
-          m_ffa_plan(m_cfg),
-          m_device_id(device_id),
-          m_is_freq_only(m_cfg.get_nparams() == 1),
-          m_workspace_storage(),
-          m_workspace_ptr(&workspace),
-          m_fft_storage(std::in_place, device_id),
-          m_fft_ptr(&*m_fft_storage) {
-        if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-            math::check_gpu_fourier_nbins(m_cfg.get_nbins(), "FFA (CUDA)");
-        }
-        cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        // Validate workspace
-        const auto& ws = get_workspace();
-        ws.validate(m_ffa_plan);
-        m_bf_freqs = m_ffa_plan.compute_param_grid(0).back();
-        log_info();
-    }
-
-    explicit Impl(memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
                   math::GpuFFTManager& fft_manager,
                   search::FFASearchConfig cfg,
                   int device_id,
@@ -137,59 +115,15 @@ public:
     void execute_h(std::span<const float> ts_e,
                    std::span<const float> ts_v,
                    std::span<HostFoldT> fold) {
-        // timing::ScopeTimer timer("FFACudaCore::execute_h");
-        cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        error_check::check_equal(
-            ts_e.size(), m_cfg.get_nsamps(),
-            "FFACudaCore::execute_h: ts_e must have size nsamps");
-        error_check::check_equal(
-            ts_v.size(), ts_e.size(),
-            "FFACudaCore::execute_h: ts_v must have size nsamps");
-        error_check::check_equal(
-            fold.size(), m_ffa_plan.get_buffer_size(),
-            "FFACudaCore::execute_h: fold must have size buffer_size");
-
-        // Resize buffers only if needed
-        if (m_ts_e_d.size() < ts_e.size()) {
-            m_ts_e_d.resize(ts_e.size());
-            m_ts_v_d.resize(ts_v.size());
-        }
-        if (m_fold_d.size() < fold.size()) {
-            m_fold_d.resize(fold.size());
-        }
-        // Copy input data to device
-        // The per-thread default stream: no implicit sync with other streams.
-        cudaStream_t stream = cudaStreamPerThread;
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(thrust::raw_pointer_cast(m_ts_e_d.data()),
-                            ts_e.data(), ts_e.size() * sizeof(float),
-                            cudaMemcpyHostToDevice, stream),
-            "cudaMemcpyAsync ts_e failed");
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(thrust::raw_pointer_cast(m_ts_v_d.data()),
-                            ts_v.data(), ts_v.size() * sizeof(float),
-                            cudaMemcpyHostToDevice, stream),
-            "cudaMemcpyAsync ts_v failed");
-        // Execute FFA on device using persistent buffers
-        execute_d(cuda_utils::as_span(m_ts_e_d), cuda_utils::as_span(m_ts_v_d),
-                  cuda_utils::as_span(m_fold_d), stream);
-
-        // Copy result back to host
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(fold.data(),
-                            thrust::raw_pointer_cast(m_fold_d.data()),
-                            fold.size() * sizeof(DeviceFoldT),
-                            cudaMemcpyDeviceToHost, stream),
-            "cudaMemcpyAsync fold failed");
-        // Synchronize stream before returning to host
-        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                    "cudaStreamSynchronize failed");
+        execute_to_host(ts_e, ts_v, fold, m_fold_d);
     }
 
+    /// Host series in, device fold (complex, or time-domain floats) out.
+    /// Returns when the fold is ready.
+    template <typename T>
     void execute_h(std::span<const float> ts_e,
                    std::span<const float> ts_v,
-                   cuda::std::span<DeviceFoldT> fold_d) {
-        // timing::ScopeTimer timer("FFACudaCore::execute_h");
+                   cuda::std::span<T> fold_d) {
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         error_check::check_equal(
             ts_e.size(), m_cfg.get_nsamps(),
@@ -197,9 +131,6 @@ public:
         error_check::check_equal(
             ts_v.size(), ts_e.size(),
             "FFACudaCore::execute_h: ts_v must have size nsamps");
-        error_check::check_equal(
-            fold_d.size(), m_ffa_plan.get_buffer_size(),
-            "FFACudaCore::execute_d: fold must have size buffer_size");
 
         // Resize buffers only if needed
         if (m_ts_e_d.size() < ts_e.size()) {
@@ -219,7 +150,6 @@ public:
                             ts_v.data(), ts_v.size() * sizeof(float),
                             cudaMemcpyHostToDevice, stream),
             "cudaMemcpyAsync ts_v failed");
-        // Execute FFA on device using persistent buffers
         execute_d(cuda_utils::as_span(m_ts_e_d), cuda_utils::as_span(m_ts_v_d),
                   fold_d, stream);
 
@@ -232,7 +162,6 @@ public:
                    cuda::std::span<const float> ts_v_d,
                    cuda::std::span<DeviceFoldT> fold_d,
                    cudaStream_t stream) {
-        // timing::ScopeTimer timer("FFACudaCore::execute_d");
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         error_check::check_equal(
             ts_e_d.size(), m_cfg.get_nsamps(),
@@ -261,52 +190,7 @@ public:
                    std::span<float> fold)
         requires(std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>)
     {
-        // timing::ScopeTimer timer("FFACudaCore::execute_h");
-        cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
-        error_check::check_equal(
-            ts_e.size(), m_cfg.get_nsamps(),
-            "FFACudaCore::execute_h: ts_e must have size nsamps");
-        error_check::check_equal(
-            ts_v.size(), ts_e.size(),
-            "FFACudaCore::execute_h: ts_v must have size nsamps");
-        error_check::check_equal(
-            fold.size(), 2 * m_ffa_plan.get_buffer_size(),
-            "FFACudaCore::execute_h: fold must have size 2*buffer_size");
-
-        // Resize buffers only if needed
-        if (m_ts_e_d.size() < ts_e.size()) {
-            m_ts_e_d.resize(ts_e.size());
-            m_ts_v_d.resize(ts_v.size());
-        }
-        if (m_fold_d_time.size() < fold.size()) {
-            m_fold_d_time.resize(fold.size());
-        }
-        // Copy input data to device
-        // The per-thread default stream: no implicit sync with other streams.
-        cudaStream_t stream = cudaStreamPerThread;
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(thrust::raw_pointer_cast(m_ts_e_d.data()),
-                            ts_e.data(), ts_e.size() * sizeof(float),
-                            cudaMemcpyHostToDevice, stream),
-            "cudaMemcpyAsync ts_e failed");
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(thrust::raw_pointer_cast(m_ts_v_d.data()),
-                            ts_v.data(), ts_v.size() * sizeof(float),
-                            cudaMemcpyHostToDevice, stream),
-            "cudaMemcpyAsync ts_v failed");
-        // Execute FFA on device using persistent buffers
-        execute_d(cuda_utils::as_span(m_ts_e_d), cuda_utils::as_span(m_ts_v_d),
-                  cuda_utils::as_span(m_fold_d_time), stream);
-
-        // Copy result back to host
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(
-                fold.data(), thrust::raw_pointer_cast(m_fold_d_time.data()),
-                fold.size() * sizeof(float), cudaMemcpyDeviceToHost, stream),
-            "cudaMemcpyAsync fold failed");
-        // Synchronize stream before returning to host
-        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                    "cudaStreamSynchronize failed");
+        execute_to_host(ts_e, ts_v, fold, m_fold_d_time);
     }
 
     void execute_d(cuda::std::span<const float> ts_e_d,
@@ -316,7 +200,6 @@ public:
                    bool normalize = true)
         requires(std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>)
     {
-        // timing::ScopeTimer timer("FFACudaCore::execute_d");
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         const auto fold_size_time      = m_ffa_plan.get_fold_size_time();
         const auto fold_size_fourier   = m_ffa_plan.get_fold_size();
@@ -603,6 +486,27 @@ private:
     get_workspace() const noexcept {
         return *m_workspace_ptr;
     }
+    /// execute_h into the persistent buffer @p fold_d, then to the host.
+    template <typename HostT, typename DeviceT>
+    void execute_to_host(std::span<const float> ts_e,
+                         std::span<const float> ts_v,
+                         std::span<HostT> fold,
+                         thrust::device_vector<DeviceT>& fold_d) {
+        const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
+        if (fold_d.size() < fold.size()) {
+            fold_d.resize(fold.size());
+        }
+        execute_h(ts_e, ts_v, cuda_utils::as_span(fold_d, fold.size()));
+        cudaStream_t stream = cudaStreamPerThread;
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(
+                fold.data(), thrust::raw_pointer_cast(fold_d.data()),
+                fold.size() * sizeof(DeviceT), cudaMemcpyDeviceToHost, stream),
+            "cudaMemcpyAsync fold failed");
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "cudaStreamSynchronize failed");
+    }
+
     [[nodiscard]] math::GpuFFTManager& get_fft() noexcept { return *m_fft_ptr; }
 
     void log_info() {
@@ -958,13 +862,6 @@ FFACudaCore<FoldTypeCUDA>::FFACudaCore(const search::FFASearchConfig& cfg,
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 FFACudaCore<FoldTypeCUDA>::FFACudaCore(
     memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
-    const search::FFASearchConfig& cfg,
-    int device_id)
-    : m_impl(std::make_unique<Impl>(workspace, cfg, device_id)) {}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-FFACudaCore<FoldTypeCUDA>::FFACudaCore(
-    memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
     math::GpuFFTManager& fft_manager,
     const search::FFASearchConfig& cfg,
     int device_id,
@@ -992,14 +889,6 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 auto FFACudaCore<FoldTypeCUDA>::extract_plan() && noexcept
     -> plans::FFAPlan<HostFoldT> {
     return std::move(*m_impl).extract_plan();
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void FFACudaCore<FoldTypeCUDA>::execute(
-    std::span<const float> ts_e,
-    std::span<const float> ts_v,
-    std::span<typename FoldTypeTraits<FoldTypeCUDA>::HostType> fold) {
-    m_impl->execute_h(ts_e, ts_v, fold);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -1036,15 +925,6 @@ void FFACudaCore<FoldTypeCUDA>::rescore_final(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void FFACudaCore<FoldTypeCUDA>::execute(std::span<const float> ts_e,
-                                        std::span<const float> ts_v,
-                                        std::span<float> fold)
-    requires(std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>)
-{
-    m_impl->execute_h(ts_e, ts_v, fold);
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void FFACudaCore<FoldTypeCUDA>::execute(cuda::std::span<const float> ts_e,
                                         cuda::std::span<const float> ts_v,
                                         cuda::std::span<float> fold,
@@ -1053,27 +933,6 @@ void FFACudaCore<FoldTypeCUDA>::execute(cuda::std::span<const float> ts_e,
     requires(std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>)
 {
     m_impl->execute_d(ts_e, ts_v, fold, stream, normalize);
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-std::tuple<std::vector<HostFoldType<FoldTypeCUDA>>,
-           plans::FFAPlan<HostFoldType<FoldTypeCUDA>>>
-compute_ffa_cuda(std::span<const float> ts_e,
-                 std::span<const float> ts_v,
-                 const search::FFASearchConfig& cfg,
-                 int device_id,
-                 bool quiet) {
-    using HostFoldT = HostFoldType<FoldTypeCUDA>;
-    const timing::QuietScope quiet_scope(quiet);
-    FFACudaCore<FoldTypeCUDA> ffa(cfg, device_id);
-    const plans::FFAPlan<HostFoldT>& ffa_plan = ffa.get_plan();
-    const auto buffer_size                    = ffa_plan.get_buffer_size();
-    std::vector<HostFoldT> fold(buffer_size, HostFoldT{});
-    ffa.execute(ts_e, ts_v, std::span<HostFoldT>(fold));
-    // RESIZE to actual result size
-    const auto fold_size = ffa_plan.get_fold_size();
-    fold.resize(fold_size);
-    return {std::move(fold), std::move(ffa).extract_plan()};
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -1097,43 +956,9 @@ compute_ffa_cuda_device(std::span<const float> ts_e,
     return {std::move(fold), std::move(ffa).extract_plan()};
 }
 
-std::tuple<std::vector<float>, plans::FFAPlan<float>>
-compute_ffa_fourier_return_to_time_cuda(std::span<const float> ts_e,
-                                        std::span<const float> ts_v,
-                                        const search::FFASearchConfig& cfg,
-                                        int device_id,
-                                        bool quiet) {
-    const timing::QuietScope quiet_scope(quiet);
-    FFACudaCore<ComplexTypeCUDA> ffa(cfg, device_id);
-    const plans::FFAPlan<ComplexType>& ffa_plan = ffa.get_plan();
-    const auto buffer_size_time = ffa_plan.get_buffer_size_time();
-    std::vector<float> fold(buffer_size_time);
-    ffa.execute(ts_e, ts_v, std::span<float>(fold));
-    // RESIZE to actual result size
-    const auto fold_size_time = ffa_plan.get_fold_size_time();
-    fold.resize(fold_size_time);
-    // Get the plan for the time domain
-    plans::FFAPlan<float> ffa_plan_time(cfg);
-    return {std::move(fold), std::move(ffa_plan_time)};
-}
-
 // Explicit instantiation
 template class FFACudaCore<float>;
 template class FFACudaCore<ComplexTypeCUDA>;
-
-template std::tuple<std::vector<float>, plans::FFAPlan<float>>
-compute_ffa_cuda<float>(std::span<const float>,
-                        std::span<const float>,
-                        const search::FFASearchConfig&,
-                        int,
-                        bool);
-
-template std::tuple<std::vector<ComplexType>, plans::FFAPlan<ComplexType>>
-compute_ffa_cuda<ComplexTypeCUDA>(std::span<const float>,
-                                  std::span<const float>,
-                                  const search::FFASearchConfig&,
-                                  int,
-                                  bool);
 
 template std::tuple<thrust::device_vector<float>, plans::FFAPlan<float>>
 compute_ffa_cuda_device<float>(std::span<const float>,

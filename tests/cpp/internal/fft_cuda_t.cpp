@@ -74,8 +74,6 @@ void require_reals_near(std::span<const float> lhs,
 } // namespace
 
 using loki::math::GpuFFTManager;
-using loki::math::irfft_batch_cuda;
-using loki::math::rfft_batch_cuda;
 
 namespace {
 
@@ -259,33 +257,6 @@ TEST_CASE("GpuFFTManager limits", "[fft][GpuFFTManager]") {
     REQUIRE_THROWS(gpu.rfft_batch(loki::cuda_utils::as_span(d_real),
                                   loki::cuda_utils::as_span(d_spec), 2, 64));
     REQUIRE(gpu.n_cached_plans() == 0);
-}
-
-TEST_CASE("rfft_batch_cuda / irfft_batch_cuda convenience wrappers",
-          "[fft][GpuFFTManager]") {
-    if (!cuda_device_available()) {
-        SKIP("No CUDA device");
-    }
-    loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
-
-    constexpr SizeType n_real     = 50;
-    constexpr SizeType batch_size = 16;
-    const SizeType n_complex      = (n_real / 2) + 1;
-    auto real_in                  = make_sine_batch(batch_size, n_real);
-
-    thrust::device_vector<float> d_real(real_in.begin(), real_in.end());
-    thrust::device_vector<ComplexTypeCUDA> d_spec(batch_size * n_complex);
-    thrust::device_vector<float> d_recovered(batch_size * n_real);
-
-    rfft_batch_cuda(loki::cuda_utils::as_span(d_real),
-                    loki::cuda_utils::as_span(d_spec), batch_size, n_real);
-    irfft_batch_cuda(loki::cuda_utils::as_span(d_spec),
-                     loki::cuda_utils::as_span(d_recovered), batch_size,
-                     n_real);
-
-    std::vector<float> gpu_recovered(batch_size * n_real);
-    thrust::copy(d_recovered.begin(), d_recovered.end(), gpu_recovered.begin());
-    require_round_trip(real_in, gpu_recovered);
 }
 
 #endif // LOKI_ENABLE_CUDA

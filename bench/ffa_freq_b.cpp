@@ -231,8 +231,8 @@ BENCHMARK(ffa_freq_fourier)
 
 // bseg_brute sweep: Arg(0) is the library default, other values override
 // performance.bseg_brute for every chunk. Per-chunk detail (brute / table /
-// merge time) is reported as counters; see also bench/bseg_brute_sweep.py for
-// the per-chunk breakdown.
+// merge time) is reported as counters; see also
+// bench/scripts/ffa/bseg_brute_sweep.py for the per-chunk breakdown.
 void ffa_freq_time_bseg(benchmark::State& state) {
     run_freq_search(state, false, state.range(0));
 }

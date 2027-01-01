@@ -26,6 +26,8 @@ jitter, not against zero.
 | `workloads.py` | The W1-W4 workloads (freq-only / accel, time / Fourier, 2^23 / 2^25, nbins 64.. or 50..): `data` simulates the inputs, `config` writes one TOML per workload from `loki search ffa -g` (`--backend`, `--memgb`, `--nthreads`), `run` times a binary on a list of workloads. |
 | `compare_ffa.py` | Two FFA result files under the contract: Jaccard, matched dS/N, top-N, best candidate. |
 | `injection_study.py` | Random accelerated pulsars searched by two builds; recovered S/N per case and the mean difference. |
+| `bseg_brute_sweep.py`, `fit_cost_model.py` | Brute-fold, table and merge time per chunk for several `performance.bseg_brute` values, and the cost-model constants fitted to its JSON. |
+| `bseg_brute_sensitivity.py` | Recovered S/N against time over `bseg_brute`, on injected pulsars. |
 | `sim_ffa.py` | Module with `TestFFASensitivity`: the significance an FFA keeps over duty cycle, `eta` and profile oversampling, on simulated pulses (needs pyloki). |
 
 ```bash

@@ -53,13 +53,6 @@ public:
     [[nodiscard]] bool empty() const noexcept { return m_n_set == 0; }
     /// @brief Number of masked cells.
     [[nodiscard]] SizeType count() const noexcept { return m_n_set; }
-    /// @brief Number of windows rasterised so far (including harmonics).
-    [[nodiscard]] SizeType get_n_windows() const noexcept {
-        return m_n_windows;
-    }
-    /// @brief Memory usage of the bitset in GB.
-    [[nodiscard]] float get_memory_usage_gib() const noexcept;
-
     /// @brief True if the base-grid cell `coord_idx` is masked.
     [[nodiscard]] bool is_masked(SizeType coord_idx) const noexcept {
         return ((m_bits[coord_idx >> 6U] >> (coord_idx & 63U)) & 1ULL) != 0ULL;
@@ -103,9 +96,6 @@ public:
      */
     void assign(const GridMask& base);
 
-    /// @brief Clear all bits.
-    void clear() noexcept;
-
     /**
      * @brief Drop resolved leaves that map to a masked cell.
      *
@@ -139,7 +129,6 @@ private:
     SizeType m_n_accel{};
     SizeType m_n_freq{};
     SizeType m_n_set{};
-    SizeType m_n_windows{};
     std::vector<uint64_t> m_bits;
 
     /// Rasterise a single window without harmonic expansion.

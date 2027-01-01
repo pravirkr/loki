@@ -8,13 +8,19 @@ import numpy as np
 import pytest
 
 from loki import libloki
-from pyloki.config import ParamLimits
 
 if "cuda" not in libloki.available_backends():
     pytest.skip("CUDA backend not built", allow_module_level=True)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+# Jerk, acceleration and frequency around 143.5 Hz over 2^23 samples.
+JERK_LIMITS = [
+    (-1.0, 1.0),
+    (-318.435456, 218.435456),
+    (143.47632976887957, 143.52367023112043),
+]
 
 
 @pytest.mark.parametrize(
@@ -210,17 +216,12 @@ def test_ffa_jerk_cuda(
     use_fourier: bool,
 ) -> None:
     ts_e, ts_v = mock_data
-    param_limits = ParamLimits.from_upper(
-        143.5,
-        [-0.5, -50.0],
-        (-1, 1),
-        default_params["nsamps"] * default_params["tsamp"],
-    )
+    param_limits = JERK_LIMITS
     # eta 2 covers the same paths as eta 1 with an 8x smaller grid; at eta 1
     # comparing the 0.7G-element folds dominated the suite's runtime.
     cfg = libloki.configs.PulsarSearchConfig(
         eta=2,
-        param_limits=param_limits.limits,
+        param_limits=param_limits,
         use_fourier=use_fourier,
         nthreads=1,
         **default_params,
@@ -254,15 +255,10 @@ def test_ffa_jerk_fourier_return_to_time_cuda(
     default_params: dict[str, Any],
 ) -> None:
     ts_e, ts_v = mock_data
-    param_limits = ParamLimits.from_upper(
-        143.5,
-        [-0.5, -50.0],
-        (-1, 1),
-        default_params["nsamps"] * default_params["tsamp"],
-    )
+    param_limits = JERK_LIMITS
     cfg = libloki.configs.PulsarSearchConfig(
         eta=4,
-        param_limits=param_limits.limits,
+        param_limits=param_limits,
         use_fourier=True,
         nthreads=1,
         **default_params,

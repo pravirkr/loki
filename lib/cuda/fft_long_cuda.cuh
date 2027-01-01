@@ -45,8 +45,6 @@ public:
     /// device (no plan is kept).
     [[nodiscard]] static SizeType workspace_bytes(SizeType n);
 
-    [[nodiscard]] SizeType size() const noexcept;
-
     /// Real-to-complex: @p x_d[n] -> @p spec_d[n / 2 + 1]. @p x_d is not
     /// modified.
     void rfft(const float* x_d, ComplexTypeCUDA* spec_d);

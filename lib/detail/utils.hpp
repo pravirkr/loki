@@ -95,11 +95,6 @@ template <typename U> [[nodiscard]] constexpr U opaque_bits(U bits) noexcept {
     return bad == 0;
 }
 
-/// @p bytes in GB of 2^30 bytes (kBytesPerGB).
-constexpr float to_gib(SizeType bytes) noexcept {
-    return static_cast<float>(static_cast<double>(bytes) / kBytesPerGB);
-}
-
 /// A count as a power of two for logs, with one decimal: 1048576 is
 /// "2^20.0", 3000000 is "2^21.5". Zero is "0".
 [[nodiscard]] std::string format_pow2(SizeType n);
@@ -170,73 +165,6 @@ void circular_prefix_sum(const float* __restrict__ x,
                          SizeType nsum) noexcept;
 
 /**
- * @brief  Locate the index of the element **closest** to @p val in a sorted
- *         array.
- *
- * Breaks ties toward the *lower* index, i.e. when `val` lies exactly in the
- * middle of two equal‑distant neighbours the one with the smaller index is
- * returned.
- *
- * @param   arr_sorted  Monotonically non‑decreasing array.
- * @param   val         Search value (must be finite).
- * @param   rtol        Relative tolerance for floating-point comparison
- * (default: 1e-5).
- * @param   atol        Absolute tolerance for floating-point comparison
- *                      (default: 1e-8).
- * @return  Index of the nearest element.
- *
- * @throws  std::invalid_argument if the array is empty or @p val is NaN.
- *
- * @complex **O(log n)** comparisons via `std::ranges::lower_bound`.
- */
-[[nodiscard]] SizeType
-find_nearest_sorted_idx(std::span<const double> arr_sorted,
-                        double val,
-                        double rtol = 1e-5,
-                        double atol = 1e-8);
-
-/**
- * @brief  Two‑pointer **amortised O(1)** nearest‑index finder.
- *
- * Find the index of the closest value in a sorted array using a linear scan
- * starting from a hint index.
- *
- * In case of a tie, the index of the smaller value is returned.
- * Behavior is undefined if the array is not sorted in ascending order.
- * The hint_idx is updated to the returned index for use in subsequent calls.
- *
- * @param   arr_sorted  Monotonically non‑decreasing array.
- * @param   val         Search value (finite).
- * @param   hint_idx    [in/out]  Reference to an index used as a starting point
- * for the scan, updated to the returned index.
- * @param   rtol        Relative tolerance for floating-point comparison
- * (default: 1e-5).
- * @param   atol        Absolute tolerance for floating-point comparison
- *                      (default: 1e-8).
- * @return  Index of the nearest element (same tie rule as the binary version).
- *
- * @throws  std::invalid_argument if the array is empty, @p val is NaN.
- */
-[[nodiscard]] SizeType
-find_nearest_sorted_idx_scan(std::span<const double> arr_sorted,
-                             double val,
-                             SizeType& hint_idx,
-                             double rtol = 1e-5,
-                             double atol = 1e-8);
-
-/**
- * @brief Find the index of the element closest to a given value.
- *
- * Computes the index i such that |range[i] - value| is minimized.
- *
- * @param range Non-empty span of values.
- * @param value Target value.
- * @return Index of the closest element in the range.
- *
- */
-SizeType find_nearest_index(std::span<const float> range, float value) noexcept;
-
-/**
  * @brief  Generate `num_samples` evenly spaced points in [`start`, `stop`].
  *
  * @param   start        First value (included).
@@ -258,10 +186,5 @@ std::vector<SizeType>
 determine_ref_segs(SizeType nsegments,
                    std::optional<SizeType> n_runs,
                    std::optional<std::vector<SizeType>> ref_segs);
-
-std::vector<SizeType>
-determine_ref_segs_pareto(SizeType nsegments,
-                          std::optional<SizeType> n_runs,
-                          std::optional<std::vector<SizeType>> ref_segs);
 
 } // namespace loki::utils

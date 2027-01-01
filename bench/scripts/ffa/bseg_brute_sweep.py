@@ -7,9 +7,9 @@ and parses the per-chunk ``FFA Chunk detail`` log lines to report, per chunk
 merge ("ffa") time and the number of FFA levels.
 
 Usage:
-    python bench/bseg_brute_sweep.py --app build2/applications/loki \
-        --timeseries /tmp/loki_p0/pulse21.tim --bsegs default 256 1024 4096 \
-        --workdir /tmp/loki_p0 --json out.json
+    python bench/scripts/ffa/bseg_brute_sweep.py --app build/applications/loki \
+        --timeseries pulse.tim --bsegs default 256 1024 4096 \
+        --json out.json
 
 The default search window mirrors ``bench/ffa_freq_b.cpp`` (1-488 Hz,
 nbins=32 .. 1024, region_growth_factor=1.5), so the same regions are exercised.
@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+WORK = Path(os.environ.get("LOKI_BENCH_WORK", "."))
 
 CHUNK_RE = re.compile(
     r"FFA Chunk detail: nbins=(?P<nbins>\d+) bseg_brute=(?P<bseg>\d+) "
@@ -124,7 +127,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--app", required=True)
     ap.add_argument("--timeseries", required=True)
-    ap.add_argument("--workdir", default="/tmp/loki_bseg_sweep")
+    ap.add_argument("--workdir", default=WORK / "bseg_sweep")
     ap.add_argument("--bsegs", nargs="+", default=["default"])
     ap.add_argument("--f-min", type=float, default=1.0)
     ap.add_argument("--f-max", type=float, default=488.0)

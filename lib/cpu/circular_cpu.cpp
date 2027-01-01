@@ -5,21 +5,16 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <numbers>
 #include <span>
 #include <tuple>
 #include <utility>
 #include <vector>
 
-#include <omp.h>
-#include <spdlog/spdlog.h>
-
 #include "loki/common/types.hpp"
 #include "loki/search/leaf_basis.hpp"
 
-#include "lib/core/branching.hpp"
-#include "lib/core/transforms.hpp"
+#include "lib/cpu/branch_leaves.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/psr_utils.hpp"
 #include "lib/detail/utils.hpp"
@@ -148,200 +143,21 @@ SizeType circ_taylor_branch_batch(std::span<const double> leaves_tree,
     constexpr SizeType kParamStride  = 2U;
     constexpr SizeType kLeavesStride = (kParams + 2) * kParamStride;
 
-    error_check::check_equal(leaves_tree.size(), n_leaves * kLeavesStride,
-                             "leaves_tree size mismatch");
-    error_check::check_greater_equal(leaves_branch.size(),
-                                     n_leaves * branch_max * kLeavesStride,
-                                     "leaves_branch size mismatch");
-    error_check::check_greater_equal(leaves_origins.size(),
-                                     n_leaves * branch_max,
-                                     "leaves_origins size mismatch");
-
-    error_check::check_greater_equal(branch_ws.scratch_params.size(),
-                                     n_leaves * kParams * branch_max,
-                                     "Workspace scratch_params too small");
-    error_check::check_greater_equal(branch_ws.scratch_shifts.size(),
-                                     n_leaves * kParams,
-                                     "Workspace scratch_shifts too small");
-    const auto [_, dt]   = coord_cur; // t_obs - t_ref
-    const double dt2     = dt * dt;
-    const double dt3     = dt2 * dt;
-    const double dt4     = dt2 * dt2;
-    const double dt5     = dt4 * dt;
-    const double inv_dt  = 1.0 / dt;
-    const double inv_dt2 = inv_dt * inv_dt;
-    const double inv_dt3 = inv_dt2 * inv_dt;
-    const double inv_dt4 = inv_dt2 * inv_dt2;
-    const double inv_dt5 = inv_dt4 * inv_dt;
-    const auto nbins_d   = static_cast<double>(nbins);
-    const double dphi    = eta / nbins_d;
-
-    // Use leaves_branch memory as workspace.
-    const SizeType workspace_size      = leaves_branch.size();
-    const SizeType single_batch_params = n_leaves * kParams;
-    // Get spans from workspace
-    std::span<double> const dparam_new =
-        leaves_branch.subspan(0, single_batch_params);
-    error_check::check_less_equal(single_batch_params, workspace_size,
-                                  "workspace size mismatch");
+    // Splits d4..d1. d5 is split below, for the leaves in the hole only.
+    SizeType out_leaves = detail::branch_taylor_leaves<kParams, /*kFirst=*/1>(
+        leaves_tree, leaves_branch, leaves_origins, coord_cur.second, nbins,
+        eta, branch_max, n_leaves, branch_ws);
 
     const double* __restrict__ leaves_tree_ptr = leaves_tree.data();
     SizeType* __restrict__ leaves_origins_ptr  = leaves_origins.data();
     double* __restrict__ leaves_branch_ptr     = leaves_branch.data();
-    double* __restrict__ scratch_params   = branch_ws.scratch_params.data();
-    double* __restrict__ scratch_dparams  = branch_ws.scratch_dparams.data();
-    SizeType* __restrict__ scratch_counts = branch_ws.scratch_counts.data();
-    double* __restrict__ shift_bins_ptr   = branch_ws.scratch_shifts.data();
-    double* __restrict__ dparam_new_ptr   = dparam_new.data();
-
-    // Loop 1: step + shift (vectorizable)
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo = i * kLeavesStride;
-        const SizeType fb = i * kParams;
-
-        const auto d5_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d4_sig_cur = leaves_tree_ptr[lo + 3];
-        const auto d3_sig_cur = leaves_tree_ptr[lo + 5];
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 7];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 9];
-        const auto f0         = leaves_tree_ptr[lo + 12];
-
-        const auto dfactor    = utils::kCval / f0;
-        const auto d5_sig_new = dphi * dfactor * 1920.0 * inv_dt5;
-        const auto d4_sig_new = dphi * dfactor * 192.0 * inv_dt4;
-        const auto d3_sig_new = dphi * dfactor * 24.0 * inv_dt3;
-        const auto d2_sig_new = dphi * dfactor * 4.0 * inv_dt2;
-        const auto d1_sig_new = dphi * dfactor * 1.0 * inv_dt;
-
-        dparam_new_ptr[fb + 0] = d5_sig_new;
-        dparam_new_ptr[fb + 1] = d4_sig_new;
-        dparam_new_ptr[fb + 2] = d3_sig_new;
-        dparam_new_ptr[fb + 3] = d2_sig_new;
-        dparam_new_ptr[fb + 4] = d1_sig_new;
-
-        shift_bins_ptr[fb + 0] =
-            (d5_sig_cur - d5_sig_new) * dt5 * nbins_d / (1920.0 * dfactor);
-        shift_bins_ptr[fb + 1] =
-            (d4_sig_cur - d4_sig_new) * dt4 * nbins_d / (192.0 * dfactor);
-        shift_bins_ptr[fb + 2] =
-            (d3_sig_cur - d3_sig_new) * dt3 * nbins_d / (24.0 * dfactor);
-        shift_bins_ptr[fb + 3] =
-            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
-        shift_bins_ptr[fb + 4] =
-            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
-    }
-
-    // EXIT A — no branching at all: fast memcpy path
-    {
-        bool any_branching = false;
-        for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-            if (shift_bins_ptr[i] >=
-                (eta * (1.0 - utils::kBranchShiftRelTol))) {
-                any_branching = true;
-                break;
-            }
-        }
-        if (!any_branching) {
-            std::memcpy(leaves_branch_ptr, leaves_tree_ptr,
-                        n_leaves * kLeavesStride * sizeof(double));
-            for (SizeType i = 0; i < n_leaves; ++i) {
-                leaves_origins_ptr[i] = i;
-            }
-            return n_leaves;
-        }
-    }
-
-    // Loop 2: branching, populate scratch workspace
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo = i * kLeavesStride;
-        const SizeType fb = i * kParams;
-
-        const auto d5_cur     = leaves_tree_ptr[lo + 0];
-        const auto d5_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d4_cur     = leaves_tree_ptr[lo + 2];
-        const auto d4_sig_cur = leaves_tree_ptr[lo + 3];
-        const auto d3_cur     = leaves_tree_ptr[lo + 4];
-        const auto d3_sig_cur = leaves_tree_ptr[lo + 5];
-        const auto d2_cur     = leaves_tree_ptr[lo + 6];
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 7];
-        const auto d1_cur     = leaves_tree_ptr[lo + 8];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 9];
-
-        // Branch d5 parameter (no branching as of yet)
-        psr_utils::branch_one_param_padded_crackle(
-            0, d5_cur, d5_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        // Branch d4-d1 parameters
-        psr_utils::branch_one_param_padded(
-            1, d4_cur, d4_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            2, d3_cur, d3_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            3, d2_cur, d2_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            4, d1_cur, d1_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-    }
-
-    // Loop 3: Branching d4-d1, write every (d4×d3×d2×d1) combo as a complete
-    // output leaf. Ignore n_d5
-    SizeType out_leaves = 0;
+    double* __restrict__ scratch_params = branch_ws.scratch_params.data();
+    const SizeType* scratch_counts      = branch_ws.scratch_counts.data();
+    const double* shift_bins_ptr        = branch_ws.scratch_shifts.data();
     const SizeType capacity =
         std::min(leaves_branch.size() / kLeavesStride, leaves_origins.size());
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo = i * kLeavesStride;
-        const SizeType fb = i * kParams;
 
-        const double d5_sig   = scratch_dparams[fb + 0];
-        const double d4_sig   = scratch_dparams[fb + 1];
-        const double d3_sig   = scratch_dparams[fb + 2];
-        const double d2_sig   = scratch_dparams[fb + 3];
-        const double d1_sig   = scratch_dparams[fb + 4];
-        const SizeType n_d4   = scratch_counts[fb + 1];
-        const SizeType n_d3   = scratch_counts[fb + 2];
-        const SizeType n_d2   = scratch_counts[fb + 3];
-        const SizeType n_d1   = scratch_counts[fb + 4];
-        const SizeType d5_off = (fb + 0) * branch_max;
-        const SizeType d4_off = (fb + 1) * branch_max;
-        const SizeType d3_off = (fb + 2) * branch_max;
-        const SizeType d2_off = (fb + 3) * branch_max;
-        const SizeType d1_off = (fb + 4) * branch_max;
-        error_check::check_branch_product_fits(
-            out_leaves, n_d4 * n_d3 * n_d2 * n_d1, capacity);
-
-        for (SizeType b = 0; b < n_d4; ++b) {
-            for (SizeType c = 0; c < n_d3; ++c) {
-                for (SizeType d = 0; d < n_d2; ++d) {
-                    for (SizeType e = 0; e < n_d1; ++e) {
-                        const SizeType bo = out_leaves * kLeavesStride;
-                        double* __restrict__ out_ptr = leaves_branch_ptr + bo;
-
-                        out_ptr[0] = scratch_params[d5_off];
-                        out_ptr[1] = d5_sig;
-                        out_ptr[2] = scratch_params[d4_off + b];
-                        out_ptr[3] = d4_sig;
-                        out_ptr[4] = scratch_params[d3_off + c];
-                        out_ptr[5] = d3_sig;
-                        out_ptr[6] = scratch_params[d2_off + d];
-                        out_ptr[7] = d2_sig;
-                        out_ptr[8] = scratch_params[d1_off + e];
-                        out_ptr[9] = d1_sig;
-                        // Copy d0 and f0
-                        std::memcpy(out_ptr + 10, leaves_tree_ptr + lo + 10,
-                                    4 * sizeof(double));
-
-                        leaves_origins_ptr[out_leaves] = i;
-                        ++out_leaves;
-                    }
-                }
-            }
-        }
-    }
-
-    // EXIT B — no crackle branching needed (stages 1–30 always exit here)
+    // No crackle branching needed (stages 1–30 always exit here)
     {
         bool any_crackle = false;
         for (SizeType i = 0; i < n_leaves; ++i) {
@@ -355,7 +171,7 @@ SizeType circ_taylor_branch_batch(std::span<const double> leaves_tree,
             return out_leaves;
         }
     }
-    // Loop 4: Hole expansion. For each existing output leaf that falls in
+    // Hole expansion. For each existing output leaf that falls in
     // the hole region, replace its d5 value in-place with the first crackle
     // child and append the remaining (n_d5 - 1) crackle children at the tail.
     const SizeType base_out = out_leaves; // snapshot — do not modify in loop
@@ -385,7 +201,7 @@ SizeType circ_taylor_branch_batch(std::span<const double> leaves_tree,
                                          d5_sig_parent, n_d5);
 
         // Overwrite slot i with first crackle branch, dparam already
-        // computed in Loop 3. Append remaining crackle branches at the tail
+        // computed above. Append remaining crackle branches at the tail
         leaf[0] = slice_span[0];
         error_check::check_branch_product_fits(out_leaves, n_d5 - 1, capacity);
         for (SizeType a = 1; a < n_d5; ++a) [[unlikely]] {
@@ -584,98 +400,57 @@ void circ_taylor_resolve_batch(std::span<const double> leaves_tree,
         get_circ_taylor_mask(leaves_tree, n_leaves, kParams,
                              propagator_significance);
 
-    // Process circular indices
+    // Circular leaves, with omega^2 from the ratio -hi / lo of two derivatives
+    // two orders apart: {d4, d2}, or {d5, d3} for the crackle form.
+    const auto resolve_circular = [&](SizeType i, SizeType hi) {
+        const auto lo      = i * kLeavesStride;
+        const auto j_t_cur = leaves_tree[lo + 4];
+        const auto a_t_cur = leaves_tree[lo + 6];
+        const auto v_t_cur = leaves_tree[lo + 8];
+        const auto f0      = leaves_tree[lo + 12];
+
+        const auto omega_orb_sq =
+            -leaves_tree[lo + hi] / leaves_tree[lo + hi + 4];
+        const auto omega_orb = std::sqrt(omega_orb_sq);
+        // Evolve the phase to the new time t_j = t_i + delta_t
+        const auto omega_dt_add = omega_orb * dt_add;
+        const auto cos_odt_add  = std::cos(omega_dt_add);
+        const auto sin_odt_add  = std::sin(omega_dt_add);
+        const auto a_t_add =
+            (a_t_cur * cos_odt_add) + ((j_t_cur / omega_orb) * sin_odt_add);
+        const auto j_t_add =
+            (j_t_cur * cos_odt_add) - ((a_t_cur * omega_orb) * sin_odt_add);
+
+        const auto omega_dt_init = omega_orb * dt_init;
+        const auto cos_odt_init  = std::cos(omega_dt_init);
+        const auto sin_odt_init  = std::sin(omega_dt_init);
+        const auto a_t_init =
+            (a_t_cur * cos_odt_init) + ((j_t_cur / omega_orb) * sin_odt_init);
+
+        const auto a_new = a_t_add;
+        // The added segment's absolute velocity: on the moving grid f0 stays
+        // the seed's, so the leaf's frequency offset lives in its velocity.
+        const auto v_add     = v_t_cur + ((j_t_cur - j_t_add) / omega_orb_sq);
+        const auto delta_d   = (-a_t_add / omega_orb_sq) -
+                               (-a_t_init / omega_orb_sq) +
+                               ((v_t_cur + (j_t_cur / omega_orb_sq)) * dt);
+        const auto f_new     = f0 * (1.0 - (v_add * utils::kInvCval));
+        const auto delay_rel = delta_d * utils::kInvCval;
+
+        // Calculate relative phase
+        phase_shift[i] = psr_utils::get_phase_idx(dt, f0, nbins, delay_rel);
+        // Find nearest grid indices
+        const auto idx_a = psr_utils::get_nearest_idx_analytical(
+            a_new, lim_accel, n_accel_init);
+        const auto idx_f =
+            psr_utils::get_nearest_idx_analytical(f_new, lim_freq, n_freq_init);
+        param_indices[i] = (idx_a * n_freq_init) + idx_f;
+    };
     for (SizeType const i : idx_circular_snap) {
-        const auto lo      = i * kLeavesStride;
-        const auto s_t_cur = leaves_tree[lo + 2];
-        const auto j_t_cur = leaves_tree[lo + 4];
-        const auto a_t_cur = leaves_tree[lo + 6];
-        const auto v_t_cur = leaves_tree[lo + 8];
-        const auto f0      = leaves_tree[lo + 12];
-
-        // Circular orbit mask condition
-        const auto omega_orb_sq = -s_t_cur / a_t_cur;
-        const auto omega_orb    = std::sqrt(omega_orb_sq);
-        // Evolve the phase to the new time t_j = t_i + delta_t
-        const auto omega_dt_add = omega_orb * dt_add;
-        const auto cos_odt_add  = std::cos(omega_dt_add);
-        const auto sin_odt_add  = std::sin(omega_dt_add);
-        const auto a_t_add =
-            (a_t_cur * cos_odt_add) + ((j_t_cur / omega_orb) * sin_odt_add);
-        const auto j_t_add =
-            (j_t_cur * cos_odt_add) - ((a_t_cur * omega_orb) * sin_odt_add);
-
-        const auto omega_dt_init = omega_orb * dt_init;
-        const auto cos_odt_init  = std::cos(omega_dt_init);
-        const auto sin_odt_init  = std::sin(omega_dt_init);
-        const auto a_t_init =
-            (a_t_cur * cos_odt_init) + ((j_t_cur / omega_orb) * sin_odt_init);
-
-        const auto a_new = a_t_add;
-        // The added segment's absolute velocity: on the moving grid f0 stays
-        // the seed's, so the leaf's frequency offset lives in its velocity.
-        const auto v_add     = v_t_cur + ((j_t_cur - j_t_add) / omega_orb_sq);
-        const auto delta_d   = (-a_t_add / omega_orb_sq) -
-                               (-a_t_init / omega_orb_sq) +
-                               ((v_t_cur + (j_t_cur / omega_orb_sq)) * dt);
-        const auto f_new     = f0 * (1.0 - (v_add * utils::kInvCval));
-        const auto delay_rel = delta_d * utils::kInvCval;
-
-        // Calculate relative phase
-        phase_shift[i] = psr_utils::get_phase_idx(dt, f0, nbins, delay_rel);
-        // Find nearest grid indices
-        const auto idx_a = psr_utils::get_nearest_idx_analytical(
-            a_new, lim_accel, n_accel_init);
-        const auto idx_f =
-            psr_utils::get_nearest_idx_analytical(f_new, lim_freq, n_freq_init);
-        param_indices[i] = (idx_a * n_freq_init) + idx_f;
+        resolve_circular(i, 2);
     }
-
-    // Process circular crackle indices
     for (SizeType const i : idx_circular_crackle) {
-        const auto lo      = i * kLeavesStride;
-        const auto c_t_cur = leaves_tree[lo + 0];
-        const auto j_t_cur = leaves_tree[lo + 4];
-        const auto a_t_cur = leaves_tree[lo + 6];
-        const auto v_t_cur = leaves_tree[lo + 8];
-        const auto f0      = leaves_tree[lo + 12];
-
-        // Circular orbit mask condition
-        const auto omega_orb_sq = -c_t_cur / j_t_cur;
-        const auto omega_orb    = std::sqrt(omega_orb_sq);
-        // Evolve the phase to the new time t_j = t_i + delta_t
-        const auto omega_dt_add = omega_orb * dt_add;
-        const auto cos_odt_add  = std::cos(omega_dt_add);
-        const auto sin_odt_add  = std::sin(omega_dt_add);
-        const auto a_t_add =
-            (a_t_cur * cos_odt_add) + ((j_t_cur / omega_orb) * sin_odt_add);
-        const auto j_t_add =
-            (j_t_cur * cos_odt_add) - ((a_t_cur * omega_orb) * sin_odt_add);
-
-        const auto omega_dt_init = omega_orb * dt_init;
-        const auto cos_odt_init  = std::cos(omega_dt_init);
-        const auto sin_odt_init  = std::sin(omega_dt_init);
-        const auto a_t_init =
-            (a_t_cur * cos_odt_init) + ((j_t_cur / omega_orb) * sin_odt_init);
-
-        const auto a_new = a_t_add;
-        // The added segment's absolute velocity: on the moving grid f0 stays
-        // the seed's, so the leaf's frequency offset lives in its velocity.
-        const auto v_add     = v_t_cur + ((j_t_cur - j_t_add) / omega_orb_sq);
-        const auto delta_d   = (-a_t_add / omega_orb_sq) -
-                               (-a_t_init / omega_orb_sq) +
-                               ((v_t_cur + (j_t_cur / omega_orb_sq)) * dt);
-        const auto f_new     = f0 * (1.0 - (v_add * utils::kInvCval));
-        const auto delay_rel = delta_d * utils::kInvCval;
-
-        // Calculate relative phase
-        phase_shift[i] = psr_utils::get_phase_idx(dt, f0, nbins, delay_rel);
-        // Find nearest grid indices
-        const auto idx_a = psr_utils::get_nearest_idx_analytical(
-            a_new, lim_accel, n_accel_init);
-        const auto idx_f =
-            psr_utils::get_nearest_idx_analytical(f_new, lim_freq, n_freq_init);
-        param_indices[i] = (idx_a * n_freq_init) + idx_f;
+        resolve_circular(i, 0);
     }
 
     // Process taylor indices
@@ -787,26 +562,26 @@ void circ_taylor_transform_batch(std::span<double> leaves_tree,
     constexpr double kCrackleBasis =
         search::leaf_basis_value(search::LeafBasis::kCircularCrackle);
 
-    // Process circular indices
-    for (SizeType const i : idx_circular_snap) {
+    // Circular leaves, with omega^2 from {d4, d2}, or from {d5, d3} for the
+    // crackle form.
+    const auto transform_circular = [&](SizeType i, SizeType hi, double basis) {
         const SizeType lo = i * kLeavesStride;
-        const double d4_i = leaves_tree[lo + 2];
         const double d3_i = leaves_tree[lo + 4];
         const double d2_i = leaves_tree[lo + 6];
         const double d1_i = leaves_tree[lo + 8];
         const double d0_i = leaves_tree[lo + 10];
 
-        const double omega_orb_sq = -d4_i / d2_i;
-        const double omega_orb    = std::sqrt(omega_orb_sq);
+        const double omega_orb_sq =
+            -leaves_tree[lo + hi] / leaves_tree[lo + hi + 4];
+        const double omega_orb = std::sqrt(omega_orb_sq);
         // Evolve the phase to the new time t_j = t_i + delta_t
         const double omega_dt = omega_orb * dt;
         const double cos_odt  = std::cos(omega_dt);
         const double sin_odt  = std::sin(omega_dt);
-        // Pin-down omega using {d4, d2}
-        const double d2_j = (d2_i * cos_odt) + (d3_i * sin_odt / omega_orb);
-        const double d3_j = (d3_i * cos_odt) - (d2_i * sin_odt * omega_orb);
-        const double d4_j = -omega_orb_sq * d2_j;
-        const double d5_j = -omega_orb_sq * d3_j;
+        const double d2_j     = (d2_i * cos_odt) + (d3_i * sin_odt / omega_orb);
+        const double d3_j     = (d3_i * cos_odt) - (d2_i * sin_odt * omega_orb);
+        const double d4_j     = -omega_orb_sq * d2_j;
+        const double d5_j     = -omega_orb_sq * d3_j;
         // Integrate to get {v, d}
         const double v_circ_i = -d3_i / omega_orb_sq;
         const double v_circ_j = -d3_j / omega_orb_sq;
@@ -823,45 +598,13 @@ void circ_taylor_transform_batch(std::span<double> leaves_tree,
         leaves_tree[lo + 6]          = d2_j;
         leaves_tree[lo + 8]          = d1_j;
         leaves_tree[lo + 10]         = d0_j;
-        leaves_tree[lo + kBasisSlot] = kSnapBasis;
+        leaves_tree[lo + kBasisSlot] = basis;
+    };
+    for (SizeType const i : idx_circular_snap) {
+        transform_circular(i, 2, kSnapBasis);
     }
-
-    // Process circular crackle indices
     for (SizeType const i : idx_circular_crackle) {
-        const SizeType lo = i * kLeavesStride;
-        const double d5_i = leaves_tree[lo + 0];
-        const double d3_i = leaves_tree[lo + 4];
-        const double d2_i = leaves_tree[lo + 6];
-        const double d1_i = leaves_tree[lo + 8];
-        const double d0_i = leaves_tree[lo + 10];
-
-        const double omega_orb_sq = -d5_i / d3_i;
-        const double omega_orb    = std::sqrt(omega_orb_sq);
-        const double omega_dt     = omega_orb * dt;
-        const double cos_odt      = std::cos(omega_dt);
-        const double sin_odt      = std::sin(omega_dt);
-        // Pin-down {s, j, a}
-        const double d2_j = (d2_i * cos_odt) + (d3_i * sin_odt / omega_orb);
-        const double d3_j = (d3_i * cos_odt) - (d2_i * sin_odt * omega_orb);
-        const double d4_j = -omega_orb_sq * d2_j;
-        const double d5_j = -omega_orb_sq * d3_j;
-        // Integrate to get {v, d}
-        const double v_circ_i = -d3_i / omega_orb_sq;
-        const double v_circ_j = -d3_j / omega_orb_sq;
-        const double d1_diff  = d1_i - v_circ_i;
-        const double d1_j     = v_circ_j + d1_diff;
-        const double d_circ_j = -d2_j / omega_orb_sq;
-        const double d_circ_i = -d2_i / omega_orb_sq;
-        const double d0_j     = d_circ_j + (d0_i - d_circ_i) + (d1_diff * dt);
-
-        // Write back transformed values
-        leaves_tree[lo + 0]          = d5_j;
-        leaves_tree[lo + 2]          = d4_j;
-        leaves_tree[lo + 4]          = d3_j;
-        leaves_tree[lo + 6]          = d2_j;
-        leaves_tree[lo + 8]          = d1_j;
-        leaves_tree[lo + 10]         = d0_j;
-        leaves_tree[lo + kBasisSlot] = kCrackleBasis;
+        transform_circular(i, 0, kCrackleBasis);
     }
 
     // Process normal indices
@@ -937,167 +680,5 @@ void circ_taylor_transform_batch(std::span<double> leaves_tree,
         leaves_tree[lo + 11] = d_err_i;
     }
 }
-
-// GCC 12 at -O3 reports a false -Wfree-nonheap-object on this function's
-// vectors once it calls the stage observer (the vectors are plain heap
-// allocations, freed by their destructors).
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wfree-nonheap-object"
-#endif
-plans::BranchingForecast
-generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
-                        std::span<const double> dparams,
-                        double tseg_ffa,
-                        SizeType nsegments,
-                        SizeType nbins,
-                        double eta,
-                        SizeType ref_seg,
-                        bool use_conservative_tile,
-                        const BranchingStageFn& on_stage) {
-    constexpr SizeType kParamsExpected = 5;
-    error_check::check_equal(param_arr.size(), kParamsExpected,
-                             "param_arr must have 5 parameters");
-    error_check::check_equal(dparams.size(), kParamsExpected,
-                             "dparams must have 5 parameters");
-    const auto n_params  = dparams.size();
-    const auto& f0_batch = param_arr.back(); // Last array is frequency
-    const auto n_freqs   = f0_batch.size();  // Number of frequency bins
-
-    // Snail Scheme
-    psr_utils::MiddleOutScheme const scheme(nsegments, ref_seg, tseg_ffa);
-    std::vector<double> weights(n_freqs, 1.0);
-    std::vector<double> branching_pattern(nsegments - 1);
-    // The mean follows d4..d1 only: crackle splits only in the hole, a
-    // negligible share of the tree. The workspace bound needs crackle too.
-    // The kernels give every child the refined widths of all five parameters,
-    // crackle included, in the hole or not, and the transform moves widths
-    // independently of the leaf's values. So a leaf's widths depend only on
-    // its frequency and the level, the loop carries them all as the kernels
-    // do, and max_children is exact: a parent with significant jerk and
-    // insignificant snap or accel puts every child in the hole.
-    SizeType max_children = 0;
-
-    // Initialize dparam_cur_batch - each frequency gets the same dparams
-    std::vector<double> dparam_cur_batch(n_freqs * n_params);
-    for (SizeType i = 0; i < n_freqs; ++i) {
-        std::ranges::copy(dparams, dparam_cur_batch.begin() +
-                                       static_cast<IndexType>(i * n_params));
-    }
-    // f = f0(1 - v / C) => dv = -(C/f0) * df
-    for (SizeType i = 0; i < n_freqs; ++i) {
-        dparam_cur_batch[(i * n_params) + n_params - 1] =
-            dparam_cur_batch[(i * n_params) + n_params - 1] *
-            (utils::kCval / f0_batch[i]);
-    }
-
-    std::vector<double> dparam_new_batch(n_freqs * n_params, 0.0);
-    std::vector<double> shift_bins_batch(n_freqs * n_params, 0.0);
-    std::vector<double> dparam_cur_next(n_freqs * n_params, 0.0);
-    std::vector<double> n_branches(n_freqs, 1.0);
-    const auto n_params_d = n_params + 1;
-    std::vector<double> dparam_d_vec(n_freqs * n_params_d, 0.0);
-
-    for (SizeType prune_level = 1; prune_level < nsegments; ++prune_level) {
-        const auto coord_next = scheme.get_coord(prune_level);
-        const auto coord_cur  = scheme.get_current_coord(prune_level);
-        const auto [t0_cur, t_obs_minus_t_ref] = coord_cur;
-
-        // Calculate optimal parameter steps and shift bins
-        psr_utils::poly_taylor_step_d_vec(n_params, t_obs_minus_t_ref, nbins,
-                                          eta, f0_batch, dparam_new_batch, 0);
-        psr_utils::poly_taylor_shift_d_vec(
-            dparam_cur_batch, dparam_new_batch, t_obs_minus_t_ref, nbins,
-            f0_batch, 0, shift_bins_batch, n_freqs, n_params);
-
-        std::ranges::fill(n_branches, 1.0);
-        // Determine branching needs
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            for (SizeType j = 1; j < n_params; ++j) {
-                const auto idx = (i * n_params) + j;
-                if (shift_bins_batch[idx] <
-                    (eta * (1.0 - utils::kBranchShiftRelTol))) {
-                    dparam_cur_next[idx] = dparam_cur_batch[idx];
-                    continue;
-                }
-                const auto ratio =
-                    dparam_cur_batch[idx] / dparam_new_batch[idx];
-                const SizeType num_points = std::max(
-                    1UL,
-                    static_cast<SizeType>(std::ceil(ratio - utils::kFloatEps)));
-                n_branches[i] *= static_cast<double>(num_points);
-                dparam_cur_next[idx] =
-                    dparam_cur_batch[idx] / static_cast<double>(num_points);
-            }
-        }
-        // Worst leaf: hole expansion can copy every child once per crackle
-        // branch, so the bound multiplies the d4..d1 product by the crackle
-        // count. The crackle width is carried for this bound (n_branches leaves
-        // it out); with the conservative tile it also widens the other widths.
-        // We intentionally do not halve n_branches on the first snap split:
-        // validation only removes unphysical snap once |snap| > k * dsnap
-        // (typically ~10 levels after the first split), so halving early
-        // undercounts the tree peak by ~2x on pure noise.
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            const SizeType idx0    = i * n_params;
-            const double sig_cur   = dparam_cur_batch[idx0];
-            const double sig_new   = dparam_new_batch[idx0];
-            SizeType crackle_count = 1;
-            if (shift_bins_batch[idx0] >=
-                    (eta * (1.0 - utils::kBranchShiftRelTol)) &&
-                sig_cur > 0.0 && sig_new > 0.0) {
-                const double ratio = sig_cur / sig_new;
-                crackle_count      = std::max(
-                    SizeType{1},
-                    static_cast<SizeType>(std::ceil(ratio - utils::kFloatEps)));
-            }
-            dparam_cur_next[idx0] =
-                sig_cur / static_cast<double>(crackle_count);
-            const auto product =
-                static_cast<SizeType>(std::llround(n_branches[i]));
-            const auto bound =
-                product > std::numeric_limits<SizeType>::max() / crackle_count
-                    ? std::numeric_limits<SizeType>::max()
-                    : product * crackle_count;
-            max_children = std::max(max_children, bound);
-        }
-
-        // Compute average branching factor and update weights
-        double children = 0.0;
-        double parents  = 0.0;
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            children += weights[i] * n_branches[i];
-            parents += weights[i];
-            weights[i] *= n_branches[i];
-        }
-        branching_pattern[prune_level - 1] = children / parents;
-        if (on_stage) {
-            on_stage(prune_level - 1, weights);
-        }
-
-        // Transform dparams to the next segment
-        const auto delta_t = coord_next.first - coord_cur.first;
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            for (SizeType j = 0; j < n_params; ++j) {
-                dparam_d_vec[(i * n_params_d) + j] =
-                    dparam_cur_next[(i * n_params) + j];
-            }
-        }
-        auto dparam_d_vec_new = core::shift_taylor_errors_batch(
-            dparam_d_vec, delta_t, use_conservative_tile, n_freqs, n_params_d);
-        // Copy back to dparam_cur_batch (excluding last dimension)
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            for (SizeType j = 0; j < n_params; ++j) {
-                dparam_cur_batch[(i * n_params) + j] =
-                    dparam_d_vec_new[(i * n_params_d) + j];
-            }
-        }
-    }
-
-    return {.mean = std::move(branching_pattern), .max_children = max_children};
-}
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 } // namespace loki::core

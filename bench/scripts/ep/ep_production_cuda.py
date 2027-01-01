@@ -20,7 +20,7 @@ because the sweep holds the interpreter.
 
 Usage::
 
-    python bench/scripts/ep_production_cuda.py run --outdir pruning_results/ep_production_cuda
+    python bench/scripts/ep/ep_production_cuda.py run --outdir pruning_results/ep_production_cuda
 """
 
 from __future__ import annotations

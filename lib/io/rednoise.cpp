@@ -454,12 +454,12 @@ void biquad_steady(const Biquad& s, std::span<double> x) {
     }
 }
 
-/// Block values at the samples of block @p b, linear between block centres
-/// (the same arithmetic as interpolate_block() of the CPU kernels).
-void interpolate_variance(const BlockGrid& grid,
-                          std::span<const float> values,
-                          SizeType b,
-                          float* out) noexcept {
+} // namespace
+
+void interpolate_block(const BlockGrid& grid,
+                       std::span<const float> values,
+                       SizeType b,
+                       float* out) noexcept {
     const SizeType i0  = grid.begin(b);
     const SizeType len = grid.end(b) - i0;
     const double cb    = grid.center(b);
@@ -488,8 +488,6 @@ void interpolate_variance(const BlockGrid& grid,
         std::fill(out + j_hi, out + len, values[b]);
     }
 }
-
-} // namespace
 
 void octave_variances_from_level(std::vector<double>& cur,
                                  std::vector<double>& valid,
@@ -1011,7 +1009,7 @@ void subtract_lowpass_block(std::span<float> x,
         }
         z[i] -= static_cast<float>(l);
     }
-    interpolate_variance(grid, var, b, scratch);
+    interpolate_block(grid, var, b, scratch);
     for (SizeType j = 0; j < len; ++j) {
         x[i0 + j] =
             static_cast<float>(std::sqrt(static_cast<double>(scratch[j])) *

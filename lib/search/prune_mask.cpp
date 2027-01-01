@@ -63,11 +63,6 @@ GridMask::GridMask(ParamLimit lim_accel,
     m_bits.assign((n_cells + 63U) / 64U, 0ULL);
 }
 
-float GridMask::get_memory_usage_gib() const noexcept {
-    return static_cast<float>(m_bits.size() * sizeof(uint64_t)) /
-           static_cast<float>(utils::kBytesPerGB);
-}
-
 void GridMask::set_range(SizeType lo, SizeType hi) noexcept {
     // Inclusive [lo, hi]; caller guarantees hi < n_cells.
     const SizeType word_lo = lo >> 6U;
@@ -101,7 +96,6 @@ void GridMask::add_window_single(double f_lo,
         const auto base = ia * m_n_freq;
         set_range(base + if_lo, base + if_hi);
     }
-    ++m_n_windows;
 }
 
 void GridMask::add_window(const algorithms::ParamWindow& window,
@@ -176,15 +170,8 @@ void GridMask::assign(const GridMask& base) {
     m_n_accel   = base.m_n_accel;
     m_n_freq    = base.m_n_freq;
     m_n_set     = base.m_n_set;
-    m_n_windows = base.m_n_windows;
     // Reuses the existing allocation when sizes match.
     m_bits.assign(base.m_bits.begin(), base.m_bits.end());
-}
-
-void GridMask::clear() noexcept {
-    std::ranges::fill(m_bits, 0ULL);
-    m_n_set     = 0;
-    m_n_windows = 0;
 }
 
 SizeType GridMask::filter_resolved(std::span<double> leaves,

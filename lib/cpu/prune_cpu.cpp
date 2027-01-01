@@ -66,7 +66,6 @@ public:
     PruneImpl(memory::EPWorkspaceCPU<FoldType>& workspace,
               search::PulsarSearchConfig cfg,
               std::span<const float> threshold_scheme,
-              SizeType max_sugg,
               SizeType batch_size,
               SizeType branch_max,
               std::string_view poly_basis,
@@ -77,21 +76,16 @@ public:
                                              : cfg.with_ep_default_nsegments()),
           m_ffa_plan(m_cfg),
           m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
-          m_max_sugg(max_sugg),
           m_batch_size(batch_size),
           m_branch_max(branch_max),
           m_poly_basis(poly_basis),
-          m_total_levels(m_threshold_scheme.size()),
           m_rfi(&rfi_config),
           m_mask_base(&mask_base) {
         error_check::check_less_equal(m_cfg.get_nparams(), 5,
                                       "Pruning not supported for nparams > 5.");
-        m_prune_funcs = core::create_prune_dp_functs<FoldType>(
+        m_prune_funcs = std::make_unique<core::PruneDPFuncts<FoldType>>(
             m_poly_basis, m_ffa_plan.get_param_counts().back(),
-            m_ffa_plan.get_dparams_actual().back(),
-            m_ffa_plan.get_nsegments_active(),
-            m_ffa_plan.get_tsegments().back(), m_cfg, m_batch_size,
-            m_branch_max);
+            m_ffa_plan.get_dparams_actual().back(), m_cfg, m_branch_max);
         const auto n_params = m_cfg.get_nparams();
         error_check::check_equal(
             m_mask_base->get_n_accel(),
@@ -251,11 +245,9 @@ private:
     plans::FFAPlan<FoldType> m_ffa_plan;
     const search::detail::LeafReductionSpec* m_reduction{nullptr};
     std::vector<float> m_threshold_scheme;
-    SizeType m_max_sugg;
     SizeType m_batch_size;
     SizeType m_branch_max;
     std::string m_poly_basis;
-    SizeType m_total_levels;
     /// Frequency-cell edges of the seed slices; empty: one slice.
     std::vector<SizeType> m_seed_edges;
     SizeType m_spill_rows{search::detail::slice_spill_rows()};
@@ -1789,137 +1781,13 @@ private:
 template <SupportedFoldType FoldType>
 class EPMultiPassCpuEngine : public detail::EPMultiPassEngine<FoldType> {
 public:
-    // Self-owned workspace constructor
-    EPMultiPassCpuEngine(search::PulsarSearchConfig cfg,
-                         std::span<const float> threshold_scheme,
-                         std::optional<SizeType> n_runs,
-                         std::optional<std::vector<SizeType>> ref_segs,
-                         std::span<const SizeType> ascend_levels,
-                         SizeType max_sugg,
-                         SizeType batch_size,
-                         std::string_view poly_basis,
-                         bool show_progress,
-                         PruneRFIConfig rfi_config)
-        : m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
-                                             : cfg.with_ep_default_nsegments()),
-          m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
-          m_n_runs(n_runs),
-          m_ref_segs(std::move(ref_segs)),
-          m_ascend_levels(ascend_levels.begin(), ascend_levels.end()),
-          m_max_sugg(max_sugg),
-          m_batch_size(batch_size),
-          m_poly_basis(poly_basis),
-          m_show_progress(show_progress),
-          m_rfi_config(std::move(rfi_config)),
-          m_ffa_plan(m_cfg),
-          m_nthreads(m_cfg.get_nthreads()),
-          m_n_workers(
-              detail::compute_ep_n_workers(m_nthreads, m_n_runs, m_ref_segs)) {
-        // Create branching pattern and branch max
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        m_branch_max        = detail::compute_branch_max(forecast.max_children);
-
-        // Allocate workspaces
-        const auto nsegments = m_ffa_plan.get_nsegments_active();
-        setup_rfi_control(nsegments);
-        m_workspace_storage.reserve(m_n_workers);
-        const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
-        if constexpr (std::is_same_v<FoldType, ComplexType>) {
-            for (SizeType i = 0; i < m_n_workers; ++i) {
-                m_workspace_storage.emplace_back(
-                    m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                    m_cfg.get_nparams(), m_cfg.get_nbins_f(), nsegments);
-            }
-        } else {
-            for (SizeType i = 0; i < m_n_workers; ++i) {
-                m_workspace_storage.emplace_back(
-                    m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                    m_cfg.get_nparams(), m_cfg.get_nbins(), nsegments);
-            }
-        }
-        // Validate storage
-        error_check::check_greater_equal(
-            m_workspace_storage.size(), m_n_workers,
-            "EPMultiPass: Allocated workspaces size is less than the number "
-            "of workers.");
-        // Point at our internal storage
-        // INVARIANT: m_workspace_storage must not be modified after
-        // m_workspaces is set. Both move and copy of Impl are deleted to
-        // enforce this.
-        m_workspaces.reserve(m_workspace_storage.size());
-        for (auto& ws : m_workspace_storage) {
-            m_workspaces.push_back(&ws);
-        }
-
-        // Allocate internal FFA resources
-        m_ffa_workspace_storage = memory::FFAWorkspaceCPU<FoldType>(m_ffa_plan);
-        m_ffa_workspace_ptr     = &m_ffa_workspace_storage;
-        m_ffa_fold_storage.resize(m_ffa_plan.get_buffer_size(), FoldType{});
-        m_ffa_fold_span = std::span(m_ffa_fold_storage);
-    }
-
-    // External workspace constructor
+    /// Uses the given workspaces and FFA buffers. Without @p
+    /// external_workspaces or @p external_ffa_workspace (nullptr) the engine
+    /// allocates its own.
     EPMultiPassCpuEngine(
-        std::span<memory::EPWorkspaceCPU<FoldType>* const> external_workspaces,
-        search::PulsarSearchConfig cfg,
-        std::span<const float> threshold_scheme,
-        std::optional<SizeType> n_runs,
-        std::optional<std::vector<SizeType>> ref_segs,
-        std::span<const SizeType> ascend_levels,
-        SizeType max_sugg,
-        SizeType batch_size,
-        std::string_view poly_basis,
-        bool show_progress,
-        PruneRFIConfig rfi_config)
-        : m_workspaces(external_workspaces.begin(), external_workspaces.end()),
-          m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
-                                             : cfg.with_ep_default_nsegments()),
-          m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
-          m_n_runs(n_runs),
-          m_ref_segs(std::move(ref_segs)),
-          m_ascend_levels(ascend_levels.begin(), ascend_levels.end()),
-          m_max_sugg(max_sugg),
-          m_batch_size(batch_size),
-          m_poly_basis(poly_basis),
-          m_show_progress(show_progress),
-          m_rfi_config(std::move(rfi_config)),
-          m_ffa_plan(m_cfg),
-          m_nthreads(m_cfg.get_nthreads()),
-          m_n_workers(
-              detail::compute_ep_n_workers(m_nthreads, m_n_runs, m_ref_segs)) {
-        // Create branching pattern and branch max
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        m_branch_max        = detail::compute_branch_max(forecast.max_children);
-        // Validate workspaces
-        const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
-        const auto nsegments   = m_ffa_plan.get_nsegments_active();
-        setup_rfi_control(nsegments);
-        error_check::check_greater_equal(
-            m_workspaces.size(), m_n_workers,
-            "EPMultiPass: Provided external workspaces is less than the "
-            "number of workers (min(nthreads, runs)).");
-        const SizeType nbins = std::is_same_v<FoldType, ComplexType>
-                                   ? m_cfg.get_nbins_f()
-                                   : m_cfg.get_nbins();
-        for (const auto* ws : m_workspaces) {
-            ws->validate(m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                         m_cfg.get_nparams(), nbins, nsegments);
-        }
-
-        // Allocate internal FFA resources
-        m_ffa_workspace_storage = memory::FFAWorkspaceCPU<FoldType>(m_ffa_plan);
-        m_ffa_workspace_ptr     = &m_ffa_workspace_storage;
-        m_ffa_fold_storage.resize(m_ffa_plan.get_buffer_size(), FoldType{});
-        m_ffa_fold_span = std::span(m_ffa_fold_storage);
-    }
-
-    // Fully external pipeline constructor: external EP workspaces, external
-    // FFA workspace & fold buffer
-    EPMultiPassCpuEngine(
-        std::span<memory::EPWorkspaceCPU<FoldType>* const> external_workspaces,
-        memory::FFAWorkspaceCPU<FoldType>& external_ffa_workspace,
+        std::optional<std::span<memory::EPWorkspaceCPU<FoldType>* const>>
+            external_workspaces,
+        memory::FFAWorkspaceCPU<FoldType>* external_ffa_workspace,
         std::span<FoldType> external_ffa_fold,
         search::PulsarSearchConfig cfg,
         std::span<const float> threshold_scheme,
@@ -1931,8 +1799,7 @@ public:
         std::string_view poly_basis,
         bool show_progress,
         PruneRFIConfig rfi_config)
-        : m_workspaces(external_workspaces.begin(), external_workspaces.end()),
-          m_ffa_workspace_ptr(&external_ffa_workspace),
+        : m_ffa_workspace_ptr(external_ffa_workspace),
           m_ffa_fold_span(external_ffa_fold),
           m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
                                              : cfg.with_ep_default_nsegments()),
@@ -1949,31 +1816,48 @@ public:
           m_nthreads(m_cfg.get_nthreads()),
           m_n_workers(
               detail::compute_ep_n_workers(m_nthreads, m_n_runs, m_ref_segs)) {
-        // Create branching pattern and branch max
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        m_branch_max        = detail::compute_branch_max(forecast.max_children);
-        // Validate workspaces
+        m_branch_max = detail::compute_branch_max(
+            m_ffa_plan.forecast_branching(m_poly_basis).max_children);
         const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
         const auto nsegments   = m_ffa_plan.get_nsegments_active();
+        const SizeType nbins   = std::is_same_v<FoldType, ComplexType>
+                                     ? m_cfg.get_nbins_f()
+                                     : m_cfg.get_nbins();
         setup_rfi_control(nsegments);
-        error_check::check_greater_equal(
-            m_workspaces.size(), m_n_workers,
-            "EPMultiPass: Provided external workspaces is less than the "
-            "number of workers (min(nthreads, runs)).");
-        const SizeType nbins = std::is_same_v<FoldType, ComplexType>
-                                   ? m_cfg.get_nbins_f()
-                                   : m_cfg.get_nbins();
-        for (const auto* ws : m_workspaces) {
-            ws->validate(m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                         m_cfg.get_nparams(), nbins, nsegments);
+        if (external_workspaces.has_value()) {
+            m_workspaces.assign(external_workspaces->begin(),
+                                external_workspaces->end());
+            error_check::check_greater_equal(
+                m_workspaces.size(), m_n_workers,
+                "EPMultiPass: Provided external workspaces is less than the "
+                "number of workers (min(nthreads, runs)).");
+            for (const auto* ws : m_workspaces) {
+                ws->validate(m_batch_size, m_branch_max, m_max_sugg,
+                             ncoords_ffa, m_cfg.get_nparams(), nbins,
+                             nsegments);
+            }
+        } else {
+            // m_workspaces points into the storage, which must not change
+            // afterwards (the engine is neither copied nor moved).
+            m_workspace_storage.reserve(m_n_workers);
+            for (SizeType i = 0; i < m_n_workers; ++i) {
+                m_workspaces.push_back(&m_workspace_storage.emplace_back(
+                    m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
+                    m_cfg.get_nparams(), nbins, nsegments));
+            }
         }
-
-        // Validate external FFA resources
-        m_ffa_workspace_ptr->validate(m_ffa_plan);
-        error_check::check_greater_equal(
-            m_ffa_fold_span.size(), m_ffa_plan.get_buffer_size(),
-            "EPMultiPass: Provided external ffa_fold buffer is too small");
+        if (m_ffa_workspace_ptr != nullptr) {
+            m_ffa_workspace_ptr->validate(m_ffa_plan);
+            error_check::check_greater_equal(
+                m_ffa_fold_span.size(), m_ffa_plan.get_buffer_size(),
+                "EPMultiPass: Provided external ffa_fold buffer is too small");
+        } else {
+            m_ffa_workspace_storage =
+                memory::FFAWorkspaceCPU<FoldType>(m_ffa_plan);
+            m_ffa_workspace_ptr = &m_ffa_workspace_storage;
+            m_ffa_fold_storage.resize(m_ffa_plan.get_buffer_size(), FoldType{});
+            m_ffa_fold_span = std::span(m_ffa_fold_storage);
+        }
     }
 
     ~EPMultiPassCpuEngine() override                             = default;
@@ -2109,7 +1993,6 @@ private:
     int m_nthreads;
     // Workers pruning at the same time: min(nthreads, runs).
     SizeType m_n_workers;
-    std::vector<double> m_branching_pattern;
     SizeType m_branch_max{0};
     // Static pulsar mask on the FFA base grid, shared read-only by all runs
     search::GridMask m_mask_base;
@@ -2159,8 +2042,8 @@ private:
                                  const std::filesystem::path& result_file) {
         auto& ws   = get_thread_workspace(0);
         auto prune = PruneImpl<FoldType>(
-            ws, m_cfg, m_threshold_scheme, m_max_sugg, m_batch_size,
-            m_branch_max, m_poly_basis, m_rfi_config, m_mask_base);
+            ws, m_cfg, m_threshold_scheme, m_batch_size, m_branch_max,
+            m_poly_basis, m_rfi_config, m_mask_base);
         prune.set_leaf_reduction(m_reduction ? &*m_reduction : nullptr);
         prune.set_seed_slices(m_seed_edges);
         prune.set_injection_truth(m_truth ? &*m_truth : nullptr);
@@ -2216,8 +2099,8 @@ private:
                 const auto thread_idx = BS::this_thread::get_index().value();
                 auto& ws              = get_thread_workspace(thread_idx);
                 auto prune            = PruneImpl<FoldType>(
-                    ws, m_cfg, m_threshold_scheme, m_max_sugg, m_batch_size,
-                    m_branch_max, m_poly_basis, m_rfi_config, m_mask_base);
+                    ws, m_cfg, m_threshold_scheme, m_batch_size, m_branch_max,
+                    m_poly_basis, m_rfi_config, m_mask_base);
                 prune.set_leaf_reduction(m_reduction ? &*m_reduction : nullptr);
                 prune.set_seed_slices(m_seed_edges);
                 prune.set_injection_truth(m_truth ? &*m_truth : nullptr);
@@ -2318,9 +2201,9 @@ make_ep_cpu(search::PulsarSearchConfig cfg,
             bool show_progress,
             PruneRFIConfig rfi_config) {
     return std::make_unique<EPMultiPassCpuEngine<FoldType>>(
-        std::move(cfg), threshold_scheme, n_runs, std::move(ref_segs),
-        ascend_levels, max_sugg, batch_size, poly_basis, show_progress,
-        std::move(rfi_config));
+        std::nullopt, nullptr, std::span<FoldType>{}, std::move(cfg),
+        threshold_scheme, n_runs, std::move(ref_segs), ascend_levels, max_sugg,
+        batch_size, poly_basis, show_progress, std::move(rfi_config));
 }
 
 template <SupportedFoldType FoldType>
@@ -2337,9 +2220,9 @@ make_ep_cpu(std::span<memory::EPWorkspaceCPU<FoldType>* const> workspaces,
             bool show_progress,
             PruneRFIConfig rfi_config) {
     return std::make_unique<EPMultiPassCpuEngine<FoldType>>(
-        workspaces, std::move(cfg), threshold_scheme, n_runs,
-        std::move(ref_segs), ascend_levels, max_sugg, batch_size, poly_basis,
-        show_progress, std::move(rfi_config));
+        workspaces, nullptr, std::span<FoldType>{}, std::move(cfg),
+        threshold_scheme, n_runs, std::move(ref_segs), ascend_levels, max_sugg,
+        batch_size, poly_basis, show_progress, std::move(rfi_config));
 }
 
 template <SupportedFoldType FoldType>
@@ -2358,7 +2241,7 @@ make_ep_cpu(std::span<memory::EPWorkspaceCPU<FoldType>* const> workspaces,
             bool show_progress,
             PruneRFIConfig rfi_config) {
     return std::make_unique<EPMultiPassCpuEngine<FoldType>>(
-        workspaces, ffa_workspace, ffa_fold, std::move(cfg), threshold_scheme,
+        workspaces, &ffa_workspace, ffa_fold, std::move(cfg), threshold_scheme,
         n_runs, std::move(ref_segs), ascend_levels, max_sugg, batch_size,
         poly_basis, show_progress, std::move(rfi_config));
 }

@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
@@ -42,9 +43,48 @@ enum class BranchingBasis : std::uint8_t {
 };
 
 /**
- * @brief The branching simulation of generate_bp_poly_taylor,
- * generate_bp_circ_taylor and generate_bp_poly_chebyshev, computed for runs of
- * equal cells instead of cell by cell.
+ * @brief Branching factors of every pruning stage, simulated for a leaf at each
+ * frequency cell.
+ *
+ * @details `mean` is the average over the leaves of all cells. `max_children`
+ * is the largest child count of any parent: every width is carried as the
+ * kernels refine it, and for circular orbits each level's d4..d1 product is
+ * multiplied by the crackle split that hole expansion can apply to every child.
+ * With the conservative tile the carried crackle width also widens the others,
+ * and so the mean.
+ */
+[[nodiscard]] plans::BranchingForecast
+simulate_branching_cells(BranchingBasis basis,
+                         std::span<const double> f0_batch,
+                         std::span<const double> dparams,
+                         double tseg_ffa,
+                         SizeType nsegments,
+                         SizeType nbins,
+                         double eta,
+                         SizeType ref_seg,
+                         bool use_conservative_tile,
+                         const BranchingStageFn& on_stage = {});
+
+/**
+ * @brief Children per stage of one leaf, from the branching kernels: starts at
+ * seed @p isuggest (negative: from the last) and follows the first child.
+ */
+[[nodiscard]] std::vector<double>
+branching_pattern_of_leaf(BranchingBasis basis,
+                          std::span<const SizeType> param_grid_count_init,
+                          std::span<const double> dparams_init,
+                          std::span<const ParamLimit> param_limits,
+                          double tseg_ffa,
+                          SizeType nsegments,
+                          SizeType nbins,
+                          double eta,
+                          SizeType ref_seg,
+                          IndexType isuggest,
+                          bool use_conservative_tile);
+
+/**
+ * @brief simulate_branching_cells(), computed for runs of equal cells instead
+ * of cell by cell.
  *
  * @details Every branching factor is a non-decreasing step function of the
  * cell's frequency, so all cells between two cells of equal factors share

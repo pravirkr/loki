@@ -11,7 +11,6 @@
 #include <string_view>
 
 #include <fmt/format.h>
-#include <omp.h>
 #include <pocketfft_hdronly.h>
 
 #include "loki/common/types.hpp"

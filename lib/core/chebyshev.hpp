@@ -1,11 +1,10 @@
 #pragma once
 
 #include <span>
+#include <utility>
 
-#include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 
-#include "lib/core/branching.hpp"
 #include "lib/utils/workspace_impl.hpp"
 
 namespace loki::core {
@@ -69,30 +68,5 @@ void poly_cheby_to_taylor_batch(std::span<double> leaves_tree,
                                 std::pair<double, double> coord_report,
                                 SizeType n_leaves,
                                 SizeType n_params);
-
-// Generate an approximate branching pattern for the pruning Chebyshev search.
-std::vector<double> generate_bp_poly_chebyshev_approx(
-    std::span<const SizeType> param_grid_count_init,
-    std::span<const double> dparams_init,
-    std::span<const ParamLimit> param_limits,
-    double tseg_ffa,
-    SizeType nsegments,
-    SizeType nbins,
-    double eta,
-    SizeType ref_seg,
-    IndexType isuggest  = 0,
-    SizeType branch_max = 256);
-
-// Generate an exact branching pattern for the pruning Chebyshev search.
-// mean is the weighted average; max_children is the worst frequency.
-plans::BranchingForecast
-generate_bp_poly_chebyshev(std::span<const std::vector<double>> param_arr,
-                           std::span<const double> dparams,
-                           double tseg_ffa,
-                           SizeType nsegments,
-                           SizeType nbins,
-                           double eta,
-                           SizeType ref_seg,
-                           const BranchingStageFn& on_stage = {});
 
 } // namespace loki::core

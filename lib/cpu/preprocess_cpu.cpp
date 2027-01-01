@@ -700,42 +700,6 @@ std::unique_ptr<RobustStages> make_robust_stages_cpu(std::span<float> x,
     return std::make_unique<CpuRobustStages>(x, z, nthreads, exact_whiten);
 }
 
-void interpolate_block(const BlockGrid& grid,
-                       std::span<const float> values,
-                       SizeType b,
-                       float* out) noexcept {
-    const SizeType i0  = grid.begin(b);
-    const SizeType len = grid.end(b) - i0;
-    const double cb    = grid.center(b);
-    const SizeType nb  = grid.nblocks;
-    // Samples left of the centre interpolate with block b - 1, the rest with
-    // block b + 1; outside the first/last centre the end value holds.
-    const auto lerp = [&](SizeType j0, SizeType j1, SizeType lo, SizeType hi) {
-        const double cl = grid.center(lo);
-        const double dc = grid.center(hi) - cl;
-        const auto vl   = static_cast<double>(values[lo]);
-        const double dv = static_cast<double>(values[hi]) - vl;
-        for (SizeType j = j0; j < j1; ++j) {
-            const double t = (static_cast<double>(i0 + j) - cl) / dc;
-            out[j]         = static_cast<float>(vl + (t * dv));
-        }
-    };
-    // First sample with pos >= cb, and first with pos > cb.
-    const auto j_mid = static_cast<SizeType>(std::ceil(cb)) - i0;
-    const auto j_hi  = static_cast<SizeType>(std::floor(cb)) + 1 - i0;
-    if (b > 0) {
-        lerp(0, j_mid, b - 1, b);
-    } else {
-        std::fill(out, out + j_mid, values[b]);
-    }
-    std::fill(out + j_mid, out + j_hi, values[b]);
-    if (b + 1 < nb) {
-        lerp(j_hi, len, b, b + 1);
-    } else {
-        std::fill(out + j_hi, out + len, values[b]);
-    }
-}
-
 namespace {
 
 /// Squared normalised second differences of the valid triples of a level of

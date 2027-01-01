@@ -16,8 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include <omp.h>
-
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -38,50 +36,6 @@ namespace {
 
 // Defined here so it does not interfer with nvcc
 using AlignedFloatVec = std::vector<float, xsimd::aligned_allocator<float>>;
-
-/**
- * @brief Shift two float arrays and add them together.
- *
- *
- * @param data_tail  The tail of the data to shift and add (size: 2 * nbins)
- * @param phase_shift_tail  The phase shift to apply to the tail.
- * @param data_head  The head of the data to shift and add (size: 2 * nbins)
- * @param phase_shift_head  The phase shift to apply to the head.
- * @param out  The output array (size: 2 * nbins)
- * @param nbins  The number of bins in the input/output arrays.
- */
-
-[[maybe_unused]] void shift_add_binary(const float* __restrict__ data_tail,
-                                       float phase_shift_tail,
-                                       const float* __restrict__ data_head,
-                                       float phase_shift_head,
-                                       float* __restrict__ out,
-                                       SizeType nbins) noexcept {
-
-    auto shift_tail = static_cast<SizeType>(phase_shift_tail + 0.5F);
-    if (shift_tail == nbins) {
-        shift_tail = 0;
-    }
-    auto shift_head = static_cast<SizeType>(phase_shift_head + 0.5F);
-    if (shift_head == nbins) {
-        shift_head = 0;
-    }
-    const float* __restrict__ data_tail_e = data_tail;
-    const float* __restrict__ data_tail_v = data_tail + nbins;
-    const float* __restrict__ data_head_e = data_head;
-    const float* __restrict__ data_head_v = data_head + nbins;
-    float* __restrict__ out_e             = out;
-    float* __restrict__ out_v             = out + nbins;
-
-    for (SizeType j = 0; j < nbins; ++j) {
-        const auto idx_tail =
-            (j < shift_tail) ? (j + nbins - shift_tail) : (j - shift_tail);
-        const auto idx_head =
-            (j < shift_head) ? (j + nbins - shift_head) : (j - shift_head);
-        out_e[j] = data_tail_e[idx_tail] + data_head_e[idx_head];
-        out_v[j] = data_tail_v[idx_tail] + data_head_v[idx_head];
-    }
-}
 
 /// out[j] = tail[j] + head[j] for j in [0, len).
 inline void add_run(const float* __restrict__ tail,
@@ -223,59 +177,6 @@ void shift_add_linear_with_buffer_inplace(const float* __restrict__ data_head,
     const SizeType shift = phase_shift_bins(phase_shift, nbins);
     shift_add_channel_inplace(data_head, out, shift, nbins);
     shift_add_channel_inplace(data_head + nbins, out + nbins, shift, nbins);
-}
-
-/**
- * @brief Shift two complex arrays and add them together.
- *
- *
- * @param data_tail  The tail of the data to shift and add (size: 2 * nbins_f)
- * @param phase_shift_tail  The phase shift to apply to the tail.
- * @param data_head  The head of the data to shift and add (size: 2 * nbins_f)
- * @param phase_shift_head  The phase shift to apply to the head.
- * @param out  The output array (size: 2 * nbins_f)
- * @param nbins_f  The number of bins in the input/output arrays (FFT size)
- * @param nbins  The number of original bins in the input/output arrays
- * (time-domain)
- */
-[[maybe_unused]] void
-shift_add_complex_binary(const ComplexType* __restrict__ data_tail,
-                         float phase_shift_tail,
-                         const ComplexType* __restrict__ data_head,
-                         float phase_shift_head,
-                         ComplexType* __restrict__ out,
-                         SizeType nbins_f,
-                         SizeType nbins) noexcept {
-
-    const ComplexType* __restrict__ data_tail_e = data_tail;
-    const ComplexType* __restrict__ data_tail_v = data_tail + nbins_f;
-    const ComplexType* __restrict__ data_head_e = data_head;
-    const ComplexType* __restrict__ data_head_v = data_head + nbins_f;
-    ComplexType* __restrict__ out_e             = out;
-    ComplexType* __restrict__ out_v             = out + nbins_f;
-
-    // Precompute phase factor constants
-    const auto phase_factor_tail =
-        -2.0 * std::numbers::pi * phase_shift_tail / static_cast<float>(nbins);
-    const auto phase_factor_head =
-        -2.0 * std::numbers::pi * phase_shift_head / static_cast<float>(nbins);
-
-    // Fast complex exponential: exp(i * theta) = cos(theta) + i *sin(theta)
-    // Expensive sin/cos calls in the loop
-    for (SizeType k = 0; k < nbins_f; ++k) {
-        const auto k_phase_tail = static_cast<float>(k) * phase_factor_tail;
-        const auto k_phase_head = static_cast<float>(k) * phase_factor_head;
-        const ComplexType phase_tail = {
-            static_cast<float>(std::cos(k_phase_tail)),
-            static_cast<float>(std::sin(k_phase_tail))};
-        const ComplexType phase_head = {
-            static_cast<float>(std::cos(k_phase_head)),
-            static_cast<float>(std::sin(k_phase_head))};
-        out_e[k] =
-            (data_tail_e[k] * phase_tail) + (data_head_e[k] * phase_head);
-        out_v[k] =
-            (data_tail_v[k] * phase_tail) + (data_head_v[k] * phase_head);
-    }
 }
 
 using MergeBatch = xsimd::batch<ComplexType>;
@@ -1749,8 +1650,6 @@ void brute_gemm_rows(const std::array<const float*, NS>& x,
         brute_gemm_block<NS, kMaxNV>(x, table, segment_len, row_len, c0, out,
                                      accumulate);
     switch ((row_len - c0) / kW) {
-    case 0:
-        break;
     case 1:
         brute_gemm_block<NS, 1>(x, table, segment_len, row_len, c0, out,
                                 accumulate);
@@ -1767,17 +1666,7 @@ void brute_gemm_rows(const std::array<const float*, NS>& x,
         brute_gemm_block<NS, 4>(x, table, segment_len, row_len, c0, out,
                                 accumulate);
         break;
-    case 5:
-        brute_gemm_block<NS, 5>(x, table, segment_len, row_len, c0, out,
-                                accumulate);
-        break;
-    case 6:
-        brute_gemm_block<NS, 6>(x, table, segment_len, row_len, c0, out,
-                                accumulate);
-        break;
-    default:
-        brute_gemm_block<NS, 7>(x, table, segment_len, row_len, c0, out,
-                                accumulate);
+    default: // none left: the loop above leaves fewer than kMaxNV <= 5
         break;
     }
 }
@@ -3522,8 +3411,6 @@ cone_band_working_floats(const coord::FFACoordFreq* const* coords_levels,
     }
     return floats;
 }
-
-SizeType phase_step_bytes() noexcept { return sizeof(PhaseStep); }
 
 SizeType
 cone_band_tile_step_bytes(const coord::FFACoordFreq* const* coords_levels,

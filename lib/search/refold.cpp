@@ -10,8 +10,6 @@
 #include <string>
 #include <vector>
 
-#include <omp.h>
-
 #include "loki/algorithms/fold.hpp"
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"

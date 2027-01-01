@@ -7,7 +7,6 @@
 #include <memory>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include <cuda/std/span>
 #include <cuda_runtime.h>
@@ -487,28 +486,6 @@ bool GpuFFTManager::has_prepared(SizeType n_real) const noexcept {
 
 SizeType GpuFFTManager::n_cached_plans() const noexcept {
     return m_impl->m_prepared.size();
-}
-
-SizeType GpuFFTManager::table_bytes() const noexcept {
-    SizeType bytes = 0;
-    for (const auto& [n, t] : m_impl->m_tables) {
-        bytes += t.size() * sizeof(ComplexTypeCUDA);
-    }
-    return bytes;
-}
-
-void rfft_batch_cuda(cuda::std::span<const float> real_input,
-                     cuda::std::span<ComplexTypeCUDA> complex_output,
-                     SizeType batch_size,
-                     SizeType n_real,
-                     cudaStream_t stream,
-                     int device_id) {
-    GpuFFTManager manager(device_id);
-    const cuda_utils::DrainOnUnwind drain(stream);
-    manager.rfft_batch(real_input, complex_output, batch_size, n_real, stream);
-    // The temporary table must outlive the transform.
-    cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                "rfft_batch_cuda: synchronize failed");
 }
 
 void irfft_batch_cuda(cuda::std::span<const ComplexTypeCUDA> complex_input,

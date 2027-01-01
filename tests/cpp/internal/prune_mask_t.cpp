@@ -87,7 +87,6 @@ TEST_CASE("GridMask: construction and empty state", "[prune_mask]") {
     REQUIRE(mask.empty());
     REQUIRE(mask.count() == 0);
     REQUIRE(mask.get_n_cells() == kNAccel * kNFreq);
-    REQUIRE(mask.get_n_windows() == 0);
     for (SizeType i = 0; i < mask.get_n_cells(); i += 97) {
         REQUIRE_FALSE(mask.is_masked(i));
     }
@@ -102,7 +101,6 @@ TEST_CASE("GridMask: frequency-only window masks all accelerations",
     const ParamWindow w{.f_lo = 150.0, .f_hi = 150.5};
     mask.add_window(w);
     REQUIRE_FALSE(mask.empty());
-    REQUIRE(mask.get_n_windows() == 1);
     const std::vector<ParamWindow> windows{w};
     REQUIRE(mask.count() == brute_count(windows));
     // Every accel row has the same masked frequency cells
@@ -164,7 +162,6 @@ TEST_CASE("GridMask: harmonics expand the window", "[prune_mask]") {
         ParamWindow{.f_lo = 120.0, .f_hi = 122.0, .a_lo = -10.0, .a_hi = 10.0},
         ParamWindow{.f_lo = 180.0, .f_hi = 183.0, .a_lo = -10.0, .a_hi = 10.0},
     };
-    REQUIRE(mask.get_n_windows() == 2);
     REQUIRE(mask.count() == brute_count(expected));
     for (SizeType ia = 0; ia < kNAccel; ++ia) {
         for (SizeType ifreq = 0; ifreq < kNFreq; ++ifreq) {

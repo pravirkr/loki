@@ -97,21 +97,11 @@ public:
     [[nodiscard]] bool has_prepared(SizeType n_real) const noexcept;
     /// Number of prepared lengths.
     [[nodiscard]] SizeType n_cached_plans() const noexcept;
-    /// Device bytes of the cached tables.
-    [[nodiscard]] SizeType table_bytes() const noexcept;
 
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
-
-/// Batched R2C through a temporary GpuFFTManager on @p device_id.
-void rfft_batch_cuda(cuda::std::span<const float> real_input,
-                     cuda::std::span<ComplexTypeCUDA> complex_output,
-                     SizeType batch_size,
-                     SizeType n_real,
-                     cudaStream_t stream = nullptr,
-                     int device_id       = 0);
 
 /// Batched C2R (normalized by 1/n_real) through a temporary GpuFFTManager.
 void irfft_batch_cuda(cuda::std::span<const ComplexTypeCUDA> complex_input,

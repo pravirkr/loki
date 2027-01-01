@@ -14,7 +14,6 @@
 #include <vector>
 
 #include <fmt/format.h>
-#include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include "loki/common/types.hpp"

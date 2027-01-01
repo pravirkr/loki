@@ -10,6 +10,7 @@
 #include "loki/common/types.hpp"
 #include "loki/search/leaf_basis.hpp"
 
+#include "lib/cuda/branch_cuda.cuh"
 #include "lib/cuda/cub_helpers.cuh"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/kernel_utils.cuh"
@@ -168,87 +169,6 @@ kernel_analyze_and_branch_circular(const double* __restrict__ leaves_tree,
     if (shift_d5 >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
         atomicOr(d_reduce_out, utils::kBranchFlagCrackle);
     }
-}
-
-template <uint32_t KThreadsPerBlock>
-__global__ void kernel_materialize_branches_circular(
-    const double* __restrict__ leaves_tree,
-    double* __restrict__ leaves_branch,
-    uint32_t* __restrict__ leaves_origins,
-    uint32_t n_leaves,
-    uint32_t n_leaves_branched,
-    SizeType branch_max,
-    memory::BranchingWorkspaceCUDAView branch_ws) {
-    constexpr uint32_t kParams       = 5;
-    constexpr uint32_t kParamStride  = 2;
-    constexpr uint32_t kLeavesStride = (kParams + 2) * kParamStride;
-
-    // Strategy: Block-Cooperative Search
-    __shared__ uint32_t smem_offsets[KThreadsPerBlock + 2];
-    __shared__ uint32_t base_leaf_idx;
-
-    utils::load_block_cooperative_map_device<KThreadsPerBlock>(
-        smem_offsets, base_leaf_idx, branch_ws.leaf_output_offset, n_leaves);
-
-    const uint32_t tid          = threadIdx.x;
-    const uint32_t branch_ileaf = (blockIdx.x * blockDim.x) + tid;
-
-    if (branch_ileaf >= n_leaves_branched) {
-        return;
-    }
-
-    // Phase 3: SMEM Search
-    const uint32_t search_len =
-        min(KThreadsPerBlock + 1, n_leaves - base_leaf_idx);
-    const uint32_t local_leaf_idx =
-        utils::binary_search_cartesian(smem_offsets, search_len, branch_ileaf);
-
-    // Resolve actual leaf index
-    const uint32_t tree_ileaf        = base_leaf_idx + local_leaf_idx;
-    const uint32_t leaf_start_offset = smem_offsets[local_leaf_idx];
-    const SizeType flat_base = static_cast<SizeType>(tree_ileaf) * kParams;
-
-    const uint32_t n_d3 = branch_ws.scratch_counts[flat_base + 2];
-    const uint32_t n_d2 = branch_ws.scratch_counts[flat_base + 3];
-    const uint32_t n_d1 = branch_ws.scratch_counts[flat_base + 4];
-
-    // Inverse Mapping (Div/Mod)
-    uint32_t rem     = branch_ileaf - leaf_start_offset;
-    const uint32_t e = rem % n_d1;
-    rem /= n_d1; // d1
-    const uint32_t d = rem % n_d2;
-    rem /= n_d2; // d2
-    const uint32_t c = rem % n_d3;
-    rem /= n_d3;            // d3
-    const uint32_t b = rem; // d4 (rem < n_d4 by construction)
-
-    const SizeType bo = static_cast<SizeType>(branch_ileaf) * kLeavesStride;
-    const SizeType lo = static_cast<SizeType>(tree_ileaf) * kLeavesStride;
-
-    // Write d5 as single value (count=1, no branching yet)
-    leaves_branch[bo + 0] =
-        branch_ws.scratch_params[(flat_base + 0) * branch_max];
-    leaves_branch[bo + 1] =
-        branch_ws.scratch_dparams[flat_base + 0]; // d5_sig_cur
-    leaves_branch[bo + 2] =
-        branch_ws.scratch_params[((flat_base + 1) * branch_max) + b];
-    leaves_branch[bo + 3] = branch_ws.scratch_dparams[flat_base + 1];
-    leaves_branch[bo + 4] =
-        branch_ws.scratch_params[((flat_base + 2) * branch_max) + c];
-    leaves_branch[bo + 5] = branch_ws.scratch_dparams[flat_base + 2];
-    leaves_branch[bo + 6] =
-        branch_ws.scratch_params[((flat_base + 3) * branch_max) + d];
-    leaves_branch[bo + 7] = branch_ws.scratch_dparams[flat_base + 3];
-    leaves_branch[bo + 8] =
-        branch_ws.scratch_params[((flat_base + 4) * branch_max) + e];
-    leaves_branch[bo + 9] = branch_ws.scratch_dparams[flat_base + 4];
-
-// copy d0 + f0 + flag (4 doubles) from parent tree
-#pragma unroll
-    for (uint32_t k = 0; k < 4; ++k) {
-        leaves_branch[bo + 10 + k] = leaves_tree[lo + 10 + k];
-    }
-    leaves_origins[branch_ileaf] = tree_ileaf;
 }
 
 // Counts how many more leaves child i becomes when it is split along crackle,
@@ -769,94 +689,33 @@ circ_taylor_branch_batch_cuda(cuda::std::span<const double> leaves_tree,
         return 0;
     }
 
-    // Pack [n_leaves_branched, branch_flags] into the 8-byte d_minmax_out
-    // scratch slot (unused during branch) for a single 8-byte D2H copy.
-    auto* const d_branch_out =
-        reinterpret_cast<uint32_t*>(scratch_ws.d_minmax_out);
-    cuda_utils::check_cuda_call(
-        cudaMemsetAsync(d_branch_out + 1, 0, sizeof(uint32_t), stream),
-        "cudaMemsetAsync failed");
-
-    // ---- Kernel 1: analyze + branch enumeration ----
     constexpr SizeType kThreadsPerBlock = 256;
-    const auto blocks_per_grid =
-        (n_leaves + kThreadsPerBlock - 1) / kThreadsPerBlock;
     const dim3 block_dim(kThreadsPerBlock);
-    const dim3 grid_dim(blocks_per_grid);
-    cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-
-    kernel_analyze_and_branch_circular<<<grid_dim, block_dim, 0, stream>>>(
-        leaves_tree.data(), n_leaves, coord_cur.second,
-        static_cast<double>(nbins), eta, branch_max, branch_ws,
-        d_branch_out + 1);
-    cuda_utils::check_last_cuda_error("Kernel 1 launch failed");
-
-    // compute output size and offsets (leaf_output_offset)
-    const utils::BranchOffsetOutIter offset_out{
-        branch_ws.leaf_output_offset, branch_ws.leaf_branch_count, d_branch_out,
-        0U, static_cast<uint32_t>(n_leaves - 1)};
-    cuda_utils::check_cuda_call(
-        cub::DeviceScan::ExclusiveSum(
-            scratch_ws.cub_temp_storage, scratch_ws.cub_temp_bytes,
-            branch_ws.leaf_branch_count, offset_out, n_leaves, stream),
-        "cub::DeviceScan::ExclusiveSum failed");
-    cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(scratch_ws.h_scalars, d_branch_out,
-                        2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
-        "cudaMemcpyAsync failed");
-    // Unavoidable sync
-    cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                "cudaStreamSynchronize branch kernel failed");
-    const SizeType n_leaves_branched = scratch_ws.h_scalars[0];
-    const uint32_t branch_flags      = scratch_ws.h_scalars[1];
-    // Nothing below writes a child past the workspace: reject the batch here.
-    // The hole expansion appends past n_leaves_branched; its kernel stops at
-    // capacity and the count it returns is checked below.
-    const SizeType capacity = utils::branch_capacity(
-        leaves_branch, leaves_origins, validation_mask, kLeavesStride);
-    utils::check_branch_fits(branch_flags, n_leaves_branched, capacity,
-                             branch_max);
-    const bool has_crackle = (branch_flags & utils::kBranchFlagCrackle) != 0U;
-    if (n_leaves_branched == 0) {
+    const auto analyze = [&](uint32_t* branch_flags) {
+        const dim3 grid_dim((n_leaves + kThreadsPerBlock - 1) /
+                            kThreadsPerBlock);
+        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
+        kernel_analyze_and_branch_circular<<<grid_dim, block_dim, 0, stream>>>(
+            leaves_tree.data(), n_leaves, coord_cur.second,
+            static_cast<double>(nbins), eta, branch_max, branch_ws,
+            branch_flags);
+    };
+    // Crackle keeps one value here; a hole splits along it below.
+    const SizeType n_leaves_branched = detail::branch_batch_cuda<5, 1>(
+        leaves_tree, leaves_branch, leaves_origins, validation_mask, branch_max,
+        n_leaves, branch_ws, scratch_ws, stream, analyze);
+    if (n_leaves_branched == 0 ||
+        (scratch_ws.h_scalars[1] & utils::kBranchFlagCrackle) == 0U) {
         return n_leaves_branched;
     }
-
-    if (n_leaves_branched == n_leaves && !has_crackle) {
-        // FAST PATH: no branching. Copy, identity origins, all valid.
-        const dim3 grid_copy(
-            (std::max<SizeType>(n_leaves * kLeavesStride / 4, n_leaves) +
-             kThreadsPerBlock - 1) /
-            kThreadsPerBlock);
-        cuda_utils::check_kernel_launch_params(grid_copy, block_dim);
-        utils::kernel_copy_unbranched<double>
-            <<<grid_copy, block_dim, 0, stream>>>(
-                leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
-                validation_mask.data(), static_cast<uint32_t>(n_leaves),
-                static_cast<uint32_t>(kLeavesStride));
-        cuda_utils::check_last_cuda_error("kernel_copy_unbranched failed");
-        return n_leaves_branched;
-    }
-
-    // ---- Kernel 2: materialize ----
-    const auto blocks_per_grid_out =
-        (n_leaves_branched + kThreadsPerBlock - 1) / kThreadsPerBlock;
-    const dim3 grid_dim_out(blocks_per_grid_out);
-    cuda_utils::check_kernel_launch_params(grid_dim_out, block_dim);
-    kernel_materialize_branches_circular<kThreadsPerBlock>
-        <<<grid_dim_out, block_dim, 0, stream>>>(
-            leaves_tree.data(), leaves_branch.data(), leaves_origins.data(),
-            n_leaves, n_leaves_branched, branch_max, branch_ws);
-    cuda_utils::check_last_cuda_error("Kernel 2 launch failed");
 
     // ---- Kernel 3: expand crackle holes ----
-    if (!has_crackle) {
-        // Set validation mask for produced outputs
-        cuda_utils::check_cuda_call(
-            cudaMemsetAsync(validation_mask.data(), 1,
-                            n_leaves_branched * sizeof(uint8_t), stream),
-            "cudaMemsetAsync failed");
-        return n_leaves_branched;
-    }
+    // It appends past n_leaves_branched, stops at capacity, and the count it
+    // returns is checked below.
+    const SizeType capacity = utils::branch_capacity(
+        leaves_branch, leaves_origins, validation_mask, kLeavesStride);
+    const dim3 grid_dim_out((n_leaves_branched + kThreadsPerBlock - 1) /
+                            kThreadsPerBlock);
     // The parameter grids are used up by kernel 2: their buffer holds the
     // counts of the new leaves, then the offsets.
     auto* const extra_counts =

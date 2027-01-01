@@ -92,21 +92,9 @@ dispatch_branching(std::string_view poly_basis,
             on_stage(s, edges, leaves);
         };
     }
-    switch (basis) {
-    case core::BranchingBasis::kCircTaylor:
-        return core::generate_bp_circ_taylor(param_arr, dparams, tseg_ffa,
-                                             n_segs_active, nbins, eta, ref_seg,
-                                             use_conservative_tile, on_cells);
-    case core::BranchingBasis::kPolyChebyshev:
-        return core::generate_bp_poly_chebyshev(param_arr, dparams, tseg_ffa,
-                                                n_segs_active, nbins, eta,
-                                                ref_seg, on_cells);
-    case core::BranchingBasis::kPolyTaylor:
-        break;
-    }
-    return core::generate_bp_poly_taylor(param_arr, dparams, tseg_ffa,
-                                         n_segs_active, nbins, eta, ref_seg,
-                                         use_conservative_tile, on_cells);
+    return core::simulate_branching_cells(
+        basis, param_arr.back(), dparams, tseg_ffa, n_segs_active, nbins, eta,
+        ref_seg, use_conservative_tile, on_cells);
 }
 
 } // namespace
@@ -311,28 +299,24 @@ struct FFAPlanBase::Impl {
     get_branching_pattern_approx(std::string_view poly_basis,
                                  SizeType ref_seg,
                                  IndexType isuggest) const {
-        const SizeType n_segs_active = get_nsegments_active();
-        if (poly_basis == "taylor") {
-            return core::generate_bp_poly_taylor_approx(
-                param_counts[n_levels - 1], dparams_act[n_levels - 1],
-                m_cfg.get_param_limits(), m_cfg.get_tseg_ffa(), n_segs_active,
-                m_cfg.get_nbins(), m_cfg.get_eta(), ref_seg, isuggest,
-                m_conservative_tile);
+        const bool chebyshev = poly_basis == "chebyshev";
+        if (chebyshev && m_conservative_tile) {
+            throw std::invalid_argument(
+                "Conservative tile is not supported for chebyshev "
+                "branching pattern generation");
         }
-        if (poly_basis == "chebyshev") {
-            if (m_conservative_tile) {
-                throw std::invalid_argument(
-                    "Conservative tile is not supported for chebyshev "
-                    "branching pattern generation");
-            }
-            return core::generate_bp_poly_chebyshev_approx(
-                param_counts[n_levels - 1], dparams_act[n_levels - 1],
-                m_cfg.get_param_limits(), m_cfg.get_tseg_ffa(), n_segs_active,
-                m_cfg.get_nbins(), m_cfg.get_eta(), ref_seg, isuggest);
+        if (!chebyshev && poly_basis != "taylor") {
+            throw std::invalid_argument(fmt::format(
+                "Invalid poly_basis ({}) for branching pattern generation",
+                poly_basis));
         }
-        throw std::invalid_argument(fmt::format(
-            "Invalid poly_basis ({}) for branching pattern generation",
-            poly_basis));
+        return core::branching_pattern_of_leaf(
+            chebyshev ? core::BranchingBasis::kPolyChebyshev
+                      : core::BranchingBasis::kPolyTaylor,
+            param_counts[n_levels - 1], dparams_act[n_levels - 1],
+            m_cfg.get_param_limits(), m_cfg.get_tseg_ffa(),
+            get_nsegments_active(), m_cfg.get_nbins(), m_cfg.get_eta(), ref_seg,
+            isuggest, m_conservative_tile);
     }
 
     std::vector<double> get_branching_pattern(std::string_view poly_basis,

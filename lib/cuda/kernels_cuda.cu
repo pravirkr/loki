@@ -7,10 +7,8 @@
 #include <stdexcept>
 #include <vector>
 
-#include <cuda/std/span>
 #include <cuda_runtime.h>
 #include <fmt/format.h>
-#include <thrust/device_vector.h>
 
 #include "loki/common/types.hpp"
 

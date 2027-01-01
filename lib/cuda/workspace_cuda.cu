@@ -403,11 +403,6 @@ SizeType BranchingWorkspaceCUDA::get_memory_usage_bytes() const noexcept {
            (leaf_output_offset.size() * sizeof(uint32_t));
 }
 
-float BranchingWorkspaceCUDA::get_memory_usage_gib() const noexcept {
-    return static_cast<float>(get_memory_usage_bytes()) /
-           static_cast<float>(utils::kBytesPerGB);
-}
-
 void BranchingWorkspaceCUDA::validate(SizeType batch_size,
                                       SizeType branch_max,
                                       SizeType nparams) const {
@@ -651,11 +646,6 @@ SizeType CUBScratchArena::get_memory_usage_bytes() const noexcept {
     return cub_temp_bytes + sizeof(uint32_t) + sizeof(MinMaxFloat);
 }
 
-float CUBScratchArena::get_memory_usage_gib() const noexcept {
-    return static_cast<float>(get_memory_usage_bytes()) /
-           static_cast<float>(utils::kBytesPerGB);
-}
-
 void CUBScratchArena::convert_mask_to_indices(
     cuda::std::span<const uint8_t> validation_mask,
     cuda::std::span<uint32_t> indices,
@@ -722,23 +712,6 @@ EPWorkspaceCUDA<FoldTypeCUDA>::EPWorkspaceCUDA(
     seed_scores_d.resize(ncoords_ffa);
     idx_segments_d.resize(nsegments);
     coord_segments_d.resize(nsegments);
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float EPWorkspaceCUDA<FoldTypeCUDA>::get_seed_memory_usage_gib()
-    const noexcept {
-    const auto bytes = (seed_leaves_d.size() * sizeof(double)) +
-                       (seed_scores_d.size() * sizeof(float));
-    return static_cast<float>(bytes) / static_cast<float>(utils::kBytesPerGB);
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float EPWorkspaceCUDA<FoldTypeCUDA>::get_segment_coords_memory_usage_gib()
-    const noexcept {
-    const auto bytes =
-        (idx_segments_d.size() * sizeof(uint32_t)) +
-        (coord_segments_d.size() * sizeof(cuda::std::pair<double, double>));
-    return static_cast<float>(bytes) / static_cast<float>(utils::kBytesPerGB);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>

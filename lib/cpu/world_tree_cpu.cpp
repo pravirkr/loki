@@ -7,7 +7,6 @@
 #include <limits>
 #include <numeric>
 #include <span>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -298,40 +297,6 @@ void WorldTree<FoldType>::convert_to_physical_indices(
         logical_indices[i] =
             get_circular_index(logical_indices[i], physical_start, m_capacity);
     }
-}
-
-template <SupportedFoldType FoldType>
-std::tuple<std::span<const double>, std::span<const FoldType>, float>
-WorldTree<FoldType>::get_best() const {
-    if (m_size == 0) {
-        return {{}, {}, 0.0F};
-    }
-
-    auto const regions = get_active_regions(std::span<const float>(m_scores));
-    // Find max iterator in first region
-    auto const it1        = std::ranges::max_element(regions.first);
-    float max_score       = *it1;
-    SizeType best_offset  = std::distance(regions.first.begin(), it1);
-    SizeType absolute_idx = get_current_start_idx() + best_offset;
-
-    // Check second region if it exists
-    if (!regions.second.empty()) {
-        auto const it2 = std::ranges::max_element(regions.second);
-        if (*it2 > max_score) {
-            max_score    = *it2;
-            best_offset  = std::distance(regions.second.begin(), it2);
-            absolute_idx = best_offset; // Second region starts at 0
-        }
-    }
-    return {
-        std::span{m_leaves.data() + (absolute_idx * m_leaves_stride),
-                  m_leaves_stride},
-        std::span{
-            m_folds.data() + (absolute_idx * m_folds_stride),
-            m_folds_stride,
-        },
-        max_score,
-    };
 }
 
 template <SupportedFoldType FoldType> bool WorldTree<FoldType>::drop_best() {

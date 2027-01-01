@@ -165,8 +165,6 @@ public:
     Impl(Impl&&)                 = delete;
     Impl& operator=(Impl&&)      = delete;
 
-    [[nodiscard]] SizeType size() const noexcept { return m_n; }
-
     void rfft(const float* x_d, ComplexTypeCUDA* spec_d) {
         const cuda_utils::CudaSetDeviceGuard guard(m_device);
         // Out of place, R2C leaves its input unchanged.
@@ -229,8 +227,6 @@ SizeType LongRealFFT::workspace_bytes(SizeType n) {
     Plan plan;
     return std::max(plan.work_size(n, CUFFT_R2C), plan.work_size(n, CUFFT_C2R));
 }
-
-SizeType LongRealFFT::size() const noexcept { return m_impl->size(); }
 
 void LongRealFFT::rfft(const float* x_d, ComplexTypeCUDA* spec_d) {
     m_impl->rfft(x_d, spec_d);

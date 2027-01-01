@@ -1,9 +1,9 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -35,32 +35,32 @@ struct FFATimerStatsPacked {
     float io{};
 };
 
-class FFATimerStats {
+/// Seconds spent per named stage.
+class NamedTimers {
 public:
-    FFATimerStats();
-    [[nodiscard]] float& operator[](const std::string& key);
-    [[nodiscard]] const float& operator[](const std::string& key) const;
-    [[nodiscard]] const float& at(const std::string& key) const;
-    [[nodiscard]] float& at(const std::string& key);
-    [[nodiscard]] bool contains(const std::string& key) const;
-    [[nodiscard]] auto begin() const;
-    [[nodiscard]] auto end() const;
-    [[nodiscard]] auto begin();
-    [[nodiscard]] auto end();
+    NamedTimers(std::initializer_list<const char*> names);
+    [[nodiscard]] float& operator[](const std::string& key) {
+        return m_timers[key];
+    }
+    [[nodiscard]] const float& operator[](const std::string& key) const {
+        return m_timers.at(key);
+    }
     [[nodiscard]] float total() const;
-    void reset();
-    // Accumulation operator
-    FFATimerStats& operator+=(const FFATimerStats& other);
+    /// Names and times, the longest first.
+    [[nodiscard]] std::vector<std::pair<std::string, float>> sorted() const;
+    /// The total and the shares of the four longest timers, on one line.
     [[nodiscard]] std::string get_concise_timer_summary() const;
+    void reset();
+    NamedTimers& operator+=(const NamedTimers& other);
 
 private:
-    static constexpr std::array kTimerNames = {
-        "brutefold",
-        "ffa",
-        "score",
-        "io",
-    };
     std::map<std::string, float> m_timers;
+};
+
+/// Times of the stages of an FFA search.
+class FFATimerStats : public NamedTimers {
+public:
+    FFATimerStats() : NamedTimers({"brutefold", "ffa", "score", "io"}) {}
 };
 
 class FFAStatsCollection {
@@ -68,10 +68,6 @@ public:
     FFAStatsCollection() = default;
 
     void update_stats(const FFATimerStats& timers, float flops = 0.0F);
-    // Direct access to accumulated timers
-    [[nodiscard]] const FFATimerStats& get_timers() const {
-        return m_accumulated_timers;
-    }
     [[nodiscard]] float get_flops() const { return m_accumulated_flops; }
     [[nodiscard]] std::string get_concise_timer_summary() const;
     [[nodiscard]] std::vector<FFATimerStatsPacked> get_packed_data() const;
@@ -102,7 +98,6 @@ struct PruneStats {
     [[nodiscard]] double lb_leaves() const noexcept;
     [[nodiscard]] double lb_leaves_phys() const noexcept;
     [[nodiscard]] double branch_frac() const noexcept;
-    [[nodiscard]] double phys_frac() const noexcept;
     [[nodiscard]] double surv_frac() const noexcept;
     [[nodiscard]] std::string get_summary() const;
 };
@@ -128,30 +123,11 @@ struct PruneTimerStatsPacked {
     float rfi{};
 };
 
-class PruneTimerStats {
+class PruneTimerStats : public NamedTimers {
 public:
-    PruneTimerStats();
-    [[nodiscard]] float& operator[](const std::string& key);
-    [[nodiscard]] const float& operator[](const std::string& key) const;
-    [[nodiscard]] const float& at(const std::string& key) const;
-    [[nodiscard]] float& at(const std::string& key);
-    [[nodiscard]] bool contains(const std::string& key) const;
-    [[nodiscard]] auto begin() const;
-    [[nodiscard]] auto end() const;
-    [[nodiscard]] auto begin();
-    [[nodiscard]] auto end();
-    [[nodiscard]] float total() const;
-    void reset();
-    // Accumulation operator
-    PruneTimerStats& operator+=(const PruneTimerStats& other);
-
-private:
-    static constexpr std::array kTimerNames = {
-        "branch",    "validate",  "resolve",   "shift_add", "score",
-        "threshold", "transform", "batch_add", "rfi",
-    };
-
-    std::map<std::string, float> m_timers;
+    PruneTimerStats()
+        : NamedTimers({"branch", "validate", "resolve", "shift_add", "score",
+                       "threshold", "transform", "batch_add", "rfi"}) {}
 };
 
 // Iteration stats for pruning
@@ -208,10 +184,6 @@ public:
      * would have, as long as the slices are exact (see SeedSlice).
      */
     void merge_slice(const PruneStatsCollection& other);
-    // Direct access to accumulated timers
-    [[nodiscard]] const PruneTimerStats& get_timers() const {
-        return m_accumulated_timers;
-    }
     [[nodiscard]] SizeType get_nstages() const;
     [[nodiscard]] std::optional<PruneStats> get_stats(SizeType level) const;
     [[nodiscard]] std::string get_all_summaries() const;
@@ -310,9 +282,6 @@ private:
     std::vector<SizeType> m_seg_idx;
     std::vector<double> m_t_ref;
 };
-
-using HarvestBufferFloat   = HarvestBuffer<float>;
-using HarvestBufferComplex = HarvestBuffer<ComplexType>;
 
 /// Metadata written once at the start of an FFA frequency-sweep result file.
 struct FFAResultMetadata {
@@ -511,33 +480,5 @@ private:
 void merge_prune_result_files(const std::filesystem::path& results_dir,
                               const std::filesystem::path& log_file,
                               const std::filesystem::path& result_file);
-
-/**
- * @brief Thread-safe timing statistics collector for parallel code.
- *
- * Designed for OpenMP parallel regions. Each thread maintains its own
- * timing data, which is then reduced/aggregated after the parallel region.
- *
- */
-class TimerStats {
-public:
-    using TimerMap = std::map<std::string, float>;
-
-    TimerStats() = default;
-    explicit TimerStats(SizeType num_threads);
-    // Returns thread-local timer map.
-    [[nodiscard]] TimerMap& get_thread_local();
-    // Aggregates timing data across all threads.
-    [[nodiscard]] TimerMap aggregate() const;
-    // Resets all timing data.
-    void reset();
-    // Merges timing data from another TimerStats instance.
-    void merge(const TimerStats& other);
-    [[nodiscard]] std::string summary(float total_time = 0.0F) const;
-
-private:
-    static constexpr std::array kTimerNames = {"random", "add_score"};
-    std::vector<TimerMap> m_thread_timers;
-};
 
 } // namespace loki::search

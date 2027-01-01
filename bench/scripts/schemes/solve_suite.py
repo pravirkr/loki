@@ -14,7 +14,7 @@ The judged cost C, its scatter over seeds and the cost per detection
 L = C / Pd are printed per case (geometric means over seeds); compare
 backends with --backend.
 
-    PYTHONPATH=src python solve_suite.py --backend cuda
+    PYTHONPATH=src python bench/scripts/schemes/solve_suite.py --backend cuda
 """
 
 from __future__ import annotations
@@ -100,7 +100,7 @@ def judge(case, thresholds, backend, nthreads):
     help="'pin' (Pd = min_pd) or 'free' (L = C / Pd).",
 )
 @click.option("--seeds", default=8)
-@click.option("--nthreads", default=16)
+@click.option("--nthreads", default=8, help="CPU backend only")
 @click.option(
     "--cases",
     default="all",
@@ -145,13 +145,18 @@ def main(backend, pd_policy, seeds, nthreads, cases, out):
             "pd_max_judged": max(pds) if pds else None,
             "C_geomean": float(np.exp(np.mean(np.log(cs)))) if cs else None,
             "C_cv": float(np.std(np.log(cs))) if cs else None,
-            "max_claim_error": max(abs(c - p) / p for c, p in zip(claims, pds))
+            "max_claim_error": max(
+                abs(c - p) / p if p > 0 else float("inf") for c, p in zip(claims, pds)
+            )
             if pds
             else None,
             "L_geomean": geo,
             "t_median_s": statistics.median(times),
         }
         rows.append(row)
+        if not pds:
+            click.echo(f"FAIL {fam:6s} snr={snr:<5} pd={pd_min:<5} no schedule")
+            continue
         click.echo(
             f"{'ok  ' if ok else 'FAIL'} {fam:6s} snr={snr:<5} pd={pd_min:<5} "
             f"pd judged min/med/max={row['pd_min_judged']:.3f}/{row['pd_median_judged']:.3f}/"

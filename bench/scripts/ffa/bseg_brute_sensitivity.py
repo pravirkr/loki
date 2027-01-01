@@ -17,8 +17,8 @@ merge times are read from the ``FFA Chunk detail`` log line.
 
 Usage::
 
-    python bseg_brute_sensitivity.py --app build/applications/loki \\
-        --workdir /tmp/loki_bseg_sens --nsamps 2097152 --cases 6 \\
+    python bench/scripts/ffa/bseg_brute_sensitivity.py \\
+        --app build/applications/loki --nsamps 2097152 --cases 6 \\
         --bsegs legacy cost 128 256 512 1024 2048 4096 8192 --json out.json
 
 Add ``--acc 50`` for an accelerated search (acc +-acc m/s^2). Output: one
@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import re
 import subprocess
@@ -40,6 +41,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 from workloads import set_key
+
+WORK = Path(os.environ.get("LOKI_BENCH_WORK", "."))
 
 CHUNK_RE = re.compile(
     r"FFA Chunk detail: nbins=(?P<nbins>\d+) bseg_brute=(?P<bseg>\d+) "
@@ -150,7 +153,7 @@ def run_search(
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--app", required=True)
-    ap.add_argument("--workdir", default="/tmp/loki_bseg_sens")
+    ap.add_argument("--workdir", default=WORK / "bseg_sens")
     ap.add_argument("--nsamps", type=int, default=2**21)
     ap.add_argument("--tsamp", type=float, default=6.4e-5)
     ap.add_argument(

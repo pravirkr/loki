@@ -76,7 +76,7 @@ load_leaf_harmonics(LeafHarmonics (&h)[kMaxIter],
  * leaf's harmonics (ep_shift_add_harmonic, also stored to folds_out) into
  * shared half spectra, run the inverse DFT on chip (direct or Bluestein, as
  * kernel_final_score_c2c) and write the real profile rows. Then the rows are
- * scored with the thread or warp scorer of score_and_filter_max_cuda_d, or
+ * scored with the thread or warp scorer of snr_boxcar_3d_max_cuda_d, or
  * (kKadane) with the Kadane scorer: every e row, then every v row, so that the
  * lanes of a warp, on different leaves, read different banks.
  */
@@ -524,7 +524,7 @@ void launch_m(const EPFourierScoreArgs& args,
         launch_cfg<FFT, M, kChirp, kSerial, false, detail::kEPWidthGroup, false,
                    false>(args, kEtaFloor, stream);
     };
-    // Same regime choice as score_and_filter_max_cuda_d.
+    // Same regime choice as snr_boxcar_3d_max_cuda_d.
     constexpr SizeType kThreadRegimeMinProfiles = 1U << 16U;
     if constexpr (kNMax <= 64) {
         if (args.nbins <= 64 && args.n_leaves >= kThreadRegimeMinProfiles) {

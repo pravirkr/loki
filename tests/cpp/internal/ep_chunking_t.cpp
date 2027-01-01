@@ -761,24 +761,14 @@ TEST_CASE("Branching over runs of cells equals the cell-by-cell simulation",
     }
     const auto check = [&](BranchingBasis basis, std::vector<double> dparams,
                            bool conservative) {
-        std::vector<std::vector<double>> grid(dparams.size(), {0.0});
-        grid.back() = freqs;
         std::vector<std::vector<double>> stages;
         const loki::core::BranchingStageFn on_cells =
             [&](SizeType, std::span<const double> w) {
                 stages.emplace_back(w.begin(), w.end());
             };
-        const auto cells =
-            basis == BranchingBasis::kCircTaylor
-                ? loki::core::generate_bp_circ_taylor(grid, dparams, kTseg,
-                                                      kSegments, kNbins, 1.0, 0,
-                                                      conservative, on_cells)
-            : basis == BranchingBasis::kPolyChebyshev
-                ? loki::core::generate_bp_poly_chebyshev(
-                      grid, dparams, kTseg, kSegments, kNbins, 1.0, 0, on_cells)
-                : loki::core::generate_bp_poly_taylor(grid, dparams, kTseg,
-                                                      kSegments, kNbins, 1.0, 0,
-                                                      conservative, on_cells);
+        const auto cells = loki::core::simulate_branching_cells(
+            basis, freqs, dparams, kTseg, kSegments, kNbins, 1.0, 0,
+            conservative, on_cells);
         SizeType n_equal = 0;
         SizeType n_runs  = 0;
         const auto runs  = loki::core::simulate_branching_runs(

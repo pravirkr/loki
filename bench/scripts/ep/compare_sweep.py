@@ -6,6 +6,7 @@ Exit code 0 when equivalent (up to float rounding), 1 otherwise.
 
 from __future__ import annotations
 
+import argparse
 import sys
 
 import h5py
@@ -23,7 +24,8 @@ FLOAT_FIELDS = ("threshold", "score_min", "score_max")
 
 
 def sorted_run(run: h5py.Group) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    params = run["param_sets"][()].reshape(run["param_sets"].shape[0], -1)
+    sets = run["param_sets"][()]
+    params = sets.reshape(len(sets), int(np.prod(sets.shape[1:])))
     scores = run["scores"][()]
     scores_ep = run["scores_ep"][()]
     order = np.lexsort(params.T[::-1])
@@ -80,17 +82,16 @@ def compare(base_file: str, new_file: str, rtol: float) -> bool:
                 print(
                     f"{chunk}/{run_name}: {pb.shape[0]} leaves, "
                     f"params bit-exact={exact}, same order={same_order}, "
-                    f"top score {scb.max():.4f} vs {scn.max():.4f}"
+                    f"top score {scb.max(initial=0.0):.4f} vs {scn.max(initial=0.0):.4f}"
                 )
     print("EQUIVALENT" if ok else "DIFFERENT")
     return ok
 
 
 if __name__ == "__main__":
-    rtol = 1e-5
-    args = sys.argv[1:]
-    if "--rtol" in args:
-        i = args.index("--rtol")
-        rtol = float(args[i + 1])
-        del args[i : i + 2]
-    sys.exit(0 if compare(args[0], args[1], rtol) else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("a")
+    parser.add_argument("b")
+    parser.add_argument("--rtol", type=float, default=1e-5)
+    args = parser.parse_args()
+    sys.exit(0 if compare(args.a, args.b, args.rtol) else 1)
