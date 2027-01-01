@@ -38,7 +38,7 @@ std::unique_ptr<detail::FFAEngine<FoldType>> make_ffa_engine(
     }
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
-        return detail::make_ffa_gpu<FoldType>(cfg, exec.device);
+        return detail::make_ffa_gpu<FoldType>(cfg, exec.device, show_progress);
     }
 #endif
     loki::detail::throw_unavailable("FFA", exec.backend);
@@ -66,7 +66,7 @@ make_ffa_engine(memory::FFAWorkspace<FoldType>& workspace,
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
         return detail::make_ffa_gpu<FoldType>(workspace, fft_manager, cfg,
-                                              exec.device);
+                                              exec.device, show_progress);
     }
 #endif
     loki::detail::throw_unavailable("FFA", exec.backend);
@@ -332,7 +332,8 @@ compute_ffa_scores(std::span<const float> ts_e,
         // Fold and score stay on the device: only the time series goes in
         // and only the scores come back.
         loki::detail::warn_ignored_nthreads(exec, "compute_ffa_scores");
-        return detail::compute_ffa_scores_gpu(ts_e, ts_v, cfg, exec.device);
+        return detail::compute_ffa_scores_gpu(ts_e, ts_v, cfg, exec.device,
+                                              show_progress);
     }
 #endif
     (void)show_progress;

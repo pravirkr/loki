@@ -511,7 +511,8 @@ TEST_CASE("Two fused final levels with parent-bound pruning preserve all hits",
     std::vector<float> rows;
     loki::core::FFASourceSums sources;
     if (GENERATE(false, true)) {
-        sources = {.level  = loki::core::FFAStoredLevel::whole(1, lv.n2),
+        sources = {.rows   = {},
+                   .level  = loki::core::FFAStoredLevel::whole(1, lv.n2),
                    .stride = widths.size() + 4};
         rows.resize(4 * lv.n2 * sources.stride);
         sources.rows = rows;
@@ -593,7 +594,8 @@ TEST_CASE("Two fused final Fourier levels with parent-bound pruning preserve "
     std::vector<float> rows;
     loki::core::FFASourceSums sources;
     if (GENERATE(false, true)) {
-        sources = {.level  = loki::core::FFAStoredLevel::whole(1, lv.n2),
+        sources = {.rows   = {},
+                   .level  = loki::core::FFAStoredLevel::whole(1, lv.n2),
                    .stride = widths.size() + 4};
         rows.resize(4 * lv.n2 * sources.stride);
         sources.rows = rows;

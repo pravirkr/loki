@@ -77,7 +77,7 @@ public:
      * By default the level count is chosen automatically (time-domain,
      * frequency-only FFA only; 0 disables fusion). Mainly useful for tests and
      * benchmarks. Values are clamped to the number of merge levels. Ignored
-     * (fusion stays off) for paths where fusion does not apply.
+     * (fusion stays off) for paths where fusion does not apply, and on CUDA.
      */
     void set_fuse_levels(std::optional<SizeType> fuse_levels) noexcept;
     /// Merge levels fused on the most recent execute() (0 if fusion was off).
@@ -85,10 +85,10 @@ public:
     /// Boxcar time included in the most recent execute_scored(), in seconds.
     [[nodiscard]] float get_last_score_timing() const noexcept;
     /**
-     * @brief Fold and emit thresholded boxcar hits without storing the final
-     * fold.
+     * @brief Fold and emit thresholded boxcar hits, on the CPU without storing
+     * the final fold. CUDA keeps it on the device and scores it there.
      *
-     * Frequency-only searches score each top-level frequency tile while it
+     * CPU: frequency-only searches score each top-level frequency tile while it
      * is still in the cone-band scratch (Fourier tiles are inverse-transformed
      * there). Accel searches merge the last two levels tile by tile into
      * scratch (the final level only when the plan has two levels) and score

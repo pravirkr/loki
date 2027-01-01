@@ -117,8 +117,8 @@ make_ffa_cpu(memory::FFAWorkspaceCPU<FoldType>& workspace,
              bool show_progress);
 
 template <SupportedFoldType FoldType>
-std::unique_ptr<FFAEngine<FoldType>>
-make_ffa_gpu(const search::FFASearchConfig& cfg, int device_id);
+std::unique_ptr<FFAEngine<FoldType>> make_ffa_gpu(
+    const search::FFASearchConfig& cfg, int device_id, bool show_progress);
 
 /// Shares the caller's GPU workspace and FFT manager (both handles must
 /// be GPU handles on @p device_id; the facade checks).
@@ -127,7 +127,8 @@ std::unique_ptr<FFAEngine<FoldType>>
 make_ffa_gpu(memory::FFAWorkspace<FoldType>& workspace,
              math::FFTManager& fft_manager,
              const search::FFASearchConfig& cfg,
-             int device_id);
+             int device_id,
+             bool show_progress);
 
 /// compute_ffa_scores on the GPU: the time series is copied in once, folded
 /// and scored on @p device_id, and only the scores are copied back.
@@ -135,6 +136,7 @@ std::tuple<std::vector<float>, plans::FFAPlan<float>>
 compute_ffa_scores_gpu(std::span<const float> ts_e,
                        std::span<const float> ts_v,
                        const search::FFASearchConfig& cfg,
-                       int device_id);
+                       int device_id,
+                       bool show_progress);
 
 } // namespace loki::algorithms::detail

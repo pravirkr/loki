@@ -53,6 +53,10 @@ public:
     const plans::FFAPlan<HostFoldT>& get_plan() const noexcept;
     [[nodiscard]] plans::FFAPlan<HostFoldT> extract_plan() && noexcept;
 
+    /// Draws a bar over the merge levels of execute(), which then waits for
+    /// the device after every level.
+    void set_show_progress(bool show) noexcept;
+
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,
                  cuda::std::span<DeviceFoldT> fold_d);

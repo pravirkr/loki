@@ -131,6 +131,9 @@ RTX 6000 Ada.
 | CPU direct Fourier brute fold inside the first cone band | Measured 2027-01-01: at most 2-4 % of a sweep at 32-64 bins. |
 | Smaller CPU fold buffers of a frequency-only search by not storing its final level | Measured 2027-01-01: no memory saved. |
 | Reading 8 samples at once in the CUDA brute fold by phase bin | Measured 2027-01-01: 457 against 462 ms at 1024 bins. |
+| A second CUDA time-domain fold, a block per segment in shared memory, at 256 bins | Measured 2027-01-01, 2^25 samples, 0.1-2 Hz: 1.05 s of kernel time against 1.43 s at 256 bins, but the search takes 12 s instead of 7.0 at 1024. Keeping both means two kernels chosen by the number of bins. |
+| `loki refold` on CUDA | Measured 2027-01-01, 2^25 samples, 8 threads: 0.96 s for one target and 9 ms for each further one; the rest is loading and preprocessing the series. |
+| Signals of `loki simulate` and `loki inject` on CUDA | Measured 2027-01-01, 2^25 samples, 8 threads: 0.64 s, of which 0.30 s is the noise, whose random stream is fixed. An injection is followed by a whole search. |
 | CUDA: z-score preprocessing on the device | Measured 2027-01-01, 2^27 samples: 0.37 s on the host (8 threads); the robust method takes 2.0 s on the device |
 | CPU: in the parent bound of Fourier searches, the allowance for shifts between grid points per range of widths instead of one for all | Measured 2027-01-01: 4 % at 256 bins, nothing at 64, for 40 more lines. At 256 bins the sums of the source profiles rule out 6 % of a sample with the single allowance and would rule out 90 % without any |
 | CUDA: one thread per row of V in the totals of the parent bound | 2.5 -> 3.4 s of a 31 s search |

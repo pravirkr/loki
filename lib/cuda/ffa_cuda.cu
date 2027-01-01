@@ -38,6 +38,7 @@
 #include "lib/cuda/workspace_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/nvtx.hpp"
+#include "lib/detail/progress.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/double_boxcar.hpp"
@@ -126,6 +127,10 @@ public:
         return std::move(m_ffa_plan);
     }
 
+    /// Draws a bar over the merge levels of the executions that follow, which
+    /// then wait for the device after every level.
+    void set_show_progress(bool show) noexcept { m_show_progress = show; }
+
     void execute_h(std::span<const float> ts_e,
                    std::span<const float> ts_v,
                    std::span<HostFoldT> fold) {
@@ -170,6 +175,89 @@ public:
         // Synchronize stream before returning to host
         cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
                                     "cudaStreamSynchronize failed");
+    }
+
+    /// Folds on the device and appends the hits to @p hits in score-index
+    /// order. The profiles are scored in batches that fit the score scratch.
+    void execute_scored_h(std::span<const float> ts_e,
+                          std::span<const float> ts_v,
+                          float threshold,
+                          std::span<const SizeType> widths,
+                          std::vector<detection::SnrHit>& hits) {
+        const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
+        error_check::check(!widths.empty(),
+                           "FFA::execute_scored: widths must be non-empty");
+        error_check::check_equal(
+            m_ffa_plan.get_nsegments().back(), SizeType{1},
+            "FFA::execute_scored: the top level must be one segment");
+        const SizeType nprofiles = m_ffa_plan.get_ncoords().back();
+        error_check::check_less_equal(
+            nprofiles * widths.size(), SizeType{UINT32_MAX},
+            "FFA::execute_scored: ncoords * nwidths exceeds the 32-bit "
+            "score index");
+        auto& fold_d = [this]() -> thrust::device_vector<float>& {
+            if constexpr (std::is_same_v<FoldTypeCUDA, float>) {
+                return m_fold_d;
+            } else {
+                return m_fold_d_time;
+            }
+        }();
+        const SizeType buffer_size = std::is_same_v<FoldTypeCUDA, float>
+                                         ? m_ffa_plan.get_buffer_size()
+                                         : m_ffa_plan.get_buffer_size_time();
+        if (fold_d.size() < buffer_size) {
+            fold_d.resize(buffer_size);
+        }
+        execute_h(ts_e, ts_v, cuda_utils::as_span(fold_d, buffer_size));
+
+        timing::SimpleTimer timer;
+        timer.start();
+        cudaStream_t stream    = cudaStreamPerThread;
+        const SizeType nbins   = m_cfg.get_nbins();
+        const SizeType nwidths = widths.size();
+        const SizeType batch   = std::clamp<SizeType>(
+            detail::kGpuScoreScratchCap / nwidths, 1, nprofiles);
+        const std::vector<uint32_t> widths_h(widths.begin(), widths.end());
+        const thrust::device_vector<uint32_t> widths_d(widths_h.begin(),
+                                                       widths_h.end());
+        cuda_utils::DeviceVectorNoInit<float> scores_d(batch * nwidths);
+        cuda_utils::DeviceVectorNoInit<uint32_t> indices_d(batch * nwidths);
+        memory::DeviceCounter counter(m_device_id);
+        const cuda_utils::DrainOnUnwind drain(stream);
+        const auto score_mode = m_cfg.get_score_mode();
+        const float double_c2 =
+            score_mode == detection::ScoreMode::kDoubleBoxcarGlrt
+                ? detection::detail::lookup_double_c2(nbins, widths,
+                                                      /*multi_stage=*/false)
+                : 0.0F;
+        std::vector<float> snr;
+        std::vector<uint32_t> index;
+        for (SizeType begin = 0; begin < nprofiles; begin += batch) {
+            const SizeType count = std::min(batch, nprofiles - begin);
+            const SizeType n     = detection::score_and_filter_cuda_d(
+                cuda_utils::as_span(fold_d, buffer_size)
+                    .subspan(begin * 2 * nbins, count * 2 * nbins),
+                cuda_utils::as_span(widths_d),
+                cuda_utils::as_span(scores_d, count * nwidths),
+                cuda_utils::as_span(indices_d, count * nwidths), threshold,
+                count, nbins, stream, counter, 1.0F, score_mode, double_c2);
+            snr.resize(n);
+            index.resize(n);
+            thrust::copy_n(scores_d.begin(), n, snr.begin());
+            thrust::copy_n(indices_d.begin(), n, index.begin());
+            const SizeType first = hits.size();
+            for (SizeType i = 0; i < n; ++i) {
+                hits.push_back(
+                    {static_cast<uint32_t>(begin * nwidths) + index[i],
+                     snr[i]});
+            }
+            std::ranges::sort(std::span(hits).subspan(first), {},
+                              &detection::SnrHit::score_index);
+        }
+        m_last_score_time = timer.stop();
+    }
+    [[nodiscard]] float get_last_score_time() const noexcept {
+        return m_last_score_time;
     }
 
     void execute_d(cuda::std::span<const float> ts_e_d,
@@ -616,6 +704,9 @@ private:
     thrust::device_vector<DeviceFoldT> m_fold_d;
     thrust::device_vector<float> m_fold_d_time;
 
+    bool m_show_progress{false};
+    float m_last_score_time{0.0F};
+
     // FFA workspace ownership
     memory::FFAWorkspaceCUDA<FoldTypeCUDA> m_workspace_storage;
     // The observer pointer that always points to the active workspace.
@@ -800,7 +891,8 @@ private:
                             DeviceFoldT* current_out_ptr,
                             coord::FFACoordFreqDPtrs coords_base,
                             std::span<const int> groups,
-                            cudaStream_t stream) {
+                            cudaStream_t stream,
+                            progress::ProgressTracker* bar = nullptr) {
         const auto ncoords   = m_ffa_plan.get_ncoords();
         const auto nsegments = m_ffa_plan.get_nsegments();
         const auto offsets   = m_ffa_plan.get_ncoords_offsets();
@@ -855,6 +947,21 @@ private:
                 std::swap(current_in_ptr, current_out_ptr);
             }
             next_level += static_cast<SizeType>(k);
+            if (bar != nullptr) {
+                show_level(*bar, next_level - 1, stream);
+            }
+        }
+    }
+
+    /// Moves the bar to @p level once the device has reached it.
+    void show_level(progress::ProgressTracker& bar,
+                    SizeType level,
+                    cudaStream_t stream) const {
+        if (m_show_progress) {
+            cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                        "FFACudaCore: merge level failed");
+            bar.set_leaves(m_ffa_plan.get_ncoords_lb()[level]);
+            bar.set_progress(level);
         }
     }
 
@@ -911,11 +1018,15 @@ private:
         sweep_brute_fold(ts_e_d, ts_v_d, current_in_ptr, current_out_ptr,
                          stream);
 
+        progress::ProgressTracker bar("Computing FFA", levels - 1,
+                                      m_show_progress,
+                                      progress::ProgressBar::Kind::kFFA);
         // FFA iterations: the sweep's merge kernels (fused frequency-only
         // groups; FP32 phasors for complex folds).
         if (m_is_freq_only) {
             execute_freq_fused(current_in_ptr, current_out_ptr,
-                               ws.coords_freq_d.get_raw_ptrs(), groups, stream);
+                               ws.coords_freq_d.get_raw_ptrs(), groups, stream,
+                               &bar);
         } else {
             auto coords_base = ws.coords_d.get_raw_ptrs();
             for (SizeType i_level = 1; i_level < levels; ++i_level) {
@@ -929,8 +1040,10 @@ private:
                 if (i_level < levels - 1) {
                     std::swap(current_in_ptr, current_out_ptr);
                 }
+                show_level(bar, i_level, stream);
             }
         }
+        bar.mark_as_completed();
     }
 
     // Complex merge level of the sweep path (FP32 phasors, reused across
@@ -1026,6 +1139,10 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 FFACudaCore<FoldTypeCUDA>& FFACudaCore<FoldTypeCUDA>::operator=(
     FFACudaCore<FoldTypeCUDA>&& other) noexcept = default;
 
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void FFACudaCore<FoldTypeCUDA>::set_show_progress(bool show) noexcept {
+    m_impl->set_show_progress(show);
+}
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 auto FFACudaCore<FoldTypeCUDA>::get_plan() const noexcept
     -> const plans::FFAPlan<HostFoldT>& {
@@ -1135,17 +1252,22 @@ class FFACudaEngine : public detail::FFAEngine<FoldType> {
     using DeviceFoldT  = DeviceFoldType<FoldTypeCUDA>;
 
 public:
-    FFACudaEngine(const search::FFASearchConfig& cfg, int device_id)
+    FFACudaEngine(const search::FFASearchConfig& cfg,
+                  int device_id,
+                  bool show_progress)
         : detail::FFAEngine<FoldType>(loki::detail::kGPUBackend),
-          m_impl(cfg, device_id) {}
+          m_impl(cfg, device_id),
+          m_show_progress(show_progress) {}
 
     /// Runs on the caller's device workspace and GPU FFT manager.
     FFACudaEngine(memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
                   math::GpuFFTManager& fft_manager,
                   const search::FFASearchConfig& cfg,
-                  int device_id)
+                  int device_id,
+                  bool show_progress)
         : detail::FFAEngine<FoldType>(loki::detail::kGPUBackend),
-          m_impl(workspace, fft_manager, cfg, device_id) {}
+          m_impl(workspace, fft_manager, cfg, device_id),
+          m_show_progress(show_progress) {}
 
     const plans::FFAPlan<FoldType>& get_plan() const noexcept override {
         return m_impl.get_plan();
@@ -1153,9 +1275,21 @@ public:
     plans::FFAPlan<FoldType> extract_plan() && noexcept override {
         return std::move(m_impl).extract_plan();
     }
+    float get_last_score_timing() const noexcept override {
+        return m_impl.get_last_score_time();
+    }
+    void execute_scored(std::span<const float> ts_e,
+                        std::span<const float> ts_v,
+                        float threshold,
+                        std::span<const SizeType> widths,
+                        std::vector<detection::SnrHit>& hits) override {
+        m_impl.set_show_progress(m_show_progress);
+        m_impl.execute_scored_h(ts_e, ts_v, threshold, widths, hits);
+    }
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,
                  std::span<FoldType> fold) override {
+        m_impl.set_show_progress(m_show_progress);
         m_impl.execute_h(ts_e, ts_v, fold);
     }
     void execute(DeviceSpan<const float> ts_e,
@@ -1167,12 +1301,15 @@ public:
         cuda::std::span<const float> ts_v_span(ts_v.data(), ts_v.size());
         cuda::std::span<DeviceFoldT> fold_span(
             reinterpret_cast<DeviceFoldT*>(fold.data()), fold.size());
+        // Only queued: no progress to show.
+        m_impl.set_show_progress(false);
         m_impl.execute_d(ts_e_span, ts_v_span, fold_span, custream);
     }
     void execute_return_to_time(std::span<const float> ts_e,
                                 std::span<const float> ts_v,
                                 std::span<float> fold) override {
         if constexpr (std::is_same_v<FoldType, ComplexType>) {
+            m_impl.set_show_progress(m_show_progress);
             m_impl.execute_h(ts_e, ts_v, fold);
         } else {
             throw std::logic_error(
@@ -1188,6 +1325,7 @@ public:
             cuda::std::span<const float> ts_e_span(ts_e.data(), ts_e.size());
             cuda::std::span<const float> ts_v_span(ts_v.data(), ts_v.size());
             cuda::std::span<float> fold_span(fold.data(), fold.size());
+            m_impl.set_show_progress(false);
             m_impl.execute_d(ts_e_span, ts_v_span, fold_span, custream);
         } else {
             throw std::logic_error(
@@ -1197,14 +1335,16 @@ public:
 
 private:
     typename FFACudaCore<FoldTypeCUDA>::Impl m_impl;
+    bool m_show_progress;
 };
 
 namespace detail {
 
 template <SupportedFoldType FoldType>
-std::unique_ptr<FFAEngine<FoldType>>
-make_ffa_gpu(const search::FFASearchConfig& cfg, int device_id) {
-    return std::make_unique<FFACudaEngine<FoldType>>(cfg, device_id);
+std::unique_ptr<FFAEngine<FoldType>> make_ffa_gpu(
+    const search::FFASearchConfig& cfg, int device_id, bool show_progress) {
+    return std::make_unique<FFACudaEngine<FoldType>>(cfg, device_id,
+                                                     show_progress);
 }
 
 template <SupportedFoldType FoldType>
@@ -1212,17 +1352,20 @@ std::unique_ptr<FFAEngine<FoldType>>
 make_ffa_gpu(memory::FFAWorkspace<FoldType>& workspace,
              math::FFTManager& fft_manager,
              const search::FFASearchConfig& cfg,
-             int device_id) {
+             int device_id,
+             bool show_progress) {
     return std::make_unique<FFACudaEngine<FoldType>>(
         memory::detail::cuda_workspace(workspace, "FFA"),
-        math::detail::cuda_fft(fft_manager, "FFA"), cfg, device_id);
+        math::detail::cuda_fft(fft_manager, "FFA"), cfg, device_id,
+        show_progress);
 }
 
 std::tuple<std::vector<float>, plans::FFAPlan<float>>
 compute_ffa_scores_gpu(std::span<const float> ts_e,
                        std::span<const float> ts_v,
                        const search::FFASearchConfig& cfg,
-                       int device_id) {
+                       int device_id,
+                       bool show_progress) {
     cuda_utils::CudaSetDeviceGuard device_guard(device_id);
     error_check::check_equal(ts_e.size(), cfg.get_nsamps(),
                              "compute_ffa_scores: ts_e must have size nsamps");
@@ -1257,6 +1400,7 @@ compute_ffa_scores_gpu(std::span<const float> ts_e,
     };
     if (cfg.get_use_fourier()) {
         FFACudaCore<ComplexTypeCUDA> ffa(cfg, device_id);
+        ffa.set_show_progress(show_progress);
         const cuda_utils::DrainOnUnwind drain_ffa(stream);
         const auto& plan = ffa.get_plan();
         fold_d.resize(2 * plan.get_buffer_size());
@@ -1266,6 +1410,7 @@ compute_ffa_scores_gpu(std::span<const float> ts_e,
         wait_for_ffa();
     } else {
         FFACudaCore<float> ffa(cfg, device_id);
+        ffa.set_show_progress(show_progress);
         const cuda_utils::DrainOnUnwind drain_ffa(stream);
         const auto& plan = ffa.get_plan();
         fold_d.resize(plan.get_buffer_size());
@@ -1294,19 +1439,21 @@ compute_ffa_scores_gpu(std::span<const float> ts_e,
 }
 
 template std::unique_ptr<FFAEngine<float>>
-make_ffa_gpu<float>(const search::FFASearchConfig&, int);
+make_ffa_gpu<float>(const search::FFASearchConfig&, int, bool);
 template std::unique_ptr<FFAEngine<ComplexType>>
-make_ffa_gpu<ComplexType>(const search::FFASearchConfig&, int);
+make_ffa_gpu<ComplexType>(const search::FFASearchConfig&, int, bool);
 template std::unique_ptr<FFAEngine<float>>
 make_ffa_gpu<float>(memory::FFAWorkspace<float>&,
                     math::FFTManager&,
                     const search::FFASearchConfig&,
-                    int);
+                    int,
+                    bool);
 template std::unique_ptr<FFAEngine<ComplexType>>
 make_ffa_gpu<ComplexType>(memory::FFAWorkspace<ComplexType>&,
                           math::FFTManager&,
                           const search::FFASearchConfig&,
-                          int);
+                          int,
+                          bool);
 
 } // namespace detail
 

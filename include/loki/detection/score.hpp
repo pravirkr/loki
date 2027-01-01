@@ -180,6 +180,15 @@ void snr_boxcar_3d_max(std::span<const float> folds,
                        float double_c2,
                        Exec exec = {});
 
+void snr_boxcar_3d_max(DeviceSpan<const float> folds,
+                       DeviceSpan<const uint32_t> widths,
+                       DeviceSpan<float> scores,
+                       SizeType nprofiles,
+                       SizeType nbins,
+                       ScoreMode score_mode,
+                       float double_c2,
+                       Stream stream = {});
+
 // Compute the S/N of a batch of folded profiles
 void snr_boxcar_3d_max_with_cache(std::span<const float> folds,
                                   std::span<float> scores,

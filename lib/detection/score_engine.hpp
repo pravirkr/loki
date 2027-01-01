@@ -117,6 +117,8 @@ void snr_boxcar_3d_max_gpu(DeviceSpan<const float> folds,
                            SizeType nprofiles,
                            SizeType nbins,
                            Stream stream,
-                           int device_id);
+                           int device_id,
+                           ScoreMode score_mode,
+                           float double_c2);
 
 } // namespace loki::detection::detail

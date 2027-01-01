@@ -1533,7 +1533,9 @@ void snr_boxcar_3d_max_gpu(DeviceSpan<const float> folds,
                            SizeType nprofiles,
                            SizeType nbins,
                            Stream stream,
-                           int device_id) {
+                           int device_id,
+                           ScoreMode score_mode,
+                           float double_c2) {
     std::optional<cuda_utils::CudaSetDeviceGuard> device_guard;
     if (device_id >= 0) {
         device_guard.emplace(device_id);
@@ -1542,7 +1544,8 @@ void snr_boxcar_3d_max_gpu(DeviceSpan<const float> folds,
     cuda::std::span<const uint32_t> widths_span(widths.data(), widths.size());
     cuda::std::span<float> scores_span(scores.data(), scores.size());
     snr_boxcar_3d_max_cuda_d(folds_span, widths_span, scores_span, nprofiles,
-                             nbins, static_cast<cudaStream_t>(stream.native));
+                             nbins, static_cast<cudaStream_t>(stream.native),
+                             /*winning_widths=*/nullptr, score_mode, double_c2);
 }
 
 } // namespace detail
