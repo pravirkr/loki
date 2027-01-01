@@ -758,8 +758,7 @@ pulsar's 3/4 harmonic (S/N 15) lay in another chunk and stayed.
 
 #### On CUDA
 
-The pulsar mask and the early harvest run on CUDA (the impulsive veto is
-CPU only). On the bright-pulsar series above (2^24 samples, 60-130 Hz,
+The harvest on the bright-pulsar series above (2^24 samples, 60-130 Hz,
 |a| <= 400 m/s^2, 16 runs per chunk, harvest floor 40):
 
 | Backend | Overloads | Runs (of 16) keeping each injection | Harvests | Harvested sources | Search |
@@ -776,6 +775,17 @@ whose highest score reaches the harvest threshold does harvest work.
 Rejected: a post-score pass on every batch from the first harvest level
 (the CPU's structure) disables the direct write and cost 10 % of a
 full-band jerk search (10.9 to 12.0 s) with nothing to harvest.
+
+The impulsive veto on CUDA reads the parents' scores in the tree and needs no
+buffer. From its first level on, the folds of the survivors are recomputed, since
+the direct write does not keep the parents. A jerk search of 4 chunks (2^24
+samples, 60-240 Hz, |a| <= 200 m/s^2, `wtsp` 1.2, 128 segments, 16 runs, one CPU
+core, RTX 6000 Ada, medians of 2) takes 1.73 instead of 1.56 s with the veto on,
+1.58 instead of 1.41 s with `use_boxcar_kadane`, and as long as before with it
+off. With the same thresholds, CPU and CUDA veto the same leaves at every level
+and keep the same final leaves, S/N within 6e-6 (acceleration, 16 segments, a
+burst in one of them; boxcars, Kadane and `boxcar_wlse_oup4`, with and without a
+harvest and an ascend in mid-run).
 
 #### A pulsar mask over a zapped line
 
@@ -877,8 +887,9 @@ in the 3 x 3 cells of frequency and acceleration around them are dropped
 so far. Only peaks of at least 10 and 1.5 times the threshold count. The same is
 done within a level when a batch does not fit, before the tree is trimmed. The
 floor has no setting. It applies to acceleration and jerk searches in the Taylor
-basis, on the CPU and CUDA; circular searches, the Chebyshev basis and the
-`boxcar_wlse_*` modes prune as before. On CUDA it uses the buffers of the trim, so
+basis, with every score mode, on the CPU and CUDA; circular searches and the
+Chebyshev basis prune as before. In the `boxcar_wlse_*` modes it compares the
+pruning scores. On CUDA it uses the buffers of the trim, so
 it needs no memory.
 
 Measured 2026-12-30 (RTX 6000 Ada, EPYC 9654, driver 550.54, CUDA 12.4; wtsp
@@ -914,6 +925,30 @@ of another field take as long as before (12.9, 4.5, 8.5 and 28.3 s, all within
 1 %). In a search of 0.37 s with a pulsar of S/N 12, the floor costs about 10 ms.
 Overloaded chunks took 27-35 % of the sweep time on these cluster fields. Not
 tested: the Chebyshev basis, and weak pulsars in circular searches.
+
+In the `boxcar_wlse_*` modes (measured 2026-12-31 on the same machine; wtsp 1.2,
+128 segments, 16 runs, 2^23 samples, 98-103 Hz, |a| <= 500 m/s^2, |jerk| <= 1 m/s^3,
+one CPU core, medians of 3, `boxcar_wlse_oup4`), next to a simulated pulsar of S/N 100
+an acceleration search takes 0.50 instead of 1.53 s and a jerk search 0.65 instead of
+3.04 s. Searches of noise take as long as before. Of 20 weak pulsars (S/N 7.5-15) in
+each of 10 series per case, `boxcar_wlse_oup4` finds:
+
+| Bright pulsar | Search | Without | With the floor | Lost | Overloads |
+|---|---|---|---|---|---|
+| none | accel | 137 | 137 | 0 | 0 to 0 |
+| | jerk | 114 | 120 | 1 | 129 to 0 |
+| S/N 30 | accel | 88 | 97 | 1 | 0 to 0 |
+| | jerk | 51 | 77 | 1 | 782 to 0 |
+| S/N 100 | accel | 80 | 80 | 3 | 90 to 0 |
+| | jerk | 0 | 70 | 0 | 1536 to 0 |
+
+`boxcar_wlse_ush6` finds 585 instead of 478 of the same 1200. All lost pulsars lie within
+50 turns of a brighter one. The bright pulsar keeps its S/N and its runs. On the CPU, six
+such series next to S/N 100 give 45 instead of 1 of 120. With the same thresholds and tree
+size, CPU and CUDA keep the same leaves to 4 per level and the same final leaves, S/N
+within 6e-7. In three real searches of a cluster field (S/N 72, 178 and 19) the known pulsars
+keep their S/N and runs in 0.80, 0.56 and 0.78 instead of 2.68, 3.29 and 1.46 s, and one more
+is found next to the one of S/N 178.
 
 | Variant | Result |
 |---|---|

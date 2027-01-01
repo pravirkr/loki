@@ -91,7 +91,8 @@ public:
               .n_workers  = 1,
               .batch_size = algorithms::detail::kEPBatchSizeCuda,
               .harvest = algorithms::detail::EPHarvestBound::from(rfi_config),
-              .rfi_active = rfi_config.is_active(),
+              .rfi_active     = rfi_config.is_active(),
+              .impulsive_veto = rfi_config.impulsive_veto,
               .wlse_active =
                   detection::is_wlse_score_mode(m_base_cfg.get_score_mode()),
               .late_archive_top_k = m_base_cfg.get_late_archive_top_k(),

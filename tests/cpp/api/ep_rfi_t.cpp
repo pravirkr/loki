@@ -276,29 +276,6 @@ TEST_CASE("[ep.rfi] is checked again after command-line overrides",
     CHECK_THROWS_AS(cfg.to_ep_search_config(), std::invalid_argument);
 }
 
-TEST_CASE("The impulsive veto of [ep.rfi] needs the CPU backend",
-          "[config][ep][rfi]") {
-    auto cfg = EPTomlConfig::from_string(
-        make_doc("harvest = true\nimpulsive_veto = true\n",
-                 "nthreads = 2\nbackend = \"cuda\"\n"));
-    try {
-        cfg.check_rfi_backend();
-        FAIL("the impulsive veto with backend cuda must be rejected");
-    } catch (const std::invalid_argument& err) {
-        CHECK(std::string(err.what()).find("backend") != std::string::npos);
-    }
-    CHECK_THROWS_AS(cfg.to_ep_search_config(), std::invalid_argument);
-    // The command line can switch the backend back; the mask and harvest run
-    // on CUDA too.
-    cfg.backend = loki::Backend::kCPU;
-    CHECK_NOTHROW(cfg.check_rfi_backend());
-    cfg.backend             = loki::Backend::kCUDA;
-    cfg.rfi->impulsive_veto = false;
-    CHECK_NOTHROW(cfg.check_rfi_backend());
-    cfg.rfi->harvest = false;
-    CHECK_NOTHROW(cfg.check_rfi_backend());
-}
-
 TEST_CASE("PruneRFIConfig expands harvest defaults from a threshold scheme",
           "[rfi]") {
     PruneRFIConfig rfi;
@@ -632,19 +609,6 @@ TEST_CASE("EPFreqSweep removes harvested leaves at the final pruning level",
         CHECK(gpu.n_harvested == gpu.harvested_f.size());
         CHECK(gpu.harvested_f.size() == cpu.harvested_f.size());
     }
-}
-
-TEST_CASE("EPFreqSweep rejects the impulsive veto on CUDA",
-          "[ep_freq_sweep][rfi][cuda]") {
-    if (!loki::is_available(loki::Backend::kCUDA)) {
-        SKIP("needs a CUDA build");
-    }
-    const auto cfg = make_sweep_cfg(140.0, 142.0);
-    PruneRFIConfig rfi;
-    rfi.impulsive_veto = true;
-    CHECK_THROWS(EPFreqSweep(cfg, false, 0.1F, "taylor", 0.1F, rfi,
-                             std::nullopt, std::nullopt,
-                             std::vector<SizeType>{4U}, loki::Exec::cuda(0)));
 }
 
 TEST_CASE("RFI control needs at least two segments", "[ep][rfi]") {

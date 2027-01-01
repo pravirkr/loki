@@ -2970,8 +2970,7 @@ tree_capacity_factor = 1.0
 # run. Set to 0 to disable completely.
 late_archive_top_k = 64
 
-# RFI control of the pruning (impulsive_veto: CPU only). Omit the table for
-# none.
+# RFI control of the pruning. Omit the table for none.
 # pulsar_mask: frequency windows [f_lo, f_hi] in Hz, masked at every
 #   acceleration. n_harmonics also masks f*k and f/k for k in [2, n], for
 #   the mask windows and for every harvest window. fractional_harmonics masks
@@ -3285,15 +3284,6 @@ algorithms::PruneRFIConfig EPTomlConfig::prune_rfi_config() const {
                            : algorithms::PruneRFIConfig{};
 }
 
-void EPTomlConfig::check_rfi_backend() const {
-    if (rfi.has_value() && rfi->is_active() && rfi->impulsive_veto &&
-        backend != Backend::kCPU) {
-        throw std::invalid_argument(
-            fmt::format("[ep.rfi] impulsive_veto runs on the CPU only, but "
-                        "performance.backend = \"{}\": use backend = \"cpu\" "
-                        "(--backend cpu), or set impulsive_veto = false",
-                        to_string(backend)));
-    }
-}
+void EPTomlConfig::check_rfi_backend() const {}
 
 } // namespace loki::search

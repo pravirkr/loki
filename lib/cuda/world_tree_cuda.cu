@@ -411,6 +411,34 @@ void fused_move_pairs_cuda(const uint32_t* __restrict__ holes,
     cuda_utils::check_last_cuda_error("fused_move_pairs_cuda failed");
 }
 
+/// Report scores of the rows that kernel_rowwise wrote.
+__global__ void kernel_scatter_report(const float* __restrict__ src,
+                                      const uint32_t* __restrict__ src_indices,
+                                      float* __restrict__ dst,
+                                      uint32_t dst_start_slot,
+                                      uint32_t capacity,
+                                      uint32_t n) {
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (i < n) {
+        dst[get_phys_idx_device(i, dst_start_slot, capacity)] =
+            src[src_indices[i]];
+    }
+}
+
+/// Report scores of the rows that kernel_rowwise_inplace moved.
+__global__ void kernel_move_report(const uint32_t* __restrict__ holes,
+                                   const uint32_t* __restrict__ survivors,
+                                   float* __restrict__ report,
+                                   uint32_t start,
+                                   uint32_t capacity,
+                                   uint32_t n) {
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (i < n) {
+        report[get_phys_idx_device(holes[i], start, capacity)] =
+            report[get_phys_idx_device(survivors[i], start, capacity)];
+    }
+}
+
 } // namespace
 
 /**
@@ -487,6 +515,12 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 cuda::std::span<const float>
 WorldTreeCUDA<FoldTypeCUDA>::get_scores_span() const noexcept {
     return cuda_utils::as_span(m_scores);
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+cuda::std::span<const float>
+WorldTreeCUDA<FoldTypeCUDA>::get_scores_ep_span() const noexcept {
+    return cuda_utils::as_span(m_scores_ep);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -781,6 +815,23 @@ void WorldTreeCUDA<FoldTypeCUDA>::add_initial_scattered(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void WorldTreeCUDA<FoldTypeCUDA>::reset_report_scores(cudaStream_t stream) {
+    const auto copy = [&](cuda::std::span<const float> src,
+                          cuda::std::span<float> dst) {
+        if (!src.empty()) {
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(dst.data(), src.data(), src.size_bytes(),
+                                cudaMemcpyDeviceToDevice, stream),
+                "WorldTreeCUDA: report score reset failed");
+        }
+    };
+    const auto scores = get_scores_circular_view();
+    const auto report = get_scores_ep_circular_view();
+    copy(scores.first, report.first);
+    copy(scores.second, report.second);
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
 typename WorldTreeCUDA<FoldTypeCUDA>::DirectWrite
 WorldTreeCUDA<FoldTypeCUDA>::get_direct_write() noexcept {
     return {.leaves     = thrust::raw_pointer_cast(m_leaves.data()),
@@ -939,10 +990,25 @@ float WorldTreeCUDA<FoldTypeCUDA>::add_batch_scattered(
     float current_threshold,
     SizeType slots_to_write,
     double keep_fraction,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    cuda::std::span<const float> report_batch) {
     if (slots_to_write == 0) {
         return current_threshold;
     }
+    error_check::check(!m_carry_report || !report_batch.empty(),
+                       "WorldTreeCUDA: the batch has no report scores");
+    const auto scatter_report = [&](const uint32_t* indices, SizeType n) {
+        if (!m_carry_report) {
+            return;
+        }
+        kernel_scatter_report<<<static_cast<unsigned int>((n + 255) / 256), 256,
+                                0, stream>>>(
+            report_batch.data(), indices,
+            thrust::raw_pointer_cast(m_scores_ep.data()),
+            static_cast<uint32_t>(m_write_head),
+            static_cast<uint32_t>(m_capacity), static_cast<uint32_t>(n));
+        cuda_utils::check_last_cuda_error("kernel_scatter_report failed");
+    };
     double* __restrict__ m_leaves_ptr =
         thrust::raw_pointer_cast(m_leaves.data());
     FoldTypeCUDA* __restrict__ m_folds_ptr =
@@ -958,6 +1024,7 @@ float WorldTreeCUDA<FoldTypeCUDA>::add_batch_scattered(
                                       m_leaves_ptr, m_folds_ptr, m_scores_ptr,
                                       m_write_head, m_capacity, slots_to_write,
                                       m_leaves_stride, m_folds_stride, stream);
+        scatter_report(indices_batch.data(), slots_to_write);
         m_write_head =
             get_circular_index(slots_to_write, m_write_head, m_capacity);
         m_size += slots_to_write;
@@ -1008,6 +1075,7 @@ float WorldTreeCUDA<FoldTypeCUDA>::add_batch_scattered(
         m_scratch_pending_indices, m_leaves_ptr, m_folds_ptr, m_scores_ptr,
         m_write_head, m_capacity, n_to_add, m_leaves_stride, m_folds_stride,
         stream);
+    scatter_report(m_scratch_pending_indices, n_to_add);
     m_write_head = get_circular_index(n_to_add, m_write_head, m_capacity);
     m_size += n_to_add;
     return effective_threshold;
@@ -1309,6 +1377,14 @@ void WorldTreeCUDA<FoldTypeCUDA>::keep_from(const T* values,
             thrust::raw_pointer_cast(m_scores.data()),
             static_cast<uint32_t>(start_idx), m_capacity, swap_count,
             m_leaves_stride, m_folds_stride, stream);
+        if (m_carry_report) {
+            kernel_move_report<<<(swap_count + 255) / 256, 256, 0, stream>>>(
+                d_holes, d_survivors,
+                thrust::raw_pointer_cast(m_scores_ep.data()),
+                static_cast<uint32_t>(start_idx),
+                static_cast<uint32_t>(m_capacity), swap_count);
+            cuda_utils::check_last_cuda_error("kernel_move_report failed");
+        }
     }
     // The buffer is now perfectly packed from logical index 0 to kept-1.
     m_size       = kept;

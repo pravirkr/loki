@@ -74,6 +74,8 @@ public:
     [[nodiscard]] cuda::std::span<const FoldTypeCUDA>
     get_folds_span() const noexcept;
     [[nodiscard]] cuda::std::span<const float> get_scores_span() const noexcept;
+    [[nodiscard]] cuda::std::span<const float>
+    get_scores_ep_span() const noexcept;
     [[nodiscard]] SizeType get_capacity() const noexcept { return m_capacity; }
     [[nodiscard]] SizeType get_nparams() const noexcept { return m_nparams; }
     [[nodiscard]] SizeType get_nbins() const noexcept { return m_nbins; }
@@ -165,6 +167,13 @@ public:
     /// @brief Advance read consumed counter
     void consume_read(SizeType n);
 
+    /// Carry each leaf's report score (get_scores_ep_circular_view()) through
+    /// add_batch_scattered() and the trims, for a pruning score that is not
+    /// the reported one. Not through direct writes.
+    void carry_report_scores(bool on) noexcept { m_carry_report = on; }
+    /// Set the report scores of the current leaves to their scores.
+    void reset_report_scores(cudaStream_t stream);
+
     /// Drops the leaves of the write region that lie far below a brighter one
     /// in the cells around them.
     void prune_below_peaks(const search::detail::PeakCells& cells,
@@ -226,7 +235,8 @@ public:
      * top-k threshold. Makes sure all candidates fit, reclaiming space
      * from consumed old candidates.
      * leaves_batch, folds_batch and scores_batch are scattered and
-     * indices_batch is the physical indices of the leaves.
+     * indices_batch is the physical indices of the leaves. report_batch holds
+     * the report scores, if they are carried.
      */
     [[nodiscard]] float
     add_batch_scattered(cuda::std::span<const double> leaves_batch,
@@ -236,7 +246,8 @@ public:
                         float current_threshold,
                         SizeType slots_to_write,
                         double keep_fraction,
-                        cudaStream_t stream);
+                        cudaStream_t stream,
+                        cuda::std::span<const float> report_batch = {});
 
     // Validation
     void validate(SizeType capacity,
@@ -266,6 +277,7 @@ private:
 
     // Circular buffer state (host-side tracking)
     bool m_is_updating{false};
+    bool m_carry_report{false};
     SizeType m_head{0};
     SizeType m_size{0};
     SizeType m_size_old{0};

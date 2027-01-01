@@ -480,8 +480,7 @@ private:
  * @brief The [ep.rfi] table: RFI control of the EP pruning (pulsar mask,
  * early harvesting, impulsive-segment veto). See algorithms::PruneRFIConfig.
  *
- * @details The impulsive veto is CPU only; the mask and the harvest run on
- * both backends. The harvest thresholds follow each chunk's pruning
+ * @details The harvest thresholds follow each chunk's pruning
  * threshold scheme (make_default_harvest_scheme with harvest_min_level,
  * harvest_offset and harvest_min_snr). Options of a mechanism that is off are
  * kept but unused.
@@ -562,9 +561,7 @@ struct EPTomlConfig : FFATomlConfig {
 
     /// @brief The pruning's RFI control: inactive without [ep.rfi].
     [[nodiscard]] algorithms::PruneRFIConfig prune_rfi_config() const;
-    /// @brief Throws std::invalid_argument if [ep.rfi] enables the impulsive
-    /// veto (CPU only) with a non-CPU backend. Call after command-line
-    /// overrides; to_ep_search_config() calls it.
+    /// @brief Every backend supports all of [ep.rfi]: does nothing.
     void check_rfi_backend() const;
 
     // [output]

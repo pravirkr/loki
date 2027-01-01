@@ -245,9 +245,8 @@ Differences from the CPU policy:
   chip, the CPU with the lane FFT inside its scoring tiles. The FFA stage's
   GPU transforms keep only the small Bluestein tables; the host FFT tables
   are small, immutable and shared by all threads.
-- `PruneRFIConfig` pulsar masking and early harvest run on CUDA (budgeted by
-  `ep_cuda_rfi_bytes`); `impulsive_veto` is CPU-only and rejected on CUDA with
-  `std::invalid_argument`.
+- `PruneRFIConfig` pulsar masking and early harvest on CUDA are budgeted by
+  `ep_cuda_rfi_bytes`; the impulsive veto needs no buffer of its own.
 
 The FFA internal fold and EP tree folds use the same allocation in a sweep:
 the arena is `max(FFA internal bytes, tree fold bytes)`, rather than their sum.

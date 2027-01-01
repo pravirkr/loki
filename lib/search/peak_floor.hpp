@@ -7,7 +7,6 @@
 #include <string_view>
 
 #include "loki/common/types.hpp"
-#include "loki/detection/score.hpp"
 #include "loki/search/configs.hpp"
 
 #include "lib/detail/utils.hpp"
@@ -53,7 +52,7 @@ struct PeakCells {
 
 /// The cells for a level whose highest score is @p score_max, if a source is
 /// bright enough. @p half_span: half of the time covered so far.
-/// Only for searches in acceleration or jerk with S/N scores.
+/// Only for searches in acceleration or jerk.
 [[nodiscard]] inline std::optional<PeakCells>
 make_peak_cells(const PulsarSearchConfig& cfg,
                 std::string_view poly_basis,
@@ -64,8 +63,7 @@ make_peak_cells(const PulsarSearchConfig& cfg,
     const float min_score =
         std::max(PeakCells::kMinRatio * threshold, PeakCells::kMinScore);
     if (score_max < min_score || (nparams != 2 && nparams != 3) ||
-        poly_basis != "taylor" ||
-        detection::is_wlse_score_mode(cfg.get_score_mode())) {
+        poly_basis != "taylor") {
         return std::nullopt;
     }
     const double f_max = cfg.get_param_limits()[nparams - 1].max;

@@ -159,9 +159,8 @@ leaves (see [performance.md](performance.md)).
 
 This increment supports full-observation Taylor searches (acceleration, jerk,
 snap, and the five-parameter circular-orbit search through crackle), with or
-without `[ep.rfi]`. Common-product construction rejects Chebyshev requests, and
-CUDA EP rejects `impulsive_veto`. The existing diagnostic constructor remains
-available for other supported searches.
+without `[ep.rfi]`. Common-product construction rejects Chebyshev requests. The
+existing diagnostic constructor remains available for other supported searches.
 
 A circular search reports each leaf's derivatives at the observation midpoint
 under the leaf's own model (an orbit, or a polynomial where its terms are not
@@ -276,12 +275,10 @@ still rejected by PulsarX export.
 
 The EP pruning can mask frequency windows, harvest leaves far above the
 pruning threshold (a bright source or an RFI line) and veto leaves whose last
-segment adds an implausible share of their S/N. The mask and the harvest run
-on both backends; the veto runs on the CPU only (with `backend = "cuda"`,
-`impulsive_veto = true` fails before any data is read). On both CPU and CUDA a
-harvested leaf and newly masked leaves in its batch are dropped immediately at
-the level where the source is harvested, including at the final pruning level. A
-CUDA plan counts the device memory of the mask (and, when
+segment adds an implausible share of their S/N. All three run on both
+backends. A harvested leaf and newly masked leaves in its batch are dropped
+immediately at the level where the source is harvested, including at the final
+pruning level. A CUDA plan counts the device memory of the mask (and, when
 harvesting, of the harvest staging), and its plan cache records whether the
 table is active and the harvest settings: turning either on or off needs a
 new plan, whose chunk edges can differ, and so can the search grid of

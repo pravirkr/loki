@@ -202,19 +202,4 @@ make_default_harvest_scheme(std::span<const float> threshold_scheme,
     return scheme;
 }
 
-bool is_impulsive_segment(float score_child,
-                          float score_parent,
-                          SizeType n_seg,
-                          double kappa,
-                          float min_snr) noexcept {
-    if (score_child < min_snr) {
-        return false;
-    }
-    const double sc    = score_child;
-    const double sp    = std::max(0.0, static_cast<double>(score_parent));
-    const double gain  = (sc * sc) - (sp * sp);
-    const double share = kappa * sc * sc / static_cast<double>(n_seg + 1);
-    return gain > share;
-}
-
 } // namespace loki::algorithms

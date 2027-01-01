@@ -47,10 +47,6 @@ std::unique_ptr<detail::EPFreqSweepEngine> make_ep_freq_sweep_engine(
     }
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
-        if (rfi_config.impulsive_veto) {
-            loki::detail::throw_unimplemented(
-                "EPFreqSweep (rfi_config.impulsive_veto)", exec.backend);
-        }
         return detail::make_ep_freq_sweep_gpu(
             cfg, show_progress, min_pd, poly_basis, ref_ducy, plan_cache_file,
             n_runs, ref_segs, exec.device, rfi_config);

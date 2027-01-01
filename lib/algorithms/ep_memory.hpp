@@ -121,9 +121,11 @@ struct EPMemoryContext {
     int n_workers{1};
     SizeType batch_size{kEPBatchSize};
     EPHarvestBound harvest;
-    /// RFI control is active (pulsar mask or harvest): the CUDA policy counts
+    /// RFI control is active (mask, harvest or veto): the CUDA policy counts
     /// its device buffers.
     bool rfi_active{false};
+    /// The impulsive veto is on.
+    bool impulsive_veto{false};
     /// Width-marginalised log-sum-exp pruning is active (counts the raw
     /// M_max report-score buffer when harvest or impulsive veto tracks it).
     bool wlse_active{false};
@@ -479,9 +481,10 @@ SizeType ep_cuda_ep_workspace_bytes(const EPMemoryContext& ctx,
                                 (ncoords_ffa * sizeof(float));
     const SizeType segment_bytes =
         nsegments * (sizeof(std::uint32_t) + (2 * sizeof(double)));
-    const SizeType wlse_report_bytes = (ctx.wlse_active && ctx.harvest.enabled)
-                                           ? (max_batch_size * sizeof(float))
-                                           : 0;
+    const SizeType wlse_report_bytes =
+        (ctx.wlse_active && (ctx.harvest.enabled || ctx.impulsive_veto))
+            ? (max_batch_size * sizeof(float))
+            : 0;
 
     return world_tree_bytes + prune_bytes + branch_bytes + cub_bytes +
            seed_bytes + segment_bytes + wlse_report_bytes;

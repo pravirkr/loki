@@ -456,8 +456,8 @@ Both sweeps have a CPU engine and a CUDA engine. On CUDA,
 a sweep whose plan does not fit in the free device memory throws
 (`FFARegionPlanner(cfg, Exec)` and `EPRegionPlanner` with a GPU `Exec`; the
 CLI's `--dry-run` plans the same way). `EPFreqSweep` on CUDA prunes the runs
-of a chunk one at a time and supports `rfi_config` (pulsar mask and early
-harvest; `impulsive_veto` is CPU-only and rejected).
+of a chunk one at a time and supports `rfi_config` (pulsar mask, early
+harvest and impulsive veto).
 
 ## Checks
 

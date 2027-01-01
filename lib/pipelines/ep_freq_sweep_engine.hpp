@@ -63,8 +63,7 @@ std::unique_ptr<EPFreqSweepEngine> make_ep_freq_sweep_cpu(
     std::optional<SizeType> n_runs,
     const std::optional<std::vector<SizeType>>& ref_segs);
 
-/// GPU engine. Pulsar masking and harvesting run on the GPU; the impulsive veto
-/// is CPU-only and rejected by the facade.
+/// GPU engine, RFI control included.
 std::unique_ptr<EPFreqSweepEngine> make_ep_freq_sweep_gpu(
     const search::PulsarSearchConfig& cfg,
     bool show_progress,

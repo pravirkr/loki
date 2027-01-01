@@ -69,7 +69,7 @@ namespace {
 /// The loki release and a revision, compared whole: a plan of any other build
 /// is replanned. Raise the revision with every change between releases to the
 /// file, the thresholds, the forecast or the memory model.
-constexpr std::string_view kCacheVersion = LOKI_PRODUCER_VERSION "-r3";
+constexpr std::string_view kCacheVersion = LOKI_PRODUCER_VERSION "-r4";
 
 /// Threshold design of the planner: DynamicThresholdScheme's descent
 /// (docs/dts.md) at the true nbins of every region. The seed is fixed: the
@@ -186,12 +186,13 @@ make_memory_context(const search::PulsarSearchConfig& cfg,
                     const Exec& exec) {
     search::detail::check_ep_supported(cfg, "EPRegionPlanner");
     detail::EPMemoryContext ctx{
-        .nparams     = cfg.get_nparams(),
-        .nsamps      = cfg.get_nsamps(),
-        .n_workers   = resolve_n_workers(cfg.get_nthreads(), n_workers),
-        .harvest     = detail::EPHarvestBound::from(rfi_config),
-        .rfi_active  = rfi_config.is_active(),
-        .wlse_active = detection::is_wlse_score_mode(cfg.get_score_mode()),
+        .nparams        = cfg.get_nparams(),
+        .nsamps         = cfg.get_nsamps(),
+        .n_workers      = resolve_n_workers(cfg.get_nthreads(), n_workers),
+        .harvest        = detail::EPHarvestBound::from(rfi_config),
+        .rfi_active     = rfi_config.is_active(),
+        .impulsive_veto = rfi_config.impulsive_veto,
+        .wlse_active    = detection::is_wlse_score_mode(cfg.get_score_mode()),
         .late_archive_top_k = cfg.get_late_archive_top_k(),
     };
     if (exec.backend == Backend::kCPU) {
@@ -199,10 +200,6 @@ make_memory_context(const search::PulsarSearchConfig& cfg,
     }
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
-        if (rfi_config.impulsive_veto) {
-            loki::detail::throw_unimplemented(
-                "EPRegionPlanner (rfi_config.impulsive_veto)", exec.backend);
-        }
         ctx.n_workers         = 1;
         ctx.batch_size        = detail::kEPBatchSizeCuda;
         ctx.kind              = detail::EPMemoryKind::kCuda;
@@ -871,7 +868,6 @@ public:
             double peak_complexity{};
             double pd{};
             double pd_se{};
-            double chunk_memory_gb{};
             SizeType nsegments{};
 
             chunk_grp.getAttribute("nominal_f_start").read(nominal_f_start);
@@ -911,7 +907,6 @@ public:
             chunk_grp.getAttribute("peak_complexity").read(peak_complexity);
             chunk_grp.getAttribute("pd").read(pd);
             chunk_grp.getAttribute("pd_se").read(pd_se);
-            chunk_grp.getAttribute("chunk_memory_gb").read(chunk_memory_gb);
             chunk_grp.getAttribute("nsegments").read(nsegments);
             SizeType held_final_leaves{};
             chunk_grp.getAttribute("held_final_leaves").read(held_final_leaves);
@@ -1009,7 +1004,7 @@ public:
                 .peak_complexity     = peak_complexity,
                 .pd                  = pd,
                 .pd_se               = pd_se,
-                .chunk_memory_gb     = chunk_memory_gb,
+                .chunk_memory_gb     = 0.0, // set below
                 .nsegments           = nsegments,
                 .ncoords             = ncoords,
                 .buffer_size         = buffer_size,
@@ -1019,14 +1014,12 @@ public:
                 .seed_slice_edges    = std::move(seed_slice_edges),
                 .held_final_leaves   = held_final_leaves,
             });
-            if (!same_backend) {
-                // The cached value is the other backend's memory: the
-                // chunk's own on this one, as the planner computes it.
-                auto& added           = m_chunk_cfgs.back();
-                added.chunk_memory_gb = detail::ep_sweep_peak_gb<FoldType>(
-                    std::span(&added, 1), m_memory);
-                chunk_memory_gb = added.chunk_memory_gb;
-            }
+            // As the planner computes it: the cached value may be from the
+            // other backend or from another RFI control.
+            auto& added                  = m_chunk_cfgs.back();
+            const double chunk_memory_gb = detail::ep_sweep_peak_gb<FoldType>(
+                std::span(&added, 1), m_memory);
+            added.chunk_memory_gb = chunk_memory_gb;
 
             const double nominal_width = nominal_f_end - nominal_f_start;
             const double actual_width  = actual_f_end - actual_f_start;

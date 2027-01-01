@@ -230,10 +230,19 @@ make_default_harvest_scheme(std::span<const float> threshold_scheme,
  * `n_seg + 1 > kappa`. Leaves below `min_snr` are never vetoed. A negative
  * parent score is treated as zero.
  */
-[[nodiscard]] bool is_impulsive_segment(float score_child,
-                                        float score_parent,
-                                        SizeType n_seg,
-                                        double kappa,
-                                        float min_snr) noexcept;
+[[nodiscard]] LOKI_HD inline bool is_impulsive_segment(float score_child,
+                                                       float score_parent,
+                                                       SizeType n_seg,
+                                                       double kappa,
+                                                       float min_snr) noexcept {
+    if (score_child < min_snr) {
+        return false;
+    }
+    const double sc    = score_child;
+    const double sp    = score_parent > 0.0F ? score_parent : 0.0;
+    const double gain  = (sc * sc) - (sp * sp);
+    const double share = kappa * sc * sc / static_cast<double>(n_seg + 1);
+    return gain > share;
+}
 
 } // namespace loki::algorithms
