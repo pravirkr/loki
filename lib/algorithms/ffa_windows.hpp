@@ -52,10 +52,23 @@ struct LevelWindows {
 
 /// Windows of every level of a sweep (sweep_levels) with more than one accel
 /// trial, for final profiles with a frequency in @p band. Accel plans (two
-/// parameters) only.
+/// parameters) only. @p estimate: only the widths of the stored levels, and
+/// quickly, from the first segment of each (the windows are widest at both
+/// ends of the observation).
 template <SupportedFoldType FoldType>
 [[nodiscard]] LevelWindows
-plan_level_windows(const plans::FFAPlan<FoldType>& plan, ParamLimit band);
+plan_level_windows(const plans::FFAPlan<FoldType>& plan,
+                   ParamLimit band,
+                   bool estimate = false);
+
+/**
+ * @brief Elements of each of the two fold buffers of a sweep that merges four
+ * segments at once (sweep_merges_four): its largest stored level, as wide as
+ * the windows. The two levels below the last are merged on the fly.
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] SizeType sweep_buffer_size(const plans::FFAPlan<FoldType>& plan,
+                                         const LevelWindows& windows);
 
 /// One merge of 2 or 4 segments of a sweep with sweep_merges_four.
 struct SweepMerge {
@@ -65,7 +78,8 @@ struct SweepMerge {
     std::vector<core::FFAMergeRow> rows; ///< per accel trial of `level`
 };
 /// The merges from level 0 up to the one the final scorer reads.
+template <SupportedFoldType FoldType>
 [[nodiscard]] std::vector<SweepMerge>
-sweep_merges(const plans::FFAPlan<ComplexType>& plan);
+sweep_merges(const plans::FFAPlan<FoldType>& plan);
 
 } // namespace loki::algorithms::detail

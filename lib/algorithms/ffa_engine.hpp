@@ -66,7 +66,8 @@ public:
      * buffer, at least `cpu_scored_buffer_size` elements; this overload
      * allocates no fold-sized memory (the CPU sweep). With @p band, accel
      * plans do what the sweep does: score only the final profiles with a
-     * frequency in it, on the tree of sweep_levels.
+     * frequency in it, on the tree of sweep_levels; both buffers then need
+     * `sweep_buffer_size` elements.
      */
     virtual void execute_scored(std::span<const float> /*ts_e*/,
                                 std::span<const float> /*ts_v*/,

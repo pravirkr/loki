@@ -31,12 +31,21 @@ void ffa_taylor_resolve_poly_batch(
     SizeType n_params,
     int nthreads);
 
+/// Part of an accel level: the accel trials (rows) and, of each, the
+/// frequencies (columns).
+struct AccelBlock {
+    SizeType row_begin;
+    SizeType row_end;
+    SizeType col_begin;
+    SizeType col_end;
+    /// The row of the level before that the parent indices count from.
+    SizeType parent_row{0};
+};
+
 /**
- * @brief Accel (n_params = 2) coordinates, both halves, of rows
- * [row_begin, row_end) of FFA level `ffa_level` (a row is one accel trial of
- * param_grid_count_cur[1] frequencies). `coords` holds those rows only.
- * Bit-identical to the rows of ffa_taylor_resolve_poly_batch; rows are
- * resolved in parallel.
+ * @brief Accel (n_params = 2) coordinates, both halves, of @p block of FFA
+ * level `ffa_level`, which is all that `coords` holds. Bit-identical to those
+ * of ffa_taylor_resolve_poly_batch; rows are resolved in parallel.
  */
 void ffa_taylor_resolve_accel_rows(
     std::span<const SizeType> param_grid_count_cur,
@@ -46,8 +55,7 @@ void ffa_taylor_resolve_accel_rows(
     SizeType ffa_level,
     double tseg_brute,
     SizeType nbins,
-    SizeType row_begin,
-    SizeType row_end,
+    const AccelBlock& block,
     int nthreads);
 
 } // namespace loki::core

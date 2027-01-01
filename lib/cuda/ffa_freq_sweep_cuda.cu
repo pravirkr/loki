@@ -288,7 +288,7 @@ public:
             timer.start();
             auto core = std::make_unique<algorithms::FFACudaCore<FoldTypeCUDA>>(
                 m_ffa_workspace, m_fft_manager, cfg_cur, m_device_id,
-                /*sweep_buffers=*/true);
+                nominal_band(i));
             if (!algorithms::detail::gpu_fused_score_applies(
                     core->get_plan())) {
                 // Unfused chunk: drain the pipeline and run it in order.
@@ -322,7 +322,7 @@ public:
             timer.start();
             algorithms::FFACudaCore<FoldTypeCUDA> core(
                 m_ffa_workspace, m_fft_manager, ffa_regions_cfgs[i],
-                m_device_id, /*sweep_buffers=*/true);
+                m_device_id, nominal_band(i));
             timers["ffa"] += timer.stop();
             execute_ffa_region(core, i, writer, timers, stream);
             bar.set_progress(++n_done);
@@ -471,9 +471,8 @@ private:
         const cuda::std::span<DeviceFoldT> work(
             reinterpret_cast<DeviceFoldT*>(
                 thrust::raw_pointer_cast(m_fold_time_d.data())),
-            algorithms::detail::gpu_sweep_buffer_size(f.core->get_plan()));
-        f.core->execute_score(m_in_e, m_in_v, work, slot.args, stream,
-                              nominal_band(f.region));
+            f.core->sweep_buffer_size());
+        f.core->execute_score(m_in_e, m_in_v, work, slot.args, stream);
         cuda_utils::check_cuda_call(
             cudaMemcpyAsync(slot.counter.h_ptr, slot.counter.d_ptr,
                             sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
@@ -609,10 +608,9 @@ private:
             const cuda::std::span<DeviceFoldT> work(
                 reinterpret_cast<DeviceFoldT*>(
                     thrust::raw_pointer_cast(m_fold_time_d.data())),
-                algorithms::detail::gpu_sweep_buffer_size(ffa_plan));
+                the_ffa.sweep_buffer_size());
             m_passing_counter.reset(stream);
-            the_ffa.execute_score(m_in_e, m_in_v, work, args, stream,
-                                  nominal_band(region_id));
+            the_ffa.execute_score(m_in_e, m_in_v, work, args, stream);
             const SizeType n_passing = m_passing_counter.value_sync(stream);
             timers["ffa"] += timer.stop();
 

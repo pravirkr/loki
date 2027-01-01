@@ -354,11 +354,12 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   frequency derivatives (lower first, frequency first), then the narrower
   duty cycle, then the larger `nbins`, then the identity `(run << 32) | leaf`
   (`candidate_brighter`).
-- An acceleration `FFAFreqSweep` in the Fourier domain merges four segments at
-  once below the two levels it scores, and scores only the profiles in a
-  chunk's own band (`sweep_levels`, `final_columns`; both backends walk the
-  same tree and return the same hits for the same chunk). `FFA::execute`, `compute_ffa*`, the FFA
-  stage of EP and every other search merge level by level, so an acceleration
+- An acceleration `FFAFreqSweep` merges four segments at once below the two
+  levels it scores, and scores only the profiles in a chunk's own band
+  (`sweep_levels`, `final_columns`; both domains, and both backends walk the
+  same tree and return the same hits for the same chunk). `FFA::execute`,
+  `compute_ffa*`, the FFA stage of EP and every other search merge level by
+  level, so an acceleration
   sweep and `compute_ffa*` round the parameters of a trial differently.
 - The CUDA `FFAFreqSweep` merges the last FFA level(s) on chip with the
   boxcar scorer. In the time domain this is bit-identical to storing the

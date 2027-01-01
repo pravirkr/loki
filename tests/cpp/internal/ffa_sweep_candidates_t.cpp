@@ -280,6 +280,8 @@ TEST_CASE("Non-power-of-2 accelerated FFAFreqSweep shifts candidates to true "
     // - epoch shift delta_t_epoch = -0.112 s, a shift of f0 by 3.8e-5 Hz.
     // Longer brute segments (157 or 625 samples) bias this accelerated
     // signal by ~2.5 frequency bins whatever the padding.
+    // Fourier domain: shifts by whole bins alone move the best trial by more
+    // than the limit below for half of all signals.
     constexpr SizeType kNsamps     = 20000;
     constexpr SizeType kBsegBrute  = 79;
     constexpr double kTsamp        = 1.0e-3;
@@ -311,7 +313,7 @@ TEST_CASE("Non-power-of-2 accelerated FFAFreqSweep shifts candidates to true "
     };
     const loki::search::FFASearchConfig cfg(
         kNsamps, kTsamp, /*nbins=*/32, /*eta=*/1.0, limits,
-        /*ducy_max=*/0.2, /*wtsp=*/1.5, /*use_fourier=*/false,
+        /*ducy_max=*/0.2, /*wtsp=*/1.5, /*use_fourier=*/true,
         /*nthreads=*/2, /*max_process_memory_gb=*/4.0,
         /*region_growth_factor=*/2.0, /*nbins_max=*/128,
         /*nbins_min_lossy_bf=*/32, kBsegBrute, /*nsegments=*/std::nullopt,

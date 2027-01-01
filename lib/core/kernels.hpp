@@ -245,16 +245,114 @@ void ffa_complex_final_tiles(const ComplexType* __restrict__ fold_in,
                              float threshold                  = 0.0F,
                              std::span<const SizeType> widths = {});
 
+/// Whether profiles can be ruled out from sums of their parents: for windows of
+/// 1 to nbins - 1 bins, and only above the score of a profile without a valid
+/// window (0).
+[[nodiscard]] bool can_bound_scores(float threshold,
+                                    std::span<const SizeType> widths,
+                                    SizeType nbins);
+
+/**
+ * @brief Where the profiles of an accel level lie in a fold buffer: every
+ * accel trial (row) of a segment stores `width` of its `cols` columns.
+ */
+struct FFAStoredLevel {
+    SizeType rows{1};
+    SizeType cols{0};
+    SizeType width{0};
+    /// First column stored, per [segment * rows + row]. Empty: all columns.
+    std::span<const std::uint32_t> first;
+
+    /// Every column of a level with @p n_rows rows of @p n_cols columns.
+    [[nodiscard]] static FFAStoredLevel whole(SizeType n_rows,
+                                              SizeType n_cols) noexcept {
+        return {.rows = n_rows, .cols = n_cols, .width = n_cols, .first = {}};
+    }
+    /// What to add to a coordinate (row * cols + column) of this row to get
+    /// its profile in the buffer (wraps around).
+    [[nodiscard]] SizeType offset(SizeType segment,
+                                  SizeType row) const noexcept {
+        const SizeType r = (segment * rows) + row;
+        return (r * width) - (row * cols) - (first.empty() ? 0 : first[r]);
+    }
+};
+
+/**
+ * @brief Largest window sums of the rows of level L-2, from which the kernels
+ * of the last two levels bound the scores of a tile before they merge its
+ * level-(L-1) parents.
+ */
+struct FFASourceSums {
+    static constexpr SizeType kExtra = 4; ///< sums of E and V, range of V
+    /// [stored profiles of the four segments][widths + kExtra]; empty: not
+    /// used.
+    std::span<float> rows;
+    FFAStoredLevel level; ///< where the profiles of level L-2 lie
+    SizeType stride{0};   ///< widths + kExtra
+};
+
+/// The final profiles of a sweep, their parents and their tiles, as
+/// ffa_final2_scored takes them.
+struct FFAFinalGrid {
+    const coord::FFACoord* coords_prev;
+    const coord::FFACoord* coords;
+    SizeType ncoords;
+    SizeType row_len;
+    SizeType row_len_prev;
+    SizeType tile_coords;
+};
+
+/**
+ * @brief Share of the level-(L-1) parents that the sums of level L-2
+ * (`fold_in`, layout of ffa_final2_scored) save, from a sample of tiles.
+ * Overwrites rows of @p sums.
+ */
+[[nodiscard]] double ffa_source_share(const float* __restrict__ fold_in,
+                                      const FFASourceSums& sums,
+                                      const FFAFinalGrid& grid,
+                                      SizeType nbins,
+                                      float threshold,
+                                      std::span<const SizeType> widths);
+
+/// Fourier counterpart of ffa_source_share.
+[[nodiscard]] double
+ffa_complex_source_share(const ComplexType* __restrict__ fold_in,
+                         const FFASourceSums& sums,
+                         const FFAFinalGrid& grid,
+                         SizeType nbins,
+                         float threshold,
+                         std::span<const SizeType> widths);
+
+/**
+ * @brief Fill @p sums from level L-2 for the single-boxcar score. @p wanted:
+ * the columns that hold a profile, per [segment * accel rows + accel row];
+ * empty: all.
+ */
+void ffa_source_sums(const float* __restrict__ fold_in,
+                     const FFASourceSums& sums,
+                     std::span<const FFAColumnSpan> wanted,
+                     SizeType nbins,
+                     std::span<const SizeType> widths,
+                     int nthreads);
+
+/// Fourier counterpart of ffa_source_sums.
+void ffa_complex_source_sums(const ComplexType* __restrict__ fold_in,
+                             const FFASourceSums& sums,
+                             std::span<const FFAColumnSpan> wanted,
+                             SizeType nbins,
+                             std::span<const SizeType> widths,
+                             int nthreads);
+
 /**
  * @brief The last two FFA levels (accel, time domain) merged straight into a
  * scored tile: neither the final level nor the one before it is stored.
  *
- * `fold_in` is level L-2 (layout `[4, ncoords_prev2, 2, nbins]`),
- * `coords_prev` the level-(L-1) coordinates, `coords` the final ones. Tiles
- * are those of `ffa_final_scored`; for each, the level-(L-1) rows it reads
- * are merged from level L-2 into per-thread scratch (same arithmetic as
- * `ffa_iter`), then the final profiles from scratch. Bit-identical to
- * storing both levels. Sort the outputs by index.
+ * `fold_in` is level L-2 (four segments of `[2, nbins]` profiles, where
+ * @p source says), `coords_prev` the level-(L-1) coordinates, `coords` the
+ * final ones. Tiles are those of `ffa_final_scored`; for each, the level-(L-1)
+ * rows it reads are merged from level L-2 into per-thread scratch (same
+ * arithmetic as `ffa_iter`), then the final profiles from scratch.
+ * Bit-identical to storing both levels. Sort the outputs by index.
  *
  * With `threshold` >= 4 and the `widths` of a single-boxcar GLRT score
  * (ScoreMode::kBoxcarGlrt), profiles that a bound from their two parents
@@ -265,7 +363,7 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
                        const coord::FFACoord* __restrict__ coords_prev,
                        const coord::FFACoord* __restrict__ coords,
                        SizeType ncoords_cur,
-                       SizeType ncoords_prev2,
+                       const FFAStoredLevel& source,
                        SizeType nbins,
                        SizeType row_len,
                        SizeType row_len_prev,
@@ -274,7 +372,8 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
                        void* score_ctx,
                        int nthreads,
                        float threshold                  = 0.0F,
-                       std::span<const SizeType> widths = {});
+                       std::span<const SizeType> widths = {},
+                       const FFASourceSums& sources     = {});
 
 /**
  * @brief Fourier-domain counterpart of `ffa_final2_scored`: level L-1 rows
@@ -286,7 +385,7 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
                               const coord::FFACoord* __restrict__ coords,
                               SizeType ncoords_cur,
                               SizeType ncoords_prev,
-                              SizeType ncoords_prev2,
+                              const FFAStoredLevel& source,
                               SizeType nbins_f,
                               SizeType nbins,
                               SizeType row_len,
@@ -296,7 +395,8 @@ void ffa_complex_final2_tiles(const ComplexType* __restrict__ fold_in,
                               void* tile_ctx,
                               int nthreads,
                               float threshold                  = 0.0F,
-                              std::span<const SizeType> widths = {});
+                              std::span<const SizeType> widths = {},
+                              const FFASourceSums& sources     = {});
 
 void ffa_complex_final_tiles_freq(
     const ComplexType* __restrict__ fold_in,
@@ -411,23 +511,31 @@ void ffa_complex_iter(const ComplexType* __restrict__ fold_in,
                       std::span<std::byte> step_table,
                       int nthreads);
 
-/// A merge of several segments at once (ffa_complex_merge).
+/// A merge of several segments at once (ffa_merge, ffa_complex_merge).
 struct FFAMergeLevel {
     std::span<const FFAMergeRow> rows; ///< per accel trial of the output
     SizeType ways;                     ///< segments merged into one: 2 or 4
-    SizeType nsegments;                ///< of the output
+    SizeType nsegments;                ///< of the output, to merge
+    SizeType first_segment{0};         ///< the first of them
     ParamLimit freq;                   ///< frequencies of both levels
-    SizeType cols;                     ///< frequencies of the output
-    SizeType rows_prev;
-    SizeType cols_prev;
+    FFAStoredLevel in;
+    FFAStoredLevel out;
     /// The columns wanted, per [segment * rows + row]. Empty: all columns.
     std::span<const FFAColumnSpan> wanted;
 };
 
 /**
- * @brief Merge 2 or 4 segments of a complex accel level at once. The parents
- * are found on the fly. Columns that are not wanted are left as they are.
+ * @brief Merge 2 or 4 segments of an accel level at once, in the time domain.
+ * The parents are found on the fly. Columns that are not wanted are left as
+ * they are.
  */
+void ffa_merge(const float* __restrict__ fold_in,
+               float* __restrict__ fold_out,
+               const FFAMergeLevel& level,
+               SizeType nbins,
+               int nthreads);
+
+/// Fourier counterpart of ffa_merge.
 void ffa_complex_merge(const ComplexType* __restrict__ fold_in,
                        ComplexType* __restrict__ fold_out,
                        const FFAMergeLevel& level,

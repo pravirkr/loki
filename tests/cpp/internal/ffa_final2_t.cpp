@@ -143,10 +143,10 @@ TEST_CASE("Two fused final levels are bit-exact with the stored level L-1",
         lv.row_len, lv.row_len_prev, tile, &collect_real, &expected, nthreads);
     Collected fused{.stride   = 2 * nbins,
                     .profiles = std::vector<float>(lv.ncoords() * 2 * nbins)};
-    loki::core::ffa_final2_scored(level2.data(), lv.coords_prev.data(),
-                                  lv.coords.data(), lv.ncoords(), lv.n2, nbins,
-                                  lv.row_len, lv.row_len_prev, tile,
-                                  &collect_real, &fused, nthreads);
+    loki::core::ffa_final2_scored(
+        level2.data(), lv.coords_prev.data(), lv.coords.data(), lv.ncoords(),
+        loki::core::FFAStoredLevel::whole(1, lv.n2), nbins, lv.row_len,
+        lv.row_len_prev, tile, &collect_real, &fused, nthreads);
     INFO("nbins=" << nbins << " tile=" << tile << " nthreads=" << nthreads);
     CHECK(std::memcmp(fused.profiles.data(), expected.profiles.data(),
                       expected.profiles.size() * sizeof(float)) == 0);
@@ -186,8 +186,9 @@ TEST_CASE("Two fused final Fourier levels are bit-exact with the stored "
                                std::vector<ComplexType>(lv.ncoords() * stride)};
     loki::core::ffa_complex_final2_tiles(
         level2.data(), lv.coords_prev.data(), lv.coords.data(), lv.ncoords(),
-        lv.ncoords_prev(), lv.n2, nbins_f, nbins, lv.row_len, lv.row_len_prev,
-        tile, &collect_complex, &fused, nthreads);
+        lv.ncoords_prev(), loki::core::FFAStoredLevel::whole(1, lv.n2), nbins_f,
+        nbins, lv.row_len, lv.row_len_prev, tile, &collect_complex, &fused,
+        nthreads);
     INFO("nbins=" << nbins << " tile=" << tile << " nthreads=" << nthreads);
     CHECK(std::memcmp(static_cast<const void*>(fused.profiles.data()),
                       static_cast<const void*>(expected.profiles.data()),
@@ -372,9 +373,23 @@ TEST_CASE("Single-pass Taylor FFA resolve is bit-exact with per-half resolve",
         loki::core::ffa_taylor_resolve_poly_batch(
             cur, prev, limits, single_pass, level, tseg, nbins, /*n_params=*/2,
             nthreads);
-        loki::core::ffa_taylor_resolve_accel_rows(cur, prev, limits, row_pass,
-                                                  level, tseg, nbins, 0, cur[0],
-                                                  nthreads);
+        // The level in two blocks of columns, side by side.
+        const SizeType split = 50;
+        std::vector<FFACoord> part(ncoords);
+        for (const auto& [lo, hi] :
+             {std::pair{SizeType{0}, split}, std::pair{split, n_freq}}) {
+            loki::core::ffa_taylor_resolve_accel_rows(cur, prev, limits, part,
+                                                      level, tseg, nbins,
+                                                      {.row_begin = 0,
+                                                       .row_end   = cur[0],
+                                                       .col_begin = lo,
+                                                       .col_end   = hi},
+                                                      nthreads);
+            for (SizeType i = 0; i < cur[0] * (hi - lo); ++i) {
+                row_pass[((i / (hi - lo)) * n_freq) + lo + (i % (hi - lo))] =
+                    part[i];
+            }
+        }
 
         CHECK(std::memcmp(single_pass.data(), expected.data(),
                           ncoords * sizeof(FFACoord)) == 0);
@@ -486,21 +501,42 @@ TEST_CASE("Two fused final levels with parent-bound pruning preserve all hits",
                            .threshold       = kThreshold,
                            .scored_profiles = 0,
                            .hits            = {}};
-    loki::core::ffa_final2_scored(level2.data(), lv.coords_prev.data(),
-                                  lv.coords.data(), lv.ncoords(), lv.n2, nbins,
-                                  lv.row_len, lv.row_len_prev, tile,
-                                  &score_pruned_tile, &ref_ctx, /*nthreads=*/1,
-                                  /*threshold=*/0.0F, widths);
+    loki::core::ffa_final2_scored(
+        level2.data(), lv.coords_prev.data(), lv.coords.data(), lv.ncoords(),
+        loki::core::FFAStoredLevel::whole(1, lv.n2), nbins, lv.row_len,
+        lv.row_len_prev, tile, &score_pruned_tile, &ref_ctx, /*nthreads=*/1,
+        /*threshold=*/0.0F, widths);
+
+    // Also with the window sums of level L-2, which rule out tiles earlier.
+    std::vector<float> rows;
+    loki::core::FFASourceSums sources;
+    if (GENERATE(false, true)) {
+        sources = {.level  = loki::core::FFAStoredLevel::whole(1, lv.n2),
+                   .stride = widths.size() + 4};
+        rows.resize(4 * lv.n2 * sources.stride);
+        sources.rows = rows;
+        const loki::core::FFAFinalGrid grid{.coords_prev =
+                                                lv.coords_prev.data(),
+                                            .coords       = lv.coords.data(),
+                                            .ncoords      = lv.ncoords(),
+                                            .row_len      = lv.row_len,
+                                            .row_len_prev = lv.row_len_prev,
+                                            .tile_coords  = tile};
+        CHECK(loki::core::ffa_source_share(level2.data(), sources, grid, nbins,
+                                           9.0F, widths) > 0.5);
+        loki::core::ffa_source_sums(level2.data(), sources, {}, nbins, widths,
+                                    /*nthreads=*/1);
+    }
 
     PrunedScoreCtx pruned_ctx{.widths          = widths,
                               .threshold       = kThreshold,
                               .scored_profiles = 0,
                               .hits            = {}};
-    loki::core::ffa_final2_scored(level2.data(), lv.coords_prev.data(),
-                                  lv.coords.data(), lv.ncoords(), lv.n2, nbins,
-                                  lv.row_len, lv.row_len_prev, tile,
-                                  &score_pruned_tile, &pruned_ctx,
-                                  /*nthreads=*/1, kThreshold, widths);
+    loki::core::ffa_final2_scored(
+        level2.data(), lv.coords_prev.data(), lv.coords.data(), lv.ncoords(),
+        loki::core::FFAStoredLevel::whole(1, lv.n2), nbins, lv.row_len,
+        lv.row_len_prev, tile, &score_pruned_tile, &pruned_ctx,
+        /*nthreads=*/1, kThreshold, widths, sources);
 
     REQUIRE(!ref_ctx.hits.empty());
     CHECK(pruned_ctx.scored_profiles < ref_ctx.scored_profiles);
@@ -549,9 +585,30 @@ TEST_CASE("Two fused final Fourier levels with parent-bound pruning preserve "
                                   .hits            = {}};
     loki::core::ffa_complex_final2_tiles(
         level2.data(), lv.coords_prev.data(), lv.coords.data(), lv.ncoords(),
-        lv.ncoords_prev(), lv.n2, nbins_f, nbins, lv.row_len, lv.row_len_prev,
-        tile, &score_pruned_fourier_tile, &ref_ctx, /*nthreads=*/1,
+        lv.ncoords_prev(), loki::core::FFAStoredLevel::whole(1, lv.n2), nbins_f,
+        nbins, lv.row_len, lv.row_len_prev, tile, &score_pruned_fourier_tile,
+        &ref_ctx, /*nthreads=*/1,
         /*threshold=*/0.0F, widths);
+
+    std::vector<float> rows;
+    loki::core::FFASourceSums sources;
+    if (GENERATE(false, true)) {
+        sources = {.level  = loki::core::FFAStoredLevel::whole(1, lv.n2),
+                   .stride = widths.size() + 4};
+        rows.resize(4 * lv.n2 * sources.stride);
+        sources.rows = rows;
+        const loki::core::FFAFinalGrid grid{.coords_prev =
+                                                lv.coords_prev.data(),
+                                            .coords       = lv.coords.data(),
+                                            .ncoords      = lv.ncoords(),
+                                            .row_len      = lv.row_len,
+                                            .row_len_prev = lv.row_len_prev,
+                                            .tile_coords  = tile};
+        CHECK(loki::core::ffa_complex_source_share(level2.data(), sources, grid,
+                                                   nbins, 9.0F, widths) > 0.5);
+        loki::core::ffa_complex_source_sums(level2.data(), sources, {}, nbins,
+                                            widths, /*nthreads=*/1);
+    }
 
     PrunedFourierScoreCtx pruned_ctx{.nbins           = nbins,
                                      .widths          = widths,
@@ -560,9 +617,9 @@ TEST_CASE("Two fused final Fourier levels with parent-bound pruning preserve "
                                      .hits            = {}};
     loki::core::ffa_complex_final2_tiles(
         level2.data(), lv.coords_prev.data(), lv.coords.data(), lv.ncoords(),
-        lv.ncoords_prev(), lv.n2, nbins_f, nbins, lv.row_len, lv.row_len_prev,
-        tile, &score_pruned_fourier_tile, &pruned_ctx, /*nthreads=*/1,
-        kThreshold, widths);
+        lv.ncoords_prev(), loki::core::FFAStoredLevel::whole(1, lv.n2), nbins_f,
+        nbins, lv.row_len, lv.row_len_prev, tile, &score_pruned_fourier_tile,
+        &pruned_ctx, /*nthreads=*/1, kThreshold, widths, sources);
 
     REQUIRE(!ref_ctx.hits.empty());
     CHECK(pruned_ctx.scored_profiles < ref_ctx.scored_profiles);
@@ -660,7 +717,8 @@ std::vector<loki::detection::SnrHit> hits_of(const TwoParents& in,
                        .hits            = {}};
     loki::core::ffa_final2_scored(
         in.level2.data(), in.coords_prev.data(), in.coords.data(),
-        in.coords.size(), /*ncoords_prev2=*/1, in.nbins, in.coords.size(), 1,
+        in.coords.size(), loki::core::FFAStoredLevel::whole(1, 1), in.nbins,
+        in.coords.size(), 1,
         /*tile_coords=*/16, &score_pruned_tile, &ctx, 1, threshold, widths);
     return ctx.hits;
 }
@@ -681,7 +739,8 @@ fourier_hits_of(const TwoParents& in,
                               .hits            = {}};
     loki::core::ffa_complex_final2_tiles(
         level2.data(), in.coords_prev.data(), in.coords.data(),
-        in.coords.size(), 1, 1, nbins_f, in.nbins, in.coords.size(), 1,
+        in.coords.size(), 1, loki::core::FFAStoredLevel::whole(1, 1), nbins_f,
+        in.nbins, in.coords.size(), 1,
         /*tile_coords=*/32, &score_pruned_fourier_tile, &ctx, 1,
         prune ? threshold : 0.0F, widths);
     return ctx.hits;

@@ -607,8 +607,9 @@ __launch_bounds__(kThreads) void kernel_parent_bound_time(ParentPlan pl) {
                               rotate_idx(j, round_shift(shift, n), n);
             return fmaf(-pl.consts->mean, at[n], at[0]);
         };
+        const float e = at(th.i_tail, th.shift_tail);
         s.rows[(p * s.pitch) + j] =
-            (at(th.i_tail, th.shift_tail) + at(th.i_head, th.shift_head)) *
+            (pl.parts == 1 ? e : e + at(th.i_head, th.shift_head)) *
             pl.fold_scale;
     }
     __syncthreads();
@@ -1085,14 +1086,12 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
         kernel_sample_parents<<<kSample / 256, 256, 0, stream>>>(
             parents, levels.ncoords_cur, levels.prev, args, m_list);
     });
-    const int nparts = levels.fourier ? 2 : 1;
+    kernel_sample_sources<<<2 * kSample / 256, 256, 0, stream>>>(
+        parent_coords(levels), levels.prev, args.source, levels.ncoords_prev,
+        m_list, rows_l);
+    // Shifts in the time domain are whole bins: no finer grid.
     const int ngrids = levels.fourier ? 2 : 1;
-    if (nparts == 2) {
-        kernel_sample_sources<<<2 * kSample / 256, 256, 0, stream>>>(
-            parent_coords(levels), levels.prev, args.source,
-            levels.ncoords_prev, m_list, rows_l);
-    }
-    for (int p = 0; p < nparts; ++p) {
+    for (int p = 0; p < 2; ++p) {
         for (int g = 0; g < ngrids; ++g) {
             m_parts = static_cast<uint32_t>(p);
             m_grid  = 2U << static_cast<uint32_t>(g);
@@ -1107,7 +1106,7 @@ FFAParentBound::FFAParentBound(const FFAParentLevels& levels,
     constexpr double kWorth   = 0.9;
     double least              = kWorth;
     const OperationCounts ops = operation_counts(nbins, levels.fourier);
-    for (int p = 0; p < nparts; ++p) {
+    for (int p = 0; p < 2; ++p) {
         for (int g = 0; g < ngrids; ++g) {
             const double per_row = p == 0 ? ops.parent[g] / ops.profile
                                           : ops.source[g] / ops.profile;

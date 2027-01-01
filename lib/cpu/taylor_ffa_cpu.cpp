@@ -17,9 +17,9 @@ namespace loki::core {
 
 namespace {
 
-// Accel resolve of both halves (tail and head) for rows [row_begin, row_end),
+// Accel resolve of both halves (tail and head) for a block of a level,
 // parallelized across rows (or frequencies when fewer rows than threads).
-// coords holds those rows only.
+// coords holds the block only.
 void ffa_taylor_resolve_accel_rows_both(
     std::span<const SizeType> param_grid_count_cur,
     std::span<const SizeType> param_grid_count_prev,
@@ -28,8 +28,7 @@ void ffa_taylor_resolve_accel_rows_both(
     SizeType ffa_level,
     double tseg_brute,
     SizeType nbins,
-    SizeType row_begin,
-    SizeType row_end,
+    const AccelBlock& block,
     int nthreads) {
     nthreads                    = std::max(nthreads, 1);
     const SizeType n_accel_cur  = param_grid_count_cur[0];
@@ -44,15 +43,20 @@ void ffa_taylor_resolve_accel_rows_both(
     const double delta_t_tail    = -0.5 * tsegment;
     const double delta_t_head    = 0.5 * tsegment;
     const double half_delta_t_sq = 0.5 * delta_t_tail * delta_t_tail;
-    const auto nrows  = static_cast<std::int64_t>(row_end - row_begin);
-    const auto nfreqs = static_cast<std::int64_t>(n_freq_cur);
+    const SizeType row_begin     = block.row_begin;
+    const SizeType col_begin     = block.col_begin;
+    const SizeType ncols         = block.col_end - block.col_begin;
+    const SizeType from_row      = block.parent_row;
+    const auto nrows  = static_cast<std::int64_t>(block.row_end - row_begin);
+    const auto nfreqs = static_cast<std::int64_t>(ncols);
 
     if (nrows >= static_cast<std::int64_t>(nthreads)) {
 #pragma omp parallel for schedule(static) num_threads(nthreads) default(none)  \
     shared(coords)                                                             \
-    firstprivate(nrows, row_begin, n_accel_cur, n_freq_cur, n_accel_prev,      \
-                     n_freq_prev, lim_accel, lim_freq, delta_t_tail,           \
-                     delta_t_head, half_delta_t_sq, nbins)
+    firstprivate(nrows, row_begin, col_begin, ncols, from_row, n_accel_cur,    \
+                     n_freq_cur, n_accel_prev, n_freq_prev, lim_accel,         \
+                     lim_freq, delta_t_tail, delta_t_head, half_delta_t_sq,    \
+                     nbins)
         for (std::int64_t r = 0; r < nrows; ++r) {
             const auto accel_idx = row_begin + static_cast<SizeType>(r);
             const auto a_cur     = psr_utils::get_param_val_at_idx(
@@ -62,12 +66,12 @@ void ffa_taylor_resolve_accel_rows_both(
             const auto d_new      = a_cur * half_delta_t_sq;
             const auto idx_a      = psr_utils::get_nearest_idx_analytical(
                 a_cur, lim_accel, n_accel_prev);
-            const auto coord_a_offset = static_cast<SizeType>(r) * n_freq_cur;
-            const auto idx_a_offset   = idx_a * n_freq_prev;
+            const auto coord_a_offset = static_cast<SizeType>(r) * ncols;
+            const auto idx_a_offset   = (idx_a - from_row) * n_freq_prev;
 
-            for (SizeType freq_idx = 0; freq_idx < n_freq_cur; ++freq_idx) {
+            for (SizeType col = 0; col < ncols; ++col) {
                 const auto f_cur = psr_utils::get_param_val_at_idx(
-                    lim_freq, n_freq_cur, freq_idx);
+                    lim_freq, n_freq_cur, col_begin + col);
                 const auto f_new_tail =
                     f_cur * (1.0 - (v_new_tail * utils::kInvCval));
                 const auto f_new_head =
@@ -83,7 +87,7 @@ void ffa_taylor_resolve_accel_rows_both(
                 const auto idx_f_head = psr_utils::get_nearest_idx_analytical(
                     f_new_head, lim_freq, n_freq_prev);
 
-                const auto coord_idx = coord_a_offset + freq_idx;
+                const auto coord_idx = coord_a_offset + col;
                 coords[coord_idx].i_tail =
                     static_cast<uint32_t>(idx_a_offset + idx_f_tail);
                 coords[coord_idx].shift_tail = phase_tail;
@@ -94,9 +98,10 @@ void ffa_taylor_resolve_accel_rows_both(
         }
     } else {
 #pragma omp parallel num_threads(nthreads) default(none) shared(coords)        \
-    firstprivate(nrows, nfreqs, row_begin, n_accel_cur, n_freq_cur,            \
-                     n_accel_prev, n_freq_prev, lim_accel, lim_freq,           \
-                     delta_t_tail, delta_t_head, half_delta_t_sq, nbins)
+    firstprivate(nrows, nfreqs, row_begin, col_begin, ncols, from_row,         \
+                     n_accel_cur, n_freq_cur, n_accel_prev, n_freq_prev,       \
+                     lim_accel, lim_freq, delta_t_tail, delta_t_head,          \
+                     half_delta_t_sq, nbins)
         {
             for (std::int64_t r = 0; r < nrows; ++r) {
                 const auto accel_idx = row_begin + static_cast<SizeType>(r);
@@ -107,15 +112,14 @@ void ffa_taylor_resolve_accel_rows_both(
                 const auto d_new      = a_cur * half_delta_t_sq;
                 const auto idx_a      = psr_utils::get_nearest_idx_analytical(
                     a_cur, lim_accel, n_accel_prev);
-                const auto coord_a_offset =
-                    static_cast<SizeType>(r) * n_freq_cur;
-                const auto idx_a_offset = idx_a * n_freq_prev;
+                const auto coord_a_offset = static_cast<SizeType>(r) * ncols;
+                const auto idx_a_offset   = (idx_a - from_row) * n_freq_prev;
 
 #pragma omp for schedule(static)
                 for (std::int64_t f = 0; f < nfreqs; ++f) {
-                    const auto freq_idx = static_cast<SizeType>(f);
-                    const auto f_cur    = psr_utils::get_param_val_at_idx(
-                        lim_freq, n_freq_cur, freq_idx);
+                    const auto col   = static_cast<SizeType>(f);
+                    const auto f_cur = psr_utils::get_param_val_at_idx(
+                        lim_freq, n_freq_cur, col_begin + col);
                     const auto f_new_tail =
                         f_cur * (1.0 - (v_new_tail * utils::kInvCval));
                     const auto f_new_head =
@@ -133,7 +137,7 @@ void ffa_taylor_resolve_accel_rows_both(
                         psr_utils::get_nearest_idx_analytical(
                             f_new_head, lim_freq, n_freq_prev);
 
-                    const auto coord_idx = coord_a_offset + freq_idx;
+                    const auto coord_idx = coord_a_offset + col;
                     coords[coord_idx].i_tail =
                         static_cast<uint32_t>(idx_a_offset + idx_f_tail);
                     coords[coord_idx].shift_tail = phase_tail;
@@ -323,9 +327,14 @@ void ffa_taylor_resolve_poly_batch(
         const auto ncoords = param_grid_count_cur[0] * param_grid_count_cur[1];
         error_check::check_equal(coords.size(), ncoords,
                                  "coords size mismatch");
-        ffa_taylor_resolve_accel_rows_both(
-            param_grid_count_cur, param_grid_count_prev, param_limits, coords,
-            ffa_level, tseg_brute, nbins, 0, param_grid_count_cur[0], nthreads);
+        ffa_taylor_resolve_accel_rows_both(param_grid_count_cur,
+                                           param_grid_count_prev, param_limits,
+                                           coords, ffa_level, tseg_brute, nbins,
+                                           {.row_begin = 0,
+                                            .row_end = param_grid_count_cur[0],
+                                            .col_begin = 0,
+                                            .col_end = param_grid_count_cur[1]},
+                                           nthreads);
         break;
     }
     case 3:
@@ -348,8 +357,7 @@ void ffa_taylor_resolve_accel_rows(
     SizeType ffa_level,
     double tseg_brute,
     SizeType nbins,
-    SizeType row_begin,
-    SizeType row_end,
+    const AccelBlock& block,
     int nthreads) {
     error_check::check_equal(param_grid_count_cur.size(), SizeType{2},
                              "ffa_taylor_resolve_accel_rows: accel plans only");
@@ -357,16 +365,18 @@ void ffa_taylor_resolve_accel_rows(
                              "ffa_taylor_resolve_accel_rows: accel plans only");
     error_check::check_equal(param_limits.size(), SizeType{2},
                              "ffa_taylor_resolve_accel_rows: accel plans only");
-    error_check::check(
-        row_begin <= row_end && row_end <= param_grid_count_cur[0],
-        "ffa_taylor_resolve_accel_rows: row range out of bounds");
-    const SizeType n_freq = param_grid_count_cur[1];
+    error_check::check(block.row_begin <= block.row_end &&
+                           block.row_end <= param_grid_count_cur[0] &&
+                           block.col_begin <= block.col_end &&
+                           block.col_end <= param_grid_count_cur[1],
+                       "ffa_taylor_resolve_accel_rows: block out of bounds");
     error_check::check_greater_equal(
-        coords.size(), (row_end - row_begin) * n_freq,
+        coords.size(),
+        (block.row_end - block.row_begin) * (block.col_end - block.col_begin),
         "ffa_taylor_resolve_accel_rows: coords too small for the rows");
     ffa_taylor_resolve_accel_rows_both(
         param_grid_count_cur, param_grid_count_prev, param_limits, coords,
-        ffa_level, tseg_brute, nbins, row_begin, row_end, nthreads);
+        ffa_level, tseg_brute, nbins, block, nthreads);
 }
 
 } // namespace loki::core

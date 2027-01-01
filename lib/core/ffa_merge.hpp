@@ -6,7 +6,8 @@
  *
  * Part q of an output segment has its middle at time t from that of the
  * segment. A trial (a, f) of the output reads there the trial nearest to
- * (a, f (1 - a t / c)), turned by f (t - a t^2 / 2c).
+ * (a, f (1 - a t / c)), turned by f (t - a t^2 / 2c): a phase of every
+ * harmonic in the Fourier domain, whole bins in the time domain.
  */
 
 #include <cstdint>
@@ -29,5 +30,14 @@ struct FFAMergeRow {
     double w[kMaxWays]; ///< 1 - a t / c
     double u[kMaxWays]; ///< t - a t^2 / 2c
 };
+
+/// A turn in units of 2^-32 turns as a shift by whole bins (folds in the time
+/// domain), rounded to the nearest. Integers: the same on both backends.
+[[nodiscard]] constexpr std::uint32_t turn_bins(std::uint32_t turn,
+                                                std::uint32_t nbins) {
+    const auto shift = static_cast<std::uint32_t>(
+        ((std::uint64_t{turn} * nbins) + (std::uint64_t{1} << 31U)) >> 32U);
+    return shift == nbins ? 0U : shift;
+}
 
 } // namespace loki::core

@@ -90,15 +90,15 @@ template <SupportedFoldType FoldType>
 
 /**
  * @brief Whether the sweep of this chunk merges four segments at once below
- * the two levels it scores (both backends): accel searches in the Fourier
- * domain. Every other level then has no grid of its own, so trials are
- * rounded less often and less is stored. Other searches, and the folds of
- * FFA::execute, merge every level on its own.
+ * the two levels it scores (both backends and domains): accel searches. Every
+ * other level then has no grid of its own, so trials are rounded less often
+ * and less is stored. Other searches, and the folds of FFA::execute, merge
+ * every level on its own.
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] bool sweep_merges_four(const plans::FFAPlan<FoldType>& plan) {
-    return std::is_same_v<FoldType, ComplexType> && plan.get_n_params() == 2 &&
-           plan.get_n_levels() >= 3 && gpu_fused_score_applies(plan);
+    return plan.get_n_params() == 2 && plan.get_n_levels() >= 3 &&
+           gpu_fused_score_applies(plan);
 }
 
 /**
@@ -255,6 +255,35 @@ cpu_scored_coord_size(const plans::FFAPlan<FoldType>& plan) {
     const SizeType row_len = plan.get_param_counts().back().back();
     return plan.get_coord_size() - plan.get_ncoords().back() +
            (cpu_final_coord_batch_rows(plan) * row_len);
+}
+
+/**
+ * @brief Most rows of level L-1 that a batch of final rows of a CPU sweep
+ * reads: as many accel trials as the batch spans, on the coarser grid.
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] SizeType
+cpu_sweep_parent_rows(const plans::FFAPlan<FoldType>& plan) {
+    const auto& counts  = plan.get_param_counts();
+    const SizeType rows = counts.back()[0];
+    const SizeType prev = counts[counts.size() - 2][0];
+    return std::min(prev, (cpu_final_coord_batch_rows(plan) * prev / rows) + 2);
+}
+
+/**
+ * @brief Coordinates (elements) a CPU sweep needs. Accel searches that merge
+ * four segments at once resolve both levels they score a batch at a time and
+ * store no others.
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] SizeType
+cpu_sweep_coord_size(const plans::FFAPlan<FoldType>& plan) {
+    if (!sweep_merges_four(plan)) {
+        return cpu_scored_coord_size(plan);
+    }
+    const auto& counts = plan.get_param_counts();
+    return (cpu_final_coord_batch_rows(plan) * counts.back()[1]) +
+           (cpu_sweep_parent_rows(plan) * counts[counts.size() - 2][1]);
 }
 
 /**

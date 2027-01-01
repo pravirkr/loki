@@ -106,11 +106,11 @@ void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           const FFAFinalScoreArgs& args,
                           cudaStream_t stream);
 
-/// Accel variant of ffa_final_score_cuda whose final-level coordinates are
-/// resolved on the fly from @p final_level (they are never stored).
+/// Accel variant of ffa_final_score_cuda with the final-level coordinates,
+/// and with depth 2 those below, resolved on the fly.
 void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           const FFAAccelResolveLevel& final_level,
-                          coord::FFACoordDPtrs coords_prev,
+                          const FFAAccelResolveLevel& prev_level,
                           SizeType ncoords_cur,
                           SizeType ncoords_prev,
                           SizeType ncoords_src,
@@ -213,8 +213,20 @@ void ffa_merge_resolve_cuda(const FFAMergeRow* rows,
                             const FFAMergeCoords& coords,
                             cudaStream_t stream);
 
-/// One complex accel merge of @p ways (2 or 4) segments at once, between
-/// levels that store windows of columns. @p nsegments: of the output.
+/// One accel merge of @p ways (2 or 4) segments at once in the time domain,
+/// between levels that store windows of columns. @p nsegments: of the output.
+void ffa_merge_cuda(const float* __restrict__ fold_in,
+                    float* __restrict__ fold_out,
+                    const FFAMergeRow* rows,
+                    const FFAMergeCoords& coords,
+                    const FFALevelWindow& in,
+                    const FFALevelWindow& out,
+                    SizeType ways,
+                    SizeType nsegments,
+                    SizeType nbins,
+                    cudaStream_t stream);
+
+/// Fourier counterpart of ffa_merge_cuda.
 void ffa_complex_merge_cuda(const ComplexTypeCUDA* __restrict__ fold_in,
                             ComplexTypeCUDA* __restrict__ fold_out,
                             const FFAMergeRow* rows,

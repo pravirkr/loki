@@ -774,8 +774,9 @@ nthreads = 4
 # Maximum memory cap in GB used for chunk planning
 max_process_memory_gb = 8.0
 
-# Host memory cap in GB of a CUDA EP search (search ep only); FFA searches
-# ignore it.
+# Host memory cap in GB of a CUDA search; unset = no cap. The search stops
+# before it loads the series when its host-memory forecast is above it.
+# Ignored on the CPU, where max_process_memory_gb caps host memory.
 # max_host_memory_gb = 16.0
 
 # Geometric growth factor of the period range from one search region to the

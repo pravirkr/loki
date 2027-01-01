@@ -643,21 +643,114 @@ void print_ffa_plan(const loki::search::FFASearchConfig& cfg, loki::Exec exec) {
     }
 }
 
+/// Host memory of a CUDA search, GB (2^30). The device holds the search; the
+/// host holds the CUDA context throughout, the series and its variance while
+/// it loads and preprocesses, then what the sweep collects while it searches,
+/// and the candidate budget after.
+struct HostForecast {
+    double load_gb{0.0};
+    double search_gb{0.0};
+    [[nodiscard]] double peak_gb() const noexcept {
+        return std::max(load_gb, search_gb);
+    }
+};
+
+/// The process with its CUDA context and no data (0.15 GB measured, L40,
+/// CUDA 12).
+constexpr double kCudaHostBaseGb = 0.15;
+constexpr double kBytesPerGb     = 1024.0 * 1024.0 * 1024.0;
+
+/// @p sweep_bytes: what the sweep collects, without the candidate budget.
+HostForecast cuda_host_forecast(const loki::search::FFATomlConfig& cfg,
+                                SizeType nsamps,
+                                SizeType sweep_bytes,
+                                bool reserves_candidates) {
+    // The series and its variance, 4 bytes a sample each. The z-score
+    // preprocessing runs on the host into a second pair.
+    const bool host_preprocess =
+        cfg.preprocess &&
+        cfg.preprocessing.method != loki::io::PreprocessMethod::kRobust;
+    const double bytes_per_sample = host_preprocess ? 16.0 : 8.0;
+    return {.load_gb =
+                kCudaHostBaseGb +
+                (bytes_per_sample * static_cast<double>(nsamps) / kBytesPerGb),
+            .search_gb =
+                kCudaHostBaseGb +
+                (static_cast<double>(sweep_bytes) / kBytesPerGb) +
+                (reserves_candidates ? cfg.candidates.memory_gb : 0.0)};
+}
+
+HostForecast ffa_cuda_host_forecast(const loki::search::FFATomlConfig& cfg,
+                                    SizeType nsamps) {
+    return cuda_host_forecast(
+        cfg, nsamps,
+        loki::algorithms::ffa_cuda_host_bytes(cfg.max_passing_candidates),
+        cfg.candidates.enabled);
+}
+
+/// Logs the host-memory forecast of a CUDA search and stops one whose
+/// forecast is above performance.max_host_memory_gb. On the CPU the cap is
+/// ignored: max_process_memory_gb caps the host memory there.
+template <typename Forecast>
+void check_host_memory(const loki::search::FFATomlConfig& cfg,
+                       loki::Exec exec,
+                       SizeType nsamps,
+                       const Forecast& make_forecast) {
+    if (exec.backend == loki::Backend::kCPU) {
+        if (cfg.max_host_memory_gb.has_value()) {
+            SPDLOG_WARN("performance.max_host_memory_gb is ignored on the "
+                        "CPU: max_process_memory_gb caps the host memory "
+                        "there");
+        }
+        return;
+    }
+    const HostForecast forecast = make_forecast();
+    const auto limit            = cfg.max_host_memory_gb;
+    SPDLOG_INFO("Host memory forecast: {:.2f} GB (loading {:.2f} GB, "
+                "searching {:.2f} GB){}",
+                forecast.peak_gb(), forecast.load_gb, forecast.search_gb,
+                limit ? fmt::format(", limit {:.2f} GB", *limit)
+                      : std::string{});
+    if (limit && forecast.peak_gb() > *limit) {
+        throw std::runtime_error(fmt::format(
+            "host memory forecast {:.2f} GB (loading {:.2f} GB for {} "
+            "samples, searching {:.2f} GB) is above "
+            "performance.max_host_memory_gb = {:.2f} GB",
+            forecast.peak_gb(), forecast.load_gb, nsamps, forecast.search_gb,
+            *limit));
+    }
+}
+
+void print_host_memory(const loki::search::FFATomlConfig& cfg,
+                       const HostForecast& forecast) {
+    std::cout << loki::cli::Console::get().title("Host memory:")
+              << fmt::format(" {:.2f} GB forecast (loading {:.2f} GB, "
+                             "searching {:.2f} GB){}\n",
+                             forecast.peak_gb(), forecast.load_gb,
+                             forecast.search_gb,
+                             cfg.max_host_memory_gb
+                                 ? fmt::format(" against a limit of {:.2f} GB",
+                                               *cfg.max_host_memory_gb)
+                                 : std::string{});
+}
+
 int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
                    std::string_view config_toml,
                    bool dry_run) {
     check_frequency_range(toml_cfg);
     toml_cfg.candidates.validate();
     toml_cfg.observation.validate();
-    if (toml_cfg.max_host_memory_gb.has_value()) {
-        SPDLOG_WARN("performance.max_host_memory_gb is ignored by FFA "
-                    "searches (search ep on CUDA only)");
-    }
-    const loki::Exec exec = search_exec(toml_cfg);
+    const loki::Exec exec      = search_exec(toml_cfg);
+    const auto check_host_side = [&](SizeType nsamps) {
+        check_host_memory(toml_cfg, exec, nsamps, [&] {
+            return ffa_cuda_host_forecast(toml_cfg, nsamps);
+        });
+    };
 
     if (dry_run) {
         const auto dims  = dry_run_dims(toml_cfg);
         auto preview_cfg = toml_cfg.to_search_config(dims.nsamps, dims.tsamp);
+        check_host_side(dims.nsamps);
         if (toml_cfg.candidates.enabled &&
             exec.backend == loki::Backend::kCPU) {
             const auto remaining = preview_cfg.get_max_process_memory_gb() -
@@ -674,6 +767,10 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
         } else {
             print_ffa_plan<float>(preview_cfg, exec);
         }
+        if (exec.backend != loki::Backend::kCPU) {
+            print_host_memory(toml_cfg,
+                              ffa_cuda_host_forecast(toml_cfg, dims.nsamps));
+        }
         SPDLOG_INFO("Dry run complete: planner constructed successfully.");
         return 0;
     }
@@ -686,6 +783,7 @@ int run_search_ffa(const loki::search::FFATomlConfig& toml_cfg,
         const auto info =
             loki::io::TimeSeries::read_info(toml_cfg.timeseries_path);
         (void)toml_cfg.to_search_config(info.nsamps, info.dt);
+        check_host_side(info.nsamps);
     }
 
     // Create the GPU context while the timeseries loads; the sweep's first
@@ -1030,74 +1128,14 @@ ep_candidate_planning_config(const loki::search::EPTomlConfig& config,
     return cfg;
 }
 
-/// Host memory of a CUDA EP search, GB (2^30). The device holds the search;
-/// the host holds the CUDA context throughout, the series and its variance
-/// while it loads and preprocesses, then the final leaves of the runs in
-/// flight while it searches, and the candidate budget after.
-struct EPHostForecast {
-    double load_gb{0.0};
-    double search_gb{0.0};
-    [[nodiscard]] double peak_gb() const noexcept {
-        return std::max(load_gb, search_gb);
-    }
-};
-
-/// The process with its CUDA context and no data (0.15 GB measured, L40,
-/// CUDA 12).
-constexpr double kCudaHostBaseGb = 0.15;
-constexpr double kBytesPerGb     = 1024.0 * 1024.0 * 1024.0;
-
-EPHostForecast ep_cuda_host_forecast(const loki::search::EPTomlConfig& cfg,
-                                     SizeType nsamps,
-                                     SizeType nparams) {
-    // The series and its variance, 4 bytes a sample each. The z-score
-    // preprocessing runs on the host into a second pair.
-    const bool host_preprocess =
-        cfg.preprocess &&
-        cfg.preprocessing.method != loki::io::PreprocessMethod::kRobust;
-    const double bytes_per_sample = host_preprocess ? 16.0 : 8.0;
-    const auto host       = loki::algorithms::ep_cuda_host_memory(nparams);
-    const bool candidates = ep_candidate_memory(cfg);
+HostForecast ep_cuda_host_forecast(const loki::search::EPTomlConfig& cfg,
+                                   SizeType nsamps,
+                                   SizeType nparams) {
     // The sweep reduces each run within the candidate budget as it writes it.
-    const double search_data_gb =
-        (static_cast<double>(host.sweep_bytes()) / kBytesPerGb) +
-        (candidates ? cfg.candidates.memory_gb : 0.0);
-    return {.load_gb =
-                kCudaHostBaseGb +
-                (bytes_per_sample * static_cast<double>(nsamps) / kBytesPerGb),
-            .search_gb = kCudaHostBaseGb + search_data_gb};
-}
-
-/// Logs the host-memory forecast of a CUDA EP search and stops one whose
-/// forecast is above performance.max_host_memory_gb. On the CPU the cap is
-/// ignored: max_process_memory_gb caps the host memory there.
-void check_ep_host_memory(const loki::search::EPTomlConfig& cfg,
-                          loki::Exec exec,
-                          SizeType nsamps,
-                          SizeType nparams) {
-    if (exec.backend == loki::Backend::kCPU) {
-        if (cfg.max_host_memory_gb.has_value()) {
-            SPDLOG_WARN("performance.max_host_memory_gb is ignored on the "
-                        "CPU: max_process_memory_gb caps the host memory "
-                        "there");
-        }
-        return;
-    }
-    const auto forecast = ep_cuda_host_forecast(cfg, nsamps, nparams);
-    const auto limit    = cfg.max_host_memory_gb;
-    SPDLOG_INFO("Host memory forecast: {:.2f} GB (loading {:.2f} GB, "
-                "searching {:.2f} GB){}",
-                forecast.peak_gb(), forecast.load_gb, forecast.search_gb,
-                limit ? fmt::format(", limit {:.2f} GB", *limit)
-                      : std::string{});
-    if (limit && forecast.peak_gb() > *limit) {
-        throw std::runtime_error(fmt::format(
-            "host memory forecast {:.2f} GB (loading {:.2f} GB for {} "
-            "samples, searching {:.2f} GB) is above "
-            "performance.max_host_memory_gb = {:.2f} GB",
-            forecast.peak_gb(), forecast.load_gb, nsamps, forecast.search_gb,
-            *limit));
-    }
+    return cuda_host_forecast(
+        cfg, nsamps,
+        loki::algorithms::ep_cuda_host_memory(nparams).sweep_bytes(),
+        ep_candidate_memory(cfg));
 }
 
 /// Prints the host memory of a CUDA plan: the forecast, and what a run of
@@ -1107,8 +1145,9 @@ void print_ep_host_memory(
     const loki::algorithms::EPRegionPlanner<FoldType>& planner,
     const loki::search::EPTomlConfig& toml_cfg,
     const loki::search::PulsarSearchConfig& cfg) {
-    const auto forecast = ep_cuda_host_forecast(
-        toml_cfg, cfg.get_nsamps_input(), cfg.get_nparams());
+    print_host_memory(toml_cfg,
+                      ep_cuda_host_forecast(toml_cfg, cfg.get_nsamps_input(),
+                                            cfg.get_nparams()));
     const auto host = loki::algorithms::ep_cuda_host_memory(cfg.get_nparams());
     SizeType unsliced_max_sugg = 0;
     for (const auto& chunk : planner.get_chunk_cfgs()) {
@@ -1117,15 +1156,6 @@ void print_ep_host_memory(
         }
     }
     const auto& con = loki::cli::Console::get();
-    std::cout << con.title("Host memory:")
-              << fmt::format(" {:.2f} GB forecast (loading {:.2f} GB, "
-                             "searching {:.2f} GB){}\n",
-                             forecast.peak_gb(), forecast.load_gb,
-                             forecast.search_gb,
-                             toml_cfg.max_host_memory_gb
-                                 ? fmt::format(" against a limit of {:.2f} GB",
-                                               *toml_cfg.max_host_memory_gb)
-                                 : std::string{});
     if (unsliced_max_sugg > 0) {
         std::cout << con.muted(fmt::format(
                          "       a run of one seed slice whose tree a source "
@@ -1175,8 +1205,10 @@ void plan_and_print_ep(const loki::search::EPTomlConfig& toml_cfg,
                        bool force_replan = false) {
     const auto cfg = ep_candidate_planning_config(toml_cfg, input_cfg, exec);
     // A dry run stops where the search would.
-    check_ep_host_memory(toml_cfg, exec, cfg.get_nsamps_input(),
-                         cfg.get_nparams());
+    check_host_memory(toml_cfg, exec, cfg.get_nsamps_input(), [&] {
+        return ep_cuda_host_forecast(toml_cfg, cfg.get_nsamps_input(),
+                                     cfg.get_nparams());
+    });
     // The same worker count the sweep uses, so the cache matches it. The GPU
     // sweep prunes its runs on one worker.
     const SizeType n_workers = loki::algorithms::ep_sweep_n_workers(
@@ -1555,9 +1587,12 @@ int run_search_ep(loki::search::EPTomlConfig toml_cfg,
         std::filesystem::exists(toml_cfg.timeseries_path)) {
         const auto info =
             loki::io::TimeSeries::read_info(toml_cfg.timeseries_path);
-        check_ep_host_memory(
-            toml_cfg, exec, info.nsamps,
-            toml_cfg.to_ep_search_config(info.nsamps, info.dt).get_nparams());
+        check_host_memory(toml_cfg, exec, info.nsamps, [&] {
+            return ep_cuda_host_forecast(
+                toml_cfg, info.nsamps,
+                toml_cfg.to_ep_search_config(info.nsamps, info.dt)
+                    .get_nparams());
+        });
     }
     const auto run_start               = SteadyClock::now();
     auto loaded                        = load_search_timeseries(toml_cfg, exec);
@@ -4073,6 +4108,12 @@ int main(int argc, char** argv) {
         "--memory-gb", ffa_cfg.max_process_memory_gb,
         "Memory cap in GB of 2^30 bytes (as Slurm's --mem=16G): total "
         "process RSS on CPU, device memory on CUDA");
+    grp_perf
+        ->add_option("--max-host-memory-gb", ffa_cfg.max_host_memory_gb,
+                     "Host memory cap in GB of a CUDA search "
+                     "(performance.max_host_memory_gb): it stops before "
+                     "loading when its forecast is above it. Ignored on CPU")
+        ->check(CLI::PositiveNumber);
     grp_perf->add_option("--region-growth-factor", ffa_cfg.region_growth_factor,
                          "Period growth factor between search regions "
                          "(default: 1.5)");

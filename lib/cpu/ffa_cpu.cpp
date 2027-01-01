@@ -38,6 +38,7 @@
 #include "lib/cpu/lane_scorer.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/progress.hpp"
+#include "lib/detail/psr_utils.hpp"
 #include "lib/detail/timing.hpp"
 #include "lib/detail/utils.hpp"
 #include "lib/detection/score_engine.hpp"
@@ -378,7 +379,7 @@ public:
         // each execute path checks the fold buffer it needs.
         const auto& ws = get_workspace();
         ws.validate_coords(m_ffa_plan,
-                           detail::cpu_scored_coord_size(m_ffa_plan));
+                           detail::cpu_sweep_coord_size(m_ffa_plan));
         // Initialize BruteFold (table build time is tracked separately)
         timing::SimpleTimer init_timer;
         init_timer.start();
@@ -537,7 +538,13 @@ public:
         // no fold-sized allocation here. The LOKI_FUSE_LEVELS=0 benchmark
         // hook stores the final level, which needs the full buffer.
         utils::UninitVector<FoldType> hook_owned;
-        const SizeType buffer_size = scored_scratch_size();
+        m_windows.reset();
+        if (band && !fusion_off() && detail::sweep_merges_four(m_ffa_plan)) {
+            m_windows = detail::plan_level_windows(m_ffa_plan, *band);
+        }
+        const SizeType buffer_size =
+            m_windows ? detail::sweep_buffer_size(m_ffa_plan, *m_windows)
+                      : scored_scratch_size();
         if (scratch.size() < buffer_size && fusion_off()) {
             spdlog::warn("LOKI_FUSE_LEVELS=0: allocating an unplanned {} "
                          "element fold buffer",
@@ -560,13 +567,12 @@ public:
         auto& ws = get_workspace();
         if (m_is_freq_only) {
             m_ffa_plan.resolve_coordinates_freq(ws.coords_freq);
+        } else if (m_windows) {
+            // run_final_scored resolves the last two levels batch by batch;
+            // merges of four segments find their parents themselves.
         } else if (fused && detail::cpu_final_coords_on_the_fly(m_ffa_plan)) {
             // run_final_scored resolves the final level batch by batch.
-            // Merges of four segments find their parents themselves.
-            resolve_coordinates_but_final(
-                ws.coords, band && detail::sweep_merges_four(m_ffa_plan)
-                               ? m_ffa_plan.get_n_levels() - 2
-                               : 1);
+            resolve_coordinates_but_final(ws.coords);
         } else {
             ws.validate_coords(m_ffa_plan);
             m_ffa_plan.resolve_coordinates(ws.coords);
@@ -688,21 +694,17 @@ public:
         const bool two_levels =
             detail::cpu_scored_fused_levels(m_ffa_plan) == 2;
         // Levels merged in scratch and never stored (reported per chunk).
-        m_last_fuse_levels  = two_levels ? 2 : 1;
-        const FoldType* src = nullptr;
-        if constexpr (std::is_same_v<FoldType, ComplexType>) {
-            if (band && detail::sweep_merges_four(m_ffa_plan)) {
-                src = execute_merges(ts_e, ts_v, scratch, *band);
-            }
-        }
-        if (src == nullptr) {
-            src = execute_unified(ts_e, ts_v, scratch, false,
+        m_last_fuse_levels = two_levels ? 2 : 1;
+        const FoldType* src =
+            m_windows
+                ? execute_merges(ts_e, ts_v, scratch)
+                : execute_unified(ts_e, ts_v, scratch, false,
                                   /*end_level=*/two_levels ? final - 1 : final);
-        }
         const auto nbins       = m_cfg.get_nbins();
         const auto ncoords_cur = m_ffa_plan.get_ncoords()[final];
-        const auto offset      = m_ffa_plan.get_ncoords_offsets()[final];
-        auto& ws               = get_workspace();
+        const auto offset =
+            m_windows ? 0 : m_ffa_plan.get_ncoords_offsets()[final];
+        auto& ws = get_workspace();
         // Final coordinates are rows of frequencies (one per accel or jerk
         // trial); the kernels tile rows that share parent rows together.
         // Frequency-only plans are one row.
@@ -732,13 +734,14 @@ public:
         FourierScoreCtx* const fctx = fourier_ctx ? &*fourier_ctx : nullptr;
         timing::SimpleTimer timer;
         timer.start();
+        m_source_sums = {};
         if (m_is_freq_only) {
             const SizeType tile  = final_tile_coords();
             const SizeType batch = std::max(tile, (hit_coords / tile) * tile);
             for (SizeType first = 0; first < ncoords_cur; first += batch) {
                 run_final_batch(
-                    src, nullptr, std::min(batch, ncoords_cur - first), first,
-                    two_levels, row_len, row_len_prev, score_ctx, fctx);
+                    src, {}, nullptr, std::min(batch, ncoords_cur - first),
+                    first, two_levels, row_len, row_len_prev, score_ctx, fctx);
                 score_ctx.drain(sink);
             }
         } else {
@@ -758,18 +761,47 @@ public:
             for (SizeType row0 = 0; row0 < nrows; row0 += coord_rows) {
                 const SizeType row1     = std::min(nrows, row0 + coord_rows);
                 coord::FFACoord* coords = ws.coords.data() + offset;
+                core::AccelBlock block{.row_begin = row0,
+                                       .row_end   = row1,
+                                       .col_begin = columns.first,
+                                       .col_end   = columns.first + ncols};
+                std::span<const coord::FFACoord> parents;
+                if (m_windows) {
+                    const auto first = nearest_parent(row0);
+                    const auto end   = nearest_parent(row1 - 1) + 1;
+                    const auto buffer =
+                        std::span(ws.coords).subspan(coord_rows * row_len);
+                    error_check::check_greater_equal(
+                        buffer.size(), (end - first) * row_len_prev,
+                        "FFA::execute_scored: coordinates not allocated for "
+                        "the parents of the final level");
+                    resolve_block(buffer, final - 1,
+                                  {.row_begin = first,
+                                   .row_end   = end,
+                                   .col_begin = 0,
+                                   .col_end   = row_len_prev});
+                    parents = buffer.first((end - first) * row_len_prev);
+                    block.parent_row = first;
+                } else if (two_levels) {
+                    parents = std::span(ws.coords).subspan(
+                        m_ffa_plan.get_ncoords_offsets()[final - 1],
+                        m_ffa_plan.get_ncoords()[final - 1]);
+                }
                 if (on_the_fly) {
-                    resolve_final_rows(
-                        std::span(coords, (row1 - row0) * row_len), row0, row1);
+                    resolve_block(std::span(coords, (row1 - row0) * ncols),
+                                  final, block);
                 } else {
                     coords += row0 * row_len;
                 }
-                if (ncols != row_len) {
-                    for (SizeType r = 0; r < row1 - row0; ++r) {
-                        const auto* from =
-                            coords + (r * row_len) + columns.first;
-                        std::copy(from, from + ncols, coords + (r * ncols));
-                    }
+                if (two_levels && row0 == 0) {
+                    set_source_sums(src, scratch,
+                                    {.coords_prev  = parents.data(),
+                                     .coords       = coords,
+                                     .ncoords      = row1 * ncols,
+                                     .row_len      = ncols,
+                                     .row_len_prev = row_len_prev,
+                                     .tile_coords  = final_tile_coords()},
+                                    row_len, score_ctx);
                 }
                 // Rows [r, end) of this coordinate batch: whole row groups,
                 // up to hit_coords coordinates (at least one group).
@@ -797,7 +829,7 @@ public:
                         }
                         end = next;
                     }
-                    run_final_batch(src, coords + ((r - row0) * ncols),
+                    run_final_batch(src, parents, coords + ((r - row0) * ncols),
                                     (end - r) * ncols, r * ncols, two_levels,
                                     ncols, row_len_prev, score_ctx, fctx);
                     // Accel tiles are visited row group by row group.
@@ -818,38 +850,36 @@ public:
     /// The brute fold and the merges of 2 or 4 segments of a sweep
     /// (detail::sweep_merges), up to the level the final one is merged from.
     /// Only what the final profiles in @p band need is computed.
-    const ComplexType* execute_merges(std::span<const float> ts_e,
-                                      std::span<const float> ts_v,
-                                      std::span<ComplexType> scratch,
-                                      ParamLimit band)
-        requires(std::is_same_v<FoldType, ComplexType>)
-    {
-        ComplexType* in  = get_workspace().fold_internal.data();
-        ComplexType* out = scratch.data();
+    const FoldType* execute_merges(std::span<const float> ts_e,
+                                   std::span<const float> ts_v,
+                                   std::span<FoldType> scratch) {
+        FoldType* in  = get_workspace().fold_internal.data();
+        FoldType* out = scratch.data();
         initialize(ts_e, ts_v, in, out);
-        const auto windows = detail::plan_level_windows(m_ffa_plan, band);
-        const auto& counts = m_ffa_plan.get_param_counts();
         for (const auto& merge : detail::sweep_merges(m_ffa_plan)) {
             loki::check_interrupt();
             timing::SimpleTimer timer;
             timer.start();
             const SizeType nsegments = m_ffa_plan.get_nsegments()[merge.level];
-            const auto& window       = windows.levels[merge.level];
+            const auto& window       = m_windows->levels[merge.level];
             core::FFAMergeLevel level{.rows      = merge.rows,
                                       .ways      = merge.ways,
                                       .nsegments = nsegments,
                                       .freq      = m_cfg.get_param_limits()[1],
-                                      .cols      = counts[merge.level][1],
-                                      .rows_prev = counts[merge.below][0],
-                                      .cols_prev = counts[merge.below][1],
+                                      .in        = stored_level(merge.below),
+                                      .out       = stored_level(merge.level),
                                       .wanted    = {}};
             if (window.width > 0) {
                 level.wanted =
-                    std::span(windows.wanted)
+                    std::span(m_windows->wanted)
                         .subspan(window.offset, nsegments * merge.rows.size());
             }
-            core::ffa_complex_merge(in, out, level, m_cfg.get_nbins_f(),
-                                    m_cfg.get_nbins(), m_nthreads);
+            if constexpr (std::is_same_v<FoldType, float>) {
+                core::ffa_merge(in, out, level, m_cfg.get_nbins(), m_nthreads);
+            } else {
+                core::ffa_complex_merge(in, out, level, m_cfg.get_nbins_f(),
+                                        m_cfg.get_nbins(), m_nthreads);
+            }
             log_level_timing(
                 "merge", merge.level,
                 static_cast<double>(nsegments) *
@@ -860,6 +890,79 @@ public:
         }
         return in;
     }
+
+    /// The window sums of level L-2 (core::FFASourceSums), in the fold buffer
+    /// that is free while the last two levels are scored, if they save more
+    /// parents than they cost: a sample of the tiles of @p grid tells.
+    void set_source_sums(const FoldType* src,
+                         std::span<FoldType> scratch,
+                         const core::FFAFinalGrid& grid,
+                         SizeType ncols_all,
+                         const ConeScoreCtx& score_ctx) {
+        auto& ws          = get_workspace();
+        const auto nbins  = m_cfg.get_nbins();
+        const auto widths = score_ctx.widths;
+        if (score_ctx.score_mode != detection::ScoreMode::kBoxcarGlrt ||
+            !core::can_bound_scores(score_ctx.threshold, widths, nbins)) {
+            return;
+        }
+        const SizeType level       = m_ffa_plan.get_n_levels() - 3;
+        const auto stored          = stored_level(level);
+        const SizeType per_segment = stored.rows * stored.width;
+        const SizeType stride = widths.size() + core::FFASourceSums::kExtra;
+        const SizeType size   = 4 * per_segment * stride;
+        if (size * sizeof(float) > scratch.size() * sizeof(FoldType)) {
+            return;
+        }
+        FoldType* const free =
+            src == scratch.data() ? ws.fold_internal.data() : scratch.data();
+        const core::FFASourceSums sums{
+            .rows   = std::span(reinterpret_cast<float*>(free), size),
+            .level  = stored,
+            .stride = stride};
+        constexpr bool kFourier = std::is_same_v<FoldType, ComplexType>;
+        double share            = 0.0;
+        if constexpr (kFourier) {
+            share = core::ffa_complex_source_share(src, sums, grid, nbins,
+                                                   score_ctx.threshold, widths);
+        } else {
+            share = core::ffa_source_share(src, sums, grid, nbins,
+                                           score_ctx.threshold, widths);
+        }
+        // Rows of level L-2 to sum (on two grids of shifts in the Fourier
+        // domain), and parents that the tiles of the scored columns merge.
+        std::span<const core::FFAColumnSpan> wanted;
+        if (!sums.level.first.empty()) {
+            wanted = std::span(m_windows->wanted)
+                         .subspan(m_windows->levels[level].offset,
+                                  4 * sums.level.rows);
+        }
+        double rows = static_cast<double>(4 * per_segment);
+        if (!wanted.empty()) {
+            rows = 0.0;
+            for (const auto& span : wanted) {
+                rows += span.lo > span.hi ? 0.0 : span.hi - span.lo + 1.0;
+            }
+        }
+        rows *= kFourier ? 2.0 : 1.0;
+        const double parents =
+            2.0 * static_cast<double>(m_ffa_plan.get_ncoords()[level + 1]) *
+            static_cast<double>(grid.row_len) / static_cast<double>(ncols_all);
+        if (share * parents < rows) {
+            return;
+        }
+        m_source_sums = sums;
+        if constexpr (kFourier) {
+            core::ffa_complex_source_sums(src, sums, wanted, nbins, widths,
+                                          m_nthreads);
+        } else {
+            core::ffa_source_sums(src, sums, wanted, nbins, widths, m_nthreads);
+        }
+    }
+    core::FFASourceSums m_source_sums;
+    /// Set while only the final profiles of a band are wanted and four
+    /// segments are merged at once: the levels hold no more than they need.
+    std::optional<detail::LevelWindows> m_windows;
 
     /// A final-level row group larger than the planner's bound
     /// (detail::cpu_final_row_group_rows) holds more hits than planned.
@@ -901,10 +1004,9 @@ public:
                             m_ffa_plan, static_cast<SizeType>(kb) << 10U));
     }
 
-    /// Resolve the coordinates of every level from @p first on except the
-    /// final one (accel plans that resolve the final level on the fly).
-    void resolve_coordinates_but_final(std::span<coord::FFACoord> coords,
-                                       SizeType first) {
+    /// Resolve the coordinates of every level except the final one (accel
+    /// plans that resolve the final level on the fly).
+    void resolve_coordinates_but_final(std::span<coord::FFACoord> coords) {
         const SizeType final = m_ffa_plan.get_n_levels() - 1;
         error_check::check_greater_equal(
             coords.size(), detail::cpu_scored_coord_size(m_ffa_plan),
@@ -914,7 +1016,7 @@ public:
         const auto ncoords  = m_ffa_plan.get_ncoords();
         const auto offsets  = m_ffa_plan.get_ncoords_offsets();
         const auto n_params = m_ffa_plan.get_n_params();
-        for (SizeType i_level = first; i_level < final; ++i_level) {
+        for (SizeType i_level = 1; i_level < final; ++i_level) {
             const auto level_coords =
                 coords.subspan(offsets[i_level], ncoords[i_level]);
             core::ffa_taylor_resolve_poly_batch(
@@ -924,23 +1026,50 @@ public:
         }
     }
 
-    /// Resolve rows [row0, row1) of the final level into `coords`.
-    void resolve_final_rows(std::span<coord::FFACoord> coords,
-                            SizeType row0,
-                            SizeType row1) const {
-        const SizeType final = m_ffa_plan.get_n_levels() - 1;
-        const auto& counts   = m_ffa_plan.get_param_counts();
+    /// The accel trial of level L-1 that row @p row of the final level reads.
+    [[nodiscard]] SizeType nearest_parent(SizeType row) const {
+        const auto& counts = m_ffa_plan.get_param_counts();
+        const auto& accel  = m_cfg.get_param_limits()[0];
+        const SizeType top = m_ffa_plan.get_n_levels() - 1;
+        return psr_utils::get_nearest_idx_analytical(
+            psr_utils::get_param_val_at_idx(accel, counts[top][0], row), accel,
+            counts[top - 1][0]);
+    }
+
+    /// Where the profiles of a level lie in the fold buffers.
+    [[nodiscard]] core::FFAStoredLevel stored_level(SizeType level) const {
+        const SizeType cols = m_ffa_plan.get_param_counts()[level].back();
+        const SizeType rows = m_ffa_plan.get_ncoords()[level] / cols;
+        auto stored         = core::FFAStoredLevel::whole(rows, cols);
+        if (m_windows && m_windows->levels[level].width > 0) {
+            const auto& window = m_windows->levels[level];
+            stored.width       = window.width;
+            stored.first =
+                std::span(m_windows->first)
+                    .subspan(window.offset,
+                             m_ffa_plan.get_nsegments()[level] * rows);
+        }
+        return stored;
+    }
+
+    /// Resolve a block of a level into `coords`.
+    void resolve_block(std::span<coord::FFACoord> coords,
+                       SizeType level,
+                       const core::AccelBlock& block) const {
+        const auto& counts = m_ffa_plan.get_param_counts();
         core::ffa_taylor_resolve_accel_rows(
-            counts[final], counts[final - 1], m_cfg.get_param_limits(), coords,
-            final, m_cfg.get_tseg_brute(), m_cfg.get_nbins(), row0, row1,
+            counts[level], counts[level - 1], m_cfg.get_param_limits(), coords,
+            level, m_cfg.get_tseg_brute(), m_cfg.get_nbins(), block,
             m_nthreads);
     }
 
     /**
      * @brief Merge (and score) `nbatch` final-level coordinates, starting at
-     * coordinate `first` of the level; `coords` holds exactly those.
+     * coordinate `first` of the level; `coords` holds exactly those, and
+     * index @p parents when the level before is merged in scratch too.
      */
     void run_final_batch(const FoldType* src,
+                         std::span<const coord::FFACoord> parents,
                          const coord::FFACoord* coords,
                          SizeType nbatch,
                          SizeType first,
@@ -953,7 +1082,6 @@ public:
         const auto nbins        = m_cfg.get_nbins();
         const auto ncoords_cur  = nbatch;
         const auto ncoords_prev = m_ffa_plan.get_ncoords()[final - 1];
-        const auto& ws          = get_workspace();
         // The bound that skips tiles holds for the single-boxcar score only.
         const float prune_threshold =
             score_ctx.score_mode == detection::ScoreMode::kBoxcarGlrt
@@ -969,12 +1097,10 @@ public:
             const SizeType tile = final_tile_coords();
             if (two_levels) {
                 core::ffa_final2_scored(
-                    src,
-                    ws.coords.data() +
-                        m_ffa_plan.get_ncoords_offsets()[final - 1],
-                    coords, ncoords_cur, m_ffa_plan.get_ncoords()[final - 2],
-                    nbins, row_len, row_len_prev, tile, &offset_score_tile,
-                    &shifted, m_nthreads, prune_threshold, score_ctx.widths);
+                    src, parents.data(), coords, ncoords_cur,
+                    stored_level(final - 2), nbins, row_len, row_len_prev, tile,
+                    &offset_score_tile, &shifted, m_nthreads, prune_threshold,
+                    score_ctx.widths, m_source_sums);
             } else {
                 core::ffa_final_scored(src, coords, ncoords_cur, ncoords_prev,
                                        nbins, row_len, row_len_prev, tile,
@@ -990,18 +1116,16 @@ public:
             if (m_is_freq_only) {
                 const auto offset = m_ffa_plan.get_ncoords_offsets()[final];
                 core::ffa_complex_final_tiles_freq(
-                    src, ws.coords_freq.data() + offset + first, ncoords_cur,
-                    ncoords_prev, m_cfg.get_nbins_f(), nbins, tile,
+                    src, get_workspace().coords_freq.data() + offset + first,
+                    ncoords_cur, ncoords_prev, m_cfg.get_nbins_f(), nbins, tile,
                     &offset_tile, &shifted, m_nthreads);
             } else if (two_levels) {
                 core::ffa_complex_final2_tiles(
-                    src,
-                    ws.coords.data() +
-                        m_ffa_plan.get_ncoords_offsets()[final - 1],
-                    coords, ncoords_cur, ncoords_prev,
-                    m_ffa_plan.get_ncoords()[final - 2], m_cfg.get_nbins_f(),
-                    nbins, row_len, row_len_prev, tile, &offset_tile, &shifted,
-                    m_nthreads, prune_threshold, score_ctx.widths);
+                    src, parents.data(), coords, ncoords_cur, parents.size(),
+                    stored_level(final - 2), m_cfg.get_nbins_f(), nbins,
+                    row_len, row_len_prev, tile, &offset_tile, &shifted,
+                    m_nthreads, prune_threshold, score_ctx.widths,
+                    m_source_sums);
             } else {
                 core::ffa_complex_final_tiles(
                     src, coords, ncoords_cur, ncoords_prev, m_cfg.get_nbins_f(),
@@ -1675,10 +1799,9 @@ private:
      * A standalone engine (`scored` false) serves execute(): its workspace
      * and the caller's fold, each the plan's full buffer. A sweep engine on a
      * shared workspace (`scored` true) runs execute_scored() only, whose
-     * ping-pong buffers exclude the levels merged in scratch and whose
-     * coordinates exclude the final accel level (detail::
-     * cpu_scored_buffer_size and cpu_scored_coord_size, as the sweep
-     * planner sizes them).
+     * ping-pong buffers exclude the levels merged in scratch (and hold less
+     * for a band) and whose accel coordinates are resolved in batches
+     * (detail::cpu_scored_buffer_size and cpu_sweep_coord_size).
      */
     void log_info(bool scored) {
         if (timing::quiet()) {
@@ -1694,10 +1817,8 @@ private:
         const auto memory_buffer_gb =
             static_cast<float>(2 * buffer_size * sizeof(FoldType)) /
             static_cast<float>(utils::kBytesPerGB);
-        // Accel scored execution holds one batch of final-level rows in
-        // place of the final level (detail::cpu_scored_coord_size).
         const SizeType coord_size =
-            scored ? detail::cpu_scored_coord_size(m_ffa_plan)
+            scored ? detail::cpu_sweep_coord_size(m_ffa_plan)
                    : m_ffa_plan.get_coord_size();
         const auto memory_coord_gb =
             m_ffa_plan.get_coord_size() == 0

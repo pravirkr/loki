@@ -136,7 +136,7 @@ another on one stream, so the model has one worker whatever `nthreads` is
 Result snapshots are bounded to one active write and one waiting payload, in
 addition to the producer snapshot and inputs.
 
-**Host memory.** The CLI forecasts the host memory of a CUDA EP search, logs
+**Host memory.** The CLI forecasts the host memory of a CUDA search, logs
 it and prints it with the plan (`Host memory:`), and stops before it reads
 the samples when the forecast is above `performance.max_host_memory_gb`
 (`--max-host-memory-gb`; unset, nothing is checked). The forecast is the
@@ -150,7 +150,8 @@ measured):
   doubled for the growth of the vectors that collect them
   (`EPCudaHostMemory`, `ep_cuda_host_memory`), plus the candidate budget
   `candidates.memory_gb`: the writer reduces each run within it during the
-  sweep.
+  sweep. An FFA search holds one chunk's output and the candidate buffer
+  (`ffa_cuda_host_bytes`), plus the budget where it publishes candidates.
 
 A 2^26-sample circular search forecasts 0.65 GB loading (0.64 GB measured)
 and 0.88 GB searching without candidates (0.15 GB measured on noise). The
@@ -272,8 +273,8 @@ and the planner models what the fused path allocates (`planner_memory.hpp`):
 
 | Term | Contents |
 | --- | --- |
-| fold buffers | two ping-pong buffers of `gpu_sweep_buffer_size(plan)`: the largest level the sweep stores, i.e. every level but the last `gpu_fused_score_depth` ones |
-| coordinates | `gpu_sweep_coord_size(plan)`: every level's resolved coordinates, minus the final level for accel searches. In the Fourier domain those merge four segments at once (`sweep_merges_four`) and hold the coordinates of one merge at a time |
+| fold buffers | two ping-pong buffers of the largest level the sweep stores, i.e. every level but the last `gpu_fused_score_depth` ones (`gpu_sweep_buffer_size(plan)`). Accel searches store of a level only the columns that the final profiles of the chunk's own band need (`plan_level_windows`, `sweep_buffer_size`) |
+| coordinates | `gpu_sweep_coord_size(plan)`: every level's resolved coordinates, minus the final level for accel searches. Those merge four segments at once (`sweep_merges_four`) and hold the coordinates of one merge at a time |
 | score scratch | two slots (the GPU fills one while the host copies the other) of `min(ncoords * n_widths, kGpuScoreScratchCap)` scores and indices; `kGpuScoreScratchCap = 2^24` |
 | brute fold | the phase-bin map, `nfreqs * segment_len` `uint32_t` |
 | inputs | `ts_e`, `ts_v` |
@@ -315,8 +316,8 @@ by the maximum of each term over the chunks:
 
 | Term | Contents |
 | --- | --- |
-| fold buffers | two ping-pong buffers of `cpu_scored_buffer_size(plan)`: the largest stored level (every level but the last two for accel searches; the full buffer for frequency-only searches). The sweep allocates both once (`FFAWorkspaceCPU::fold_internal` and the sweep's second buffer, passed as `scratch`); pages a chunk never uses are never touched |
-| coordinates | `cpu_scored_coord_size(plan)`: every level's resolved coordinates, except that accel searches keep one batch of final-level rows (`kCpuFinalCoordBatchBytes`, 32 MiB) in place of the final level, which `run_final_scored` resolves batch by batch. Merges of four segments at once (accel, Fourier) find their parents on the fly and keep full-width levels |
+| fold buffers | two ping-pong buffers of the largest stored level: for accel searches every level but the last two, only the columns needed (`sweep_buffer_size`, as on the GPU); the full buffer for frequency-only searches (`cpu_scored_buffer_size(plan)`). The sweep allocates both once (`FFAWorkspaceCPU::fold_internal` and the sweep's second buffer, passed as `scratch`); pages a chunk never uses are never touched |
+| coordinates | `cpu_sweep_coord_size(plan)`: frequency-only searches keep every level's resolved coordinates. Accel searches merge four segments at once, which find their parents on the fly, and resolve the last two levels batch by batch (`run_final_scored`): one batch of final rows (`kCpuFinalCoordBatchBytes`, 32 MiB) and the rows of the level before that it reads |
 | brute fold | phase-run table (time domain, and Fourier plans above `nbins_min_lossy_bf`, which fold in time and transform), three times the runs while it is built; or phasor table (Fourier), see `estimate_brutefold_table_bytes` |
 | scratch | `nthreads * cpu_ffa_thread_scratch_bytes(plan)` + `cpu_hit_buffer_bytes(plan)` + the phase-step table (`cpu_phase_step_table_bytes`, the largest chunk's) |
 | extra | write staging and the `max_passing_candidates` accumulator (12 B per candidate) |

@@ -189,6 +189,63 @@ kernel_ffa_complex_merge(const ComplexTypeCUDA* __restrict__ fold_in,
     }
 }
 
+// One accel merge of WAYS segments at once in the time domain: every parent is
+// rotated by whole bins. A thread owns one bin.
+template <int WAYS>
+__global__ void kernel_ffa_merge(const float* __restrict__ fold_in,
+                                 float* __restrict__ fold_out,
+                                 const FFAMergeRow* __restrict__ rows,
+                                 FFAMergeCoords coords,
+                                 FFALevelWindow in,
+                                 FFALevelWindow out,
+                                 uint32_t nsegments,
+                                 uint32_t nbins) {
+    const size_t tid =
+        (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const auto item        = static_cast<uint32_t>(tid / nbins);
+    const auto bin         = static_cast<uint32_t>(tid % nbins);
+    const uint32_t seg_row = item / out.width;
+    const uint32_t i       = item - (seg_row * out.width);
+    const uint32_t iseg    = seg_row / out.rows;
+    const uint32_t row     = seg_row - (iseg * out.rows);
+    if (iseg >= nsegments || (out.first != nullptr &&
+                              out.first[seg_row] == FFALevelWindow::kUnused)) {
+        return;
+    }
+    const uint32_t icoord =
+        (row * out.cols) + i + (out.first == nullptr ? 0U : out.first[seg_row]);
+    const size_t stride  = 2 * nbins;
+    const uint32_t above = rows[row].parent;
+    float e[WAYS];
+    float v[WAYS];
+#pragma unroll
+    for (int q = 0; q < WAYS; ++q) {
+        const uint2 cols     = coords.cols[q / 2][icoord];
+        const uint2 turns    = coords.turns[q / 2][icoord];
+        const uint32_t col   = q % 2 == 0 ? cols.x : cols.y;
+        const uint32_t shift = turn_bins(q % 2 == 0 ? turns.x : turns.y, nbins);
+        const uint32_t parent = (((WAYS * iseg) + q) * in.rows) + above;
+        // Columns outside the window belong to unread output.
+        const uint32_t at = in.first == nullptr
+                                ? col
+                                : min(col - in.first[parent], in.width - 1U);
+        const float* from =
+            fold_in +
+            (((static_cast<size_t>(parent) * in.width) + at) * stride) +
+            (bin < shift ? bin + nbins - shift : bin - shift);
+        e[q] = from[0];
+        v[q] = from[nbins];
+    }
+    float* dst = fold_out + (static_cast<size_t>(item) * stride) + bin;
+    if constexpr (WAYS == 2) {
+        dst[0]     = e[0] + e[1];
+        dst[nbins] = v[0] + v[1];
+    } else {
+        dst[0]     = (e[0] + e[1]) + (e[2] + e[3]);
+        dst[nbins] = (v[0] + v[1]) + (v[2] + v[3]);
+    }
+}
+
 template <class Parents>
 void launch_complex_iter_sweep(const ComplexTypeCUDA* fold_in,
                                ComplexTypeCUDA* fold_out,
@@ -564,6 +621,37 @@ void ffa_merge_resolve_cuda(const FFAMergeRow* rows,
     kernel_ffa_merge_resolve<<<grid, kThreads, 0, stream>>>(
         rows, level, static_cast<uint32_t>(ways), coords);
     cuda_utils::check_last_cuda_error("kernel_ffa_merge_resolve launch failed");
+}
+
+void ffa_merge_cuda(const float* __restrict__ fold_in,
+                    float* __restrict__ fold_out,
+                    const FFAMergeRow* rows,
+                    const FFAMergeCoords& coords,
+                    const FFALevelWindow& in,
+                    const FFALevelWindow& out,
+                    SizeType ways,
+                    SizeType nsegments,
+                    SizeType nbins,
+                    cudaStream_t stream) {
+    constexpr SizeType kThreads = 256;
+    const SizeType profiles     = nsegments * out.per_segment();
+    const SizeType blocks = ((profiles * nbins) + kThreads - 1) / kThreads;
+    error_check::check_less_equal(
+        std::max({profiles, ways * nsegments * in.per_segment(), blocks}),
+        SizeType{UINT32_MAX}, "ffa_merge_cuda: a size exceeds 32 bits");
+    const dim3 grid(static_cast<uint32_t>(blocks));
+    cuda_utils::check_kernel_launch_params(grid, dim3(kThreads));
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid, kThreads, 0, stream>>>(
+            fold_in, fold_out, rows, coords, in, out,
+            static_cast<uint32_t>(nsegments), static_cast<uint32_t>(nbins));
+    };
+    if (ways == 4) {
+        launch(kernel_ffa_merge<4>);
+    } else {
+        launch(kernel_ffa_merge<2>);
+    }
+    cuda_utils::check_last_cuda_error("kernel_ffa_merge launch failed");
 }
 
 void ffa_complex_merge_cuda(const ComplexTypeCUDA* __restrict__ fold_in,

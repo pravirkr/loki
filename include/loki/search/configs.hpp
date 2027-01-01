@@ -93,7 +93,7 @@ struct FFATomlConfig {
     Backend backend{Backend::kCPU}; // "cpu" | "cuda"
     int device{0};                  // GPU ordinal, used by GPU backends
     double max_process_memory_gb{8.0};
-    /// Host memory cap in GB (2^30) of a CUDA EP search, where
+    /// Host memory cap in GB (2^30) of a CUDA search, where
     /// max_process_memory_gb caps device memory; unset = no cap. The search
     /// stops before it loads the series when its forecast is above it.
     std::optional<double> max_host_memory_gb;

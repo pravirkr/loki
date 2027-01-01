@@ -18,6 +18,7 @@
 #include "loki/common/types.hpp"
 #include "loki/search/configs.hpp"
 
+#include "lib/algorithms/ffa_windows.hpp"
 #include "lib/algorithms/planner_cost.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/common/dispatch.hpp"
@@ -323,6 +324,14 @@ float FFARegionStats::get_coord_memory_usage() const noexcept {
     return static_cast<float>(coord_size) /
            static_cast<float>(utils::kBytesPerGB);
 }
+SizeType ffa_cuda_host_bytes(SizeType max_passing_candidates) {
+    // Scores and indices of a chunk; score, index and region of a candidate.
+    return (detail::kGpuScoreScratchCap *
+            (sizeof(float) + sizeof(std::uint32_t))) +
+           (max_passing_candidates *
+            (sizeof(float) + (2 * sizeof(std::uint32_t))));
+}
+
 float FFARegionStats::get_extra_memory_usage() const noexcept {
     // Per-chunk raw score scratch, plus the fixed-capacity candidate
     // accumulator (score + local index + region id), plus the write staging.
@@ -566,10 +575,17 @@ private:
         // the GPU on chip (its score scratch is a bounded slot list,
         // detail::kGpuScoreScratchCap), the CPU tile by tile in per-thread
         // scratch (no score array at all).
-        const SizeType buf   = m_use_gpu ? detail::gpu_sweep_buffer_size(plan)
+        std::optional<detail::LevelWindows> windows;
+        if (detail::sweep_merges_four(plan)) {
+            windows = detail::plan_level_windows(
+                plan, {.min = nominal_start, .max = nominal_end},
+                /*estimate=*/true);
+        }
+        const SizeType buf = windows ? detail::sweep_buffer_size(plan, *windows)
+                             : m_use_gpu ? detail::gpu_sweep_buffer_size(plan)
                                          : detail::cpu_scored_buffer_size(plan);
         const SizeType coord = m_use_gpu ? detail::gpu_sweep_coord_size(plan)
-                                         : detail::cpu_scored_coord_size(plan);
+                                         : detail::cpu_sweep_coord_size(plan);
         const SizeType nc    = plan.get_ncoords().back();
         const SizeType lv    = plan.get_n_levels();
         // Width count follows nbins, which is fixed within a region but
@@ -616,7 +632,7 @@ private:
             m_use_gpu
                 ? detail::gpu_chunk_cost_model(m_base_cfg.get_use_fourier())
                 : detail::cpu_chunk_cost_model(m_base_cfg.get_use_fourier()),
-            m_use_gpu);
+            windows ? &*windows : nullptr);
 
         return ChunkEval{
             .cfg                  = std::move(cfg),
@@ -662,6 +678,15 @@ private:
                       double max_drift,
                       ChunkEval&& eval,
                       PlanMaxima& maxima) {
+        // evaluate_chunk estimates the windows of the levels.
+        const plans::FFAPlan<FoldType> plan(eval.cfg);
+        if (detail::sweep_merges_four(plan)) {
+            eval.buffer_size = detail::sweep_buffer_size(
+                plan, detail::plan_level_windows(
+                          plan, {.min = nominal_start, .max = nominal_end}));
+            eval.chunk_only_memory_gb =
+                stats_for(to_maxima(eval)).get_freq_sweep_memory_usage();
+        }
         const double nominal_width = nominal_end - nominal_start;
         const double actual_start  = nominal_start * (1.0 - max_drift);
         const double actual_end    = nominal_end * (1.0 + max_drift);

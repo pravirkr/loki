@@ -34,14 +34,15 @@ public:
 
     explicit FFACudaCore(const search::FFASearchConfig& cfg, int device_id = 0);
 
-    /// @p sweep_buffers: the workspace (and the work buffer passed to
-    /// execute_score) only hold the levels execute_score stores, sized by
-    /// detail::gpu_sweep_buffer_size; execute() is then unavailable.
+    /// @p band: the final profiles execute_score scores, by frequency. The
+    /// workspace (and the work buffer passed to execute_score) then only hold
+    /// what those need, sweep_buffer_size() elements, and execute() is
+    /// unavailable.
     explicit FFACudaCore(memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
                          math::GpuFFTManager& fft_manager,
                          const search::FFASearchConfig& cfg,
-                         int device_id      = 0,
-                         bool sweep_buffers = false);
+                         int device_id                  = 0,
+                         std::optional<ParamLimit> band = std::nullopt);
 
     ~FFACudaCore();
     FFACudaCore(FFACudaCore&&) noexcept;
@@ -72,19 +73,20 @@ public:
      * @brief Run the FFA and score the final level without storing it.
      *
      * Every level but the last ping-pongs between the workspace and
-     * @p work (buffer_size elements). The last level is merged in shared
-     * memory and scored; passing (profile, width) pairs are appended to
-     * args.scores / args.indices through args.counter, which the caller
-     * resets. Requires a final level with one segment. With @p band, only the
-     * final profiles with a frequency in it are scored (and, for accel
-     * searches in the Fourier domain, only what they need is computed).
+     * @p work (sweep_buffer_size() elements). The last level is merged in
+     * shared memory and scored; passing (profile, width) pairs are appended
+     * to args.scores / args.indices through args.counter, which the caller
+     * resets. Requires a final level with one segment. Accel searches only
+     * compute and score what the band of the constructor needs.
      */
     void execute_score(cuda::std::span<const float> ts_e,
                        cuda::std::span<const float> ts_v,
                        cuda::std::span<DeviceFoldT> work,
                        const core::FFAFinalScoreArgs& args,
-                       cudaStream_t stream,
-                       std::optional<ParamLimit> band = std::nullopt);
+                       cudaStream_t stream);
+
+    /// Elements of each of the two fold buffers of execute_score.
+    [[nodiscard]] SizeType sweep_buffer_size() const noexcept;
 
     /// Final profiles the last execute_score looked at: the range that
     /// args.profile_begin and args.profile_end count in.

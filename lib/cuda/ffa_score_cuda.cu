@@ -31,6 +31,7 @@ struct FinalSource {
     uint32_t ncoords_prev;      // coordinates of the level below the final one
     uint32_t ncoords_src;       // coordinates of the source level
     uint32_t bin_mask;          // nbins - 1 for a power-of-two nbins, else 0
+    FFALevelWindow source;      // columns stored of the source level (depth 2)
 
     // Element offsets of the source rows (the source level has fewer than
     // 2^32 elements) and their total bin shifts: two nested rotations by s1
@@ -58,14 +59,18 @@ struct FinalSource {
         } else {
             const TailHead pt = prev_parents.get(th.i_tail, nbins);
             const TailHead ph = prev_parents.get(th.i_head, nbins);
-            r.off[0]          = pt.i_tail * stride;
-            r.off[1]          = (ncoords_src + pt.i_head) * stride;
-            r.off[2]          = ((2 * ncoords_src) + ph.i_tail) * stride;
-            r.off[3]          = ((3 * ncoords_src) + ph.i_head) * stride;
-            r.shift[0]        = add_shift(th.shift_tail, pt.shift_tail, nbins);
-            r.shift[1]        = add_shift(th.shift_tail, pt.shift_head, nbins);
-            r.shift[2]        = add_shift(th.shift_head, ph.shift_tail, nbins);
-            r.shift[3]        = add_shift(th.shift_head, ph.shift_head, nbins);
+            const auto stored = [&](uint32_t segment, uint32_t i) {
+                return source.first != nullptr ? source.at(segment, i)
+                                               : (segment * ncoords_src) + i;
+            };
+            r.off[0]   = stored(0, pt.i_tail) * stride;
+            r.off[1]   = stored(1, pt.i_head) * stride;
+            r.off[2]   = stored(2, ph.i_tail) * stride;
+            r.off[3]   = stored(3, ph.i_head) * stride;
+            r.shift[0] = add_shift(th.shift_tail, pt.shift_tail, nbins);
+            r.shift[1] = add_shift(th.shift_tail, pt.shift_head, nbins);
+            r.shift[2] = add_shift(th.shift_head, ph.shift_tail, nbins);
+            r.shift[3] = add_shift(th.shift_head, ph.shift_head, nbins);
         }
         return r;
     }
@@ -386,10 +391,10 @@ void launch_final_score(const float* fold_in,
     }
 }
 
-template <class FinalParents, class Parents, class CoordPtrs>
+template <class FinalParents, class Parents>
 void dispatch_final_score(const float* fold_in,
-                          FinalParents final_parents,
-                          CoordPtrs coords_prev,
+                          const FinalParents& final_parents,
+                          const Parents& prev_parents,
                           SizeType ncoords_cur,
                           SizeType ncoords_prev,
                           SizeType ncoords_src,
@@ -399,26 +404,31 @@ void dispatch_final_score(const float* fold_in,
                           cudaStream_t stream) {
     // Source-row element offsets are 32-bit.
     const SizeType nseg_src = depth == 2 ? 4 : 2;
+    const SizeType stored   = args.source.first != nullptr
+                                  ? SizeType{args.source.per_segment()}
+                                  : ncoords_src;
     error_check::check_less_equal(
-        nseg_src * ncoords_src * 2 * nbins, SizeType{UINT32_MAX},
+        nseg_src * stored * 2 * nbins, SizeType{UINT32_MAX},
         "ffa_final_score_cuda: source level exceeds 32-bit offsets");
     const auto bin_mask =
         static_cast<uint32_t>((nbins & (nbins - 1)) == 0 ? nbins - 1 : 0);
     if (depth == 1) {
         const FinalSource<FinalParents, Parents, 1> src{
             .final_parents = final_parents,
-            .prev_parents  = Parents{coords_prev},
+            .prev_parents  = prev_parents,
             .ncoords_prev  = static_cast<uint32_t>(ncoords_prev),
             .ncoords_src   = static_cast<uint32_t>(ncoords_prev),
-            .bin_mask      = bin_mask};
+            .bin_mask      = bin_mask,
+            .source        = args.source};
         launch_final_score(fold_in, src, ncoords_cur, nbins, args, stream);
     } else if (depth == 2) {
         const FinalSource<FinalParents, Parents, 2> src{
             .final_parents = final_parents,
-            .prev_parents  = Parents{coords_prev},
+            .prev_parents  = prev_parents,
             .ncoords_prev  = static_cast<uint32_t>(ncoords_prev),
             .ncoords_src   = static_cast<uint32_t>(ncoords_src),
-            .bin_mask      = bin_mask};
+            .bin_mask      = bin_mask,
+            .source        = args.source};
         launch_final_score(fold_in, src, ncoords_cur, nbins, args, stream);
     } else {
         throw std::invalid_argument("ffa_final_score_cuda: depth must be 1 "
@@ -438,14 +448,14 @@ void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           SizeType nbins,
                           const FFAFinalScoreArgs& args,
                           cudaStream_t stream) {
-    dispatch_final_score<detail::AccelParents, detail::AccelParents>(
-        fold_in, detail::AccelParents{coords_final}, coords_prev, ncoords_cur,
-        ncoords_prev, ncoords_src, depth, nbins, args, stream);
+    dispatch_final_score(fold_in, detail::AccelParents{coords_final},
+                         detail::AccelParents{coords_prev}, ncoords_cur,
+                         ncoords_prev, ncoords_src, depth, nbins, args, stream);
 }
 
 void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           const FFAAccelResolveLevel& final_level,
-                          coord::FFACoordDPtrs coords_prev,
+                          const FFAAccelResolveLevel& prev_level,
                           SizeType ncoords_cur,
                           SizeType ncoords_prev,
                           SizeType ncoords_src,
@@ -453,9 +463,9 @@ void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           SizeType nbins,
                           const FFAFinalScoreArgs& args,
                           cudaStream_t stream) {
-    dispatch_final_score<detail::AccelParentsComputed, detail::AccelParents>(
-        fold_in, detail::AccelParentsComputed{final_level}, coords_prev,
-        ncoords_cur, ncoords_prev, ncoords_src, depth, nbins, args, stream);
+    dispatch_final_score(fold_in, detail::AccelParentsComputed{final_level},
+                         detail::AccelParentsComputed{prev_level}, ncoords_cur,
+                         ncoords_prev, ncoords_src, depth, nbins, args, stream);
 }
 
 void ffa_freq_final_score_cuda(const float* __restrict__ fold_in,
@@ -468,9 +478,9 @@ void ffa_freq_final_score_cuda(const float* __restrict__ fold_in,
                                SizeType nbins,
                                const FFAFinalScoreArgs& args,
                                cudaStream_t stream) {
-    dispatch_final_score<detail::FreqParents, detail::FreqParents>(
-        fold_in, detail::FreqParents{coords_final}, coords_prev, ncoords_cur,
-        ncoords_prev, ncoords_src, depth, nbins, args, stream);
+    dispatch_final_score(fold_in, detail::FreqParents{coords_final},
+                         detail::FreqParents{coords_prev}, ncoords_cur,
+                         ncoords_prev, ncoords_src, depth, nbins, args, stream);
 }
 
 } // namespace loki::core

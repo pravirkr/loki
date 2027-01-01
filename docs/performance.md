@@ -124,6 +124,9 @@ RTX 6000 Ada.
 | CUDA: send an overflowed chunk straight to the scoring in ranges | No chunk overflowed in a frequency-only sweep with 97 million detections in 10 chunks |
 | CUDA: pin the host arrays that receive the detections | All copies to the host take 34 ms of a 32.5 s sweep with 97 million detections; writing them is the cost |
 | CUDA: coordinates of the final level of a jerk search from tables per row instead of stored ones | It works: 3.5-4.4 times faster at 64 bins, 1.6 at 256, a third or less of the memory, rows identical (2026-12-31, RTX 6000 Ada, `wtsp` 1.2). Not built, because jerk searches are the task of EP, not of the FFA |
+| Finer low levels (`eta_ladder`) in time-domain FFA acceleration searches, with merges of four segments | Measured 2027-01-01, CUDA, 2^24 samples, 576 injections: 403 found instead of 368, but `eta = 0.4` instead of 0.5 on all levels also finds 403 and takes 0.5-0.6 s instead of 0.8-0.9 s per search (default 0.4 s) |
+| CUDA: z-score preprocessing on the device | Measured 2027-01-01, 2^27 samples: 0.37 s on the host (8 threads); the robust method takes 2.0 s on the device |
+| CPU: in the parent bound of Fourier searches, the allowance for shifts between grid points per range of widths instead of one for all | Measured 2027-01-01: 4 % at 256 bins, nothing at 64, for 40 more lines. At 256 bins the sums of the source profiles rule out 6 % of a sample with the single allowance and would rule out 90 % without any |
 | CUDA: one thread per row of V in the totals of the parent bound | 2.5 -> 3.4 s of a 31 s search |
 | CUDA: the measured unevenness of V in the parent bound instead of its largest value | No gain: V is nearly flat in real data |
 | CUDA: parent bound that reads only E, with the mean taken off beforehand | At most 3 %, and a pass to write those rows costs more |
@@ -358,7 +361,6 @@ RTX 6000 Ada.
 | CUDA seed index list in the memory model (4 B per FFA coordinate, allocated by sliced or masked runs; counted only with RFI control) | About 100 kB per chunk at 25k coordinates, inside the 0.5 GiB unmodelled reserve. Counting it moves chunk edges wherever the limit binds (2026-11-26, 8 CUDA configs: identical at 30 GB; at 4 GB 8 and 11 of 27 chunks of two wide searches moved, edges by up to 3.7 Hz). Add it with the next memory-model version bump. |
 | S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | Measured and reduced for Fourier acceleration FFA searches and Fourier multi-parameter EP searches (see EP FFA tolerance ladder below, with residual retention and grid-free DTS `P_d` measurements for issue #39). Open: period-only searches (a bright pulsar still leaks 2 % into an alias); the 2.5-bin figure has no recorded reproduction. |
 | CUDA: E and V of the stored FFA folds in half precision | Measured 2026-12-31 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2) with copies of the kernels that store FP16. The merges of acceleration searches are limited by the memory (670 GB/s of stored folds, measured peak 820) and take half the time. Upper limits: 23-31 % of the sweep in acceleration searches at 64 and 256 bins or in wide bands with `region_growth_factor = 2.0`, 12-17 % in wide bands with 1.5, 10-14 % in frequency-only searches, 7-14 % in jerk searches, 10-11 % at 1024 bins. The halved memory gives at most 5.5 % from a limit of 4 GB on. Reading only the last stored level in FP16 already moves the S/N by 3e-5 to 1.3e-4 (median), above the 1e-5 of the numerics contract. That is what rounding to 11 bits predicts for one level (3e-5); all levels in FP16 would give about 1e-4. With the parent bound at every bin count, jerk rows resolved from tables and the first levels fused (prototypes), halving the time of all merges saves 11-23 %. Closed: the error is above the contract |
-| CUDA: in acceleration FFA searches in the time domain, only the needed columns below the final level, and merges of four segments at once | Both exist in the Fourier domain only, which real searches use. Share of the merges in the time domain (RTX 6000 Ada, real series, `wtsp` 1.2, 32 to 1024 bins, GPU shared with another user): 39 % of the GPU time at 2^25 samples and 27 % over the whole series, where the parent bound takes 36 %. That is the most either could save |
 | CUDA: three final FFA levels merged on chip instead of two | Upper limit measured 2026-12-31 (same machine; wtsp 1.2): the merge it removes takes 6-16 % of an acceleration sweep in the Fourier domain and 25 % in the time domain (64 bins), before the parent bound reads twice as many rows. The stored folds shrink about four times, but a chunk where the bound does not pay would need the larger buffer again. Memory limits above 4 GB cost at most 5.5 %. Not built. Measured before acceleration searches merged four segments at once, which store fewer levels |
 
 ## Measured production profile (2026-11, L40, 2^25 samples, jerk, 16 runs)
@@ -2434,7 +2436,7 @@ chunk by the largest Doppler drift on both sides, so neighbours overlap; on real
 searches the grid covers the band three times.
 
 - **Band.** Only final profiles with a frequency in the chunk's own band are
-  scored (`final_columns`, both backends, the same hits). Every Fourier level
+  scored (`final_columns`, both backends, the same hits). Every level
   also computes only the columns these profiles need (`plan_level_windows`, both
   backends), and CUDA stores only those.
 - **Bound.** The mean of the series is taken off E, the rounding margin is split
@@ -2454,6 +2456,44 @@ searches the grid covers the band three times.
   shares; without that the merges gained nothing. Injections at 2^25 samples, |a| <= 20 m/s^2, threshold 7: 608 of
   768 weak pulsars found instead of 582, 376 of 384 at S/N 16 instead of 371;
   S/N 2-4 % higher at a duty cycle of 0.01, equal at 0.1.
+- **Time domain.** The same merges and columns (`ffa_merge`, `ffa_merge_cuda`):
+  each of the four segments is shifted by whole bins, so it is rounded once
+  where two merges rounded twice. Injections at 2^24 samples, |a| <= 20 m/s^2,
+  threshold 7: 188 of 384 weak pulsars found instead of 157 (13 lost, 44
+  gained), 171 of 192 at S/N 16 instead of 157, and there S/N 3-5 % higher in
+  the median. Sweep times fall by 10-20 % on CUDA (shared GPU) and 7-10 % on the
+  CPU (8 threads, 2^23 samples: 3.9 -> 3.5 s at 64 bins, 12.5 -> 11.6 s at 256).
+  Search D in the time domain: 83-90 -> 59 s (shared GPU).
+- **Bounds from the level below the parents** (2027-01-01). CUDA also takes the
+  four source profiles in the time domain where a sample says so: 2.2 -> 1.8 s of
+  GPU time in search C with time-domain folds, 15 % at 64 bins, +2 % at worst
+  (256 bins, tiny chunks). The CPU sums the windows of each source profile once,
+  in the fold buffer that is free by then, and adds two such sums for a parent: a
+  tile that they rule out is not merged at all, others lose their outer
+  columns. A sample of tiles decides per chunk. 8 threads, identical output:
+
+  | CPU search | before | after |
+  |---|---|---|
+  | C, time domain | 110 s | 48 s |
+  | C, Fourier | 181 s | 144 s |
+  | simulated, 2^23 samples, 64 bins, time / Fourier | 4.0 / 7.0 s | 2.0 / 5.5 s |
+  | simulated, 2^23 samples, 256 bins, time / Fourier | 12.3 / 37.5 s | 6.2 / 37.5 s |
+- **Memory and chunks** (2027-01-01). Both backends store only the columns of a
+  level that the band needs, and the planner counts that. The CPU also resolves
+  the coordinates of the last two levels batch by batch and stores no others.
+  The cost model got weights from today's kernels (its run time was 20-40 times
+  too long on CUDA, so fixed costs hardly counted) and counts the columns too.
+  Search D, planned memory and sweep time on a shared GPU:
+
+  | limit | CUDA before | CUDA after | CPU before | CPU after |
+  |---|---|---|---|---|
+  | 40 GB | 39.5 GB, 118 s | 38.8 GB, 105 s | 38.1 GB | 26.7 GB |
+  | 15 GB | | | refused | 13.5 GB |
+  | 10 GB | refused | 9.1 GB, 118 s | | |
+
+  Search C at 12 GB: 66 chunks instead of 87, same time (4.2 s). The CPU gains
+  5-10 % on simulated searches: fewer coordinates are resolved. Planning D takes
+  1.9 instead of 0.9 s.
 - **Uploads.** The tables of a chunk go through pinned memory also where they
   exceed the first 64 KiB. In B that leaves 23 uploads from pageable memory
   instead of 510, but the 510 took 2.6 ms in all: no gain in time.

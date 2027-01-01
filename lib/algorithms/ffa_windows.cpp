@@ -36,7 +36,8 @@ FinalColumns final_columns(const plans::FFAPlan<FoldType>& plan,
 
 template <SupportedFoldType FoldType>
 LevelWindows plan_level_windows(const plans::FFAPlan<FoldType>& plan,
-                                ParamLimit band) {
+                                ParamLimit band,
+                                bool estimate) {
     error_check::check_equal(plan.get_n_params(), SizeType{2},
                              "plan_level_windows: accel plans only");
     const auto& counts    = plan.get_param_counts();
@@ -50,50 +51,69 @@ LevelWindows plan_level_windows(const plans::FFAPlan<FoldType>& plan,
     out.levels.resize(last + 1);
     out.final = final_columns(plan, band);
 
-    using Span    = core::FFAColumnSpan;
-    const auto lo = static_cast<std::uint32_t>(out.final.first);
-    const auto hi = static_cast<std::uint32_t>(lo + out.final.count - 1);
-    std::vector<Span> cur(nsegments[last] * counts[last][0], Span{lo, hi});
+    using Span        = core::FFAColumnSpan;
     const auto stored = sweep_levels(plan);
-    for (SizeType i = 0; i + 1 < stored.size() && counts[stored[i + 1]][0] > 1;
-         ++i) {
+    // The estimate leaves out the last level, the largest and never stored.
+    const SizeType top   = estimate && last >= 2 ? 1 : 0;
+    const auto& top_grid = counts[stored[top]];
+    const auto scaled    = [&](SizeType column) {
+        return static_cast<std::uint32_t>(column * top_grid[1] /
+                                          counts[last][1]);
+    };
+    const auto segments = [&](SizeType level) {
+        return estimate ? SizeType{1} : nsegments[level];
+    };
+    std::vector<Span> cur(segments(stored[top]) * top_grid[0],
+                          Span{scaled(out.final.first),
+                               scaled(out.final.first + out.final.count - 1)});
+    for (SizeType i = top;
+         i + 1 < stored.size() && counts[stored[i + 1]][0] > 1; ++i) {
         const SizeType level     = stored[i];
         const SizeType below     = stored[i + 1];
         const SizeType ways      = SizeType{1} << (level - below);
         const SizeType rows      = counts[level][0];
         const SizeType prev_rows = counts[below][0];
         const SizeType prev_cols = counts[below][1];
-        std::vector<Span> prev(nsegments[below] * prev_rows);
+        std::vector<Span> prev(segments(below) * prev_rows);
+        const auto last_col = static_cast<std::int64_t>(prev_cols) - 1;
         for (SizeType row = 0; row < rows; ++row) {
             const double accel =
                 psr_utils::get_param_val_at_idx(limits[0], rows, row);
             const SizeType parent = psr_utils::get_nearest_idx_analytical(
                 accel, limits[0], prev_rows);
-            for (SizeType seg = 0; seg < nsegments[level]; ++seg) {
-                const Span s = cur[(seg * rows) + row];
-                if (s.lo > s.hi) {
-                    continue;
-                }
-                const double f_lo = psr_utils::get_param_val_at_idx(
-                    freq, counts[level][1], s.lo);
-                const double f_hi = psr_utils::get_param_val_at_idx(
-                    freq, counts[level][1], s.hi);
-                for (SizeType q = 0; q < ways; ++q) {
-                    // Doppler factor at the middle of part q.
-                    const double dt    = (static_cast<double>(q) -
-                                          (static_cast<double>(ways - 1) / 2)) *
-                                         tsegments[below];
-                    const double scale = 1.0 - (accel * dt * utils::kInvCval);
+            for (SizeType q = 0; q < (estimate ? 1 : ways); ++q) {
+                // Column i of the level lies at column at0 + (i * step) below:
+                // the Doppler factor at the middle of part q.
+                const double dt    = (static_cast<double>(q) -
+                                      (static_cast<double>(ways - 1) / 2)) *
+                                     tsegments[below];
+                const double scale = 1.0 - (accel * dt * utils::kInvCval);
+                const double step  = scale * static_cast<double>(prev_cols) /
+                                     static_cast<double>(counts[level][1]);
+                const double at0 =
+                    (static_cast<double>(prev_cols) * (scale - 1.0) * freq.min /
+                     (freq.max - freq.min)) +
+                    (0.5 * step);
+                const Span* s = cur.data() + row;
+                Span* p       = prev.data() + (q * prev_rows) + parent;
+                for (SizeType seg = 0; seg < segments(level);
+                     ++seg, s += rows, p += ways * prev_rows) {
+                    if (s->lo > s->hi) {
+                        continue;
+                    }
                     // One column to spare: the backends may round otherwise.
-                    const auto a = psr_utils::get_nearest_idx_analytical(
-                        f_lo * scale, freq, prev_cols);
-                    const auto b = psr_utils::get_nearest_idx_analytical(
-                        f_hi * scale, freq, prev_cols);
-                    Span& p = prev[(((ways * seg) + q) * prev_rows) + parent];
-                    p.lo    = std::min(p.lo, static_cast<std::uint32_t>(
-                                                 a - std::min<SizeType>(a, 1)));
-                    p.hi = std::max(p.hi, static_cast<std::uint32_t>(
-                                              std::min(b + 1, prev_cols - 1)));
+                    const auto a =
+                        static_cast<std::int64_t>(
+                            at0 + (static_cast<double>(s->lo) * step)) -
+                        1;
+                    const auto b =
+                        static_cast<std::int64_t>(
+                            at0 + (static_cast<double>(s->hi) * step)) +
+                        1;
+                    p->lo = std::min(p->lo, static_cast<std::uint32_t>(
+                                                std::clamp(a, {}, last_col)));
+                    p->hi = std::max(p->hi, static_cast<std::uint32_t>(
+                                                std::clamp(b, {}, last_col)));
                 }
             }
         }
@@ -116,7 +136,27 @@ LevelWindows plan_level_windows(const plans::FFAPlan<FoldType>& plan,
     return out;
 }
 
-std::vector<SweepMerge> sweep_merges(const plans::FFAPlan<ComplexType>& plan) {
+template <SupportedFoldType FoldType>
+SizeType sweep_buffer_size(const plans::FFAPlan<FoldType>& plan,
+                           const LevelWindows& windows) {
+    const auto& counts   = plan.get_param_counts();
+    const auto& shapes   = plan.get_fold_shapes();
+    const auto nsegments = plan.get_nsegments();
+    const auto stored    = sweep_levels(plan);
+    SizeType size        = 0;
+    for (SizeType i = 2; i < stored.size(); ++i) {
+        const SizeType level = stored[i];
+        const SizeType cols  = windows.levels[level].width > 0
+                                   ? windows.levels[level].width
+                                   : counts[level][1];
+        size = std::max(size, nsegments[level] * counts[level][0] * cols * 2 *
+                                  shapes[level].back());
+    }
+    return size;
+}
+
+template <SupportedFoldType FoldType>
+std::vector<SweepMerge> sweep_merges(const plans::FFAPlan<FoldType>& plan) {
     const auto& counts    = plan.get_param_counts();
     const auto tsegments  = plan.get_tsegments();
     const auto limits     = plan.get_config().get_param_limits();
@@ -156,12 +196,19 @@ std::vector<SweepMerge> sweep_merges(const plans::FFAPlan<ComplexType>& plan) {
     return merges;
 }
 
+template SizeType sweep_buffer_size(const plans::FFAPlan<float>&,
+                                    const LevelWindows&);
+template SizeType sweep_buffer_size(const plans::FFAPlan<ComplexType>&,
+                                    const LevelWindows&);
 template FinalColumns final_columns(const plans::FFAPlan<float>&, ParamLimit);
 template FinalColumns final_columns(const plans::FFAPlan<ComplexType>&,
                                     ParamLimit);
-template LevelWindows plan_level_windows(const plans::FFAPlan<float>&,
-                                         ParamLimit);
-template LevelWindows plan_level_windows(const plans::FFAPlan<ComplexType>&,
-                                         ParamLimit);
+template LevelWindows
+plan_level_windows(const plans::FFAPlan<float>&, ParamLimit, bool);
+template LevelWindows
+plan_level_windows(const plans::FFAPlan<ComplexType>&, ParamLimit, bool);
+template std::vector<SweepMerge> sweep_merges(const plans::FFAPlan<float>&);
+template std::vector<SweepMerge>
+sweep_merges(const plans::FFAPlan<ComplexType>&);
 
 } // namespace loki::algorithms::detail

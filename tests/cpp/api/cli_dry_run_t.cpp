@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 
 #include "loki/common/backend.hpp"
@@ -88,16 +89,17 @@ TEST_CASE("FFA CLI dry run plans with the input header", "[cli]") {
 
 namespace {
 
-/// Runs `search ep --dry-run` on @p toml with @p extra flags; returns the exit
-/// status and the output.
-std::pair<int, std::string> ep_dry_run(const loki::test::TempDir& base,
-                                       const std::filesystem::path& toml,
-                                       const std::string& extra,
-                                       const std::string& tag) {
+/// Runs `search @p kind --dry-run` on @p toml with @p extra flags; returns the
+/// exit status and the output.
+std::pair<int, std::string> dry_run(const std::string& kind,
+                                    const loki::test::TempDir& base,
+                                    const std::filesystem::path& toml,
+                                    const std::string& extra,
+                                    const std::string& tag) {
     const auto log = base / (tag + ".log");
     const std::string cmd =
-        fmt::format(R"("{}" search ep --config "{}" --dry-run {} > "{}" 2>&1)",
-                    LOKI_APP_PATH, toml.string(), extra, log.string());
+        fmt::format(R"("{}" search {} --config "{}" --dry-run {} > "{}" 2>&1)",
+                    LOKI_APP_PATH, kind, toml.string(), extra, log.string());
     // NOLINTNEXTLINE(bugprone-command-processor): runs the built CLI on purpose
     const int status = std::system(cmd.c_str());
     std::ifstream in(log);
@@ -107,7 +109,8 @@ std::pair<int, std::string> ep_dry_run(const loki::test::TempDir& base,
 
 } // namespace
 
-TEST_CASE("EP CLI dry run checks the host memory of a CUDA search", "[cli]") {
+TEST_CASE("CLI dry run checks the host memory of a CUDA search", "[cli]") {
+    const std::string kind     = GENERATE(as<std::string>{}, "ep", "ffa");
     const std::string app_path = LOKI_APP_PATH;
     if (app_path.empty()) {
         SKIP("loki_app was not built (LOKI_APP_PATH undefined)");
@@ -125,8 +128,9 @@ TEST_CASE("EP CLI dry run checks the host memory of a CUDA search", "[cli]") {
             << "[preprocessing]\npreprocess = false\n"
             << "[search]\nf_min = 140.0\nf_max = 142.0\nacc_min = -10.0\n"
             << "acc_max = 10.0\nnbins = 32\n"
-            << "[ep]\nn_runs = 1\nmin_pd = 0.1\nprune_poly_order = 2\n"
-            << "nsegments = 8\n"
+            << (kind == "ep" ? "[ep]\nn_runs = 1\nmin_pd = 0.1\n"
+                               "prune_poly_order = 2\nnsegments = 8\n"
+                             : "")
             << "[performance]\nnthreads = 1\nmax_process_memory_gb = 4.0\n"
             << "backend = \"" << backend << "\"\n"
             << "[output]\noutdir = \"" << base.path().string() << "\"\n";
@@ -136,8 +140,8 @@ TEST_CASE("EP CLI dry run checks the host memory of a CUDA search", "[cli]") {
     // The CPU caps host memory with max_process_memory_gb: the key is
     // ignored, with a warning.
     {
-        const auto [status, text] = ep_dry_run(
-            base, write_toml("cpu"), "--max-host-memory-gb 0.01", "cpu");
+        const auto [status, text] = dry_run(kind, base, write_toml("cpu"),
+                                            "--max-host-memory-gb 0.01", "cpu");
         INFO(text);
         CHECK(status == 0);
         CHECK(text.find("max_host_memory_gb is ignored on the CPU") !=
@@ -149,7 +153,7 @@ TEST_CASE("EP CLI dry run checks the host memory of a CUDA search", "[cli]") {
     const auto cuda = write_toml("cuda");
     {
         const auto [status, text] =
-            ep_dry_run(base, cuda, "--max-host-memory-gb 64", "cuda_fits");
+            dry_run(kind, base, cuda, "--max-host-memory-gb 64", "cuda_fits");
         INFO(text);
         CHECK(status == 0);
         CHECK(text.find("Host memory:") != std::string::npos);
@@ -158,7 +162,7 @@ TEST_CASE("EP CLI dry run checks the host memory of a CUDA search", "[cli]") {
     {
         // Below the CUDA context alone: no search fits.
         const auto [status, text] =
-            ep_dry_run(base, cuda, "--max-host-memory-gb 0.01", "cuda_over");
+            dry_run(kind, base, cuda, "--max-host-memory-gb 0.01", "cuda_over");
         INFO(text);
         CHECK(status != 0);
         CHECK(text.find("is above performance.max_host_memory_gb") !=
