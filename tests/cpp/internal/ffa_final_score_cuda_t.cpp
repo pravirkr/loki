@@ -500,7 +500,8 @@ TEST_CASE("Fused final FFA level and score match the unfused path bit for bit",
                           1.0F / static_cast<float>(nbins), freq_only, 4);
     }
     SECTION("two levels merged on chip (depth 2)") {
-        const SizeType nbins = GENERATE(32, 64, 128, 256);
+        // 1203: 5 profiles fill the 48 KiB of a block but for the tables.
+        const SizeType nbins = GENERATE(32, 64, 128, 256, 1203);
         const auto widths    = geometric_widths(nbins, 9);
         check_final_score(nbins, 20000, 70001, widths, 1.0F, freq_only, 7, 2);
         check_final_score(nbins, 300, 1201, widths, 1.0F, freq_only, 8, 2);

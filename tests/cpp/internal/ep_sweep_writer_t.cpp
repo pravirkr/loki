@@ -115,3 +115,18 @@ TEST_CASE("EP sweep writer propagates asynchronous write failures",
     CHECK_FALSE(std::filesystem::exists(path));
     CHECK_THROWS_AS(writer.finish(0.0F), std::logic_error);
 }
+
+TEST_CASE("EP sweep file leaves no product behind when it cannot be complete",
+          "[ep_writer]") {
+    const loki::test::TempDir dir("loki-ep-writer-incomplete");
+    const auto cfg = writer_cfg();
+    const std::vector<loki::algorithms::EPChunkConfig> chunks{
+        {.cfg = cfg, .threshold_scheme = {}, .branching_pattern = {}}};
+    using loki::pipelines::detail::EPSweepFile;
+    {
+        EPSweepFile file(dir / "no_runs.h5", chunks, cfg, 0.1F, "taylor", 0.1F,
+                         "cpu", {});
+        CHECK_THROWS(file.finish(1.0F)); // no run was written
+    }
+    CHECK(std::filesystem::is_empty(dir.path()));
+}

@@ -244,12 +244,13 @@ FFAWorkspaceCUDA<FoldTypeCUDA>::fft_table(SizeType nbins) {
     auto it = m_fft_table_d.find(nbins);
     if (it == m_fft_table_d.end()) {
         const auto table = core::ffa_fourier_fft_table(nbins);
-        it               = m_fft_table_d.emplace(nbins, table.size()).first;
+        cuda_utils::DeviceVectorNoInit<ComplexTypeCUDA> table_d(table.size());
         cuda_utils::check_cuda_call(
-            cudaMemcpy(thrust::raw_pointer_cast(it->second.data()),
-                       table.data(), table.size() * sizeof(ComplexTypeCUDA),
+            cudaMemcpy(thrust::raw_pointer_cast(table_d.data()), table.data(),
+                       table.size() * sizeof(ComplexTypeCUDA),
                        cudaMemcpyHostToDevice),
             "FFAWorkspaceCUDA::fft_table: upload failed");
+        it = m_fft_table_d.emplace(nbins, std::move(table_d)).first;
     }
     return thrust::raw_pointer_cast(it->second.data());
 }

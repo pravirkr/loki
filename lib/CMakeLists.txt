@@ -156,10 +156,10 @@ if(LOKI_USE_CUDA)
     target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:mathdx::curanddx>)
   endif()
   # The CUDA runtime is linked statically (no libcudart at run time). cuFFT runs
-  # the whole-series preprocessing transforms (lib/cuda/fft_long_cuda.cu only)
-  # and is the shared libcufft, so a CUDA build needs the driver's libcuda and
-  # libcufft at run time. PRIVATE for shared loki, link-only PUBLIC for static
-  # loki.
+  # the whole-series preprocessing transforms and profiles too long for a block
+  # (lib/cuda/fft_long_cuda.cu only) and is the shared libcufft, so a CUDA build
+  # needs the driver's libcuda and libcufft at run time. PRIVATE for shared
+  # loki, link-only PUBLIC for static loki.
   if(BUILD_SHARED_LIBS)
     target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE CUDA::cudart_static CUDA::cufft)
   else()

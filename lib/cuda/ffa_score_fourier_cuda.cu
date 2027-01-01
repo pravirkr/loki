@@ -128,10 +128,6 @@ ffa_fourier_fft(SizeType nbins, thrust::device_vector<ComplexTypeCUDA>& table) {
     return fft;
 }
 
-bool ffa_fourier_needs_bluestein(SizeType nbins) noexcept {
-    return nbins < 32 || nbins > 1024 || !std::has_single_bit(nbins);
-}
-
 std::vector<ComplexTypeCUDA> ffa_fourier_bluestein_table(SizeType nbins) {
     // The fused scorers take nbins up to 1024, the batched GPU FFTs up to
     // math::kGpuFFTMaxChipN (M up to 4096).

@@ -46,6 +46,11 @@ public:
                                    "BruteFoldCudaEngine: nsamps must be > 0");
         error_check::check_greater(
             m_segment_len, 0, "BruteFoldCudaEngine: segment_len must be > 0");
+        error_check::check_greater(m_nbins, 0,
+                                   "BruteFoldCudaEngine: nbins must be > 0");
+        error_check::check_greater_equal(
+            std::ranges::min(m_freq_arr), 0.0,
+            "BruteFoldCudaEngine: frequencies must be >= 0");
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         m_nfreqs     = m_freq_arr.size();
         m_nsegments  = (m_nsamps + m_segment_len - 1) / m_segment_len;

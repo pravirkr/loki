@@ -3,13 +3,14 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <optional>
 #include <random>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -78,10 +79,11 @@ PulsarSearchConfig make_cfg(SizeType nbins,
                             bool fourier,
                             int nthreads,
                             SizeType bseg    = 128,
-                            ParamLimit freqs = {.min = 5.0, .max = 14.0}) {
+                            ParamLimit freqs = {.min = 5.0, .max = 14.0},
+                            double accel_max = 200.0) {
     std::vector<ParamLimit> limits;
     if (accel) {
-        limits.push_back({.min = -200.0, .max = 200.0});
+        limits.push_back({.min = -accel_max, .max = accel_max});
     }
     limits.push_back(freqs);
     return {kNsamps,
@@ -197,39 +199,52 @@ TEST_CASE("Hit batches are bit-exact and in score-index order",
     }
 }
 
-TEST_CASE("Scoring a band keeps the hits of its columns only",
-          "[ffa][memory]") {
-    const auto series  = make_series(7);
-    const auto& ts_e   = series.first;
-    const auto& ts_v   = series.second;
-    const auto cfg     = make_cfg(/*nbins=*/32, /*accel=*/true,
-                                  /*fourier=*/true, /*nthreads=*/2);
+TEMPLATE_TEST_CASE("Scoring a band keeps the hits of its columns only",
+                   "[ffa][memory]",
+                   float,
+                   ComplexType) {
+    auto series = make_series(7);
+    auto& ts_e  = series.first;
+    for (SizeType i = 0; i < ts_e.size(); ++i) {
+        const double phase = static_cast<double>(i) * kTsamp * 8.5;
+        ts_e[i] += phase - std::floor(phase) < 0.1 ? 0.6F : 0.0F;
+    }
+    const auto& ts_v = series.second;
+    const auto cfg   = make_cfg(
+        /*nbins=*/32, /*accel=*/true, std::is_same_v<TestType, ComplexType>,
+        /*nthreads=*/2, /*bseg=*/128, {.min = 5.0, .max = 14.0},
+        /*accel_max=*/3.0e6);
     const auto widths  = cfg.get_scoring_widths();
-    const auto engine  = detail::make_ffa_cpu<ComplexType>(cfg, false);
+    const auto engine  = detail::make_ffa_cpu<TestType>(cfg, false);
     const auto& plan   = engine->get_plan();
     const auto columns = detail::final_columns(plan, {.min = 8.0, .max = 9.0});
     const SizeType row = plan.get_param_counts().back()[1];
     REQUIRE(columns.count < row);
 
-    const auto run = [&](std::optional<ParamLimit> band) {
+    const auto run = [&](ParamLimit band, float threshold) {
         std::vector<SnrHit> hits;
-        std::vector<ComplexType> scratch(plan.get_buffer_size());
+        std::vector<TestType> scratch(plan.get_buffer_size());
         engine->execute_scored(
-            ts_e, ts_v, 1.0F, widths,
+            ts_e, ts_v, threshold, widths,
             [&](std::span<const SnrHit> batch) {
                 hits.insert(hits.end(), batch.begin(), batch.end());
             },
             scratch, band);
         return hits;
     };
-    auto expected = run(ParamLimit{.min = 5.0, .max = 14.0});
+    // No bound runs below a threshold of 4. At 10 both bounds do, that from
+    // the sums of the source profiles too.
+    const auto all        = run({.min = 5.0, .max = 14.0}, 1.0F);
+    const float threshold = GENERATE(1.0F, 10.0F);
+    CAPTURE(threshold);
+    auto expected = all;
     std::erase_if(expected, [&](const SnrHit& hit) {
         const SizeType column = (hit.score_index / widths.size()) % row;
         return column < columns.first ||
-               column >= columns.first + columns.count;
+               column >= columns.first + columns.count || hit.snr <= threshold;
     });
     REQUIRE(!expected.empty());
-    const auto hits = run(ParamLimit{.min = 8.0, .max = 9.0});
+    const auto hits = run({.min = 8.0, .max = 9.0}, threshold);
     REQUIRE(hits.size() == expected.size());
     for (SizeType i = 0; i < hits.size(); ++i) {
         REQUIRE(hits[i].score_index == expected[i].score_index);

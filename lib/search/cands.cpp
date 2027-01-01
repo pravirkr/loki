@@ -909,6 +909,7 @@ void PruneResultWriter::write_metadata(
     // RFI-control configuration
     auto rfi = file.createGroup("rfi_config");
     write_rfi_config(rfi, rfi_config);
+    file.flush(); // closing the file does not report a failed write
 }
 
 template <SupportedFoldType FoldType>
@@ -983,6 +984,7 @@ void PruneResultWriter::write_run_harvest(
                                HighFive::create_datatype<FoldType>());
         }
     }
+    file.flush();
 }
 
 template void PruneResultWriter::write_run_harvest<float>(
@@ -994,6 +996,7 @@ void PruneResultWriter::write_runtime(float runtime) {
     const std::scoped_lock lock(m_hdf5_mutex);
     HighFive::File file = open_file();
     file.createAttribute("final_runtime", runtime);
+    file.flush();
 }
 
 void PruneResultWriter::write_run_results(
@@ -1323,6 +1326,7 @@ void PruneResultWriter::write_run_group(
         run_group.createAttribute("reduced_snr_min", reduction->snr_min);
         run_group.createAttribute("reduced_at", std::string("search"));
     }
+    file.flush();
 }
 
 HighFive::File PruneResultWriter::open_file() const {

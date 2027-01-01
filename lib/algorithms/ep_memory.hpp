@@ -24,8 +24,8 @@
  * The model has two policies (EPMemoryKind). The CPU one counts host memory
  * with n_workers pruning threads. The CUDA one counts device memory of the one
  * serial worker EPFreqSweep runs on the GPU: the EP workspace (world tree,
- * prune and branching scratch, CUB temp storage, seeds, segment coordinates,
- * Fourier irfft scratch), the shared FFA workspace and fold buffer, the
+ * prune and branching scratch, CUB temp storage, seeds, segment
+ * coordinates), the shared FFA workspace and fold buffer, the
  * device copy of the inputs, and the transient device scratch of the FFA
  * brute fold, which is live while the EP workspace is. With RFI control
  * (pulsar mask, early harvest) it adds the device mask, the seed index list
@@ -491,8 +491,6 @@ SizeType ep_cuda_ep_workspace_bytes(const EPMemoryContext& ctx,
            seed_bytes + segment_bytes + wlse_report_bytes;
 }
 
-/// Per-group device bytes of the CUDA policy: the EP workspace plus the
-/// irfft scratch the prune functors of each chunk allocate.
 /// Device bytes of CUDA RFI control for one chunk group: the mask bitset and
 /// seed index list (one cell per FFA coordinate) and, with harvesting
 /// enabled, the staging of one batch's harvest candidates (their leaves and

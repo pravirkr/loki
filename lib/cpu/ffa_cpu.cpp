@@ -851,7 +851,12 @@ public:
         FoldType* in  = get_workspace().fold_internal.data();
         FoldType* out = scratch.data();
         initialize(ts_e, ts_v, in, out);
-        for (const auto& merge : detail::sweep_merges(m_ffa_plan)) {
+        const auto merges = detail::sweep_merges(m_ffa_plan);
+        progress::ProgressTracker bar("Computing FFA", merges.size(),
+                                      m_show_progress,
+                                      progress::ProgressBar::Kind::kFFA);
+        SizeType done = 0;
+        for (const auto& merge : merges) {
             loki::check_interrupt();
             timing::SimpleTimer timer;
             timer.start();
@@ -882,7 +887,12 @@ public:
                     2.0 * static_cast<double>(m_cfg.get_nbins()),
                 static_cast<double>(timer.stop()));
             std::swap(in, out);
+            if (m_show_progress) {
+                bar.set_leaves(m_ffa_plan.get_ncoords_lb()[merge.level]);
+                bar.set_progress(++done);
+            }
         }
+        bar.mark_as_completed();
         return in;
     }
 

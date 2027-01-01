@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 
 #include <cuda/std/limits>
 #include <cuda/std/span>
@@ -134,11 +135,19 @@ emit_zero_scores(int profile_idx,
     }
 }
 
+// The profiles [begin, end) of a launch. rows: device memory for the prefix
+// sums of the profiles, one after another, or null for shared memory.
+struct WarpProfiles {
+    int begin;
+    int end;
+    float* rows;
+};
+
 // Optimized kernel using warp strategy (Assigns one warp per profile)
-template <bool Is3D, OutputMode Mode>
+template <bool Is3D, OutputMode Mode, bool OnChip>
 __global__ void
 kernel_snr_boxcar_warp(const float* __restrict__ folds,
-                       int nprofiles,
+                       WarpProfiles profiles,
                        int nbins,
                        const uint32_t* __restrict__ widths,
                        int nwidths,
@@ -155,16 +164,23 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
 
     const int warp_id = static_cast<int>(threadIdx.x) / kWarpSize;
     const int lane_id = static_cast<int>(threadIdx.x) % kWarpSize;
-    const int profile_idx =
-        (static_cast<int>(blockIdx.x) * warps_per_block) + warp_id;
+    const int row = (static_cast<int>(blockIdx.x) * warps_per_block) + warp_id;
+    const int profile_idx = profiles.begin + row;
 
-    if (profile_idx >= nprofiles) {
+    if (profile_idx >= profiles.end) {
         return;
     }
 
-    extern __shared__ float s_psum[]; // NOLINT
-
     const int fold_stride = (Is3D ? 2 : 1) * nbins;
+    float* s_psum; // of this warp
+    if constexpr (OnChip) {
+        extern __shared__ float smem[]; // NOLINT
+        s_psum = smem + (warp_id * fold_stride);
+    } else {
+        s_psum = profiles.rows +
+                 (static_cast<size_t>(row) * static_cast<size_t>(fold_stride));
+    }
+
     const float* __restrict__ e_ptr =
         fold_profile(folds, profile_idx, fold_stride);
     const float* __restrict__ v_ptr = e_ptr + nbins; // only used in Is3D path
@@ -205,7 +221,7 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
             fmaxf(detail::kGlrtEpsAbs32, detail::kGlrtEpsRel32 * vtot_f);
         const float eta_vbar = eta_floor * v_bar;
 
-        float* s_pc     = s_psum + (warp_id * 2 * nbins);
+        float* s_pc     = s_psum;
         float* s_pd     = s_pc + nbins;
         float running_c = 0.0F;
         float running_d = 0.0F;
@@ -332,7 +348,6 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
         (void)v_ptr;
         (void)fold_scale;
         (void)eta_floor;
-        float* s_psum_warp       = s_psum + (warp_id * nbins);
         const float inv_stdnoise = 1.0F / stdnoise;
 
         // Perform warp-level inclusive prefix sum
@@ -345,7 +360,7 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
             val = warp_inclusive_scan(val);
             val += running_sum;
             if (idx < nbins) {
-                s_psum_warp[idx] = val;
+                s_psum[idx] = val;
             }
             // Total sum up to this chunk
             running_sum = __shfl_sync(0xFFFFFFFF, val, kWarpSize - 1);
@@ -372,11 +387,10 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
                     cuda::std::numeric_limits<float>::lowest();
                 for (int j = lane_id; j < nbins; j += kWarpSize) {
                     const int end_idx    = j + w - 1;
-                    const float psum_end = (j > 0) ? s_psum_warp[j - 1] : 0.0F;
+                    const float psum_end = (j > 0) ? s_psum[j - 1] : 0.0F;
                     const float psum_start =
-                        (end_idx < nbins)
-                            ? s_psum_warp[end_idx]
-                            : total_sum + s_psum_warp[end_idx - nbins];
+                        (end_idx < nbins) ? s_psum[end_idx]
+                                          : total_sum + s_psum[end_idx - nbins];
                     thread_max_diff =
                         fmaxf(thread_max_diff, psum_start - psum_end);
                 }
@@ -394,11 +408,10 @@ kernel_snr_boxcar_warp(const float* __restrict__ folds,
                 float thread_min_diff = cuda::std::numeric_limits<float>::max();
                 for (int j = lane_id; j < nbins; j += kWarpSize) {
                     const int end_idx    = j + k - 1;
-                    const float psum_end = (j > 0) ? s_psum_warp[j - 1] : 0.0F;
+                    const float psum_end = (j > 0) ? s_psum[j - 1] : 0.0F;
                     const float psum_start =
-                        (end_idx < nbins)
-                            ? s_psum_warp[end_idx]
-                            : total_sum + s_psum_warp[end_idx - nbins];
+                        (end_idx < nbins) ? s_psum[end_idx]
+                                          : total_sum + s_psum[end_idx - nbins];
                     thread_min_diff =
                         fminf(thread_min_diff, psum_start - psum_end);
                 }
@@ -703,6 +716,55 @@ __launch_bounds__(256, 4) // Hint: Max 256 threads, min 4 blocks/SM
     }
 }
 
+/**
+ * Launches a scorer with a warp per profile, each with @p per_warp bytes for
+ * its prefix sums: in shared memory, or, if the device has too little for a
+ * profile, in batches in device memory. @p launch(on_chip, grid, block, smem,
+ * profiles) launches the kernel for std::bool_constant on_chip.
+ */
+template <class Launch>
+void launch_warps(SizeType nprofiles,
+                  SizeType per_warp,
+                  cudaStream_t stream,
+                  const Launch& launch) {
+    constexpr SizeType kWarpSize = 32;
+    if (per_warp > cuda_utils::get_max_shared_memory_optin()) {
+        // Left to the memory reserve of the planners.
+        constexpr SizeType kBufferBytes = SizeType{32} << 20U;
+        constexpr SizeType kWarps       = 4; // per block
+        const SizeType batch =
+            std::min(nprofiles, std::max<SizeType>(kBufferBytes / per_warp, 1));
+        cuda_utils::DeviceVectorNoInit<float> rows(batch * per_warp /
+                                                   sizeof(float));
+        const cuda_utils::DrainOnUnwind drain(stream);
+        const dim3 block_dim(static_cast<uint32_t>(kWarps * kWarpSize));
+        for (SizeType begin = 0; begin < nprofiles; begin += batch) {
+            const SizeType end = std::min(begin + batch, nprofiles);
+            const dim3 grid_dim((end - begin + kWarps - 1) / kWarps);
+            cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
+            launch(std::false_type{}, grid_dim, block_dim, SizeType{0},
+                   WarpProfiles{.begin = static_cast<int>(begin),
+                                .end   = static_cast<int>(end),
+                                .rows = thrust::raw_pointer_cast(rows.data())});
+        }
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                    "boxcar scores: synchronize failed");
+        return;
+    }
+    const SizeType nwarps =
+        std::clamp<SizeType>((48U * 1024U) / per_warp, 1, 8);
+    const SizeType smem = nwarps * per_warp;
+    const dim3 block_dim(static_cast<uint32_t>(nwarps * kWarpSize));
+    const dim3 grid_dim((nprofiles + nwarps - 1) / nwarps);
+    // Past the default limit the opt-in limit applies, checked above.
+    cuda_utils::check_kernel_launch_params(grid_dim, block_dim,
+                                           smem > 48U * 1024U ? 0 : smem);
+    launch(std::true_type{}, grid_dim, block_dim, smem,
+           WarpProfiles{.begin = 0,
+                        .end   = static_cast<int>(nprofiles),
+                        .rows  = nullptr});
+}
+
 template <bool Is3D, OutputMode Mode>
 void launch_snr_boxcar(const float* folds,
                        SizeType nprofiles,
@@ -724,7 +786,6 @@ void launch_snr_boxcar(const float* folds,
     if (nprofiles == 0) {
         return;
     }
-    constexpr SizeType kWarpSize                = 32;
     constexpr SizeType kThreadsPerBlock         = 256;
     constexpr SizeType kThreadRegimeMaxBins     = 64;
     constexpr SizeType kThreadRegimeMinProfiles = 1 << 16;
@@ -762,27 +823,23 @@ void launch_snr_boxcar(const float* folds,
         return;
     }
 
-    constexpr SizeType kSmemFactor = Is3D ? 2U : 1U;
-    const SizeType per_warp        = kSmemFactor * nbins * sizeof(float);
-    const SizeType nwarps =
-        std::clamp<SizeType>((48U * 1024U) / per_warp, 1, 8);
-    const SizeType blocks_per_grid = (nprofiles + nwarps - 1) / nwarps;
-    const SizeType shmem_size      = nwarps * per_warp;
-    const dim3 block_dim(static_cast<uint32_t>(nwarps * kWarpSize));
-    const dim3 grid_dim(blocks_per_grid);
-    const auto kernel = kernel_snr_boxcar_warp<Is3D, Mode>;
-    if (shmem_size > 48U * 1024U) {
-        // Past the default limit: the opt-in limit is checked here.
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-        cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
-    } else {
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
-    }
-    kernel<<<grid_dim, block_dim, shmem_size, stream>>>(
-        folds, static_cast<int>(nprofiles), static_cast<int>(nbins), widths,
-        static_cast<int>(nwidths), scores, indices_filtered, nprofiles_passing,
-        threshold, stdnoise, fold_scale, winning_widths, eta_floor);
-    cuda_utils::check_last_cuda_error("kernel_snr_boxcar_warp launch failed");
+    launch_warps(
+        nprofiles, (Is3D ? 2 : 1) * nbins * sizeof(float), stream,
+        [&](auto on_chip, dim3 grid, dim3 block, SizeType smem,
+            WarpProfiles profiles) {
+            const auto kernel =
+                kernel_snr_boxcar_warp<Is3D, Mode, decltype(on_chip)::value>;
+            if (smem > 48U * 1024U) {
+                cuda_utils::set_kernel_dynamic_smem(kernel, smem);
+            }
+            kernel<<<grid, block, smem, stream>>>(
+                folds, profiles, static_cast<int>(nbins), widths,
+                static_cast<int>(nwidths), scores, indices_filtered,
+                nprofiles_passing, threshold, stdnoise, fold_scale,
+                winning_widths, eta_floor);
+            cuda_utils::check_last_cuda_error(
+                "kernel_snr_boxcar_warp launch failed");
+        });
 }
 
 __device__ __forceinline__ uint32_t double_partner_stride_device(uint32_t nbins,
@@ -853,10 +910,10 @@ __device__ __forceinline__ uint32_t map_double_width_to_iw(
 
 // Double-boxcar heteroscedastic GLRT warp scorer (one warp per profile,
 // reusing 2 * nbins floats of shared memory for P_c and P_d, 0 extra smem).
-template <OutputMode Mode>
+template <OutputMode Mode, bool OnChip>
 __global__ void
 kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
-                              int nprofiles,
+                              WarpProfiles profiles,
                               int nbins,
                               const uint32_t* __restrict__ widths,
                               int nwidths,
@@ -879,13 +936,20 @@ kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
     const int warps_per_block = static_cast<int>(blockDim.x) / kWarpSize;
     const int warp_id         = static_cast<int>(threadIdx.x) / kWarpSize;
     const int lane_id         = static_cast<int>(threadIdx.x) % kWarpSize;
-    const int profile_idx =
-        (static_cast<int>(blockIdx.x) * warps_per_block) + warp_id;
-    if (profile_idx >= nprofiles) {
+    const int row = (static_cast<int>(blockIdx.x) * warps_per_block) + warp_id;
+    const int profile_idx = profiles.begin + row;
+    if (profile_idx >= profiles.end) {
         return;
     }
 
-    extern __shared__ float s_psum[]; // NOLINT
+    float* s_pc; // of this warp
+    if constexpr (OnChip) {
+        extern __shared__ float smem[]; // NOLINT
+        s_pc = smem + (warp_id * 2 * nbins);
+    } else {
+        s_pc = profiles.rows +
+               (static_cast<size_t>(row) * 2 * static_cast<size_t>(nbins));
+    }
     const float* __restrict__ e_ptr =
         fold_profile(folds, profile_idx, 2 * nbins);
     const float* __restrict__ v_ptr = e_ptr + nbins;
@@ -916,7 +980,6 @@ kernel_snr_boxcar_double_warp(const float* __restrict__ folds,
         fmaxf(detail::kGlrtEpsAbs32, detail::kGlrtEpsRel32 * vtot_f);
     const float eta_vbar = eta_floor * v_bar;
 
-    float* s_pc          = s_psum + (warp_id * 2 * nbins);
     float* s_pd          = s_pc + nbins;
     const int num_chunks = (nbins + kWarpSize - 1) / kWarpSize;
     float running_c      = 0.0F;
@@ -1274,28 +1337,23 @@ void launch_snr_boxcar_double(const float* folds,
     if (nprofiles == 0) {
         return;
     }
-    constexpr SizeType kWarpSize = 32;
-    const SizeType per_warp      = 2U * nbins * sizeof(float);
-    const SizeType nwarps =
-        std::clamp<SizeType>((48U * 1024U) / per_warp, 1, 8);
-    const SizeType blocks_per_grid = (nprofiles + nwarps - 1) / nwarps;
-    const SizeType shmem_size      = nwarps * per_warp;
-    const dim3 block_dim(static_cast<uint32_t>(nwarps * kWarpSize));
-    const dim3 grid_dim(blocks_per_grid);
-    const auto kernel = kernel_snr_boxcar_double_warp<Mode>;
-    if (shmem_size > 48U * 1024U) {
-        // Past the default limit: the opt-in limit is checked here.
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-        cuda_utils::set_kernel_dynamic_smem(kernel, shmem_size);
-    } else {
-        cuda_utils::check_kernel_launch_params(grid_dim, block_dim, shmem_size);
-    }
-    kernel<<<grid_dim, block_dim, shmem_size, stream>>>(
-        folds, static_cast<int>(nprofiles), static_cast<int>(nbins), widths,
-        static_cast<int>(nwidths), scores, indices_filtered, nprofiles_passing,
-        threshold, fold_scale, winning_widths, double_c2, eta_floor);
-    cuda_utils::check_last_cuda_error(
-        "kernel_snr_boxcar_double_warp launch failed");
+    launch_warps(
+        nprofiles, 2 * nbins * sizeof(float), stream,
+        [&](auto on_chip, dim3 grid, dim3 block, SizeType smem,
+            WarpProfiles profiles) {
+            const auto kernel =
+                kernel_snr_boxcar_double_warp<Mode, decltype(on_chip)::value>;
+            if (smem > 48U * 1024U) {
+                cuda_utils::set_kernel_dynamic_smem(kernel, smem);
+            }
+            kernel<<<grid, block, smem, stream>>>(
+                folds, profiles, static_cast<int>(nbins), widths,
+                static_cast<int>(nwidths), scores, indices_filtered,
+                nprofiles_passing, threshold, fold_scale, winning_widths,
+                double_c2, eta_floor);
+            cuda_utils::check_last_cuda_error(
+                "kernel_snr_boxcar_double_warp launch failed");
+        });
 }
 
 // Unified launch function template

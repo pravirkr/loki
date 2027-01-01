@@ -33,11 +33,11 @@ struct FinalSource {
     uint32_t bin_mask;          // nbins - 1 for a power-of-two nbins, else 0
     FFALevelWindow source;      // columns stored of the source level (depth 2)
 
-    // Element offsets of the source rows (the source level has fewer than
-    // 2^32 elements) and their total bin shifts: two nested rotations by s1
-    // then s2 are one rotation by (s1 + s2) mod nbins.
+    // The source profiles (their elements may need 64-bit offsets) and their
+    // total bin shifts: two nested rotations by s1 then s2 are one rotation by
+    // (s1 + s2) mod nbins.
     struct Rows {
-        uint32_t off[kRows];
+        uint32_t row[kRows];
         uint32_t shift[kRows];
     };
 
@@ -50,10 +50,9 @@ struct FinalSource {
     __device__ __forceinline__ Rows get_from_th(const TailHead& th,
                                                 uint32_t nbins) const {
         Rows r{};
-        const uint32_t stride = 2 * nbins;
         if constexpr (kDepth == 1) {
-            r.off[0]   = th.i_tail * stride;
-            r.off[1]   = (ncoords_src + th.i_head) * stride;
+            r.row[0]   = th.i_tail;
+            r.row[1]   = ncoords_src + th.i_head;
             r.shift[0] = th.shift_tail;
             r.shift[1] = th.shift_head;
         } else {
@@ -63,10 +62,10 @@ struct FinalSource {
                 return source.first != nullptr ? source.at(segment, i)
                                                : (segment * ncoords_src) + i;
             };
-            r.off[0]   = stored(0, pt.i_tail) * stride;
-            r.off[1]   = stored(1, pt.i_head) * stride;
-            r.off[2]   = stored(2, ph.i_tail) * stride;
-            r.off[3]   = stored(3, ph.i_head) * stride;
+            r.row[0]   = stored(0, pt.i_tail);
+            r.row[1]   = stored(1, pt.i_head);
+            r.row[2]   = stored(2, ph.i_tail);
+            r.row[3]   = stored(3, ph.i_head);
             r.shift[0] = add_shift(th.shift_tail, pt.shift_tail, nbins);
             r.shift[1] = add_shift(th.shift_tail, pt.shift_head, nbins);
             r.shift[2] = add_shift(th.shift_head, ph.shift_tail, nbins);
@@ -83,7 +82,7 @@ struct FinalSource {
         Rows r;
 #pragma unroll
         for (int i = 0; i < kRows; ++i) {
-            r.off[i]   = __shfl_sync(0xFFFFFFFF, mine.off[i], src);
+            r.row[i]   = __shfl_sync(0xFFFFFFFF, mine.row[i], src);
             r.shift[i] = __shfl_sync(0xFFFFFFFF, mine.shift[i], src);
         }
         return r;
@@ -105,21 +104,29 @@ struct FinalSource {
                                          uint32_t nbins,
                                          float& e,
                                          float& v) const {
-        const float* a = fold + r.off[0] + rot(n, r.shift[0], nbins, bin_mask);
-        const float* b = fold + r.off[1] + rot(n, r.shift[1], nbins, bin_mask);
+        const size_t stride = 2 * static_cast<size_t>(nbins);
+        const auto at       = [&](int i) {
+            return fold + (r.row[i] * stride) +
+                   rot(n, r.shift[i], nbins, bin_mask);
+        };
+        const float* a = at(0);
+        const float* b = at(1);
         if constexpr (kDepth == 1) {
             e = a[0] + b[0];
             v = a[nbins] + b[nbins];
         } else {
-            const float* c =
-                fold + r.off[2] + rot(n, r.shift[2], nbins, bin_mask);
-            const float* d =
-                fold + r.off[3] + rot(n, r.shift[3], nbins, bin_mask);
-            e = (a[0] + b[0]) + (c[0] + d[0]);
-            v = (a[nbins] + b[nbins]) + (c[nbins] + d[nbins]);
+            const float* c = at(2);
+            const float* d = at(3);
+            e              = (a[0] + b[0]) + (c[0] + d[0]);
+            v              = (a[nbins] + b[nbins]) + (c[nbins] + d[nbins]);
         }
     }
 };
+
+// Most profiles of a block in the warp regime, and the shared memory their
+// source rows take.
+constexpr uint32_t kMaxBlockProfiles = 8;
+constexpr SizeType kBlockRowsBytes   = kMaxBlockProfiles * 8 * sizeof(uint32_t);
 
 // Warp-regime variant: one warp per profile (blocks hold a few large profiles),
 // lanes over bins, e and v rows.
@@ -136,7 +143,8 @@ merge_final_to_smem_warp(const float* __restrict__ fold,
                          uint32_t pitch) {
     // The block's profiles resolve their rows in parallel (thread i takes
     // profile i), then each warp reads its profile's rows.
-    constexpr uint32_t kMaxBlockProfiles = 8;
+    static_assert(kMaxBlockProfiles * sizeof(typename Src::Rows) <=
+                  kBlockRowsBytes);
     __shared__ typename Src::Rows s_rows[kMaxBlockProfiles];
     if (threadIdx.x < nprof) {
         s_rows[threadIdx.x] =
@@ -349,12 +357,14 @@ __global__ void kernel_score_rows(float* __restrict__ rows,
     }
 }
 
-// Shared memory of a profile, and that of a block next to the width table:
-// every architecture has 48 KiB.
+// Shared memory of a profile, and that of a block next to the width table and
+// the source rows: every architecture has 48 KiB. The rows start at a multiple
+// of 16 bytes.
 constexpr SizeType row_bytes(SizeType nbins) {
     return 2 * nbins * sizeof(float);
 }
-constexpr SizeType kRowsBudget = (48U * 1024U) - sizeof(WidthConsts);
+constexpr SizeType kRowsBudget =
+    ((48U * 1024U) - sizeof(WidthConsts) - kBlockRowsBytes) / 16 * 16;
 
 // Blocks of 4 profiles.
 constexpr uint32_t kRowsBlock = 4 * kWarpSize;
@@ -394,7 +404,7 @@ void launch_final_score_nw(const float* fold_in,
         return;
     }
     // As many warps (profiles) per block as fit 48 KiB with the static
-    // width table, at most 8.
+    // tables.
     const SizeType per_profile = row_bytes(nbins);
     if (!ffa_final_score_time_on_chip(nbins)) {
         ffa_score_through_rows(
@@ -410,7 +420,7 @@ void launch_final_score_nw(const float* fold_in,
         return;
     }
     const SizeType nwarps =
-        std::clamp<SizeType>(kRowsBudget / per_profile, 1, 8);
+        std::clamp<SizeType>(kRowsBudget / per_profile, 1, kMaxBlockProfiles);
     const SizeType smem = nwarps * per_profile;
     const dim3 grid((nrange + nwarps - 1) / nwarps);
     const dim3 block(static_cast<uint32_t>(nwarps * kWarpSize));
@@ -477,14 +487,14 @@ void dispatch_final_score(const float* fold_in,
                           SizeType nbins,
                           const FFAFinalScoreArgs& args,
                           cudaStream_t stream) {
-    // Source-row element offsets are 32-bit.
+    // Source rows are 32-bit.
     const SizeType nseg_src = depth == 2 ? 4 : 2;
     const SizeType stored   = args.source.first != nullptr
                                   ? SizeType{args.source.per_segment()}
                                   : ncoords_src;
     error_check::check_less_equal(
-        nseg_src * stored * 2 * nbins, SizeType{UINT32_MAX},
-        "ffa_final_score_cuda: source level exceeds 32-bit offsets");
+        nseg_src * stored, SizeType{UINT32_MAX},
+        "ffa_final_score_cuda: source rows exceed 32 bits");
     const auto bin_mask =
         static_cast<uint32_t>((nbins & (nbins - 1)) == 0 ? nbins - 1 : 0);
     if (depth == 1) {

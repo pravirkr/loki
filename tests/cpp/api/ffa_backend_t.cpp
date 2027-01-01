@@ -54,7 +54,8 @@ TEST_CASE("FFA::execute_scored on CUDA matches a scan of its stored fold",
     const auto widths          = cfg.get_scoring_widths();
     constexpr float kThreshold = 2.0F;
     const auto check           = [&](auto& ffa, SizeType buffer_size) {
-        std::vector<loki::detection::SnrHit> hits;
+        // What `hits` holds before is replaced.
+        std::vector<loki::detection::SnrHit> hits(1);
         ffa.execute_scored(ts_e, ts_v, kThreshold, widths, hits);
         std::vector<float> fold(buffer_size);
         ffa.execute(ts_e, ts_v, std::span<float>(fold));

@@ -258,6 +258,48 @@ TEST_CASE("A chunk with one acceleration trial scores the same band on CUDA",
     CHECK(gpu.second == Approx(cpu.second).epsilon(1.0e-9));
 }
 
+TEST_CASE(
+    "CUDA finds the hits of the CPU with the double boxcar and many widths",
+    "[ffa_sweep][cuda]") {
+    if (!loki::is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    // This chunk stores its final profiles on CUDA, those outside its own band
+    // too.
+    constexpr SizeType kNsamps = 1U << 15U;
+    const std::vector<ParamLimit> limits{{.min = -90000.0, .max = 90000.0},
+                                         {.min = 1.0, .max = 2.0}};
+    std::mt19937 rng(3);
+    std::normal_distribution<float> noise(0.0F, 1.0F);
+    std::vector<float> ts_e(kNsamps);
+    const std::vector<float> ts_v(kNsamps, 1.0F);
+    std::ranges::generate(ts_e, [&] { return noise(rng); });
+
+    const loki::test::TempDir outdir("loki-ffa-double-widths");
+    const auto run = [&](Exec exec, const std::string& prefix) {
+        const auto cfg =
+            PulsarSearchConfig(
+                kNsamps, /*tsamp=*/1.0e-3, /*nbins=*/200, /*eta=*/16.0, limits,
+                /*ducy_max=*/0.5, /*wtsp=*/1.02, /*use_fourier=*/false,
+                /*nthreads=*/1, /*max_process_memory_gb=*/4.0,
+                /*region_growth_factor=*/1.5, /*nbins_max=*/200,
+                /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/std::nullopt,
+                /*nsegments=*/std::nullopt, /*snr_min=*/3.5,
+                /*max_passing_candidates=*/1U << 20U)
+                .with_score_mode(loki::detection::ScoreMode::kDoubleBoxcarGlrt);
+        REQUIRE(cfg.get_n_scoring_widths() > 64);
+        FFAFreqSweep sweep(cfg, /*show_progress=*/false, exec);
+        sweep.execute(ts_e, ts_v, outdir.path(), prefix);
+        const HighFive::File file(
+            (outdir / (prefix + "_ffa_results.h5")).string(),
+            HighFive::File::ReadOnly);
+        return file.getDataSet("detections/snr").getElementCount();
+    };
+    const auto cpu = run(Exec::cpu(1), "cpu");
+    REQUIRE(cpu > 0);
+    REQUIRE(run(Exec::cuda(0), "gpu") == cpu);
+}
+
 TEST_CASE("CUDA finds the hits of the CPU with many bins and widths",
           "[ffa_sweep][cuda]") {
     if (!loki::is_available(Backend::kCUDA)) {

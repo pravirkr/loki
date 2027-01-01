@@ -107,7 +107,11 @@ PruneDPFunctsCUDA<FoldTypeCUDA>::PruneDPFunctsCUDA(
     std::memcpy(stage_h + counts_bytes, dparams_init.data(), dparams_bytes);
     std::memcpy(stage_h + counts_bytes + dparams_bytes, param_limits.data(),
                 limits_bytes);
+    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
+        m_fft = ffa_fourier_fft(m_cfg.get_nbins(), m_fft_table_d);
+    }
 
+    const cuda_utils::DrainOnUnwind drain(stream); // the copies read m_stats_h
     cuda_utils::check_cuda_call(
         cudaMemcpyAsync(
             thrust::raw_pointer_cast(m_param_grid_count_init_d.data()), stage_h,
@@ -123,10 +127,6 @@ PruneDPFunctsCUDA<FoldTypeCUDA>::PruneDPFunctsCUDA(
                         stage_h + counts_bytes + dparams_bytes, limits_bytes,
                         cudaMemcpyHostToDevice, stream),
         "cudaMemcpyAsync param limits failed");
-
-    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        m_fft = ffa_fourier_fft(m_cfg.get_nbins(), m_fft_table_d);
-    }
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>

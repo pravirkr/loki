@@ -171,7 +171,7 @@ public:
                                     "cudaStreamSynchronize failed");
     }
 
-    /// Folds on the device and appends the hits to @p hits in score-index
+    /// Folds on the device and replaces @p hits by the hits in score-index
     /// order. The profiles are scored in batches that fit the score scratch.
     void execute_scored_h(std::span<const float> ts_e,
                           std::span<const float> ts_v,
@@ -179,6 +179,7 @@ public:
                           std::span<const SizeType> widths,
                           std::vector<detection::SnrHit>& hits) {
         const cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
+        hits.clear();
         error_check::check(!widths.empty(),
                            "FFA::execute_scored: widths must be non-empty");
         error_check::check_equal(
@@ -793,7 +794,7 @@ private:
     std::vector<double> m_bf_freqs;
 
     // Brute fold: tables in the workspace, everything on `stream`. The
-    // time-domain fold is one block per segment; Fourier folds are direct
+    // time-domain fold is one thread per phase bin; Fourier folds are direct
     // (nbins <= nbins_min_lossy_bf) or the time-domain fold plus an R2C.
     void sweep_brute_fold(cuda::std::span<const float> ts_e_d,
                           cuda::std::span<const float> ts_v_d,
@@ -897,6 +898,7 @@ private:
         m_fuse_groups_up_to = core::plan_ffa_freq_fuse_groups(
             ncoords.first(n_keep), nsegments.first(n_keep), bad.first(n_keep),
             k_fits_smem);
+        m_fuse_groups_up_to_n = n_keep;
         return m_fuse_groups_up_to;
     }
 

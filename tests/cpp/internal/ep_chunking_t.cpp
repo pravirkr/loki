@@ -112,10 +112,11 @@ std::vector<RegionDesign> make_designs(const PulsarSearchConfig& cfg,
 EPMemoryContext make_ctx(const PulsarSearchConfig& cfg,
                          int n_workers          = 0,
                          EPHarvestBound harvest = {}) {
-    return {.nparams   = cfg.get_nparams(),
-            .nsamps    = cfg.get_nsamps(),
-            .n_workers = n_workers > 0 ? n_workers : cfg.get_nthreads(),
-            .harvest   = harvest};
+    return {.nparams        = cfg.get_nparams(),
+            .nsamps         = cfg.get_nsamps(),
+            .n_workers      = n_workers > 0 ? n_workers : cfg.get_nthreads(),
+            .harvest        = harvest,
+            .share_ffa_fold = true};
 }
 
 /// A stand-in for the CUB sizing query, so the CUDA policy runs without a
@@ -329,6 +330,25 @@ TEST_CASE("EP chunking searches a smaller shared size when the replan is "
     CHECK(plan.shared_cap_scale < 1.0);
     CHECK(count_nbins(plan, designs[1].nbins) >= 2);
     check_plan_fits(plan, ctx, kLimitGb);
+}
+
+TEST_CASE("EP chunking keeps the batch when a replan ends above the limit",
+          "[ep_chunking]") {
+    // The final FFA buffer holds the folds of one tree less than the fixed one
+    // that the chunks were fitted next to. A smaller fixed size fits.
+    constexpr double kLimitGb = 0.0345;
+    const auto cfg            = make_cfg(20.0, 300.0, /*nthreads=*/4);
+    const std::vector<RegionDesign> designs{
+        make_design(cfg, 72.546, 81.535, 128, 421.0F),
+        make_design(cfg, 138.324, 162.322, 32, 135.0F),
+        make_design(cfg, 132.561, 178.197, 128, 5.56F)};
+    auto ctx       = make_ctx(cfg);
+    ctx.batch_size = 128;
+    const auto plan =
+        plan_chunks<float>(cfg, "taylor", designs, 0.0, kLimitGb, ctx);
+    REQUIRE(plan.peak_memory_gb <= kLimitGb);
+    REQUIRE(plan.shared_cap_scale < 1.0);
+    REQUIRE(plan.chunk_stats.front().batch_size == 128);
 }
 
 TEST_CASE("EP chunking CUDA policy fits the limit and counts the transient",

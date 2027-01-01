@@ -33,7 +33,7 @@ FFA and candidate-enabled Taylor EP searches, default 7.0. It is defined in
 `FFASearchConfig` and inherited by `EPSearchConfig` (TOML
 `[search].snr_min`, CLI `--snr-min`, Python `snr_min`). FFA applies it to
 candidate extraction. Taylor EP applies it to the final reintegrated scores
-after independent runs finish and merge;
+after independent runs finish;
 diagnostic-only EP output (the constructor without candidate options, or
 `max_per_cell = 0`) retains all final leaves.
 
@@ -211,7 +211,8 @@ Differences from the CPU policy:
   small FFA arrays (counts, offsets, limits) are not in the exact model.
   The unmodelled reserve (0.5 GB) covers the CUDA context, kernel images and
   those arrays.
-- The CPU batch is 1024 parents (`kEPBatchSize`). A GPU batch is one kernel
+- The CPU batch is 1024 parents (`kEPBatchSize`), fewer where a chunk would not
+  fit. A GPU batch is one kernel
   round trip and one world-tree synchronisation, so it must carry enough work:
   a CUDA chunk is planned with `kEPCudaBatchWork / nbins` parents
   (`ep_cuda_batch_for_nbins`: 2^22 parent-bins, 2^16 parents at nbins 64 and
@@ -287,7 +288,9 @@ and the planner models what the fused path allocates (`planner_memory.hpp`):
 A chunk the fused path cannot take (a single level, or the double boxcar with
 more than `kGpuFusedMaxWidths = 64` widths) is planned and run unfused,
 with full buffers and an uncapped scratch. Profiles of more bins than fit in
-shared memory are merged and scored through the free fold buffer instead. The
+shared memory are merged and scored through the free fold buffer instead;
+outside the fused path their prefix sums go through a buffer of 32 MiB, covered
+by the reserve. The
 FFT tables (one per `nbins`, at most about 10000 complex values each) are
 uploaded once per sweep and covered by the reserve, like the buffer and work
 area of cuFFT for profiles of more than 4096 bins (odd: 2048). A fused chunk whose passing (profile, width) pairs exceed the scratch
@@ -300,9 +303,10 @@ staging grow on demand and are covered by the reserves.
 
 The chunks run as a two-slot pipeline: chunk i's kernels are queued while the
 host copies chunk i - 1's candidates and appends them to the result file. Every
-per-chunk upload goes through the pinned staging of its slot, and nothing else
-on the fused path waits for the GPU, so the queue does not drain between chunks.
-The exceptions are few: a slot too small for its chunk copies the rest from
+per-chunk upload goes through the pinned staging of its slot. What still waits
+for the GPU while a chunk is queued: a frequency-only chunk reads back which merge
+levels fuse, and an accel or jerk chunk with 65,536 final profiles or more reads
+a sample of its parent bound. Two cases are rare: a slot too small for its chunk copies the rest from
 pageable memory and has grown when it is used again, and a small table that
 grows is an allocation.
 
@@ -408,8 +412,8 @@ chunks. Chunks are chosen by cost, with the memory limit as a hard cap
   which chunks are accepted, more memory never costs more, and once memory
   stops binding the plan no longer depends on the limit.
 
-The GPU planner keeps the widest chunk that fits (bisection on the width),
-because a GPU chunk has real fixed costs.
+The GPU planner works the same way, with weights and a fixed cost per chunk of
+its own.
 
 Test hooks shrink the batches to exercise their edges (`ffa_memory_t.cpp`):
 `LOKI_PHASE_TABLE_KB`, `LOKI_HIT_BATCH_COORDS`, `LOKI_FINAL_COORD_BATCH_KB`.
@@ -453,7 +457,7 @@ on Linux; the script converts both. On macOS (Apple silicon), for 1 to 8
 threads, 32 bins, time and Fourier folds and `nsamps` from 2^16 to 2^18, the
 residual (`peak RSS - RSS after import - model`) was a flat 0.145-0.153 GB,
 growing by under 1 MB per thread. The model explains the rest, so the reserve
-stays a fixed 0.5 GB with no per-thread term. On this Linux host, one thread,
+stays a fixed 0.5 GB with no per-thread term. On Linux, one thread,
 32 bins, time-domain folds and `nsamps` of 2^16 (140-142 Hz) left a residual
 of 0.129 GB, inside the same reserve. Re-run the script when the allocations
 change, and before relying on very large thread counts.

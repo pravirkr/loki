@@ -93,8 +93,8 @@ public:
      * there). Accel searches merge the last two levels tile by tile into
      * scratch (the final level only when the plan has two levels) and score
      * them; neither level is stored.
-     * `hits` are appended in score-index order (`profile * nwidths + width`)
-     * and match `snr_boxcar_3d` of the stored fold followed by a threshold
+     * `hits` is replaced, in score-index order (`profile * nwidths + width`),
+     * and matches `snr_boxcar_3d` of the stored fold followed by a threshold
      * scan (Fourier: up to the FFT's batch-size dependence when threaded).
      */
     void execute_scored(std::span<const float> ts_e,

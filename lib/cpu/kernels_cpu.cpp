@@ -2416,8 +2416,10 @@ struct ParentSums {
 /// Rounding error of a difference of two FP32 prefix sums (accumulated in
 /// FP64), relative to the largest prefix sum.
 constexpr float kPrefixSumError = 0x1p-22F;
-/// Slack of the comparison with the threshold: rounding of the scorer.
-constexpr float kBoundGuard = 1.0e-3F;
+/// The threshold less the rounding of the scorer.
+float guarded(float threshold) noexcept {
+    return threshold - std::max(1.0e-3F, 1.0e-4F * threshold);
+}
 
 /// Factors of the window and off-window sums at the corners of the box.
 struct BoxCorners {
@@ -2570,8 +2572,10 @@ void for_each_source_run(const FFASourceSums& sums,
                     const SizeType to =
                         std::min(from + kSourceRun, level.width);
                     for (SizeType p = from; p < to; ++p) {
-                        sums.rows[((r * level.width) + p) * sums.stride] =
-                            std::numeric_limits<float>::max();
+                        float* out = sums.rows.data() +
+                                     (((r * level.width) + p) * sums.stride);
+                        std::fill_n(out, sums.stride, 0.0F);
+                        out[0] = std::numeric_limits<float>::max();
                     }
                     const SizeType first =
                         level.first.empty() ? 0 : level.first[r];
@@ -2766,7 +2770,7 @@ void ffa_final2_scored(const float* __restrict__ fold_in,
     const SizeType cap = tile_coords + 64;
 
     const bool prune         = can_bound_scores(threshold, widths, nbins);
-    const float thresh_guard = threshold - kBoundGuard;
+    const float thresh_guard = guarded(threshold);
     const SizeType nwidths   = prune ? widths.size() : 0;
     const SizeType wmax      = prune ? *std::ranges::max_element(widths) : 0;
 
@@ -2967,7 +2971,7 @@ FourierPrunePlan make_fourier_prune_plan(SizeType nbins,
     }
     lane_fft::EVTransform::prepare(nbins);
     plan.enabled      = true;
-    plan.thresh_guard = threshold - kBoundGuard;
+    plan.thresh_guard = guarded(threshold);
     plan.nwidths      = widths.size();
     plan.wmax         = *std::ranges::max_element(widths);
     plan.widths.assign(widths.begin(), widths.end());
@@ -3139,7 +3143,7 @@ private:
                 run1[l] += static_cast<double>(r1[l]);
                 p0_row[l] = static_cast<float>(run0[l]);
                 p1_row[l] = static_cast<float>(run1[l]);
-                abs_e[l] += std::abs(r0[l]);
+                abs_e[l] += std::max(std::abs(r0[l]), std::abs(r1[l]));
                 const float ps =
                     std::max(std::abs(p0_row[l]), std::abs(p1_row[l]));
                 ps_max[l] = std::max(ps_max[l], ps);
@@ -3292,8 +3296,8 @@ double source_share(const FFASourceSums& sums,
                 all += parents(sp);
                 if (narrow_tile(sums, grid.coords_prev, grid.coords,
                                 grid.row_len, 1, widths, nbins,
-                                threshold - kBoundGuard, tail, head, corners,
-                                tile, sp)) {
+                                guarded(threshold), tail, head, corners, tile,
+                                sp)) {
                     left += parents(sp);
                 }
             });

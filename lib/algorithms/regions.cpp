@@ -90,7 +90,7 @@ struct ChunkEval {
     SizeType nfreqs0;       // brute-fold frequencies
     bool gpu_fused_score;
     double chunk_only_memory_gb; // Workspace of this chunk alone
-    double cost_s;               // CPU cost model (0 on the GPU)
+    double cost_s;               // modelled run time
 };
 
 // Running maxima over all accepted chunks. The shared workspace and scratch
@@ -416,7 +416,7 @@ private:
     FFARegionStats m_stats{
         0, 0, 0, 0, 0, 0, 0, 0, m_base_cfg.get_use_fourier(), m_use_gpu, 0, 0};
     std::vector<coord::FFAChunkStats> m_chunk_stats;
-    double m_modelled_cost_s{}; // CPU cost model, summed over chunks
+    double m_modelled_cost_s{}; // summed over chunks
 
     double calculate_max_drift(const search::FFASearchConfig& cfg) const {
         if (cfg.get_nparams() <= 1) {
@@ -546,7 +546,8 @@ private:
                              double nominal_end,
                              SizeType nbins,
                              double eta,
-                             double max_drift) const {
+                             double max_drift,
+                             bool exact = false) const {
         if (nominal_end <= nominal_start) {
             throw std::runtime_error(
                 fmt::format("FFARegionPlanner: zero/negative-width chunk "
@@ -573,8 +574,7 @@ private:
         std::optional<detail::LevelWindows> windows;
         if (detail::sweep_merges_four(plan)) {
             windows = detail::plan_level_windows(
-                plan, {.min = nominal_start, .max = nominal_end},
-                /*estimate=*/true);
+                plan, {.min = nominal_start, .max = nominal_end}, !exact);
         }
         const SizeType buf = windows ? detail::sweep_buffer_size(plan, *windows)
                              : m_use_gpu ? detail::gpu_sweep_buffer_size(plan)
@@ -670,13 +670,10 @@ private:
                index_limits::kMaxUint32FoldElements;
     }
 
-    // Accept a chunk: store its config and stats, grow the workspace maxima.
-    void record_chunk(double nominal_start,
-                      double nominal_end,
-                      double max_drift,
-                      ChunkEval&& eval,
-                      PlanMaxima& maxima) {
-        // evaluate_chunk estimates the windows of the levels.
+    // Replaces the size that evaluate_chunk estimates by the exact one.
+    void set_exact_size(double nominal_start,
+                        double nominal_end,
+                        ChunkEval& eval) const {
         const plans::FFAPlan<FoldType> plan(eval.cfg);
         if (detail::sweep_merges_four(plan)) {
             eval.buffer_size = detail::sweep_buffer_size(
@@ -685,6 +682,14 @@ private:
             eval.chunk_only_memory_gb =
                 stats_for(to_maxima(eval)).get_freq_sweep_memory_usage();
         }
+    }
+
+    // Accept a chunk: store its config and stats, grow the workspace maxima.
+    void record_chunk(double nominal_start,
+                      double nominal_end,
+                      double max_drift,
+                      ChunkEval&& eval,
+                      PlanMaxima& maxima) {
         const double nominal_width = nominal_end - nominal_start;
         const double actual_start  = nominal_start * (1.0 - max_drift);
         const double actual_end    = nominal_end * (1.0 + max_drift);
@@ -831,7 +836,8 @@ private:
         // Those searches take the fewest chunks that fit (the widest).
         const bool freq_only = m_base_cfg.get_nparams() == 1;
         const double ratio   = f_end / f_start;
-        for (SizeType steps = kGridSteps;; steps *= 2) {
+        bool exact           = false; // sizes, not their estimates
+        for (SizeType steps = kGridSteps;;) {
             std::vector<double> grid(steps + 1);
             for (SizeType k = 0; k <= steps; ++k) {
                 grid[k] =
@@ -851,8 +857,8 @@ private:
                     if (best[j] == kUnreachable) {
                         continue;
                     }
-                    auto eval =
-                        evaluate_chunk(grid[j], grid[i], nbins, eta, max_drift);
+                    auto eval = evaluate_chunk(grid[j], grid[i], nbins, eta,
+                                               max_drift, exact);
                     if (eval.chunk_only_memory_gb >
                         kSpanCutoff * chunk_limit_gb) {
                         break;
@@ -872,6 +878,16 @@ private:
             }
 
             if (best[steps] != kUnreachable) {
+                bool fits = true;
+                for (SizeType i = steps; i > 0; i = from[i]) {
+                    set_exact_size(grid[from[i]], grid[i], *chosen[i]);
+                    fits = fits && !exceeds_index_limits(*chosen[i]);
+                }
+                if (!fits && !exact) {
+                    // Rare, and slow: again with the exact size of every chunk.
+                    exact = true;
+                    continue;
+                }
                 // Chunks from the top of the region down, as the sweep logs.
                 for (SizeType i = steps; i > 0; i = from[i]) {
                     record_chunk(grid[from[i]], grid[i], max_drift,
@@ -886,6 +902,7 @@ private:
                     "planner bug.",
                     f_start, f_end, nbins, chunk_limit_gb, steps));
             }
+            steps *= 2;
         }
     }
 

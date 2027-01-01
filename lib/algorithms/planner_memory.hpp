@@ -498,7 +498,8 @@ cpu_hit_buffer_bytes(const plans::FFAPlan<FoldType>& plan) {
  * and the lane FFT of a thread live for the whole execution and are added.
  * Every term mirrors an allocation in `lib/cpu/kernels_cpu.cpp`,
  * `lib/cpu/ffa_cpu.cpp`, `lib/cpu/boxcar_kernels.hpp` or
- * `lib/cpu/lane_fft_cpu.cpp`; change them together.
+ * `lib/cpu/lane_fft_cpu.cpp`; change them together. Left to the reserve: the
+ * tables of the parent bound (about 1 MB at 1024 bins).
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] SizeType

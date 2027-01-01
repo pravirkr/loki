@@ -114,6 +114,7 @@ void initialize_ep_results(
     }
     main_h5.createAttribute("n_trials", total_trials);
     main_h5.createAttribute("total_pruning_gflops", 0.0);
+    main_h5.flush(); // closing the file does not report a failed write
 }
 
 } // namespace
@@ -135,23 +136,33 @@ EPSweepFile::EPSweepFile(
         throw std::invalid_argument(
             "EP writer: one RFI configuration per chunk is required");
     }
-    initialize_ep_results(m_partial_file, chunks, cfg, min_pd, poly_basis,
-                          ref_ducy, 0.0F, backend);
-    if (m_rfi_active) {
-        HighFive::File file = io::detail::open_result_file(
-            m_partial_file.string(), HighFive::File::ReadWrite);
-        for (SizeType i = 0; i < chunks.size(); ++i) {
-            auto rfi = file.createGroup(group(i) + "/rfi_config");
-            search::write_rfi_config(rfi, rfi_configs[i]);
+    try {
+        initialize_ep_results(m_partial_file, chunks, cfg, min_pd, poly_basis,
+                              ref_ducy, 0.0F, backend);
+        if (m_rfi_active) {
+            HighFive::File file = io::detail::open_result_file(
+                m_partial_file.string(), HighFive::File::ReadWrite);
+            for (SizeType i = 0; i < chunks.size(); ++i) {
+                auto rfi = file.createGroup(group(i) + "/rfi_config");
+                search::write_rfi_config(rfi, rfi_configs[i]);
+            }
+            file.flush();
         }
+    } catch (...) {
+        remove_partial();
+        throw;
     }
 }
 
 EPSweepFile::~EPSweepFile() {
     if (!m_published) {
-        std::error_code error;
-        std::filesystem::remove(m_partial_file, error);
+        remove_partial();
     }
+}
+
+void EPSweepFile::remove_partial() const noexcept {
+    std::error_code error;
+    std::filesystem::remove(m_partial_file, error);
 }
 
 std::string EPSweepFile::group(SizeType chunk_id) {
@@ -166,7 +177,8 @@ double EPSweepFile::finish(float runtime) {
         for (SizeType i = 0; i < m_nchunks; ++i) {
             const auto path = group(i) + "/runs";
             if (!file.exist(path)) {
-                continue;
+                throw std::runtime_error(
+                    fmt::format("EP writer: {} holds no runs", group(i)));
             }
             const auto runs = file.getGroup(path);
             for (const auto& run : runs.listObjectNames()) {

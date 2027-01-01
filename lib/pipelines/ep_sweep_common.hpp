@@ -90,6 +90,8 @@ public:
     double finish(float runtime);
 
 private:
+    void remove_partial() const noexcept;
+
     std::filesystem::path m_file;
     std::filesystem::path m_partial_file;
     SizeType m_nchunks;

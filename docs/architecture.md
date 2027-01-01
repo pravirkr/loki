@@ -375,8 +375,9 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   double and rounds them once (`fill_merge_phase_steps`, `ep_phase_steps`). The Fourier brute fold seeds its phasors from the
   double phase reduced to a cycle, re-seeded every 64 samples. The GPU FFTs
   of the search are portable block transforms; cuFFT runs only the
-  whole-series preprocessing transforms (`lib/cuda/fft_long_cuda.cu`). Fourier results are at float
-  level relative to the CPU reference.
+  whole-series preprocessing transforms and profiles too long for a block
+  (`lib/cuda/fft_long_cuda.cu`). Fourier results are at float level relative to
+  the CPU reference.
 - Scoring contract (`detection::ScoreMode`): `kBoxcarGlrt` (default) and
   `kDoubleBoxcarGlrt` (opt-in) define the single scoring statistic shared across
   FFA, EP, DTS, `refold`, `inject`, and `simulate` (the WLSE modes,

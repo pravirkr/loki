@@ -48,6 +48,7 @@
 #include "lib/detection/glrt_ref.hpp"
 #include "lib/detection/scheme.hpp"
 #include "lib/detection/thresholds_engine.hpp"
+#include "lib/io/h5_layout.hpp"
 #include "lib/search/ep_support.hpp"
 #include "lib/search/prune_mask.hpp"
 #include "lib/search/slice_scratch.hpp"
@@ -322,7 +323,8 @@ public:
     }
 
     void write_cache(const std::filesystem::path& filepath) const {
-        HighFive::File file(filepath.string(), HighFive::File::Overwrite);
+        HighFive::File file = io::detail::open_result_file(
+            filepath.string(), HighFive::File::Overwrite);
 
         // Header attributes for configuration validation
         file.createAttribute("ep_plan_cache_version",

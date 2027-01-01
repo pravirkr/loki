@@ -282,7 +282,9 @@ public:
             m_c2r.emplace();
             const SizeType work = std::max(m_r2c->make(n, CUFFT_R2C, m_rows),
                                            m_c2r->make(n, CUFFT_C2R, m_rows));
-            const SizeType rows_bytes = m_rows * m_pitch * sizeof(float);
+            // The work area starts as aligned as an allocation.
+            const SizeType rows_bytes =
+                ((m_rows * m_pitch * sizeof(float)) + 255) / 256 * 256;
             cuda_utils::check_cuda_call(
                 cudaMalloc(&m_work, rows_bytes + std::max<SizeType>(work, 1)),
                 "RowsRealFFT: work area allocation");

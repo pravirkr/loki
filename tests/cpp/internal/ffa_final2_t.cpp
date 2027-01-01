@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <span>
 #include <vector>
@@ -525,8 +526,13 @@ TEST_CASE("Two fused final levels with parent-bound pruning preserve all hits",
                                             .tile_coords  = tile};
         CHECK(loki::core::ffa_source_share(level2.data(), sources, grid, nbins,
                                            9.0F, widths) > 0.5);
-        loki::core::ffa_source_sums(level2.data(), sources, {}, nbins, widths,
-                                    /*nthreads=*/1);
+        // The sums lie in a used buffer, and columns that are not wanted get
+        // none: whatever it held, they must not rule out their neighbours.
+        std::ranges::fill(rows, std::numeric_limits<float>::quiet_NaN());
+        const std::vector<loki::core::FFAColumnSpan> wanted(
+            4, {.lo = 8, .hi = static_cast<std::uint32_t>(lv.n2 - 9)});
+        loki::core::ffa_source_sums(level2.data(), sources, wanted, nbins,
+                                    widths, /*nthreads=*/1);
     }
 
     PrunedScoreCtx pruned_ctx{.widths          = widths,

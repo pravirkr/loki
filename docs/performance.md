@@ -120,13 +120,11 @@ RTX 6000 Ada.
 | CPU: direct Fourier brute fold with the frequencies in the outer loop over blocks of segments | Brute fold 8-24 % slower at 64 bins and 29-44 % slower at 32 (133-200 Hz), no gain at 10-15 Hz. The planner picks segments of 32-64 samples with 1-5 frequencies, so the phasor tables (about 50 KB) already stay in cache |
 | CPU: store the parents of the fused final level once (time domain) and split the shifted add at the wrap | 4 % at 64 bins, 1 % at 256 (acceleration search, 50 m/s^2 either way). The bound arithmetic is 71-78 % of that level, the second copy 4-5 % |
 | CPU: expect gigabytes from the shared prefix sums of a cone band | They are only built below about 2^17 samples per thread (2 MiB scratch budget), so they never exceed about one budget per thread |
-| CUDA: size the brute-fold tables once from the plan | All allocations inside a sweep take under 1 ms; the GPU is 97-99 % busy |
+| CUDA: plan every acceleration chunk with its exact buffer size instead of an estimate | Same plans, but planning a search with many wide chunks takes 48 s instead of 7 s. Only the chosen chunks are sized exactly; a region is planned again if one breaks the 32-bit index limit |
 | CUDA: send an overflowed chunk straight to the scoring in ranges | No chunk overflowed in a frequency-only sweep with 97 million detections in 10 chunks |
 | CUDA: pin the host arrays that receive the detections | All copies to the host take 34 ms of a 32.5 s sweep with 97 million detections; writing them is the cost |
 | CUDA: coordinates of the final level of a jerk search from tables per row instead of stored ones | It works: 3.5-4.4 times faster at 64 bins, 1.6 at 256, a third or less of the memory, rows identical (2026-12-31, RTX 6000 Ada, `wtsp` 1.2). Not built, because jerk searches are the task of EP, not of the FFA |
 | Finer low levels (`eta_ladder`) in time-domain FFA acceleration searches, with merges of four segments | Measured 2027-01-01, CUDA, 2^24 samples, 576 injections: 403 found instead of 368, but `eta = 0.4` instead of 0.5 on all levels also finds 403 and takes 0.5-0.6 s instead of 0.8-0.9 s per search (default 0.4 s) |
-| Z-score preprocessing on the device | Measured 2027-01-01: 0.37 s on the host for 2^27 samples, while the robust method takes 2.0 s on the device. |
-| A shift allowance per range of harmonics in the CPU's Fourier parent bound | Measured 2027-01-01: 4 % off an acceleration sweep at 256 bins, nothing at fewer bins. |
 | CUDA frequency-only search with the brute fold and the first merges in one kernel (time domain) | Measured 2027-01-01, kernel time: -5 % at 64 bins, -2 % at 32, no clear gain at 256, +6 % at 1024. |
 | CPU direct Fourier brute fold inside the first cone band | Measured 2027-01-01: at most 2-4 % of a sweep at 32-64 bins. |
 | Smaller CPU fold buffers of a frequency-only search by not storing its final level | Measured 2027-01-01: no memory saved. |
@@ -2372,8 +2370,8 @@ largest biased sum from below, so a profile under that bound, less a proven
 rounding margin, holds none and is dropped; the boxcars score the others. The
 output does not change by a bit, which is why there is no switch: the pass
 runs in every FFA search but those with a threshold below 1 or with the double
-boxcar. On CUDA it also needs the fused kernels (at most 64 widths and 1024
-bins).
+boxcar. On CUDA it also needs the fused kernels (at least two FFA levels; any
+number of bins and widths).
 
 CUDA, seconds of the sweep (medians of 6 interleaved rounds, 2^24 samples,
 acceleration, rows identical):
@@ -2416,14 +2414,14 @@ acceleration and jerk searches 4 to 21 final profiles share a parent.
 `FFAParentBound` (`lib/cuda/ffa_parent_bound_cuda.cuh`) gives each parent one
 float for each of three width ranges; a final profile whose two floats cannot
 reach the threshold is never merged. The others are listed and go through the
-first pass and the boxcars. The output is unchanged except for scores at the
-threshold itself (a real series at 5.5: 7 of 55,449 detections differ, all
-within 1.2e-4 of it). It needs no memory of
+first pass and the boxcars. The output is unchanged: bit-identical with and
+without the bound in 1835 random acceleration searches (2027-01-01, 2 to 3000 bins,
+both domains, with gaps and uneven weights). It needs no memory of
 its own (it uses the free fold buffer) and samples 4096 profiles of every
 chunk to choose its grid, or to leave the bound out where it does not pay. It
 does not run for frequency-only searches (one final profile per parent),
-two-level plans, chunks under 65,536 final profiles, thresholds below 4 or
-Fourier folds under 16 bins. Since 2026-12-31 it also runs for bin counts that
+two-level plans, chunks under 65,536 final profiles or thresholds below 4.
+Since 2026-12-31 it also runs for bin counts that
 are not a power of two, at first with Bluestein's algorithm (now with the FFT of
 the next section): 2^25 samples, acceleration, bins from 64 up to 1024 at
 growth factor 1.5, `wtsp` 1.2, 23.5 -> 13.3 s, rows identical; worst case 2.5 %
@@ -2461,8 +2459,8 @@ searches the grid covers the band three times.
 
 - **Band.** Only final profiles with a frequency in the chunk's own band are
   scored (`final_columns`, both backends, the same hits). Every level
-  also computes only the columns these profiles need (`plan_level_windows`, both
-  backends), and CUDA stores only those.
+  also computes and stores only the columns these profiles need
+  (`plan_level_windows`, both backends).
 - **Bound.** The mean of the series is taken off E, the rounding margin is split
   by its sources, each parent is bounded from 2 or 4 profiles further down, and
   the cost of a choice is counted in operations. The level below the final one
@@ -2536,7 +2534,7 @@ single runs (repeats within 1-3 s; the third column is the last prototype
 before the merges of four segments). About 80 s of the 240.5 s of A were the
 writing of detections that the cell cap now drops:
 
-| search | `174ee61`, `wtsp` 1.2 | without merges of four segments | with them | the same, `wtsp` 1.5 |
+| search | before, `wtsp` 1.2 | without merges of four segments | with them | the same, `wtsp` 1.5 |
 |---|---|---|---|---|
 | A: 8.7e7 detections | 240.5 | 24.9 | 22.7 | 22.0 |
 | B | 224.0 | 29.2 | 27.2 | 27.3 |

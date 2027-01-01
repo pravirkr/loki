@@ -236,9 +236,9 @@ The parent bound (`ffa_parent_bound_cuda.cu`) uses the same plan and table.
 **Accuracy.** Relative to a DFT in double, the L2 error of `e` is about 1e-7
 for a direct transform and 2e-7 with Bluestein. In a search `v` is far above `e`
 (per bin, 1e6 times its variance), and rounding of `v` reaches `e` in their
-common transform. A direct transform keeps a constant `v` out exactly;
-Bluestein's algorithm leaks about 1e-7 of `v`, which moves S/N by up to 1e-5 to
-2e-5.
+common transform. A direct transform keeps a constant `v` out exactly.
+Bluestein's algorithm would leak about 1e-7 of it, 1e-5 to 2e-5 in S/N, so the
+means of `e` and `v` stay out of the transform and are added at the end.
 
 **The margin of the parent bound** is `16 u` per radix-2 step, relative to the L2
 norm (`u = 2^-24`), with `log2(m)` steps, or `2 log2(m) + 7` for Bluestein's
@@ -253,12 +253,13 @@ per step.
 
 ### Kernel shape and occupancy
 
-- A block has 128 threads and takes `fit` profiles: as many as their last passes
-  have butterflies for its threads, `128 r / m` for a last radix `r`. Then every
+- A block has `T` = 128 threads (256 for lengths that do not fit 128) and takes
+  `fit` profiles: as many as their last passes have butterflies for its threads,
+  `T r / m` for a last radix `r`. Then every
   thread holds its butterfly in registers and the rows replace the transforms
   in place, so a block needs one buffer of about `8 nbins` bytes per profile.
 - Steps: load the coordinates, merge the harmonics straight into the transforms
-  (each profile has `128 / fit` lanes), transform, first pass over all
+  (each profile has `T / fit` lanes), transform, first pass over all
   profiles, then the boxcars for the profiles that are left, a warp each. A
   block without any returns before that.
 - The butterflies of all transforms of a block are numbered through, so the
@@ -400,7 +401,8 @@ The algorithm is a Stockham FFT with register radix-E passes.
 
 - **cuFFT** is a host library. It cannot run inside a kernel, so it cannot be
   fused with the merge and the scorer. (It does run preprocessing's whole-series
-  transforms, where nothing needs to fuse.)
+  transforms and, in batches, the profiles too long for the kernels
+  (`RowsRealFFT`), where nothing needs to fuse.)
   - Load callbacks could fold the last merge into the transform. Scoring
     needs whole profiles, though, so the time series would still be written
     out and read back.
@@ -443,7 +445,9 @@ The algorithm is a Stockham FFT with register radix-E passes.
     of 1e-5;
   - power-of-two and other `nbins`;
   - depth 1 and 2, freq-only and accel;
-  - a sweep over every `nbins` from 2 to 1024.
+  - a sweep over every `nbins` from 2 to 1024, and a few lengths above.
+- `tests/cpp/internal/ffa_mixed_fft_cuda_t.cpp`: the transform of the fused
+  kernels against a DFT in double.
 - `tests/cpp/internal/ep_score_cuda_t.cpp`: the fused EP step against the
   unfused chain (shift-add, batched C2R, `snr_boxcar_3d_max_cuda_d`):
   - Fourier: every `nbins` from 2 to 1024; both scorer regimes; more than

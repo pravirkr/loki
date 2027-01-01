@@ -44,6 +44,11 @@ public:
                                    "BruteFold::Impl: nsamps must be > 0");
         error_check::check_greater(m_segment_len, 0,
                                    "BruteFold::Impl: segment_len must be > 0");
+        error_check::check_greater(m_nbins, 0,
+                                   "BruteFold::Impl: nbins must be > 0");
+        error_check::check_greater_equal(
+            std::ranges::min(m_freq_arr), 0.0,
+            "BruteFold::Impl: frequencies must be >= 0");
         m_nthreads  = std::max(m_nthreads, 1);
         m_nfreqs    = m_freq_arr.size();
         m_nsegments = (m_nsamps + m_segment_len - 1) / m_segment_len;
@@ -184,10 +189,6 @@ private:
     /// Append phase runs of one frequency over a segment to `runs`.
     void append_phase_runs(double freq,
                            std::vector<coord::PhaseRun>& runs) const {
-        error_check::check_greater_equal(freq, 0.0,
-                                         "Frequency must be positive");
-        error_check::check_greater_equal(m_nbins, 1,
-                                         "Number of bins must be positive");
         if (m_segment_len == 0) {
             return;
         }

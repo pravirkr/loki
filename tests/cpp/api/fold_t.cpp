@@ -84,6 +84,23 @@ TEST_CASE("BruteFold CPU executes time and complex domain folding",
     }
 }
 
+TEST_CASE("BruteFold refuses what it cannot fold", "[fold]") {
+    const auto make = [](double freq, SizeType nbins, Exec exec) {
+        const std::vector<double> freqs{freq};
+        return BruteFold<float>(freqs, /*segment_len=*/256, nbins,
+                                /*nsamps=*/1024, /*tsamp=*/1.0e-3,
+                                /*t_ref=*/0.0, exec);
+    };
+    const auto check = [&](Exec exec) {
+        CHECK_THROWS(make(-5.0, 32, exec));
+        CHECK_THROWS(make(5.0, 0, exec));
+    };
+    check(Exec::cpu(1));
+    if (loki::is_available(Backend::kCUDA)) {
+        check(Exec::cuda(0));
+    }
+}
+
 TEST_CASE("BruteFold CPU Fourier: any segment length matches a double DFT",
           "[fold][cpu]") {
     // The SIMD fold reads one phasor row per frequency at stride segment_len,

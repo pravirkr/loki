@@ -206,13 +206,9 @@ ffa_fourier_fft_table(SizeType nbins);
 [[nodiscard]] detail::MixedFFT
 ffa_fourier_fft(SizeType nbins, thrust::device_vector<ComplexTypeCUDA>& table);
 
-/// Whether the fused EP scorer needs a Bluestein table for @p nbins (every
-/// nbins except a power of two in [32, 1024], which has a direct on-chip C2R).
-[[nodiscard]] bool ffa_fourier_needs_bluestein(SizeType nbins) noexcept;
-
 /**
- * @brief Bluestein table of the fused EP scorer and of the batched GPU
- * FFTs (fft_cuda.cuh) for @p nbins = N in [2, math::kGpuFFTMaxN].
+ * @brief Bluestein table of the batched GPU FFTs (fft_cuda.cuh) for
+ * @p nbins = N in [2, math::kGpuFFTMaxChipN].
  *
  * The inverse DFT of length N runs on chip as a circular convolution of
  * power-of-two length M = max(32, bit_ceil(2N - 1)). Layout: the chirp

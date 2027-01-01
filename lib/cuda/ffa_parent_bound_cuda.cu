@@ -298,11 +298,12 @@ __global__ void kernel_secant(const uint32_t* __restrict__ widths,
         for (uint32_t iw = 0; iw < nwidths; ++iw) {
             const auto w = static_cast<double>(widths[iw]);
             if (w >= e[i] - 1.0e-3 && w <= e[i + 1] + 1.0e-3) {
-                // k w mod 2 nbins: sinpi of the exact fraction
-                const uint32_t m = (k * widths[iw]) % (2 * nbins);
-                const float s    = fabsf(
-                    sinpif(static_cast<float>(m) / static_cast<float>(nbins)));
-                most = fmaxf(most, s / sinpif(a));
+                // |sinpi(k w / nbins)|, its argument folded to [0, 1/2]: near 1
+                // the rounding of the fraction would exceed the margin below.
+                const uint32_t m = (k * widths[iw]) % nbins;
+                const float s = sinpif(static_cast<float>(min(m, nbins - m)) /
+                                       static_cast<float>(nbins));
+                most          = fmaxf(most, s / sinpif(a));
             }
         }
         most = (most + 1.0e-5F) * 1.0001F * (2 * k == nbins ? 1.0F : 2.0F) /

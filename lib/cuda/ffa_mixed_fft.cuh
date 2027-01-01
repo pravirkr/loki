@@ -116,7 +116,9 @@ constexpr MixedFFT make_mixed_fft(uint32_t n) {
             }
         }
     };
-    for (const uint32_t threads : {kMixedThreads, kMixedThreadsMany}) {
+    constexpr std::array<uint32_t, 2> kThreadCounts{kMixedThreads,
+                                                    kMixedThreadsMany};
+    for (const uint32_t threads : kThreadCounts) {
         f.threads = threads;
         search(n, false);
         const uint32_t most =

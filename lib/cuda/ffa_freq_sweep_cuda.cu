@@ -25,6 +25,7 @@
 
 #include "lib/algorithms/ep_memory.hpp"
 #include "lib/algorithms/ep_memory_cuda.hpp"
+#include "lib/algorithms/ffa_windows.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_cuda.cuh"
@@ -109,8 +110,11 @@ public:
             m_widths_u32.emplace_back(dec.widths.begin(), dec.widths.end());
         }
         const auto scratch_size = planner_stats.get_max_scores_scratch_size();
-        m_scores_staging.resize(scratch_size);
-        m_indices_staging.resize(scratch_size);
+        // The host forecast counts this much (ffa_cuda_host_bytes).
+        const auto staging_size =
+            std::min(scratch_size, algorithms::detail::kGpuScoreScratchCap);
+        m_scores_staging.resize(staging_size);
+        m_indices_staging.resize(staging_size);
         m_write_param_sets_batch.resize(
             planner_stats.get_write_param_sets_size());
         m_width_batch.resize(algorithms::kFFAFreqSweepWriteBatchSize);
@@ -414,9 +418,10 @@ private:
         return {.min = chunk.nominal_f_start, .max = chunk.nominal_f_end};
     }
 
-    /// Queue a fused chunk on `stream`. Only frequency-only plans wait for the
-    /// GPU here: they read back which merge levels fuse
-    /// (check_fuse_levels_freq), after everything queued before.
+    /// Queue a fused chunk on `stream`. Some plans wait for the GPU here, after
+    /// everything queued before: frequency-only ones read back which merge
+    /// levels fuse (check_fuse_levels_freq), large accel and jerk ones a sample
+    /// of the parent bound (FFAParentBound).
     void launch_in_flight(InFlight& f, cudaStream_t stream) {
         const auto& dec = m_region_decode[f.region];
         const auto& cfg = m_region_planner.get_cfgs()[f.region];
@@ -464,7 +469,7 @@ private:
             .scores     = thrust::raw_pointer_cast(slot.scores_d.data()),
             .indices    = thrust::raw_pointer_cast(slot.indices_d.data()),
             .counter    = slot.counter.data(),
-            .capacity   = static_cast<uint32_t>(slot.scores_d.size()),
+            .capacity   = static_cast<uint32_t>(m_scores_staging.size()),
             .score_mode = score_mode,
             .double_c2  = double_c2,
         };
@@ -653,9 +658,16 @@ private:
             score_mode, double_c2);
         timers["ffa"] += timer.stop();
 
+        // Every profile was scored: of an accel chunk keep the columns of its
+        // own band, as the fused path and the CPU do.
+        std::optional<algorithms::detail::FinalColumns> columns;
+        if (ffa_plan.get_n_params() == 2) {
+            columns = algorithms::detail::final_columns(
+                ffa_plan, nominal_band(region_id));
+        }
         timer.start();
-        copy_candidates_to_host(n_passing, region_id, writer, stream);
-        m_total_passing_scores += n_passing;
+        m_total_passing_scores += copy_candidates_to_host(
+            n_passing, region_id, writer, stream, columns);
         timers["io"] += timer.stop();
     }
 
@@ -713,34 +725,64 @@ private:
 
     /**
      * @brief Move this chunk's compacted candidates from device to the host
-     * accumulator, draining the accumulator whenever it fills up.
+     * accumulator, draining the accumulator whenever it fills up. Returns how
+     * many: only those in @p columns of the final grid, if given.
      *
      * @note The filter kernel claims output slots via atomicAdd, so the order
      * within a chunk (and hence the row order in the result file) is not
      * reproducible run to run.
      */
-    void copy_candidates_to_host(SizeType n_passing,
-                                 SizeType region_id,
-                                 search::FFAResultWriter& writer,
-                                 cudaStream_t stream) {
-        if (n_passing == 0) {
-            return;
+    SizeType copy_candidates_to_host(
+        SizeType n_passing,
+        SizeType region_id,
+        search::FFAResultWriter& writer,
+        cudaStream_t stream,
+        std::optional<algorithms::detail::FinalColumns> columns =
+            std::nullopt) {
+        // In pieces: an unfused chunk can have more than the staging holds.
+        SizeType total = 0;
+        for (SizeType at = 0; at < n_passing; at += m_scores_staging.size()) {
+            SizeType n = std::min(m_scores_staging.size(), n_passing - at);
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(
+                    m_scores_staging.data(),
+                    thrust::raw_pointer_cast(m_slots[0].scores_d.data()) + at,
+                    n * sizeof(float), cudaMemcpyDeviceToHost, stream),
+                "scores copy failed");
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(
+                    m_indices_staging.data(),
+                    thrust::raw_pointer_cast(m_slots[0].indices_d.data()) + at,
+                    n * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
+                "passing indices copy failed");
+            cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
+                                        "stream synchronization failed");
+            if (columns) {
+                n = keep_columns(n, region_id, *columns);
+            }
+            stage_candidates(n, region_id, writer);
+            total += n;
         }
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(
-                m_scores_staging.data(),
-                thrust::raw_pointer_cast(m_slots[0].scores_d.data()),
-                n_passing * sizeof(float), cudaMemcpyDeviceToHost, stream),
-            "scores copy failed");
-        cuda_utils::check_cuda_call(
-            cudaMemcpyAsync(
-                m_indices_staging.data(),
-                thrust::raw_pointer_cast(m_slots[0].indices_d.data()),
-                n_passing * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
-            "passing indices copy failed");
-        cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                    "stream synchronization failed");
-        stage_candidates(n_passing, region_id, writer);
+        return total;
+    }
+
+    /// Drops the staged candidates outside @p columns; returns how many stay.
+    SizeType keep_columns(SizeType n_passing,
+                          SizeType region_id,
+                          algorithms::detail::FinalColumns columns) {
+        const auto& dec        = m_region_decode[region_id];
+        const SizeType nwidths = dec.widths.size();
+        const SizeType row_len = dec.param_counts.back();
+        SizeType kept          = 0;
+        for (SizeType i = 0; i < n_passing; ++i) {
+            const SizeType col = (m_indices_staging[i] / nwidths) % row_len;
+            if (col - columns.first < columns.count) {
+                m_indices_staging[kept] = m_indices_staging[i];
+                m_scores_staging[kept]  = m_scores_staging[i];
+                ++kept;
+            }
+        }
+        return kept;
     }
 
     /// Append the staged candidates of one chunk to the host accumulator,

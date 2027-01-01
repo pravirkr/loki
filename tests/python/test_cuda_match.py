@@ -387,6 +387,25 @@ def test_snr_boxcar_3d_max_score_mode_cuda_vs_cpu() -> None:
     np.testing.assert_allclose(big, single, atol=1e-5)
 
 
+def test_snr_boxcar_more_bins_than_shared_memory() -> None:
+    """Profiles too long for the shared memory of a block score as on the CPU."""
+    rng = np.random.default_rng(11)
+    nbins = 1 << 15
+    signal = rng.standard_normal((5, nbins)).astype(np.float32)
+    variance = rng.uniform(0.5, 1.5, (5, nbins)).astype(np.float32)
+    folds = np.stack([signal, variance], axis=1)
+    widths = np.array([1, 100, 20000], dtype=np.uint64)
+    calls = (
+        lambda b: libloki.scores.snr_boxcar_2d(signal, widths, backend=b),
+        lambda b: libloki.scores.snr_boxcar_3d(folds, widths, backend=b),
+        lambda b: libloki.scores.snr_boxcar_3d_max(
+            folds, widths, score_mode="double_boxcar_glrt", backend=b
+        ),
+    )
+    for call in calls:
+        np.testing.assert_allclose(call("cuda"), call("cpu"), rtol=1e-3)
+
+
 @pytest.mark.parametrize("use_fourier", [False, True])
 def test_ffa_accel_sweep_cuda_vs_cpu(tmp_path: Path, *, use_fourier: bool) -> None:
     """Both backends keep the same hits of a chunk: those of its own band."""
