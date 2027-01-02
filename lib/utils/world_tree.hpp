@@ -8,7 +8,6 @@
 
 #include <cstdint>
 #include <span>
-#include <tuple>
 #include <vector>
 
 #include "loki/common/types.hpp"
@@ -72,11 +71,14 @@ public:
      * @param nbins Number of bins
      * @param max_batch_size Maximum number of candidates that can be added in a
      * single batch. This is used to allocate the scratch buffer.
+     * @param shared_folds Storage for the folds (capacity x 2 x nbins) that
+     * outlives the tree; empty: the tree allocates its own.
      */
     WorldTree(SizeType capacity,
               SizeType nparams,
               SizeType nbins,
-              SizeType max_batch_size);
+              SizeType max_batch_size,
+              std::span<FoldType> shared_folds = {});
 
     ~WorldTree()                               = default;
     WorldTree(const WorldTree&)                = delete;
@@ -88,7 +90,7 @@ public:
     [[nodiscard]] const std::vector<double>& get_leaves() const noexcept {
         return m_leaves;
     }
-    [[nodiscard]] const std::vector<FoldType>& get_folds() const noexcept {
+    [[nodiscard]] std::span<const FoldType> get_folds() const noexcept {
         return m_folds;
     }
     [[nodiscard]] const std::vector<float>& get_scores() const noexcept {
@@ -100,9 +102,6 @@ public:
     [[nodiscard]] SizeType get_capacity() const noexcept { return m_capacity; }
     [[nodiscard]] SizeType get_nparams() const noexcept { return m_nparams; }
     [[nodiscard]] SizeType get_nbins() const noexcept { return m_nbins; }
-    [[nodiscard]] SizeType get_max_batch_size() const noexcept {
-        return m_max_batch_size;
-    }
     [[nodiscard]] SizeType get_leaves_stride() const noexcept {
         return m_leaves_stride;
     }
@@ -188,7 +187,6 @@ public:
     /// @brief Advance read consumed counter
     void consume_read(SizeType n);
 
-    /// @brief Convert logical indices to physical indices
     /**
      * @brief Convert logical indices to physical indices
      *
@@ -197,11 +195,6 @@ public:
      */
     void convert_to_physical_indices(std::span<SizeType> logical_indices,
                                      SizeType n_leaves) const;
-
-    // Get the best candidate (highest score)
-    [[nodiscard]] std::
-        tuple<std::span<const double>, std::span<const FoldType>, float>
-        get_best() const;
 
     /**
      * @brief Remove the current highest-score candidate.
@@ -319,8 +312,9 @@ private:
     SizeType m_folds_stride{};
 
     // Host-side storage
-    std::vector<double> m_leaves;   // Shape: (capacity, nparams + 2, 2)
-    std::vector<FoldType> m_folds;  // Shape: (capacity, 2, nbins)
+    std::vector<double> m_leaves; // Shape: (capacity, nparams + 2, 2)
+    std::vector<FoldType> m_owned_folds;
+    std::span<FoldType> m_folds;    // Shape: (capacity, 2, nbins)
     std::vector<float> m_scores;    // Shape: (capacity)
     std::vector<float> m_scores_ep; // Shape: (capacity)
 
@@ -446,8 +440,5 @@ private:
 
     void validate_circular_buffer_state();
 }; // End WorldTree definition
-
-using WorldTreeFloat   = WorldTree<float>;
-using WorldTreeComplex = WorldTree<ComplexType>;
 
 } // namespace loki::memory

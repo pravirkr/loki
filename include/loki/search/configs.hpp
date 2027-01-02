@@ -93,7 +93,7 @@ struct FFATomlConfig {
     Backend backend{Backend::kCPU}; // "cpu" | "cuda"
     int device{0};                  // GPU ordinal, used by GPU backends
     double max_process_memory_gb{8.0};
-    /// Host memory cap in GB (2^30) of a CUDA EP search, where
+    /// Host memory cap in GB (2^30) of a CUDA search, where
     /// max_process_memory_gb caps device memory; unset = no cap. The search
     /// stops before it loads the series when its forecast is above it.
     std::optional<double> max_host_memory_gb;
@@ -480,8 +480,7 @@ private:
  * @brief The [ep.rfi] table: RFI control of the EP pruning (pulsar mask,
  * early harvesting, impulsive-segment veto). See algorithms::PruneRFIConfig.
  *
- * @details The impulsive veto is CPU only; the mask and the harvest run on
- * both backends. The harvest thresholds follow each chunk's pruning
+ * @details The harvest thresholds follow each chunk's pruning
  * threshold scheme (make_default_harvest_scheme with harvest_min_level,
  * harvest_offset and harvest_min_snr). Options of a mechanism that is off are
  * kept but unused.
@@ -562,10 +561,6 @@ struct EPTomlConfig : FFATomlConfig {
 
     /// @brief The pruning's RFI control: inactive without [ep.rfi].
     [[nodiscard]] algorithms::PruneRFIConfig prune_rfi_config() const;
-    /// @brief Throws std::invalid_argument if [ep.rfi] enables the impulsive
-    /// veto (CPU only) with a non-CPU backend. Call after command-line
-    /// overrides; to_ep_search_config() calls it.
-    void check_rfi_backend() const;
 
     // [output]
     /// Plan cache file. Used by `search ep --plan-only` and by a search that

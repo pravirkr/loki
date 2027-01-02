@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -11,18 +10,10 @@
 #include <vector>
 
 #include <fmt/format.h>
-#include <omp.h>
 
 #include "loki/common/types.hpp"
 
 namespace loki::utils {
-
-namespace {
-// Deterministic integer rounding: round(num / den)
-SizeType round_div(SizeType num, SizeType den) {
-    return (num + (den / 2)) / den;
-}
-} // namespace
 
 std::string format_pow2(SizeType n) {
     if (n == 0) {
@@ -77,89 +68,6 @@ void circular_prefix_sum(const float* __restrict__ x,
                 out[pos_in_cycle] + (static_cast<float>(wrap_count) * last_sum);
         }
     }
-}
-
-SizeType find_nearest_sorted_idx(std::span<const double> arr_sorted,
-                                 double val,
-                                 double rtol,
-                                 double atol) {
-    if (arr_sorted.empty()) {
-        throw std::invalid_argument("find_nearest_sorted_idx: array is empty");
-    }
-    if (utils::is_nan(val)) {
-        throw std::invalid_argument("find_nearest_sorted_idx: val is NaN");
-    }
-    const auto it = std::ranges::lower_bound(arr_sorted, val);
-    auto idx = static_cast<SizeType>(std::distance(arr_sorted.begin(), it));
-
-    // Handle case where val is larger than all elements
-    if (it == arr_sorted.end()) {
-        return arr_sorted.size() - 1;
-    }
-    // Check if previous element is closer
-    if (it != arr_sorted.begin()) {
-        const auto diff_prev = std::abs(val - *(it - 1));
-        const auto diff_curr = std::abs(*it - val);
-        if (diff_prev <= (diff_curr * (1.0 + rtol)) + atol) {
-            --idx;
-        }
-    }
-    return idx;
-}
-
-SizeType find_nearest_sorted_idx_scan(std::span<const double> arr_sorted,
-                                      double val,
-                                      SizeType& hint_idx,
-                                      double rtol,
-                                      double atol) {
-    const auto n = arr_sorted.size();
-    if (n == 0) {
-        throw std::invalid_argument(
-            "find_nearest_sorted_idx_scan: array is empty");
-    }
-    if (utils::is_nan(val)) {
-        throw std::invalid_argument("find_nearest_sorted_idx_scan: val is NaN");
-    }
-
-    // Clamp the hint to a valid range.
-    hint_idx = std::min(hint_idx, n);
-
-    // Scan forward from the last known position (the hint).
-    while (hint_idx < n && arr_sorted[hint_idx] < val) {
-        ++hint_idx;
-    }
-    // Scan backward in case the `val` sequence isn't perfectly monotonic.
-    while (hint_idx > 0 && arr_sorted[hint_idx - 1] >= val) {
-        --hint_idx;
-    }
-    // `hint_idx` is now our lower bound index.
-    SizeType idx = hint_idx;
-    if (idx == n) {
-        idx = n - 1; // past the end
-    } else if (idx > 0) {
-        const double diff_prev = std::abs(val - arr_sorted[idx - 1]);
-        const double diff_curr = std::abs(arr_sorted[idx] - val);
-        if (diff_prev <= (diff_curr * (1.0 + rtol)) + atol) {
-            --idx; // predecessor is closer (or tie)
-        }
-    }
-
-    hint_idx = idx; // keep hint consistent for next call
-    return idx;
-}
-
-SizeType find_nearest_index(std::span<const float> range,
-                            float value) noexcept {
-    SizeType best_idx = 0;
-    float best_dist   = std::fabs(range[0] - value);
-    for (SizeType i = 1; i < range.size(); ++i) {
-        const float d = std::fabs(range[i] - value);
-        if (d < best_dist) {
-            best_dist = d;
-            best_idx  = i;
-        }
-    }
-    return best_idx;
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape) -- noexcept; OOM is not recovered.
@@ -243,44 +151,6 @@ determine_ref_segs(SizeType nsegments,
             }
         }
         return ref_segs_val;
-    }
-    if (ref_segs.has_value()) {
-        return ref_segs.value();
-    }
-    throw std::runtime_error("Either n_runs or ref_segs must be provided");
-}
-
-std::vector<SizeType>
-determine_ref_segs_pareto(SizeType nsegments,
-                          std::optional<SizeType> n_runs,
-                          std::optional<std::vector<SizeType>> ref_segs) {
-    validate_ref_segs(nsegments, n_runs, ref_segs);
-    if (n_runs.has_value()) {
-        const auto n_runs_val = n_runs.value();
-        if (n_runs_val < 1 || n_runs_val > nsegments) {
-            throw std::runtime_error(
-                fmt::format("n_runs must be between 1 and {}, got {}",
-                            nsegments, n_runs_val));
-        }
-        // Special case: single anchor → center
-        if (n_runs_val == 1) {
-            return {nsegments / 2};
-        }
-        // margin = round((M - 1) / (2 * n))
-        const SizeType margin = round_div(nsegments - 1, 2 * n_runs_val);
-        const SizeType lo     = margin;
-        const SizeType hi     = nsegments - 1 - margin;
-        const SizeType denom  = n_runs_val - 1;
-
-        std::vector<SizeType> result;
-        result.reserve(n_runs_val);
-        // Single rational form
-        for (SizeType i = 0; i < n_runs_val; ++i) {
-            const SizeType val =
-                round_div(((denom - i) * lo) + (i * hi), denom);
-            result.push_back(val);
-        }
-        return result;
     }
     if (ref_segs.has_value()) {
         return ref_segs.value();

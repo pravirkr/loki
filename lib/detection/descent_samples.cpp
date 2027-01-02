@@ -11,8 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include <omp.h>
-
 #ifdef __x86_64__
 #include <immintrin.h>
 #endif

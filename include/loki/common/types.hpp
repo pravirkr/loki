@@ -32,10 +32,8 @@ concept SupportedFoldType =
 // build, and nvcc-compiled translation units get host/device qualifiers.
 #if defined(__CUDACC__)
 #define LOKI_HD __host__ __device__
-#define LOKI_H __host__
 #else
 #define LOKI_HD
-#define LOKI_H
 #endif
 
 inline constexpr std::array<std::string_view, 5> kParamNames = {

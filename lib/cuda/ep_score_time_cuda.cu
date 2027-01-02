@@ -36,7 +36,7 @@ static_assert(2 * (algorithms::detail::kEPCudaFusedMaxNbinsTime | 1U) *
                   sizeof(float) <=
               40U * 1024U);
 
-// Same regime choice as score_and_filter_max_cuda_d.
+// Same regime choice as snr_boxcar_3d_max_cuda_d.
 bool serial_regime(SizeType nbins, SizeType n_leaves) {
     return nbins <= 64 && n_leaves >= (SizeType{1} << 16U);
 }
@@ -111,7 +111,7 @@ kadane_row_sums(const float* e_rows,
  * One pruning batch, fused, time domain: each block takes kpb leaves. The
  * threads form each leaf's e and v (tree + FFA rotated by the whole-bin
  * shift, kernel_shift_add_linear's arithmetic) into shared-memory rows, and
- * score them with the thread or warp scorer of score_and_filter_max_cuda_d,
+ * score them with the thread or warp scorer of snr_boxcar_3d_max_cuda_d,
  * or (kRuns > 0) with the Kadane scorer, kRuns lanes per scan.
  */
 template <bool kSerial,

@@ -38,11 +38,10 @@ namespace loki::pipelines {
  * never checked.
  * A plan cache written on either backend is accepted on the other: the peak is
  * rechecked with the current backend, and a plan that does not fit is
- * rejected. On both CPU and CUDA, @p rfi_config pulsar masking and early
- * harvest are supported (harvest defaults from PruneRFIConfig::harvest_defaults
- * are expanded per chunk from its own threshold scheme, and an active config is
- * recorded in `chunks/<chunk>/rfi_config`). `impulsive_veto` is CPU-only and
- * rejected on CUDA with std::invalid_argument.
+ * rejected. @p rfi_config works on both CPU and CUDA (harvest defaults from
+ * PruneRFIConfig::harvest_defaults are expanded per chunk from its own
+ * threshold scheme, and an active config is recorded in
+ * `chunks/<chunk>/rfi_config`).
  */
 class EPFreqSweep {
 public:

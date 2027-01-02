@@ -168,7 +168,8 @@ template <SupportedFoldType FoldType> struct EPWorkspaceCPU {
                    SizeType ncoords_ffa,
                    SizeType nparams,
                    SizeType nbins,
-                   SizeType nsegments);
+                   SizeType nsegments,
+                   std::span<FoldType> shared_folds = {});
 
     ~EPWorkspaceCPU() = default;
     // Non-copyable, non-movable: pass by reference only

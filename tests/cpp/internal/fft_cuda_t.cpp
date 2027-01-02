@@ -74,8 +74,6 @@ void require_reals_near(std::span<const float> lhs,
 } // namespace
 
 using loki::math::GpuFFTManager;
-using loki::math::irfft_batch_cuda;
-using loki::math::rfft_batch_cuda;
 
 namespace {
 
@@ -109,8 +107,9 @@ TEST_CASE("GpuFFTManager matches the host FFT for direct and Bluestein lengths",
         SKIP("No CUDA device");
     }
     loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
-    const SizeType n = GENERATE(2, 3, 5, 7, 16, 31, 32, 50, 64, 100, 127, 128,
-                                333, 512, 1000, 1024, 1500, 2047, 2048);
+    const SizeType n =
+        GENERATE(2, 3, 5, 7, 16, 31, 32, 50, 64, 100, 127, 128, 333, 512, 1000,
+                 1024, 1500, 2047, 2048, 3001, 4096, 5000);
     constexpr SizeType kBatch = 37;
     const SizeType nf         = (n / 2) + 1;
     const auto real_in = random_rows(kBatch, n, static_cast<unsigned>(n));
@@ -246,10 +245,8 @@ TEST_CASE("GpuFFTManager limits", "[fft][GpuFFTManager]") {
     }
     loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
     GpuFFTManager gpu(0);
-    const std::vector<SizeType> bad{1, loki::math::kGpuFFTMaxN + 1};
-    for (const SizeType n : bad) {
-        REQUIRE_THROWS(gpu.prepare_plans(std::span<const SizeType>(&n, 1)));
-    }
+    const SizeType bad = 1;
+    REQUIRE_THROWS(gpu.prepare_plans(std::span<const SizeType>(&bad, 1)));
     // An empty batch does nothing.
     thrust::device_vector<float> d_real(64);
     thrust::device_vector<ComplexTypeCUDA> d_spec(33);
@@ -259,33 +256,6 @@ TEST_CASE("GpuFFTManager limits", "[fft][GpuFFTManager]") {
     REQUIRE_THROWS(gpu.rfft_batch(loki::cuda_utils::as_span(d_real),
                                   loki::cuda_utils::as_span(d_spec), 2, 64));
     REQUIRE(gpu.n_cached_plans() == 0);
-}
-
-TEST_CASE("rfft_batch_cuda / irfft_batch_cuda convenience wrappers",
-          "[fft][GpuFFTManager]") {
-    if (!cuda_device_available()) {
-        SKIP("No CUDA device");
-    }
-    loki::cuda_utils::CudaSetDeviceGuard device_guard(0);
-
-    constexpr SizeType n_real     = 50;
-    constexpr SizeType batch_size = 16;
-    const SizeType n_complex      = (n_real / 2) + 1;
-    auto real_in                  = make_sine_batch(batch_size, n_real);
-
-    thrust::device_vector<float> d_real(real_in.begin(), real_in.end());
-    thrust::device_vector<ComplexTypeCUDA> d_spec(batch_size * n_complex);
-    thrust::device_vector<float> d_recovered(batch_size * n_real);
-
-    rfft_batch_cuda(loki::cuda_utils::as_span(d_real),
-                    loki::cuda_utils::as_span(d_spec), batch_size, n_real);
-    irfft_batch_cuda(loki::cuda_utils::as_span(d_spec),
-                     loki::cuda_utils::as_span(d_recovered), batch_size,
-                     n_real);
-
-    std::vector<float> gpu_recovered(batch_size * n_real);
-    thrust::copy(d_recovered.begin(), d_recovered.end(), gpu_recovered.begin());
-    require_round_trip(real_in, gpu_recovered);
 }
 
 #endif // LOKI_ENABLE_CUDA

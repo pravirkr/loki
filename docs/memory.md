@@ -33,7 +33,7 @@ FFA and candidate-enabled Taylor EP searches, default 7.0. It is defined in
 `FFASearchConfig` and inherited by `EPSearchConfig` (TOML
 `[search].snr_min`, CLI `--snr-min`, Python `snr_min`). FFA applies it to
 candidate extraction. Taylor EP applies it to the final reintegrated scores
-after independent runs finish and merge;
+after independent runs finish;
 diagnostic-only EP output (the constructor without candidate options, or
 `max_per_cell = 0`) retains all final leaves.
 
@@ -82,9 +82,9 @@ a noise evaluation; at most 2^17 signal and 2^15 noise trials, at least 2^13 and
 [performance.md](performance.md) for measured design timings and leaf counts).
 
 A chunk is sized from its own design's final noise evaluation: see [Planning](#planning). A
-chunk that does not fit first prunes its seeds in slices, then narrows; on
-CUDA the planner also lowers the parent batch where that forecasts a faster
-search, or when the minimum chunk cannot fit at all (see
+chunk that does not fit first prunes its seeds in slices, then narrows. The
+planner lowers the parent batch when the minimum chunk cannot fit at all and,
+on CUDA, where that forecasts a faster search (see
 [Seed slices](#seed-slices)). If even that cannot fit, planning fails with a
 required-memory diagnostic.
 
@@ -96,7 +96,7 @@ the group's maxima, and frees them before the next group. The peak of the sweep
 is the worst group:
 
 ```text
-peak = n_workers * thread_bytes(group) + shared_bytes + input_bytes
+peak = n_workers * thread_bytes(group) - shared_trees + shared_bytes + input_bytes
 ```
 
 | Term | Contents | Lifetime |
@@ -104,6 +104,11 @@ peak = n_workers * thread_bytes(group) + shared_bytes + input_bytes
 | `thread_bytes` | `ep_workspace_bytes` (world tree, prune and branch scratch, FFA seeds) + `ep_harvest_bytes` + `ep_late_archive_bytes`, on the CPU the final leaves a run holds between its seed slices (see Seed slices), and with a `boxcar_wlse_*` score mode and active RFI control the raw `M_max` of one branched batch (`batch_size * branch_max` floats). The pruning functors score in tiles of 16 leaves and hold no batch-sized scoring scratch | one group |
 | `shared_bytes` | FFA workspace fold buffer and coordinates + output fold buffer, sized from the global maxima of `buffer_size` and `coord_size` | whole sweep |
 | `input_bytes` | `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
+
+The internal FFA buffer is idle while a chunk is pruned, so a sweep keeps the
+tree folds of its first workers in it, as many whole trees as fit
+(`ep_n_shared_trees`). `shared_trees` are the bytes this saves: 7-30 % of the
+peak of plans with 4 to 16 workers.
 
 The formulas are in `ep_memory.hpp`; every term mirrors an allocation, and the
 tests in `tests/cpp/internal/ep_memory_t.cpp` compare them with the real
@@ -136,7 +141,7 @@ another on one stream, so the model has one worker whatever `nthreads` is
 Result snapshots are bounded to one active write and one waiting payload, in
 addition to the producer snapshot and inputs.
 
-**Host memory.** The CLI forecasts the host memory of a CUDA EP search, logs
+**Host memory.** The CLI forecasts the host memory of a CUDA search, logs
 it and prints it with the plan (`Host memory:`), and stops before it reads
 the samples when the forecast is above `performance.max_host_memory_gb`
 (`--max-host-memory-gb`; unset, nothing is checked). The forecast is the
@@ -150,7 +155,8 @@ measured):
   doubled for the growth of the vectors that collect them
   (`EPCudaHostMemory`, `ep_cuda_host_memory`), plus the candidate budget
   `candidates.memory_gb`: the writer reduces each run within it during the
-  sweep.
+  sweep. An FFA search holds one chunk's output and the candidate buffer
+  (`ffa_cuda_host_bytes`), plus the budget where it publishes candidates.
 
 A 2^26-sample circular search forecasts 0.65 GB loading (0.64 GB measured)
 and 0.88 GB searching without candidates (0.15 GB measured on noise). The
@@ -177,7 +183,7 @@ limit the plan was fitted to.
 | inputs | the device copy of `ts_e` and `ts_v`, `2 * nsamps * sizeof(float)` | whole sweep |
 | RFI control | with an active `[ep.rfi]`, `ep_cuda_rfi_bytes`: the device mask bitset and seed index list (one cell per FFA coordinate) and, with harvesting enabled, the staging of one batch's harvest candidates (reported leaves and scores, at most `batch_size * branch_max`) and of the recorded folds. Zero without RFI control, so default plans do not change. The run's harvest store is host memory and not counted | one group |
 | late archive | with `late_archive_top_k > 0`, `ep_cuda_late_archive_bytes`: the selection of a level's top leaves (about `8 * max(8 k, 8192)` bytes), their gather (`k` rows) and the two replay buffers of up to 4096 rows. 5 MB at 64 bins and 17 MB at 256 with the default `k = 64` | one chunk |
-| FFA brute-fold tables | the level-0 frequencies and the phase-bin map of the brute fold, `ep_ffa_transient_bytes` (CUDA; sizes from `ep_cuda_brute_table_sizes`). The engine sizes them once in its constructor, at the largest chunk, so no chunk grows them mid-sweep. The frequency and phase-map maxima may come from different chunks; the excess is the frequency table, 8 bytes per frequency, inside the unmodelled reserve | whole sweep |
+| FFA brute-fold tables | the level-0 frequencies and the first sample of every phase bin of the brute fold, `ep_ffa_transient_bytes` (CUDA; sizes from `ep_cuda_brute_table_sizes`). The engine sizes them once in its constructor, at the largest chunk, so no chunk grows them mid-sweep. The maxima of the two tables may come from different chunks; the excess is the frequency table, 8 bytes per frequency, inside the unmodelled reserve | whole sweep |
 
 The CUB temporary storage is not a formula: `ep_cuda_cub_scratch_bytes`
 (`lib/cuda/ep_memory_cuda.cu`) asks CUB for the size, so the model follows the
@@ -201,11 +207,12 @@ Differences from the CPU policy:
   rechecked under that run's own memory limit, worker count and threads (which
   are part of the key only for a plan from the same backend). Plan once on the
   GPU, then run on the CPU with the same cache.
-- The Bluestein tables (under 64 KiB per size), CUB temporaries and the few
+- The FFT tables of the kernels (under 64 KiB per size), CUB temporaries and the few
   small FFA arrays (counts, offsets, limits) are not in the exact model.
   The unmodelled reserve (0.5 GB) covers the CUDA context, kernel images and
   those arrays.
-- The CPU batch is 1024 parents (`kEPBatchSize`). A GPU batch is one kernel
+- The CPU batch is 1024 parents (`kEPBatchSize`), fewer where a chunk would not
+  fit. A GPU batch is one kernel
   round trip and one world-tree synchronisation, so it must carry enough work:
   a CUDA chunk is planned with `kEPCudaBatchWork / nbins` parents
   (`ep_cuda_batch_for_nbins`: 2^22 parent-bins, 2^16 parents at nbins 64 and
@@ -236,7 +243,7 @@ Differences from the CPU policy:
   A cached `branch_max` is trusted on load: every input of the forecast is
   part of the cache key, and a forecast change bumps the cache
   version (replaying the forecast on every load cost ~0.4 s). If a
-  minimum-width CUDA chunk cannot fit (after the group
+  minimum-width chunk cannot fit (after the group
   `branch_max` replan in [Width search](#width-search)), planning retries with
   successively halved batches, down to one parent. It never reduces forecast capacity
   to force a fit. The plan cache records the chosen batch of each chunk. On the GPU, a run that overflows the
@@ -245,9 +252,8 @@ Differences from the CPU policy:
   chip, the CPU with the lane FFT inside its scoring tiles. The FFA stage's
   GPU transforms keep only the small Bluestein tables; the host FFT tables
   are small, immutable and shared by all threads.
-- `PruneRFIConfig` pulsar masking and early harvest run on CUDA (budgeted by
-  `ep_cuda_rfi_bytes`); `impulsive_veto` is CPU-only and rejected on CUDA with
-  `std::invalid_argument`.
+- `PruneRFIConfig` pulsar masking and early harvest on CUDA are budgeted by
+  `ep_cuda_rfi_bytes`; the impulsive veto needs no buffer of its own.
 
 The FFA internal fold and EP tree folds use the same allocation in a sweep:
 the arena is `max(FFA internal bytes, tree fold bytes)`, rather than their sum.
@@ -264,10 +270,8 @@ the brute-fold tables are already allocated).
 `FFAFreqSweep` on CUDA never stores the final fold. The last two levels
 (one when the plan has only two) are merged on chip and scored in the same
 kernel (`lib/cuda/ffa_score_cuda.cu`; Fourier folds add an on-chip inverse
-FFT, `ffa_score_fourier_impl.cuh`: a direct transform for a power-of-two
-`nbins` from 32, Bluestein's algorithm through power-of-two transforms for
-any other `nbins` up to 1024, both on the portable block FFT
-`ffa_portable_fft.cuh`; see `docs/fft.md`). Accel searches also resolve the
+FFT, `ffa_score_fourier_impl.cuh` and
+`ffa_mixed_fft.cuh`; see `docs/fft.md`). Accel searches also resolve the
 final level's coordinates on the fly instead of storing them. The plan is
 fitted to `max_process_memory_gb` less the reserve
 (`FFARegionPlanner(cfg, Exec)`, which `loki search ffa --dry-run` also uses),
@@ -275,28 +279,36 @@ and the planner models what the fused path allocates (`planner_memory.hpp`):
 
 | Term | Contents |
 | --- | --- |
-| fold buffers | two ping-pong buffers of `gpu_sweep_buffer_size(plan)`: the largest level the sweep stores, i.e. every level but the last `gpu_fused_score_depth` ones |
-| coordinates | `gpu_sweep_coord_size(plan)`: every level's resolved coordinates, minus the final level for accel searches |
+| fold buffers | two ping-pong buffers of the largest level the sweep stores, i.e. every level but the last `gpu_fused_score_depth` ones (`gpu_sweep_buffer_size(plan)`). Accel searches store of a level only the columns that the final profiles of the chunk's own band need (`plan_level_windows`, `sweep_buffer_size`) |
+| coordinates | `gpu_sweep_coord_size(plan)`: every level's resolved coordinates, minus the final level for accel searches. Those merge four segments at once (`sweep_merges_four`) and hold the coordinates of one merge at a time |
 | score scratch | two slots (the GPU fills one while the host copies the other) of `min(ncoords * n_widths, kGpuScoreScratchCap)` scores and indices; `kGpuScoreScratchCap = 2^24` |
-| brute fold | the phase-bin map, `nfreqs * segment_len` `uint32_t` |
+| brute fold | the first sample of every phase bin, `nfreqs * gpu_brute_row_len` `uint32_t` |
 | inputs | `ts_e`, `ts_v` |
 
-A chunk the fused path cannot take (more than `kGpuFusedMaxWidths = 32` widths,
-a single level, or a Fourier `nbins` above 1024) is planned and run unfused,
-with full buffers and an uncapped scratch. The Bluestein tables (one per
-non-power-of-two `nbins`, at most 3072 complex values each) are uploaded once
-per sweep and covered by the reserve. A fused chunk whose passing (profile, width) pairs exceed the scratch
+A chunk the fused path cannot take (a single level, or the double boxcar with
+more than `kGpuFusedMaxWidths = 64` widths) is planned and run unfused,
+with full buffers and an uncapped scratch. Profiles of more bins than fit in
+shared memory are merged and scored through the free fold buffer instead;
+outside the fused path their prefix sums go through a buffer of 32 MiB, covered
+by the reserve. The
+FFT tables (one per `nbins`, at most about 10000 complex values each) are
+uploaded once per sweep and covered by the reserve, like the buffer and work
+area of cuFFT for profiles of more than 4096 bins (odd: 2048). A fused chunk whose passing (profile, width) pairs exceed the scratch
 slot drops the excess, counts it, and is scored again after the sweep in
 profile ranges that fit. The signed fold-stride index limit no longer applies
-to fused chunks (the final fold is never indexed). The small per-chunk tables
-(frequencies, accel resolve tables, pinned staging) grow on demand and are
-covered by the reserves.
+to fused chunks (the final fold is never indexed). The brute-fold tables are
+allocated before the sweep, at the size of its largest chunk. The small tables
+of an accel chunk (resolve tables, level windows, merge rows) and the pinned
+staging grow on demand and are covered by the reserves.
 
 The chunks run as a two-slot pipeline: chunk i's kernels are queued while the
 host copies chunk i - 1's candidates and appends them to the result file. Every
-per-chunk upload goes through pinned staging, and no per-chunk device
-allocation or legacy-stream operation is left on the fused path, so the queue
-never drains between chunks.
+per-chunk upload goes through the pinned staging of its slot. What still waits
+for the GPU while a chunk is queued: a frequency-only chunk reads back which merge
+levels fuse, and an accel or jerk chunk with 65,536 final profiles or more reads
+a sample of its parent bound. Two cases are rare: a slot too small for its chunk copies the rest from
+pageable memory and has grown when it is used again, and a small table that
+grows is an allocation.
 
 ### FFA frequency sweep on the CPU
 
@@ -315,8 +327,8 @@ by the maximum of each term over the chunks:
 
 | Term | Contents |
 | --- | --- |
-| fold buffers | two ping-pong buffers of `cpu_scored_buffer_size(plan)`: the largest stored level (every level but the last two for accel searches; the full buffer for frequency-only searches). The sweep allocates both once (`FFAWorkspaceCPU::fold_internal` and the sweep's second buffer, passed as `scratch`); pages a chunk never uses are never touched |
-| coordinates | `cpu_scored_coord_size(plan)`: every level's resolved coordinates, except that accel searches keep one batch of final-level rows (`kCpuFinalCoordBatchBytes`, 32 MiB) in place of the final level, which `run_final_scored` resolves batch by batch |
+| fold buffers | two ping-pong buffers of the largest stored level: for accel searches every level but the last two, only the columns needed (`sweep_buffer_size`, as on the GPU); the full buffer for frequency-only searches (`cpu_scored_buffer_size(plan)`). The sweep allocates both once (`FFAWorkspaceCPU::fold_internal` and the sweep's second buffer, passed as `scratch`); pages a chunk never uses are never touched |
+| coordinates | `cpu_sweep_coord_size(plan)`: frequency-only searches keep every level's resolved coordinates. Accel searches merge four segments at once, which find their parents on the fly, and resolve the last two levels batch by batch (`run_final_scored`): one batch of final rows (`kCpuFinalCoordBatchBytes`, 32 MiB) and the rows of the level before that it reads |
 | brute fold | phase-run table (time domain, and Fourier plans above `nbins_min_lossy_bf`, which fold in time and transform), three times the runs while it is built; or phasor table (Fourier), see `estimate_brutefold_table_bytes` |
 | scratch | `nthreads * cpu_ffa_thread_scratch_bytes(plan)` + `cpu_hit_buffer_bytes(plan)` + the phase-step table (`cpu_phase_step_table_bytes`, the largest chunk's) |
 | extra | write staging and the `max_passing_candidates` accumulator (12 B per candidate) |
@@ -400,8 +412,8 @@ chunks. Chunks are chosen by cost, with the memory limit as a hard cap
   which chunks are accepted, more memory never costs more, and once memory
   stops binding the plan no longer depends on the limit.
 
-The GPU planner keeps the widest chunk that fits (bisection on the width),
-because a GPU chunk has real fixed costs.
+The GPU planner works the same way, with weights and a fixed cost per chunk of
+its own.
 
 Test hooks shrink the batches to exercise their edges (`ffa_memory_t.cpp`):
 `LOKI_PHASE_TABLE_KB`, `LOKI_HIT_BATCH_COORDS`, `LOKI_FINAL_COORD_BATCH_KB`.
@@ -445,7 +457,7 @@ on Linux; the script converts both. On macOS (Apple silicon), for 1 to 8
 threads, 32 bins, time and Fourier folds and `nsamps` from 2^16 to 2^18, the
 residual (`peak RSS - RSS after import - model`) was a flat 0.145-0.153 GB,
 growing by under 1 MB per thread. The model explains the rest, so the reserve
-stays a fixed 0.5 GB with no per-thread term. On this Linux host, one thread,
+stays a fixed 0.5 GB with no per-thread term. On Linux, one thread,
 32 bins, time-domain folds and `nsamps` of 2^16 (140-142 Hz) left a residual
 of 0.129 GB, inside the same reserve. Re-run the script when the allocations
 change, and before relying on very large thread counts.

@@ -345,7 +345,9 @@ private:
         SizeType worst_factor = 1;
         for (const auto& c : plan.chunk_stats) {
             const SizeType full =
-                ep_cuda_batch_for_nbins(c.nbins, default_batch);
+                m_memory.kind == EPMemoryKind::kCuda
+                    ? ep_cuda_batch_for_nbins(c.nbins, default_batch)
+                    : default_batch;
             if (c.batch_size > 0 && c.batch_size < full) {
                 ++n_lowered;
                 worst_factor = std::max(worst_factor, full / c.batch_size);
@@ -355,25 +357,25 @@ private:
             return;
         }
         spdlog::warn(
-            "EPRegionPlanner: to fit the memory limit (or with fewer seed "
-            "slices, where that searches faster) the CUDA batch is at most "
+            "EPRegionPlanner: to fit the memory limit{} the batch is at most "
             "{} (default {}): {} of {} chunks run with up to {}x fewer "
-            "parents per batch (see \"CUDA batch and branch_max\" in "
-            "docs/performance.md)",
+            "parents per batch",
+            m_memory.kind == EPMemoryKind::kCuda
+                ? " (or with fewer seed slices, where that searches faster)"
+                : "",
             m_memory.batch_size, default_batch, n_lowered,
             plan.chunk_stats.size(), worst_factor);
     }
 
     ChunkPlan plan_sweep(std::span<const RegionDesign> designs) {
-        // On CUDA a smaller batch leaves more room: halve it until a pass
-        // places every chunk and its plan (replanned with the shared FFA size
-        // fixed if needed) fits.
+        // A smaller batch leaves more room: halve it until a pass places every
+        // chunk and its plan (replanned with the shared FFA size fixed if
+        // needed) fits.
         std::optional<ChunkPlan> first;
         while (!first) {
             loki::check_interrupt();
-            auto state = run_pass(designs, std::nullopt);
-            const bool can_halve =
-                m_memory.kind == EPMemoryKind::kCuda && m_memory.batch_size > 1;
+            auto state           = run_pass(designs, std::nullopt);
+            const bool can_halve = m_memory.batch_size > 1;
             std::string failure;
             if (!state.failure) {
                 try {
@@ -391,7 +393,7 @@ private:
                 throw std::runtime_error(state.failure->message);
             }
             m_memory.batch_size /= 2;
-            spdlog::warn("EPRegionPlanner: {}; retrying with CUDA batch={}",
+            spdlog::warn("EPRegionPlanner: {}; retrying with batch={}",
                          failure.empty() ? "minimum chunk does not fit"
                                          : "the sweep does not fit",
                          m_memory.batch_size);
@@ -422,7 +424,7 @@ private:
                 trial->estimated_search_s >= plan.estimated_search_s) {
                 break;
             }
-            spdlog::info("EPRegionPlanner: CUDA batch {} instead of {} saves "
+            spdlog::info("EPRegionPlanner: batch {} instead of {} saves "
                          "seed slices (forecast search {:.3g} s against "
                          "{:.3g} s per run)",
                          m_memory.batch_size, best_batch,
@@ -460,7 +462,8 @@ private:
             state.plan.peak_memory_gb, m_limit_gb, shared_final.buffer_size,
             shared_final.coord_size);
         auto replan = run_pass(designs, shared_final);
-        if (!replan.failure) {
+        finalize(replan);
+        if (fits_limit(replan)) {
             return finish_replan(std::move(replan), 1.0);
         }
 
@@ -468,7 +471,7 @@ private:
         // the minimum width. A smaller fixed size leaves it more room and
         // makes the chunks that set the size narrower: search the largest
         // scale of the shared size that fits, in a bounded number of passes.
-        const auto full_failure = std::move(*replan.failure);
+        const auto full_failure = replan.failure->message;
         spdlog::info("EPRegionPlanner: replan with the full shared FFA size "
                      "is infeasible; searching a smaller fixed size");
         double lo = 0.0;
@@ -478,7 +481,8 @@ private:
             loki::check_interrupt();
             const double mid = std::midpoint(lo, hi);
             auto trial       = run_pass(designs, shared_final.scaled(mid));
-            if (!trial.failure) {
+            finalize(trial);
+            if (fits_limit(trial)) {
                 lo   = mid;
                 best = {std::move(trial), mid};
             } else if (trial.failure->outside_cap) {
@@ -488,7 +492,7 @@ private:
             }
         }
         if (!best) {
-            throw std::runtime_error(full_failure.message);
+            throw std::runtime_error(full_failure);
         }
         return finish_replan(std::move(best->first), best->second);
     }
@@ -510,18 +514,26 @@ private:
     /// Starting branch_max of the groups of an nbins (see run_pass).
     std::map<SizeType, SizeType> m_branch_max_floor;
 
-    ChunkPlan finish_replan(PassState state, double cap_scale) const {
-        finalize(state);
+    /// Whether the finalized pass placed every chunk and its peak fits; if only
+    /// the peak does not, that becomes its failure. Every run was fitted next
+    /// to the fixed shared size. The final one can be smaller and then, on the
+    /// CPU, hold the folds of one tree less.
+    bool fits_limit(PassState& state) const {
+        if (!state.failure && state.plan.peak_memory_gb > m_limit_gb) {
+            state.failure = PassFailure{
+                .message = fmt::format(
+                    "EPRegionPlanner: replanned sweep peak {:.4f} GB exceeds "
+                    "the limit {:.4f} GB",
+                    state.plan.peak_memory_gb, m_limit_gb),
+                .outside_cap      = false,
+                .branch_max_floor = std::nullopt};
+        }
+        return !state.failure;
+    }
+
+    static ChunkPlan finish_replan(PassState state, double cap_scale) {
         state.plan.replanned        = true;
         state.plan.shared_cap_scale = cap_scale;
-        // Every run was fitted next to the fixed shared size, which bounds
-        // the final one: the peak fits by construction.
-        if (state.plan.peak_memory_gb > m_limit_gb) {
-            throw std::logic_error(fmt::format(
-                "EPRegionPlanner: replanned sweep peak {:.4f} GB exceeds the "
-                "limit {:.4f} GB",
-                state.plan.peak_memory_gb, m_limit_gb));
-        }
         if (cap_scale < 1.0) {
             spdlog::info("EPRegionPlanner: shared FFA size fixed to {:.3f} of "
                          "the first pass's maximum",
@@ -581,11 +593,13 @@ private:
 
     [[nodiscard]] double chunk_alone_gb(SizeType nbins,
                                         const EvaluatedChunk& c) const {
+        const auto memory = chunk_memory(c.batch_size, c.buffer_size);
         return ep_total_gb(
-            m_memory.n_workers,
-            ep_thread_bytes<FoldType>(chunk_memory(c.batch_size, c.buffer_size),
-                                      nbins, c.nsegments, c.ncoords, c.max_sugg,
-                                      c.branch_max, c.held_leaves),
+            ep_workers_bytes<FoldType>(
+                memory, nbins, c.max_sugg,
+                ep_thread_bytes<FoldType>(memory, nbins, c.nsegments, c.ncoords,
+                                          c.max_sugg, c.branch_max,
+                                          c.held_leaves)),
             ep_fixed_bytes<FoldType>(m_memory, c.buffer_size, c.coord_size,
                                      c.ffa_transient_bytes));
     }
@@ -960,12 +974,14 @@ private:
             SharedFFA shared =
                 state.shared_cap ? *state.shared_cap : state.shared;
             shared.absorb(c);
+            const auto memory =
+                chunk_memory(group.batch_size, shared.buffer_size);
             const double sweep_gb = ep_total_gb(
-                m_memory.n_workers,
-                ep_thread_bytes<FoldType>(
-                    chunk_memory(group.batch_size, shared.buffer_size), nbins,
-                    group.nsegments, group.ncoords, group.max_sugg,
-                    group.branch_max, group.held_leaves),
+                ep_workers_bytes<FoldType>(
+                    memory, nbins, group.max_sugg,
+                    ep_thread_bytes<FoldType>(
+                        memory, nbins, group.nsegments, group.ncoords,
+                        group.max_sugg, group.branch_max, group.held_leaves)),
                 ep_fixed_bytes<FoldType>(m_memory, shared.buffer_size,
                                          shared.coord_size,
                                          shared.ffa_transient_bytes));

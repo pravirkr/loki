@@ -36,29 +36,44 @@ constexpr double kFMax     = 80.0;
 constexpr SizeType kNbins  = 32;
 constexpr double kGrowth   = 2.0;
 
-FFASearchConfig make_cfg(bool use_fourier, double max_memory_gb, bool accel) {
+FFASearchConfig make_cfg(bool use_fourier,
+                         double max_memory_gb,
+                         bool accel,
+                         SizeType nsamps = kNsamps) {
     std::vector<ParamLimit> limits;
     if (accel) {
         limits.push_back({.min = -kAccel, .max = kAccel});
     }
     limits.push_back({.min = kFMin, .max = kFMax});
-    return {kNsamps, kTsamp,      kNbins, /*eta=*/1.0,   limits, 0.2,
-            1.5,     use_fourier, 1,      max_memory_gb, kGrowth};
+    return {nsamps, kTsamp,      kNbins, /*eta=*/1.0,   limits, 0.2,
+            1.5,    use_fourier, 1,      max_memory_gb, kGrowth};
 }
 
-double max_drift(bool accel) {
+double max_drift(bool accel, SizeType nsamps = kNsamps) {
     constexpr double kC = 299792458.0;
-    return accel ? kAccel * (static_cast<double>(kNsamps) * kTsamp / 2.0) / kC
+    return accel ? kAccel * (static_cast<double>(nsamps) * kTsamp / 2.0) / kC
                  : 0.0;
+}
+
+// What the planner counts for a chunk of the nominal band.
+template <typename FoldType>
+double
+accel_cost(const FFAPlan<FoldType>& plan, ParamLimit band, bool use_fourier) {
+    const auto windows = detail::plan_level_windows(plan, band);
+    return detail::estimate_chunk_cost(
+        plan, detail::cpu_chunk_cost_model(use_fourier), &windows);
 }
 
 template <typename FoldType>
 double modelled_cost(const FFARegionPlanner<FoldType>& planner,
                      bool use_fourier) {
     double cost = 0.0;
-    for (const auto& cfg : planner.get_cfgs()) {
-        cost += detail::estimate_chunk_cost(
-            FFAPlan<FoldType>(cfg), detail::cpu_chunk_cost_model(use_fourier));
+    for (SizeType i = 0; i < planner.get_nregions(); ++i) {
+        const auto& chunk = planner.get_chunk_stats()[i];
+        cost += accel_cost(
+            FFAPlan<FoldType>(planner.get_cfgs()[i]),
+            {.min = chunk.nominal_f_start, .max = chunk.nominal_f_end},
+            use_fourier);
     }
     return cost;
 }
@@ -67,10 +82,11 @@ double modelled_cost(const FFARegionPlanner<FoldType>& planner,
 // region list exactly.
 template <typename FoldType>
 void check_covers_regions(const FFARegionPlanner<FoldType>& planner,
-                          bool accel) {
+                          bool accel,
+                          SizeType nsamps = kNsamps) {
     const auto regions = generate_ffa_regions(1.0 / kFMax, 1.0 / kFMin, kTsamp,
                                               kNbins, /*eta_min=*/1.0, kGrowth);
-    const double drift = max_drift(accel);
+    const double drift = max_drift(accel, nsamps);
     const auto& cfgs   = planner.get_cfgs();
     REQUIRE(!cfgs.empty());
     constexpr double kRelTol = 1.0e-9;
@@ -181,8 +197,9 @@ TEST_CASE("FFARegionPlanner CPU: an accel search is cheaper than one chunk "
         const auto chunk = cfg.get_updated_config(
             region.nbins, region.eta, region.f_start * (1.0 - drift),
             region.f_end * (1.0 + drift));
-        widest_cost += detail::estimate_chunk_cost(
-            FFAPlan<ComplexType>(chunk), detail::cpu_chunk_cost_model(true));
+        widest_cost +=
+            accel_cost(FFAPlan<ComplexType>(chunk),
+                       {.min = region.f_start, .max = region.f_end}, true);
     }
     CHECK(modelled_cost(planner, true) < widest_cost);
 }
@@ -214,14 +231,17 @@ TEST_CASE("FFARegionPlanner GPU: cost-model chunks tile the regions and split "
           "[regions][planner_cost]") {
     const auto regions = generate_ffa_regions(1.0 / kFMax, 1.0 / kFMin, kTsamp,
                                               kNbins, /*eta_min=*/1.0, kGrowth);
+    // Long enough that splitting a region saves more than a chunk costs.
+    constexpr SizeType kLong = 8 * kNsamps;
     for (const bool use_fourier : {false, true}) {
         CAPTURE(use_fourier);
-        const auto accel_cfg = make_cfg(use_fourier, 8.0, /*accel=*/true);
-        const auto freq_cfg  = make_cfg(use_fourier, 8.0, /*accel=*/false);
+        const auto accel_cfg =
+            make_cfg(use_fourier, 8.0, /*accel=*/true, kLong);
+        const auto freq_cfg = make_cfg(use_fourier, 8.0, /*accel=*/false);
         if (use_fourier) {
             const FFARegionPlanner<ComplexType> accel_planner(accel_cfg,
                                                               /*use_gpu=*/true);
-            check_covers_regions(accel_planner, true);
+            check_covers_regions(accel_planner, true, kLong);
             CHECK(accel_planner.get_nregions() > regions.size());
             CHECK(accel_planner.get_stats().get_freq_sweep_memory_usage() <=
                   detail::effective_memory_limit_gb(8.0) + 1.0e-6);
@@ -233,7 +253,7 @@ TEST_CASE("FFARegionPlanner GPU: cost-model chunks tile the regions and split "
         } else {
             const FFARegionPlanner<float> accel_planner(accel_cfg,
                                                         /*use_gpu=*/true);
-            check_covers_regions(accel_planner, true);
+            check_covers_regions(accel_planner, true, kLong);
             CHECK(accel_planner.get_nregions() > regions.size());
             CHECK(accel_planner.get_stats().get_freq_sweep_memory_usage() <=
                   detail::effective_memory_limit_gb(8.0) + 1.0e-6);

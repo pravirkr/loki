@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -695,6 +696,75 @@ TEST_CASE("CPU EPMultiPassTime WLSE impulsive veto matches GLRT after "
     for (SizeType i = 0; i < g_h.size(); ++i) {
         CHECK_THAT(static_cast<double>(w_h[i]),
                    WithinAbs(static_cast<double>(g_h[i]), 1e-4));
+    }
+}
+
+TEST_CASE("EP vetoes a burst on CUDA as on the CPU",
+          "[ep_freq_sweep][rfi][wlse][cuda]") {
+    if (!is_available(Backend::kCUDA)) {
+        SKIP("needs a CUDA build");
+    }
+    // WLSE prunes on another score than the veto compares.
+    const auto mode =
+        GENERATE(ScoreMode::kBoxcarGlrt, ScoreMode::kBoxcarWlseOup4);
+    const auto cfg = make_ep_cfg(mode, 1.0, {}, /*use_fourier=*/true);
+    std::mt19937 rng(909U);
+    std::normal_distribution<float> ndist(0.0F, 1.0F);
+    std::vector<float> ts_e(cfg.get_nsamps());
+    const std::vector<float> ts_v(cfg.get_nsamps(), 1.0F);
+    for (SizeType i = 0; i < ts_e.size(); ++i) {
+        ts_e[i]           = ndist(rng);
+        const bool in_seg = i / (cfg.get_nsamps() / 8) == 6;
+        if (in_seg &&
+            std::fmod(static_cast<double>(i) * cfg.get_tsamp() * 141.0, 1.0) <
+                0.05) {
+            ts_e[i] += 2.5F;
+        }
+    }
+    const std::vector<float> thresholds(7, 0.5F);
+    algorithms::PruneRFIConfig rfi;
+    rfi.impulsive_min_level = 3;
+    rfi.impulsive_kappa     = 3.0;
+    rfi.impulsive_min_snr   = 5.0F;
+
+    const auto run = [&](bool veto, Exec exec) {
+        const ScopedTempDir dir("loki_burst_veto");
+        rfi.impulsive_veto = veto;
+        algorithms::EPMultiPassFourier ep(cfg, thresholds, std::nullopt,
+                                          std::vector<SizeType>{4U},
+                                          std::vector<SizeType>{4U}, 1U << 15U,
+                                          256, "taylor", false, rfi, exec);
+        ep.execute(ts_e, ts_v, dir.path, "run");
+        const HighFive::File h5(
+            (dir.path / "run_pruning_nstages_8_results.h5").string(),
+            HighFive::File::ReadOnly);
+        const auto runs   = h5.getGroup("runs");
+        const auto name   = runs.listObjectNames().front();
+        const auto group  = runs.getGroup(name);
+        const auto params = group.getDataSet("param_sets");
+        const auto dims   = params.getDimensions();
+        const auto scores =
+            group.getDataSet("scores").read<std::vector<float>>();
+        std::vector<double> flat(dims[0] * dims[1] * dims[2]);
+        params.read_raw(flat.data());
+        std::vector<std::array<double, 3>> leaves; // accel, freq, score
+        for (SizeType i = 0; i < scores.size(); ++i) {
+            const auto* leaf = flat.data() + (i * dims[1] * dims[2]);
+            leaves.push_back({leaf[0], leaf[2], scores[i]});
+        }
+        std::ranges::sort(leaves);
+        return leaves;
+    };
+    const auto plain = run(false, Exec::cpu());
+    const auto cpu   = run(true, Exec::cpu());
+    const auto gpu   = run(true, Exec::cuda(0));
+    REQUIRE_FALSE(cpu.empty());
+    CHECK(cpu.size() < plain.size());
+    REQUIRE(gpu.size() == cpu.size());
+    for (SizeType i = 0; i < cpu.size(); ++i) {
+        CHECK_THAT(gpu[i][0], WithinAbs(cpu[i][0], 1e-6));
+        CHECK_THAT(gpu[i][1], WithinAbs(cpu[i][1], 1e-9));
+        CHECK_THAT(gpu[i][2], WithinAbs(cpu[i][2], 1e-4));
     }
 }
 

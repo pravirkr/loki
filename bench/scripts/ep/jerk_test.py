@@ -2,8 +2,8 @@
 
 Usage::
 
-    python jerk_test.py simulate            # writes the input (needs pyloki)
-    python jerk_test.py run NAME [--backend cuda] [--domain fourier]
+    python bench/scripts/ep/jerk_test.py simulate  # writes the input (needs pyloki)
+    python bench/scripts/ep/jerk_test.py run NAME [--backend cuda] [--domain fourier]
         [--nbins 64] [--batch 65536] [--max-sugg 4194304] [--kadane]
 
 The input is a 7 ms pulsar with accel 500 m/s^2 and jerk 2 m/s^3 at S/N 12

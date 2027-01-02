@@ -279,10 +279,10 @@ struct EPCudaHostMemory {
  * schemes are designed with the CUDA DynamicThresholdScheme and memory means
  * device memory only: max_process_memory_gb limits it, whatever the device
  * has free, and host memory is never checked. On CUDA,
- * @p rfi_config pulsar masking and harvesting are budgeted in device memory,
- * while impulsive_veto is rejected (CPU-only). A plan cache written on
- * one backend is accepted on the other: its threshold scheme is statistically
- * equivalent, and load_cache rechecks its peak with the current backend.
+ * @p rfi_config pulsar masking and harvesting are budgeted in device memory.
+ * A plan cache written on one backend is accepted on the other: its threshold
+ * scheme is statistically equivalent, and load_cache rechecks its peak with the
+ * current backend.
  * @tparam FoldType float for time domain, ComplexType for Fourier domain.
  */
 template <SupportedFoldType FoldType> class EPRegionPlanner {

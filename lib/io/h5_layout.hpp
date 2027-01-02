@@ -24,6 +24,10 @@ inline HighFive::FileAccessProps result_file_access() {
     // 1.10.0 and 1.10.1 have no H5F_LIBVER_V110; their latest is 1.10.
     fapl.add(HighFive::FileVersionBounds(H5F_LIBVER_LATEST, H5F_LIBVER_LATEST));
 #endif
+    // Without buffers a write that fails (a full disk) fails at once. Left to
+    // the closing of a dataset, it makes HDF5 crash when the file closes.
+    H5Pset_sieve_buf_size(fapl.getId(), 0);
+    H5Pset_cache(fapl.getId(), 0, 0, 0, 0.0);
     return fapl;
 }
 

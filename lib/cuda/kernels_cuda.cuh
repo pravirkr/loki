@@ -18,17 +18,33 @@
 
 namespace loki::core {
 
+/// Bin table of the time-domain brute fold: the first sample of every phase
+/// bin of a segment, [freq][row_len] (gpu_brute_row_len).
+void brute_fold_bin_starts_cuda(const double* freqs,
+                                SizeType nfreqs,
+                                SizeType segment_len,
+                                SizeType nbins,
+                                SizeType row_len,
+                                double tsamp,
+                                double t_ref,
+                                uint32_t* starts,
+                                cudaStream_t stream);
+
+/// Time-domain brute fold from that table: reproducible run to run. Writes
+/// every element of the fold. @p split_long_segments folds few long segments
+/// in parts, summed in order, and allocates memory for them.
 void brute_fold_ts_cuda(const float* __restrict__ ts_e,
                         const float* __restrict__ ts_v,
                         float* __restrict__ fold,
-                        const uint32_t* __restrict__ phase_map,
+                        const uint32_t* __restrict__ starts,
                         SizeType nsegments,
                         SizeType nfreqs,
                         SizeType segment_len,
                         SizeType nbins,
+                        SizeType row_len,
                         cudaStream_t stream,
-                        SizeType nsamps          = 0,
-                        bool split_long_segments = true);
+                        SizeType nsamps,
+                        bool split_long_segments = false);
 
 void brute_fold_ts_complex_cuda(const float* __restrict__ ts_e,
                                 const float* __restrict__ ts_v,
@@ -41,7 +57,8 @@ void brute_fold_ts_complex_cuda(const float* __restrict__ ts_e,
                                 double tsamp,
                                 double t_ref,
                                 cudaStream_t stream,
-                                SizeType nsamps = 0);
+                                SizeType nsamps,
+                                bool split_long_segments = false);
 
 void ffa_iter_cuda(const float* __restrict__ fold_in,
                    float* __restrict__ fold_out,

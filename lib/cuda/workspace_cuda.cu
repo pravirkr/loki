@@ -114,13 +114,13 @@ SizeType FFAWorkspaceCUDA<FoldTypeCUDA>::get_buffers_bytes() const noexcept {
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void FFAWorkspaceCUDA<FoldTypeCUDA>::reserve_brute_tables(
-    SizeType nfreqs, SizeType phase_map_entries) {
+void FFAWorkspaceCUDA<FoldTypeCUDA>::reserve_brute_tables(SizeType nfreqs,
+                                                          SizeType starts) {
     if (bf_freqs_d.size() < nfreqs) {
         bf_freqs_d.resize(nfreqs);
     }
-    if (bf_phase_map_d.size() < phase_map_entries) {
-        bf_phase_map_d.resize(phase_map_entries);
+    if (bf_starts_d.size() < starts) {
+        bf_starts_d.resize(starts);
     }
 }
 
@@ -128,7 +128,7 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType
 FFAWorkspaceCUDA<FoldTypeCUDA>::get_brute_table_bytes() const noexcept {
     return (bf_freqs_d.size() * sizeof(double)) +
-           (bf_phase_map_d.size() * sizeof(uint32_t));
+           (bf_starts_d.size() * sizeof(uint32_t));
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -161,7 +161,7 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void FFAWorkspaceCUDA<FoldTypeCUDA>::resolve_coordinates(
     const plans::FFAPlan<HostFoldT>& ffa_plan,
     cudaStream_t stream,
-    bool skip_final_accel) {
+    SizeType skip_accel) {
     copy_plan_to_device(ffa_plan, stream);
 
     const auto n_levels      = ffa_plan.get_n_levels();
@@ -171,7 +171,7 @@ void FFAWorkspaceCUDA<FoldTypeCUDA>::resolve_coordinates(
     const auto nbins         = ffa_plan.get_config().get_nbins();
     auto coord_ptrs          = coords_d.get_raw_ptrs();
     if (n_params == 2) {
-        resolve_coordinates_accel(ffa_plan, stream, skip_final_accel);
+        resolve_coordinates_accel(ffa_plan, stream, skip_accel);
         return;
     }
     // Tail coordinates
@@ -193,7 +193,7 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void FFAWorkspaceCUDA<FoldTypeCUDA>::resolve_coordinates_accel(
     const plans::FFAPlan<HostFoldT>& ffa_plan,
     cudaStream_t stream,
-    bool skip_final) {
+    SizeType skipped) {
     // Per-level row (accel) and column (freq) offsets; level 0 has none.
     const auto& counts  = ffa_plan.get_param_counts();
     const auto n_levels = ffa_plan.get_n_levels();
@@ -234,22 +234,23 @@ void FFAWorkspaceCUDA<FoldTypeCUDA>::resolve_coordinates_accel(
         coords_d.get_raw_ptrs(), n_levels, ffa_plan.get_coord_size(), rows,
         cols, ffa_plan.get_config().get_tseg_brute(),
         ffa_plan.get_config().get_nbins(), stream,
-        skip_final ? ffa_plan.get_ncoords_offsets()[n_levels - 1]
-                   : ffa_plan.get_coord_size());
+        skipped > 0 ? ffa_plan.get_ncoords_offsets()[n_levels - skipped]
+                    : ffa_plan.get_coord_size());
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 const ComplexTypeCUDA*
-FFAWorkspaceCUDA<FoldTypeCUDA>::bluestein_table(SizeType nbins) {
-    auto it = m_bluestein_d.find(nbins);
-    if (it == m_bluestein_d.end()) {
-        const auto table = core::ffa_fourier_bluestein_table(nbins);
-        it               = m_bluestein_d.emplace(nbins, table.size()).first;
+FFAWorkspaceCUDA<FoldTypeCUDA>::fft_table(SizeType nbins) {
+    auto it = m_fft_table_d.find(nbins);
+    if (it == m_fft_table_d.end()) {
+        const auto table = core::ffa_fourier_fft_table(nbins);
+        cuda_utils::DeviceVectorNoInit<ComplexTypeCUDA> table_d(table.size());
         cuda_utils::check_cuda_call(
-            cudaMemcpy(thrust::raw_pointer_cast(it->second.data()),
-                       table.data(), table.size() * sizeof(ComplexTypeCUDA),
+            cudaMemcpy(thrust::raw_pointer_cast(table_d.data()), table.data(),
+                       table.size() * sizeof(ComplexTypeCUDA),
                        cudaMemcpyHostToDevice),
-            "FFAWorkspaceCUDA::bluestein_table: upload failed");
+            "FFAWorkspaceCUDA::fft_table: upload failed");
+        it = m_fft_table_d.emplace(nbins, std::move(table_d)).first;
     }
     return thrust::raw_pointer_cast(it->second.data());
 }
@@ -280,12 +281,27 @@ core::FFAAccelResolveLevel FFAWorkspaceCUDA<FoldTypeCUDA>::accel_resolve_level(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void FFAWorkspaceCUDA<FoldTypeCUDA>::PinnedStaging::grow(SizeType bytes) {
+    void* p = nullptr;
+    cuda_utils::check_cuda_call(cudaMallocHost(&p, bytes),
+                                "FFAWorkspaceCUDA: cudaMallocHost failed");
+    ptr.reset(static_cast<std::byte*>(p));
+    capacity = bytes;
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void FFAWorkspaceCUDA<FoldTypeCUDA>::select_staging_slot(int slot) {
     error_check::check(slot >= -1 && slot < 2,
                        "FFAWorkspaceCUDA: staging slot must be -1, 0 or 1");
     m_staging_slot = slot;
     if (slot >= 0) {
-        m_staging[static_cast<SizeType>(slot)].used = 0;
+        auto& st = m_staging[static_cast<SizeType>(slot)];
+        // The slot's previous chunk has finished: nothing reads the buffer.
+        if (st.wanted > st.capacity) {
+            st.grow(2 * st.wanted);
+        }
+        st.used   = 0;
+        st.wanted = 0;
     }
 }
 
@@ -296,23 +312,19 @@ const void* FFAWorkspaceCUDA<FoldTypeCUDA>::stage(const void* src,
         return nullptr;
     }
     constexpr SizeType kAlign = 16;
+    const auto aligned        = [](SizeType n) {
+        return ((n + kAlign - 1) / kAlign) * kAlign;
+    };
     auto& st              = m_staging[static_cast<SizeType>(m_staging_slot)];
-    const SizeType offset = ((st.used + kAlign - 1) / kAlign) * kAlign;
+    const SizeType offset = aligned(st.used);
+    st.wanted             = aligned(st.wanted) + bytes;
     if (offset + bytes > st.capacity) {
-        // Grow (rare): the slot's previous chunk has finished, so nothing
-        // pending reads this buffer.
         if (st.used != 0) {
-            // Earlier stagings of this chunk live in the buffer: fall back
-            // to a pageable copy for this one.
+            // Earlier stagings of this chunk live in the buffer: a pageable
+            // copy for this one. The slot's next chunk finds room for all.
             return nullptr;
         }
-        const SizeType capacity =
-            std::max<SizeType>(2 * (offset + bytes), SizeType{1} << 16U);
-        void* ptr = nullptr;
-        cuda_utils::check_cuda_call(cudaMallocHost(&ptr, capacity),
-                                    "FFAWorkspaceCUDA: cudaMallocHost failed");
-        st.ptr.reset(static_cast<std::byte*>(ptr));
-        st.capacity = capacity;
+        st.grow(std::max<SizeType>(2 * bytes, SizeType{1} << 16U));
     }
     std::byte* dst = st.ptr.get() + offset;
     std::memcpy(dst, src, bytes);
@@ -401,11 +413,6 @@ SizeType BranchingWorkspaceCUDA::get_memory_usage_bytes() const noexcept {
            (scratch_counts.size() * sizeof(uint32_t)) +
            (leaf_branch_count.size() * sizeof(uint32_t)) +
            (leaf_output_offset.size() * sizeof(uint32_t));
-}
-
-float BranchingWorkspaceCUDA::get_memory_usage_gib() const noexcept {
-    return static_cast<float>(get_memory_usage_bytes()) /
-           static_cast<float>(utils::kBytesPerGB);
 }
 
 void BranchingWorkspaceCUDA::validate(SizeType batch_size,
@@ -651,11 +658,6 @@ SizeType CUBScratchArena::get_memory_usage_bytes() const noexcept {
     return cub_temp_bytes + sizeof(uint32_t) + sizeof(MinMaxFloat);
 }
 
-float CUBScratchArena::get_memory_usage_gib() const noexcept {
-    return static_cast<float>(get_memory_usage_bytes()) /
-           static_cast<float>(utils::kBytesPerGB);
-}
-
 void CUBScratchArena::convert_mask_to_indices(
     cuda::std::span<const uint8_t> validation_mask,
     cuda::std::span<uint32_t> indices,
@@ -722,23 +724,6 @@ EPWorkspaceCUDA<FoldTypeCUDA>::EPWorkspaceCUDA(
     seed_scores_d.resize(ncoords_ffa);
     idx_segments_d.resize(nsegments);
     coord_segments_d.resize(nsegments);
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float EPWorkspaceCUDA<FoldTypeCUDA>::get_seed_memory_usage_gib()
-    const noexcept {
-    const auto bytes = (seed_leaves_d.size() * sizeof(double)) +
-                       (seed_scores_d.size() * sizeof(float));
-    return static_cast<float>(bytes) / static_cast<float>(utils::kBytesPerGB);
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float EPWorkspaceCUDA<FoldTypeCUDA>::get_segment_coords_memory_usage_gib()
-    const noexcept {
-    const auto bytes =
-        (idx_segments_d.size() * sizeof(uint32_t)) +
-        (coord_segments_d.size() * sizeof(cuda::std::pair<double, double>));
-    return static_cast<float>(bytes) / static_cast<float>(utils::kBytesPerGB);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>

@@ -6,6 +6,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <ios>
 #include <limits>
@@ -60,13 +61,19 @@ constexpr SizeType kMaxHarvestLogLines = 16;
 // Parameters of a circular-orbit search (crackle, snap, jerk, accel, freq).
 constexpr SizeType kCircularParams = 5;
 
+/// Appends to a run's log; an empty path has none.
+void append_log(const std::filesystem::path& file, std::string_view text) {
+    if (!file.empty()) {
+        std::ofstream(file, std::ios::app) << text;
+    }
+}
+
 template <SupportedFoldType FoldType> class PruneImpl {
 public:
     // External workspace constructor only
     PruneImpl(memory::EPWorkspaceCPU<FoldType>& workspace,
               search::PulsarSearchConfig cfg,
               std::span<const float> threshold_scheme,
-              SizeType max_sugg,
               SizeType batch_size,
               SizeType branch_max,
               std::string_view poly_basis,
@@ -77,21 +84,16 @@ public:
                                              : cfg.with_ep_default_nsegments()),
           m_ffa_plan(m_cfg),
           m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
-          m_max_sugg(max_sugg),
           m_batch_size(batch_size),
           m_branch_max(branch_max),
           m_poly_basis(poly_basis),
-          m_total_levels(m_threshold_scheme.size()),
           m_rfi(&rfi_config),
           m_mask_base(&mask_base) {
         error_check::check_less_equal(m_cfg.get_nparams(), 5,
                                       "Pruning not supported for nparams > 5.");
-        m_prune_funcs = core::create_prune_dp_functs<FoldType>(
+        m_prune_funcs = std::make_unique<core::PruneDPFuncts<FoldType>>(
             m_poly_basis, m_ffa_plan.get_param_counts().back(),
-            m_ffa_plan.get_dparams_actual().back(),
-            m_ffa_plan.get_nsegments_active(),
-            m_ffa_plan.get_tsegments().back(), m_cfg, m_batch_size,
-            m_branch_max);
+            m_ffa_plan.get_dparams_actual().back(), m_cfg, m_branch_max);
         const auto n_params = m_cfg.get_nparams();
         error_check::check_equal(
             m_mask_base->get_n_accel(),
@@ -132,6 +134,11 @@ public:
         m_spill_rows = std::max<SizeType>(rows, 1);
     }
 
+    /// The group of the result file that holds the runs; empty: the root.
+    void set_result_group(std::string group) {
+        m_result_group = std::move(group);
+    }
+
     /// Optional truth ephemeris for per-level injection tracking (null
     /// disables).
     void set_injection_truth(const InjectionTruth* truth) noexcept {
@@ -169,10 +176,11 @@ public:
         if (!result_file) {
             std::filesystem::remove(actual_result_file);
         }
-        std::ofstream log(actual_log_file,
-                          log_file ? std::ios::app : std::ios::trunc);
-        log << fmt::format("Pruning log for ref segment: {}\n", ref_seg);
-        log.close();
+        if (!log_file) {
+            std::filesystem::remove(actual_log_file);
+        }
+        append_log(actual_log_file,
+                   fmt::format("Pruning log for ref segment: {}\n", ref_seg));
 
         const auto nsegments = m_ffa_plan.get_nsegments_active();
         const auto n_slices  = get_n_seed_slices();
@@ -202,17 +210,14 @@ public:
             // Prune the seeds slice by slice over the same FFA output and
             // write one merged result for the run. The finished slices'
             // final leaves stay in memory up to this worker's share of
-            // slice_spill_rows() rows, then go to a scratch beside the
-            // result file.
+            // slice_spill_rows() rows, then go to a scratch in outdir.
             SliceResults merged;
             merged.scratch_stem = search::detail::slice_scratch_stem(
-                actual_result_file, run_name);
+                outdir / actual_result_file.filename(), run_name);
             search::detail::LateArchive<FoldType> run_archive;
             for (SizeType s = 0; s < n_slices; ++s) {
-                std::ofstream slice_log(actual_log_file, std::ios::app);
-                slice_log << fmt::format("Seed slice {} of {}\n", s + 1,
-                                         n_slices);
-                slice_log.close();
+                append_log(actual_log_file, fmt::format("Seed slice {} of {}\n",
+                                                        s + 1, n_slices));
                 initialize(ffa_fold, ref_seg, actual_log_file,
                            search::SeedSlice{.f_begin = m_seed_edges[s],
                                              .f_end   = m_seed_edges[s + 1]});
@@ -231,11 +236,10 @@ public:
         }
 
         // Final log entries
-        std::ofstream final_log(actual_log_file, std::ios::app);
-        final_log << fmt::format("Pruning run complete for ref segment {}\n",
-                                 ref_seg);
-        final_log << fmt::format("Time: {}\n\n", m_pstats.get_timer_summary());
-        final_log.close();
+        append_log(actual_log_file,
+                   fmt::format("Pruning run complete for ref segment {}\n"
+                               "Time: {}\n\n",
+                               ref_seg, m_pstats.get_timer_summary()));
         spdlog::debug("Pruning run {:03d}: complete", ref_seg);
         spdlog::debug("Pruning run {:03d}: stats: {}", ref_seg,
                       m_pstats.get_stats_summary());
@@ -250,12 +254,11 @@ private:
     search::PulsarSearchConfig m_cfg;
     plans::FFAPlan<FoldType> m_ffa_plan;
     const search::detail::LeafReductionSpec* m_reduction{nullptr};
+    std::string m_result_group;
     std::vector<float> m_threshold_scheme;
-    SizeType m_max_sugg;
     SizeType m_batch_size;
     SizeType m_branch_max;
     std::string m_poly_basis;
-    SizeType m_total_levels;
     /// Frequency-cell edges of the seed slices; empty: one slice.
     std::vector<SizeType> m_seed_edges;
     SizeType m_spill_rows{search::detail::slice_spill_rows()};
@@ -274,6 +277,7 @@ private:
     const InjectionTruth* m_truth{nullptr};
     search::GridMask m_mask;
     search::HarvestBuffer<FoldType> m_harvest;
+    std::vector<SizeType> m_harvest_positions; // of a batch, scratch
     SizeType m_n_harvested_total{}; ///< Includes harvests beyond the cap
     std::vector<double> m_leaf_scratch;
     std::vector<float> m_branched_report_scores;
@@ -479,10 +483,7 @@ private:
         m_pstats.update_stats(pstats_cur);
         record_injection_trace(m_prune_level, pstats_cur.seg_idx, 0.0F);
 
-        // Write the initial prune stats to the log file
-        std::ofstream log(log_file, std::ios::app);
-        log << pstats_cur.get_summary();
-        log.close();
+        append_log(log_file, pstats_cur.get_summary());
         if (world_tree.get_size() == 0) {
             m_prune_complete = true;
         }
@@ -648,7 +649,8 @@ private:
         m_prune_level                   = merged.prune_level;
         const auto total_pruning_gflops = compute_total_prune_gflops();
         auto result_writer              = search::PruneResultWriter(
-            actual_result_file, search::PruneResultWriter::Mode::kAppend);
+            actual_result_file, search::PruneResultWriter::Mode::kAppend,
+            m_result_group);
         if (merged.scratch) {
             search::detail::log_scratch_volume(*merged.scratch, run_name);
             result_writer.write_run_results(
@@ -762,7 +764,8 @@ private:
         const auto total_pruning_gflops = compute_total_prune_gflops();
         // Write results
         auto result_writer = search::PruneResultWriter(
-            actual_result_file, search::PruneResultWriter::Mode::kAppend);
+            actual_result_file, search::PruneResultWriter::Mode::kAppend,
+            m_result_group);
         result_writer.write_run_results(
             run_name, m_snail_scheme.get_data(), leaves_view, scores_view,
             scores_ep_view, total_pruning_gflops, n_leaves, m_cfg.get_nparams(),
@@ -852,10 +855,7 @@ private:
             .n_harvested       = stats.n_harvested,
             .n_overloads       = world_tree.get_n_overloads() - n_overloads,
         };
-        // Write stats to log
-        std::ofstream log(log_file, std::ios::app);
-        log << pstats_cur.get_summary();
-        log.close();
+        append_log(log_file, pstats_cur.get_summary());
         m_pstats.update_stats(pstats_cur, stats.batch_timers);
         record_injection_trace(m_prune_level, seg_idx_cur, threshold);
         if (m_cfg.get_late_archive_top_k() > 0) {
@@ -1033,13 +1033,12 @@ private:
 
             // Load, shift, add (tree origins to physical indices), score and
             // filter, tile by tile; only passing folds are stored. When every
-            // leaf of the batch would fit in the tree and no post-score pass
-            // can drop a passing leaf, the passing folds go straight into the
-            // free tree slots in append order (what add_batch_scattered's
-            // fast path would store), and only leaves and scores are copied
-            // afterwards.
+            // leaf of the batch would fit in the tree, the passing folds go
+            // straight into the free tree slots in append order (what
+            // add_batch_scattered's fast path would store), and only leaves
+            // and scores are copied afterwards. The veto and the harvest then
+            // close the gaps of the leaves they drop.
             const bool direct_folds =
-                !post_score_active &&
                 world_tree.get_space_left() >= n_leaves_active;
             const core::PassingFolds<FoldType> passing_folds =
                 direct_folds
@@ -1074,8 +1073,8 @@ private:
             if (post_score_active && n_leaves_passing > 0) {
                 timer.start();
                 n_leaves_passing = apply_rfi_post_score(
-                    prune_ws, coord_cur, seg_idx_cur, veto_active,
-                    harvest_threshold, n_leaves_passing, stats);
+                    prune_ws, passing_folds, coord_cur, seg_idx_cur,
+                    veto_active, harvest_threshold, n_leaves_passing, stats);
                 stats.batch_timers["rfi"] += timer.stop();
             }
 
@@ -1144,97 +1143,103 @@ private:
      * @brief Veto and early-harvest over passing leaves.
      *
      * @details Operates on `branched_indices[0..n_passing)`, which after
-     * score_and_filter() holds the local ids of the leaves above threshold.
-     * Leaves are sorted by score descending so the brightest member of a
-     * cluster is harvested. Then: (1) drop if the cell is already masked,
-     * (2) drop if the stage-consistency veto fires, (3) harvest leaves at or
-     * above the harvest threshold. The index list is compacted in place so that
-     * transform()/add_batch_scattered() only see survivors.
+     * shift_add_score() holds the local ids of the leaves above threshold, and
+     * on their folds in @p folds. First the stage-consistency veto drops
+     * leaves. Then the leaves at or above the harvest threshold are harvested,
+     * the brightest of a cluster first: each extends the mask, and a leaf in a
+     * masked cell is dropped without a second recording. The survivors keep
+     * their order, as on CUDA; the list, and folds that are already in the
+     * tree, are compacted in place.
      *
      * @return Number of surviving leaves.
      */
     SizeType apply_rfi_post_score(memory::PruneWorkspace<FoldType>& prune_ws,
+                                  const core::PassingFolds<FoldType>& folds,
                                   std::pair<double, double> coord_cur,
                                   SizeType seg_idx_cur,
                                   bool veto_active,
                                   float harvest_threshold,
                                   SizeType n_passing,
                                   search::PruneIterationStats& stats) {
-        auto& indices = prune_ws.branched_indices;
+        constexpr auto kDropped = std::numeric_limits<SizeType>::max();
+        auto const indices =
+            std::span<SizeType>(prune_ws.branched_indices).first(n_passing);
         const auto& scores =
             detection::is_wlse_score_mode(m_cfg.get_score_mode())
                 ? m_branched_report_scores
                 : prune_ws.branched_scores;
-        const auto& parents   = prune_ws.branched_parent_scores;
-        const auto& param_idx = prune_ws.branched_param_idx;
-        const auto n_seg      = m_prune_level; // segments in the parent
-        const bool harvest_on = is_harvest_enabled(harvest_threshold);
-        const auto n_cells    = m_mask.get_n_cells();
-
-        auto const first = indices.begin();
-        auto const last  = first + static_cast<std::ptrdiff_t>(n_passing);
-        std::stable_sort(first, last, [&](SizeType lhs, SizeType rhs) {
-            return scores[lhs] > scores[rhs];
-        });
-
-        auto const cell_masked = [&](SizeType local_idx) {
-            if (!harvest_on) {
-                return false;
-            }
-            const auto cell = param_idx[local_idx];
-            return cell < n_cells && m_mask.is_masked(cell);
+        const auto& parents = prune_ws.branched_parent_scores;
+        const auto leaves_total =
+            std::span<const double>(prune_ws.branched_leaves);
+        const auto l_stride = prune_ws.leaves_stride;
+        const auto f_stride = prune_ws.folds_stride;
+        const bool in_tree  = folds.ring_capacity != 0;
+        // Fold of the k-th passing leaf.
+        auto const fold_at = [&](SizeType k) {
+            const auto slot = in_tree
+                                  ? (folds.ring_start + k) % folds.ring_capacity
+                                  : indices[k];
+            return folds.data + (slot * f_stride);
         };
 
-        // (1) already-masked cells, (2) impulsive veto
+        if (veto_active) {
+            const auto n_seg = m_prune_level; // segments in the parent
+            for (auto& idx : indices) {
+                if (is_impulsive_segment(scores[idx], parents[idx], n_seg,
+                                         m_rfi->impulsive_kappa,
+                                         m_rfi->impulsive_min_snr)) {
+                    ++stats.n_leaves_vetoed;
+                    idx = kDropped;
+                }
+            }
+        }
+        if (is_harvest_enabled(harvest_threshold)) {
+            m_harvest_positions.clear();
+            for (SizeType k = 0; k < n_passing; ++k) {
+                if (indices[k] != kDropped &&
+                    scores[indices[k]] >= harvest_threshold) {
+                    m_harvest_positions.push_back(k);
+                }
+            }
+            auto const masked = [&](SizeType idx) {
+                const auto cell = prune_ws.branched_param_idx[idx];
+                return cell < m_mask.get_n_cells() && m_mask.is_masked(cell);
+            };
+            std::ranges::stable_sort(
+                m_harvest_positions, std::ranges::greater{},
+                [&](SizeType k) { return scores[indices[k]]; });
+            for (const auto k : m_harvest_positions) {
+                const auto idx = indices[k];
+                if (masked(idx)) {
+                    continue;
+                }
+                harvest_candidate(
+                    leaves_total.subspan(idx * l_stride, l_stride),
+                    std::span<const FoldType>(fold_at(k), f_stride),
+                    scores[idx], coord_cur, seg_idx_cur);
+                ++stats.n_harvested;
+                indices[k] = kDropped;
+            }
+            if (!m_harvest_positions.empty()) {
+                for (auto& idx : indices) {
+                    if (idx != kDropped && masked(idx)) {
+                        idx = kDropped;
+                    }
+                }
+            }
+        }
+
         SizeType write = 0;
         for (SizeType k = 0; k < n_passing; ++k) {
-            const auto idx = indices[k];
-            if (cell_masked(idx)) {
+            if (indices[k] == kDropped) {
                 continue;
             }
-            if (veto_active &&
-                is_impulsive_segment(scores[idx], parents[idx], n_seg,
-                                     m_rfi->impulsive_kappa,
-                                     m_rfi->impulsive_min_snr)) {
-                ++stats.n_leaves_vetoed;
-                continue;
+            if (in_tree && write != k) {
+                std::copy_n(fold_at(k), f_stride, fold_at(write));
             }
-            indices[write++] = idx;
-        }
-        n_passing = write;
-
-        // (3) early harvest (mask is live, so same-batch neighbours of a
-        // just-harvested source are dropped without a second recording)
-        write = 0;
-        for (SizeType k = 0; k < n_passing; ++k) {
-            const auto idx   = indices[k];
-            const auto score = scores[idx];
-            if (cell_masked(idx)) {
-                continue;
-            }
-            if (harvest_on && score >= harvest_threshold) {
-                harvest_leaf(prune_ws, idx, score, coord_cur, seg_idx_cur);
-                ++stats.n_harvested;
-                continue;
-            }
-            indices[write++] = idx;
+            indices[write++] = indices[k];
         }
         return write;
-    }
-
-    /// Record a harvested leaf from the branch workspace and extend the mask.
-    void harvest_leaf(const memory::PruneWorkspace<FoldType>& prune_ws,
-                      SizeType idx,
-                      float score,
-                      std::pair<double, double> coord_cur,
-                      SizeType seg_idx_cur) {
-        const auto leaves_stride = prune_ws.leaves_stride;
-        const auto folds_stride  = prune_ws.folds_stride;
-        const auto leaf_src = std::span<const double>(prune_ws.branched_leaves)
-                                  .subspan(idx * leaves_stride, leaves_stride);
-        const auto fold_src = std::span<const FoldType>(prune_ws.branched_folds)
-                                  .subspan(idx * folds_stride, folds_stride);
-        harvest_candidate(leaf_src, fold_src, score, coord_cur, seg_idx_cur);
     }
 
     /// Convert a leaf to physical parameters, record it, and widen the mask.
@@ -1789,137 +1794,13 @@ private:
 template <SupportedFoldType FoldType>
 class EPMultiPassCpuEngine : public detail::EPMultiPassEngine<FoldType> {
 public:
-    // Self-owned workspace constructor
-    EPMultiPassCpuEngine(search::PulsarSearchConfig cfg,
-                         std::span<const float> threshold_scheme,
-                         std::optional<SizeType> n_runs,
-                         std::optional<std::vector<SizeType>> ref_segs,
-                         std::span<const SizeType> ascend_levels,
-                         SizeType max_sugg,
-                         SizeType batch_size,
-                         std::string_view poly_basis,
-                         bool show_progress,
-                         PruneRFIConfig rfi_config)
-        : m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
-                                             : cfg.with_ep_default_nsegments()),
-          m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
-          m_n_runs(n_runs),
-          m_ref_segs(std::move(ref_segs)),
-          m_ascend_levels(ascend_levels.begin(), ascend_levels.end()),
-          m_max_sugg(max_sugg),
-          m_batch_size(batch_size),
-          m_poly_basis(poly_basis),
-          m_show_progress(show_progress),
-          m_rfi_config(std::move(rfi_config)),
-          m_ffa_plan(m_cfg),
-          m_nthreads(m_cfg.get_nthreads()),
-          m_n_workers(
-              detail::compute_ep_n_workers(m_nthreads, m_n_runs, m_ref_segs)) {
-        // Create branching pattern and branch max
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        m_branch_max        = detail::compute_branch_max(forecast.max_children);
-
-        // Allocate workspaces
-        const auto nsegments = m_ffa_plan.get_nsegments_active();
-        setup_rfi_control(nsegments);
-        m_workspace_storage.reserve(m_n_workers);
-        const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
-        if constexpr (std::is_same_v<FoldType, ComplexType>) {
-            for (SizeType i = 0; i < m_n_workers; ++i) {
-                m_workspace_storage.emplace_back(
-                    m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                    m_cfg.get_nparams(), m_cfg.get_nbins_f(), nsegments);
-            }
-        } else {
-            for (SizeType i = 0; i < m_n_workers; ++i) {
-                m_workspace_storage.emplace_back(
-                    m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                    m_cfg.get_nparams(), m_cfg.get_nbins(), nsegments);
-            }
-        }
-        // Validate storage
-        error_check::check_greater_equal(
-            m_workspace_storage.size(), m_n_workers,
-            "EPMultiPass: Allocated workspaces size is less than the number "
-            "of workers.");
-        // Point at our internal storage
-        // INVARIANT: m_workspace_storage must not be modified after
-        // m_workspaces is set. Both move and copy of Impl are deleted to
-        // enforce this.
-        m_workspaces.reserve(m_workspace_storage.size());
-        for (auto& ws : m_workspace_storage) {
-            m_workspaces.push_back(&ws);
-        }
-
-        // Allocate internal FFA resources
-        m_ffa_workspace_storage = memory::FFAWorkspaceCPU<FoldType>(m_ffa_plan);
-        m_ffa_workspace_ptr     = &m_ffa_workspace_storage;
-        m_ffa_fold_storage.resize(m_ffa_plan.get_buffer_size(), FoldType{});
-        m_ffa_fold_span = std::span(m_ffa_fold_storage);
-    }
-
-    // External workspace constructor
+    /// Uses the given workspaces and FFA buffers. Without @p
+    /// external_workspaces or @p external_ffa_workspace (nullptr) the engine
+    /// allocates its own.
     EPMultiPassCpuEngine(
-        std::span<memory::EPWorkspaceCPU<FoldType>* const> external_workspaces,
-        search::PulsarSearchConfig cfg,
-        std::span<const float> threshold_scheme,
-        std::optional<SizeType> n_runs,
-        std::optional<std::vector<SizeType>> ref_segs,
-        std::span<const SizeType> ascend_levels,
-        SizeType max_sugg,
-        SizeType batch_size,
-        std::string_view poly_basis,
-        bool show_progress,
-        PruneRFIConfig rfi_config)
-        : m_workspaces(external_workspaces.begin(), external_workspaces.end()),
-          m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
-                                             : cfg.with_ep_default_nsegments()),
-          m_threshold_scheme(threshold_scheme.begin(), threshold_scheme.end()),
-          m_n_runs(n_runs),
-          m_ref_segs(std::move(ref_segs)),
-          m_ascend_levels(ascend_levels.begin(), ascend_levels.end()),
-          m_max_sugg(max_sugg),
-          m_batch_size(batch_size),
-          m_poly_basis(poly_basis),
-          m_show_progress(show_progress),
-          m_rfi_config(std::move(rfi_config)),
-          m_ffa_plan(m_cfg),
-          m_nthreads(m_cfg.get_nthreads()),
-          m_n_workers(
-              detail::compute_ep_n_workers(m_nthreads, m_n_runs, m_ref_segs)) {
-        // Create branching pattern and branch max
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        m_branch_max        = detail::compute_branch_max(forecast.max_children);
-        // Validate workspaces
-        const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
-        const auto nsegments   = m_ffa_plan.get_nsegments_active();
-        setup_rfi_control(nsegments);
-        error_check::check_greater_equal(
-            m_workspaces.size(), m_n_workers,
-            "EPMultiPass: Provided external workspaces is less than the "
-            "number of workers (min(nthreads, runs)).");
-        const SizeType nbins = std::is_same_v<FoldType, ComplexType>
-                                   ? m_cfg.get_nbins_f()
-                                   : m_cfg.get_nbins();
-        for (const auto* ws : m_workspaces) {
-            ws->validate(m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                         m_cfg.get_nparams(), nbins, nsegments);
-        }
-
-        // Allocate internal FFA resources
-        m_ffa_workspace_storage = memory::FFAWorkspaceCPU<FoldType>(m_ffa_plan);
-        m_ffa_workspace_ptr     = &m_ffa_workspace_storage;
-        m_ffa_fold_storage.resize(m_ffa_plan.get_buffer_size(), FoldType{});
-        m_ffa_fold_span = std::span(m_ffa_fold_storage);
-    }
-
-    // Fully external pipeline constructor: external EP workspaces, external
-    // FFA workspace & fold buffer
-    EPMultiPassCpuEngine(
-        std::span<memory::EPWorkspaceCPU<FoldType>* const> external_workspaces,
-        memory::FFAWorkspaceCPU<FoldType>& external_ffa_workspace,
+        std::optional<std::span<memory::EPWorkspaceCPU<FoldType>* const>>
+            external_workspaces,
+        memory::FFAWorkspaceCPU<FoldType>* external_ffa_workspace,
         std::span<FoldType> external_ffa_fold,
         search::PulsarSearchConfig cfg,
         std::span<const float> threshold_scheme,
@@ -1931,8 +1812,7 @@ public:
         std::string_view poly_basis,
         bool show_progress,
         PruneRFIConfig rfi_config)
-        : m_workspaces(external_workspaces.begin(), external_workspaces.end()),
-          m_ffa_workspace_ptr(&external_ffa_workspace),
+        : m_ffa_workspace_ptr(external_ffa_workspace),
           m_ffa_fold_span(external_ffa_fold),
           m_cfg(cfg.has_explicit_nsegments() ? std::move(cfg)
                                              : cfg.with_ep_default_nsegments()),
@@ -1949,31 +1829,48 @@ public:
           m_nthreads(m_cfg.get_nthreads()),
           m_n_workers(
               detail::compute_ep_n_workers(m_nthreads, m_n_runs, m_ref_segs)) {
-        // Create branching pattern and branch max
-        const auto forecast = m_ffa_plan.forecast_branching(m_poly_basis);
-        m_branching_pattern = forecast.mean;
-        m_branch_max        = detail::compute_branch_max(forecast.max_children);
-        // Validate workspaces
+        m_branch_max = detail::compute_branch_max(
+            m_ffa_plan.forecast_branching(m_poly_basis).max_children);
         const auto ncoords_ffa = m_ffa_plan.get_ncoords().back();
         const auto nsegments   = m_ffa_plan.get_nsegments_active();
+        const SizeType nbins   = std::is_same_v<FoldType, ComplexType>
+                                     ? m_cfg.get_nbins_f()
+                                     : m_cfg.get_nbins();
         setup_rfi_control(nsegments);
-        error_check::check_greater_equal(
-            m_workspaces.size(), m_n_workers,
-            "EPMultiPass: Provided external workspaces is less than the "
-            "number of workers (min(nthreads, runs)).");
-        const SizeType nbins = std::is_same_v<FoldType, ComplexType>
-                                   ? m_cfg.get_nbins_f()
-                                   : m_cfg.get_nbins();
-        for (const auto* ws : m_workspaces) {
-            ws->validate(m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
-                         m_cfg.get_nparams(), nbins, nsegments);
+        if (external_workspaces.has_value()) {
+            m_workspaces.assign(external_workspaces->begin(),
+                                external_workspaces->end());
+            error_check::check_greater_equal(
+                m_workspaces.size(), m_n_workers,
+                "EPMultiPass: Provided external workspaces is less than the "
+                "number of workers (min(nthreads, runs)).");
+            for (const auto* ws : m_workspaces) {
+                ws->validate(m_batch_size, m_branch_max, m_max_sugg,
+                             ncoords_ffa, m_cfg.get_nparams(), nbins,
+                             nsegments);
+            }
+        } else {
+            // m_workspaces points into the storage, which must not change
+            // afterwards (the engine is neither copied nor moved).
+            m_workspace_storage.reserve(m_n_workers);
+            for (SizeType i = 0; i < m_n_workers; ++i) {
+                m_workspaces.push_back(&m_workspace_storage.emplace_back(
+                    m_batch_size, m_branch_max, m_max_sugg, ncoords_ffa,
+                    m_cfg.get_nparams(), nbins, nsegments));
+            }
         }
-
-        // Validate external FFA resources
-        m_ffa_workspace_ptr->validate(m_ffa_plan);
-        error_check::check_greater_equal(
-            m_ffa_fold_span.size(), m_ffa_plan.get_buffer_size(),
-            "EPMultiPass: Provided external ffa_fold buffer is too small");
+        if (m_ffa_workspace_ptr != nullptr) {
+            m_ffa_workspace_ptr->validate(m_ffa_plan);
+            error_check::check_greater_equal(
+                m_ffa_fold_span.size(), m_ffa_plan.get_buffer_size(),
+                "EPMultiPass: Provided external ffa_fold buffer is too small");
+        } else {
+            m_ffa_workspace_storage =
+                memory::FFAWorkspaceCPU<FoldType>(m_ffa_plan);
+            m_ffa_workspace_ptr = &m_ffa_workspace_storage;
+            m_ffa_fold_storage.resize(m_ffa_plan.get_buffer_size(), FoldType{});
+            m_ffa_fold_span = std::span(m_ffa_fold_storage);
+        }
     }
 
     ~EPMultiPassCpuEngine() override                             = default;
@@ -2000,6 +1897,12 @@ public:
                 "'taylor'");
         }
         m_truth = std::move(truth);
+    }
+
+    void set_result_target(std::filesystem::path file,
+                           std::string group) override {
+        m_target_file  = std::move(file);
+        m_target_group = std::move(group);
     }
 
     void execute(std::span<const float> ts_e,
@@ -2052,6 +1955,18 @@ public:
                       "workers)",
                       ref_segs_to_process.size(), m_nthreads, m_n_workers);
 
+        if (!m_target_file.empty()) {
+            if (m_nthreads == 1) {
+                execute_single_threaded(ffa_fold, ref_segs_to_process, outdir,
+                                        /*log_file=*/{}, m_target_file);
+            } else {
+                execute_multi_threaded(ffa_fold, ref_segs_to_process, outdir,
+                                       /*log_file=*/{}, m_target_file);
+            }
+            spdlog::info("Pruning complete in {:.2f} s", timer.stop());
+            return;
+        }
+
         // Initialize log file
         std::ofstream log(log_file);
         log << "Pruning log\n";
@@ -2103,13 +2018,14 @@ private:
     std::optional<search::detail::LeafReductionSpec> m_reduction;
     std::optional<InjectionTruth> m_truth;
     std::vector<SizeType> m_seed_edges;
+    std::filesystem::path m_target_file; // set_result_target(), else empty
+    std::string m_target_group;
     PruneRFIConfig m_rfi_config;
 
     plans::FFAPlan<FoldType> m_ffa_plan;
     int m_nthreads;
     // Workers pruning at the same time: min(nthreads, runs).
     SizeType m_n_workers;
-    std::vector<double> m_branching_pattern;
     SizeType m_branch_max{0};
     // Static pulsar mask on the FFA base grid, shared read-only by all runs
     search::GridMask m_mask_base;
@@ -2159,10 +2075,11 @@ private:
                                  const std::filesystem::path& result_file) {
         auto& ws   = get_thread_workspace(0);
         auto prune = PruneImpl<FoldType>(
-            ws, m_cfg, m_threshold_scheme, m_max_sugg, m_batch_size,
-            m_branch_max, m_poly_basis, m_rfi_config, m_mask_base);
+            ws, m_cfg, m_threshold_scheme, m_batch_size, m_branch_max,
+            m_poly_basis, m_rfi_config, m_mask_base);
         prune.set_leaf_reduction(m_reduction ? &*m_reduction : nullptr);
         prune.set_seed_slices(m_seed_edges);
+        prune.set_result_group(m_target_group);
         prune.set_injection_truth(m_truth ? &*m_truth : nullptr);
         for (const auto ref_seg : ref_segs) {
             prune.execute(ffa_fold, ref_seg, m_ascend_levels, outdir, log_file,
@@ -2208,7 +2125,7 @@ private:
             task_ids.push_back(id);
 
             // NOLINTNEXTLINE(bugprone-exception-escape): BS::thread_pool stores it in the future
-            auto future = pool.submit_task([this, ref_seg, outdir,
+            auto future = pool.submit_task([this, ref_seg, outdir, log_file,
                                             tracker_ptr = tracker.get(), id,
                                             &ffa_fold]() mutable {
                 // Runs still queued at an interrupt stop before starting.
@@ -2216,20 +2133,26 @@ private:
                 const auto thread_idx = BS::this_thread::get_index().value();
                 auto& ws              = get_thread_workspace(thread_idx);
                 auto prune            = PruneImpl<FoldType>(
-                    ws, m_cfg, m_threshold_scheme, m_max_sugg, m_batch_size,
-                    m_branch_max, m_poly_basis, m_rfi_config, m_mask_base);
+                    ws, m_cfg, m_threshold_scheme, m_batch_size, m_branch_max,
+                    m_poly_basis, m_rfi_config, m_mask_base);
                 prune.set_leaf_reduction(m_reduction ? &*m_reduction : nullptr);
                 prune.set_seed_slices(m_seed_edges);
+                prune.set_result_group(m_target_group);
                 prune.set_injection_truth(m_truth ? &*m_truth : nullptr);
                 // The workers' runs share the in-memory cap: a bright line
                 // fills all of them at once.
                 prune.set_spill_rows(search::detail::slice_spill_rows() /
                                      m_n_workers);
 
+                // Files of the run, unless the results have a target.
+                const auto target = m_target_file.empty()
+                                        ? std::optional<std::filesystem::path>{}
+                                        : m_target_file;
                 prune.execute(
                     ffa_fold, ref_seg, m_ascend_levels, outdir,
-                    /*log_file=*/std::nullopt,
-                    /*result_file=*/std::nullopt, /*tracker=*/tracker_ptr,
+                    /*log_file=*/
+                    target ? log_file : std::optional<std::filesystem::path>{},
+                    /*result_file=*/target, /*tracker=*/tracker_ptr,
                     /*task_id=*/id, /*show_progress=*/m_show_progress);
             });
             futures.push_back(std::move(future));
@@ -2268,14 +2191,19 @@ private:
         if (tracker) {
             tracker->stop();
         }
+        const bool merge = m_target_file.empty();
         if (!interrupted && errors.empty()) {
             spdlog::debug("All tasks completed successfully.");
-            search::merge_prune_result_files(outdir, log_file, result_file);
+            if (merge) {
+                search::merge_prune_result_files(outdir, log_file, result_file);
+            }
             return;
         }
         // Keep the completed runs, as the single-threaded path does.
         try {
-            search::merge_prune_result_files(outdir, log_file, result_file);
+            if (merge) {
+                search::merge_prune_result_files(outdir, log_file, result_file);
+            }
         } catch (const std::exception& e) {
             spdlog::error("Merging the completed runs failed: {}", e.what());
         }
@@ -2286,12 +2214,11 @@ private:
                      ref_segs.size());
 
         // Log errors to file
-        std::ofstream log(log_file, std::ios::app);
         for (const auto& [ref_seg, error_msg] : errors) {
-            log << fmt::format("Error processing ref_seg {}: {}\n", ref_seg,
-                               error_msg);
+            append_log(log_file,
+                       fmt::format("Error processing ref_seg {}: {}\n", ref_seg,
+                                   error_msg));
         }
-        log.close();
         spdlog::error("Errors occurred during processing. Last error: {}",
                       errors.back().second);
         throw std::runtime_error(
@@ -2318,9 +2245,9 @@ make_ep_cpu(search::PulsarSearchConfig cfg,
             bool show_progress,
             PruneRFIConfig rfi_config) {
     return std::make_unique<EPMultiPassCpuEngine<FoldType>>(
-        std::move(cfg), threshold_scheme, n_runs, std::move(ref_segs),
-        ascend_levels, max_sugg, batch_size, poly_basis, show_progress,
-        std::move(rfi_config));
+        std::nullopt, nullptr, std::span<FoldType>{}, std::move(cfg),
+        threshold_scheme, n_runs, std::move(ref_segs), ascend_levels, max_sugg,
+        batch_size, poly_basis, show_progress, std::move(rfi_config));
 }
 
 template <SupportedFoldType FoldType>
@@ -2337,9 +2264,9 @@ make_ep_cpu(std::span<memory::EPWorkspaceCPU<FoldType>* const> workspaces,
             bool show_progress,
             PruneRFIConfig rfi_config) {
     return std::make_unique<EPMultiPassCpuEngine<FoldType>>(
-        workspaces, std::move(cfg), threshold_scheme, n_runs,
-        std::move(ref_segs), ascend_levels, max_sugg, batch_size, poly_basis,
-        show_progress, std::move(rfi_config));
+        workspaces, nullptr, std::span<FoldType>{}, std::move(cfg),
+        threshold_scheme, n_runs, std::move(ref_segs), ascend_levels, max_sugg,
+        batch_size, poly_basis, show_progress, std::move(rfi_config));
 }
 
 template <SupportedFoldType FoldType>
@@ -2358,7 +2285,7 @@ make_ep_cpu(std::span<memory::EPWorkspaceCPU<FoldType>* const> workspaces,
             bool show_progress,
             PruneRFIConfig rfi_config) {
     return std::make_unique<EPMultiPassCpuEngine<FoldType>>(
-        workspaces, ffa_workspace, ffa_fold, std::move(cfg), threshold_scheme,
+        workspaces, &ffa_workspace, ffa_fold, std::move(cfg), threshold_scheme,
         n_runs, std::move(ref_segs), ascend_levels, max_sugg, batch_size,
         poly_basis, show_progress, std::move(rfi_config));
 }

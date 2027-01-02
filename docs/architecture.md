@@ -222,10 +222,9 @@ Domains are `algorithms`, `common`, `detection`, `io`, `pipelines`, `search`,
   (the `*_cuda_t.cpp` files, which nvcc compiles).
 - GPU results are compared to an owning instance bit for bit where the
   kernel is deterministic, and to the CPU within floating-point accumulation
-  tolerance. The GPU time-domain brute fold adds each frequency's samples in
-  a fixed order and is bit-reproducible run to run (the CPU folds phase runs
-  via `double` prefix sums, and the standalone GPU engine folds long segments
-  in ordered parts).
+  tolerance. The GPU time-domain brute fold adds each bin's samples in index
+  order and is bit-reproducible run to run (the CPU folds phase runs via
+  `double` prefix sums).
 
 ### 7. Namespaces
 
@@ -354,6 +353,13 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   frequency derivatives (lower first, frequency first), then the narrower
   duty cycle, then the larger `nbins`, then the identity `(run << 32) | leaf`
   (`candidate_brighter`).
+- An acceleration `FFAFreqSweep` merges four segments at once below the two
+  levels it scores, and scores only the profiles in a chunk's own band
+  (`sweep_levels`, `final_columns`; both domains, and both backends walk the
+  same tree and return the same hits for the same chunk). `FFA::execute`,
+  `compute_ffa*`, the FFA stage of EP and every other search merge level by
+  level, so an acceleration
+  sweep and `compute_ffa*` round the parameters of a trial differently.
 - The CUDA `FFAFreqSweep` merges the last FFA level(s) on chip with the
   boxcar scorer. In the time domain this is bit-identical to storing the
   levels and calling `score_and_filter_cuda_d`
@@ -361,19 +367,21 @@ The facades do not change: they already dispatch on `kGPUBackend` through
   sweep forms phase rotations in FP32 (`fourier_phasor`: an exact `fmaf` split
   of k * shift, reduced by an exact multiple of nbins, then `sincospif`;
   within 3.3e-7 for any `nbins`, `fourier_phasor_cuda_t.cpp`) and inverts
-  on chip with the portable block FFT (Bluestein's algorithm for a `nbins`
-  that is not a power of two; `docs/fft.md`).
+  on chip (Bluestein's algorithm for a `nbins` with a large prime factor;
+  `docs/fft.md`).
   `FFA::execute`, `compute_ffa*`, the FFA stage of EP and the EP Fourier
   shift-adds (`ep_phasor`) use the same phasor, so on the GPU every Fourier
   rotation is FP32 with no `__sincosf`. The CPU computes its phase steps in
   double and rounds them once (`fill_merge_phase_steps`, `ep_phase_steps`). The Fourier brute fold seeds its phasors from the
   double phase reduced to a cycle, re-seeded every 64 samples. The GPU FFTs
   of the search are portable block transforms; cuFFT runs only the
-  whole-series preprocessing transforms (`lib/cuda/fft_long_cuda.cu`). Fourier results are at float
-  level relative to the CPU reference.
+  whole-series preprocessing transforms and profiles too long for a block
+  (`lib/cuda/fft_long_cuda.cu`). Fourier results are at float level relative to
+  the CPU reference.
 - Scoring contract (`detection::ScoreMode`): `kBoxcarGlrt` (default) and
   `kDoubleBoxcarGlrt` (opt-in) define the single scoring statistic shared across
-  FFA, EP, DTS, `refold`, `inject`, and `simulate`. All 3D `(E, V)` scorers
+  FFA, EP, DTS, `refold`, `inject`, and `simulate` (the WLSE modes,
+  `boxcar_wlse_*`, are for EP only: `docs/dts.md`). All 3D `(E, V)` scorers
   evaluate the centered-E + centered-V heteroscedastic GLRT with relative
   exposure floor `eta_floor = 0.1` over mirrored log-odds `floor`-stepped widths
   (`ducy_max` in `(0, 1]`) via canonical dual-extrema scans (`k <= nbins / 2`,
@@ -456,8 +464,8 @@ Both sweeps have a CPU engine and a CUDA engine. On CUDA,
 a sweep whose plan does not fit in the free device memory throws
 (`FFARegionPlanner(cfg, Exec)` and `EPRegionPlanner` with a GPU `Exec`; the
 CLI's `--dry-run` plans the same way). `EPFreqSweep` on CUDA prunes the runs
-of a chunk one at a time and supports `rfi_config` (pulsar mask and early
-harvest; `impulsive_veto` is CPU-only and rejected).
+of a chunk one at a time and supports `rfi_config` (pulsar mask, early
+harvest and impulsive veto).
 
 ## Checks
 

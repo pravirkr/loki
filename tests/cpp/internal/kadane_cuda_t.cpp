@@ -12,6 +12,7 @@
 
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
+#include "loki/detection/score.hpp"
 
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/kadane_glrt_device.cuh"
@@ -145,6 +146,47 @@ TEST_CASE("A Kadane scan split into runs finds the window of one lane",
     check(kernel_scan_runs<8>, 1.0F, 1);
     check(kernel_scan_runs<32>, 1.0F, 1);
     check(kernel_scan_runs<8>, -1.0F, 20);
+}
+
+TEST_CASE("Folds on the device score in a score mode as folds on the host",
+          "[cuda][score]") {
+    if (!loki::is_available(loki::Backend::kCUDA)) {
+        SKIP("needs a CUDA device");
+    }
+    constexpr SizeType kProfiles = 16;
+    constexpr SizeType kBins     = 64;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal;
+    std::vector<float> folds(kProfiles * 2 * kBins, 1.0F);
+    for (SizeType p = 0; p < kProfiles; ++p) {
+        std::generate_n(folds.begin() +
+                            static_cast<std::ptrdiff_t>(p * 2 * kBins),
+                        kBins, [&] { return normal(rng); });
+    }
+    const std::vector<SizeType> widths{1, 2, 4, 8, 12};
+    const auto mode = loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    std::vector<float> expected(kProfiles);
+    loki::detection::snr_boxcar_3d_max(
+        folds, widths, expected, kProfiles, kBins, mode, 0.5F,
+        loki::Exec{.backend = loki::Backend::kCUDA});
+
+    const thrust::device_vector<float> folds_d(folds.begin(), folds.end());
+    const thrust::device_vector<uint32_t> widths_d(widths.begin(),
+                                                   widths.end());
+    thrust::device_vector<float> scores_d(kProfiles);
+    const loki::Device device{.backend = loki::Backend::kCUDA, .id = 0};
+    loki::detection::snr_boxcar_3d_max(
+        loki::DeviceSpan<const float>(thrust::raw_pointer_cast(folds_d.data()),
+                                      folds_d.size(), device),
+        loki::DeviceSpan<const uint32_t>(
+            thrust::raw_pointer_cast(widths_d.data()), widths_d.size(), device),
+        loki::DeviceSpan<float>(thrust::raw_pointer_cast(scores_d.data()),
+                                scores_d.size(), device),
+        kProfiles, kBins, mode, 0.5F);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    std::vector<float> scores(kProfiles);
+    thrust::copy(scores_d.begin(), scores_d.end(), scores.begin());
+    CHECK(scores == expected);
 }
 
 #endif // LOKI_ENABLE_CUDA

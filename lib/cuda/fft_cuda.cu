@@ -7,7 +7,6 @@
 #include <memory>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include <cuda/std/span>
 #include <cuda_runtime.h>
@@ -17,6 +16,7 @@
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/ffa_portable_fft.cuh"
 #include "lib/cuda/ffa_score_cuda.cuh"
+#include "lib/cuda/fft_long_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 
 namespace loki::math {
@@ -25,7 +25,7 @@ namespace {
 
 using core::detail::PortableFFT;
 
-// Power-of-two lengths in [kDirectMin, kGpuFFTMaxN] are transformed
+// Power-of-two lengths in [kDirectMin, kGpuFFTMaxChipN] are transformed
 // directly; every other length by Bluestein's algorithm through an M-point
 // transform, M = max(32, bit_ceil(2 n - 1)) (the layout of
 // core::ffa_fourier_bluestein_table).
@@ -47,6 +47,8 @@ bool packed(SizeType n) { return n % 2 == 0 && n >= 4; }
 
 /// Length of the complex transform of a real row of length @p n.
 SizeType complex_length(SizeType n) { return packed(n) ? n / 2 : n; }
+
+bool on_chip(SizeType n) { return complex_length(n) <= kGpuFFTMaxChipN; }
 
 // M-point transforms: about 128 threads per block, as the fused scorers.
 constexpr uint32_t batch_ept(uint32_t m) {
@@ -324,7 +326,7 @@ template <class F> void dispatch_size(SizeType n, F&& f) {
         if (chirp) {                                                           \
             f.template operator()<BatchFFT<M>, true>();                        \
         } else {                                                               \
-            if constexpr (M <= kGpuFFTMaxN) {                                  \
+            if constexpr (M <= kGpuFFTMaxChipN) {                              \
                 f.template operator()<BatchFFT<M>, false>();                   \
             }                                                                  \
         }                                                                      \
@@ -352,10 +354,8 @@ void check_extent(SizeType batch_size,
                   SizeType out_size,
                   SizeType in_row,
                   SizeType out_row) {
-    error_check::check(gpu_fft_supported(n_real),
-                       fmt::format("GpuFFTManager: length {} is not in [2, "
-                                   "{}]",
-                                   n_real, kGpuFFTMaxN));
+    error_check::check_greater_equal(n_real, SizeType{2},
+                                     "GpuFFTManager: length below 2");
     const bool fits =
         batch_size <= std::numeric_limits<SizeType>::max() / (2 * n_real);
     error_check::check(fits, "GpuFFTManager: batch_size overflows");
@@ -393,18 +393,26 @@ public:
             thrust::raw_pointer_cast(it->second.data()));
     }
 
+    /// Plans of rows of @p n values, too long for one block.
+    RowsRealFFT& long_rows(SizeType n) {
+        return m_long.try_emplace(n, n, m_device_id).first->second;
+    }
+
     void prepare(SizeType n) {
-        error_check::check(gpu_fft_supported(n),
-                           fmt::format("GpuFFTManager: length {} is not in "
-                                       "[2, {}]",
-                                       n, kGpuFFTMaxN));
-        (void)table(complex_length(n));
+        error_check::check_greater_equal(n, SizeType{2},
+                                         "GpuFFTManager: length below 2");
+        if (on_chip(n)) {
+            (void)table(complex_length(n));
+        } else {
+            (void)long_rows(n);
+        }
         m_prepared.emplace(n, true);
     }
 
     int m_device_id;
     std::unordered_map<SizeType, thrust::device_vector<ComplexTypeCUDA>>
         m_tables;
+    std::unordered_map<SizeType, RowsRealFFT> m_long;
     std::unordered_map<SizeType, bool> m_prepared;
 };
 
@@ -432,6 +440,11 @@ void GpuFFTManager::rfft_batch(cuda::std::span<const float> real_input,
     check_extent(batch_size, n_real, real_input.size(), complex_output.size(),
                  n_real, (n_real / 2) + 1);
     cuda_utils::CudaSetDeviceGuard device_guard(m_impl->m_device_id);
+    if (!on_chip(n_real)) {
+        m_impl->long_rows(n_real).rfft(real_input.data(), complex_output.data(),
+                                       batch_size, stream);
+        return;
+    }
     const SizeType len  = complex_length(n_real);
     const float2* table = m_impl->table(len);
     auto* out           = reinterpret_cast<float2*>(complex_output.data());
@@ -462,10 +475,16 @@ void GpuFFTManager::irfft_batch(
     check_extent(batch_size, n_real, complex_input.size(), real_output.size(),
                  (n_real / 2) + 1, n_real);
     cuda_utils::CudaSetDeviceGuard device_guard(m_impl->m_device_id);
+    const float scale = normalize ? 1.0F / static_cast<float>(n_real) : 1.0F;
+    if (!on_chip(n_real)) {
+        m_impl->long_rows(n_real).irfft(complex_input.data(),
+                                        real_output.data(), batch_size, scale,
+                                        stream);
+        return;
+    }
     const SizeType len  = complex_length(n_real);
     const float2* table = m_impl->table(len);
     const auto* in      = reinterpret_cast<const float2*>(complex_input.data());
-    const float scale   = normalize ? 1.0F / static_cast<float>(n_real) : 1.0F;
     const auto run      = [&]<bool kPacked>() {
         dispatch_size(len, [&]<class FFT, bool kChirp>() {
             launch_rows<FFT>(kernel_irfft_rows<FFT, kChirp, kPacked>,
@@ -487,28 +506,6 @@ bool GpuFFTManager::has_prepared(SizeType n_real) const noexcept {
 
 SizeType GpuFFTManager::n_cached_plans() const noexcept {
     return m_impl->m_prepared.size();
-}
-
-SizeType GpuFFTManager::table_bytes() const noexcept {
-    SizeType bytes = 0;
-    for (const auto& [n, t] : m_impl->m_tables) {
-        bytes += t.size() * sizeof(ComplexTypeCUDA);
-    }
-    return bytes;
-}
-
-void rfft_batch_cuda(cuda::std::span<const float> real_input,
-                     cuda::std::span<ComplexTypeCUDA> complex_output,
-                     SizeType batch_size,
-                     SizeType n_real,
-                     cudaStream_t stream,
-                     int device_id) {
-    GpuFFTManager manager(device_id);
-    const cuda_utils::DrainOnUnwind drain(stream);
-    manager.rfft_batch(real_input, complex_output, batch_size, n_real, stream);
-    // The temporary table must outlive the transform.
-    cuda_utils::check_cuda_call(cudaStreamSynchronize(stream),
-                                "rfft_batch_cuda: synchronize failed");
 }
 
 void irfft_batch_cuda(cuda::std::span<const ComplexTypeCUDA> complex_input,

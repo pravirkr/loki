@@ -71,6 +71,7 @@ public:
               .wlse_active =
                   detection::is_wlse_score_mode(m_base_cfg.get_score_mode()),
               .late_archive_top_k = m_base_cfg.get_late_archive_top_k(),
+              .share_ffa_fold     = true,
           },
           m_region_planner(m_base_cfg,
                            min_pd,
@@ -157,18 +158,33 @@ public:
 
         const auto& chunk_cfgs = m_region_planner.get_chunk_cfgs();
         const SizeType nchunks = chunk_cfgs.size();
+        // Harvest thresholds follow each chunk's own threshold scheme.
+        std::vector<algorithms::PruneRFIConfig> chunk_rfi;
+        if (m_rfi_config.is_active()) {
+            for (const auto& chunk : chunk_cfgs) {
+                chunk_rfi.push_back(
+                    m_rfi_config.expand_harvest(chunk.threshold_scheme));
+            }
+        }
+        detail::EPSweepFile results(result_file, chunk_cfgs, m_base_cfg,
+                                    m_min_pd, m_poly_basis, m_ref_ducy, "cpu",
+                                    chunk_rfi);
         spdlog::debug("EPFreqSweep: starting sweep over {} chunks", nchunks);
 
-        constexpr SizeType kBatchSize = algorithms::detail::kEPBatchSize;
-        const auto& stats             = m_region_planner.get_stats();
+        const auto& stats = m_region_planner.get_stats();
 
         // One bar over the chunks; a single chunk shows its own bars instead.
         progress::ProgressTracker bar("Pruning chunks", nchunks,
                                       m_show_progress && nchunks > 1);
         for (const auto& group : algorithms::detail::ep_chunk_groups(
                  std::span<const algorithms::EPChunkConfig>(chunk_cfgs))) {
-            const SizeType chunk_idx = group.begin;
-            const SizeType range_end = group.end;
+            const SizeType chunk_idx  = group.begin;
+            const SizeType range_end  = group.end;
+            const SizeType batch_size = group.batch_size;
+            auto memory               = m_memory;
+            memory.batch_size         = batch_size;
+            memory.shared_fold_bytes =
+                stats.get_max_buffer_size() * sizeof(FoldType);
 
             // Guard against plans (e.g. stale caches) whose branch_max is
             // smaller than what the chunk's own plan needs.
@@ -189,25 +205,36 @@ public:
                 group_transient = std::max(group_transient,
                                            chunk_cfgs[i].ffa_transient_bytes);
             }
-            const auto model_thread_bytes =
-                algorithms::detail::ep_group_thread_bytes<FoldType>(m_memory,
-                                                                    group);
-            check_group_budget(group, model_thread_bytes,
-                               stats.get_max_buffer_size(),
-                               stats.get_max_coord_size(), group_transient);
+            check_group_budget(
+                group,
+                algorithms::detail::ep_workers_bytes<FoldType>(
+                    memory, group.nbins, group.max_sugg,
+                    algorithms::detail::ep_group_thread_bytes<FoldType>(memory,
+                                                                        group)),
+                stats.get_max_buffer_size(), stats.get_max_coord_size(),
+                group_transient);
 
             const SizeType effective_nbins =
                 std::is_same_v<FoldType, ComplexType>
                     ? chunk_cfgs[chunk_idx].cfg.get_nbins_f()
                     : group.nbins;
 
-            // Allocate workspaces once for this band (one per worker)
+            // Allocate workspaces once for this band (one per worker). The
+            // internal FFA buffer is idle while a chunk is pruned: it holds
+            // the folds of the first trees.
+            const SizeType tree_folds = group.max_sugg * 2 * effective_nbins;
+            const SizeType n_shared =
+                algorithms::detail::ep_n_shared_trees<FoldType>(
+                    memory, group.nbins, group.max_sugg);
             std::vector<memory::EPWorkspaceCPU<FoldType>> workspaces;
             workspaces.reserve(m_n_workers);
             for (SizeType t = 0; t < m_n_workers; ++t) {
                 workspaces.emplace_back(
-                    kBatchSize, group.branch_max, group.max_sugg, group.ncoords,
-                    m_base_cfg.get_nparams(), effective_nbins, group.nsegments);
+                    batch_size, group.branch_max, group.max_sugg, group.ncoords,
+                    m_base_cfg.get_nparams(), effective_nbins, group.nsegments,
+                    t < n_shared ? std::span(m_ffa_workspace.fold_internal)
+                                       .subspan(t * tree_folds, tree_folds)
+                                 : std::span<FoldType>{});
             }
             std::vector<memory::EPWorkspaceCPU<FoldType>*> workspace_ptrs;
             workspace_ptrs.reserve(workspaces.size());
@@ -243,7 +270,7 @@ public:
                     std::span(workspace_ptrs), m_ffa_workspace,
                     std::span(m_ffa_fold), chunk.cfg, chunk.threshold_scheme,
                     m_n_runs, m_ref_segs,
-                    /*ascend_levels=*/{}, chunk.max_sugg, kBatchSize,
+                    /*ascend_levels=*/{}, chunk.max_sugg, batch_size,
                     m_poly_basis, m_show_progress && (nchunks == 1),
                     m_rfi_config);
                 if (m_reduction) {
@@ -253,6 +280,8 @@ public:
                     chunk_ep->set_leaf_reduction(spec);
                 }
                 chunk_ep->set_seed_slices(chunk.seed_slice_edges);
+                chunk_ep->set_result_target(results.path(),
+                                            detail::EPSweepFile::group(i));
                 if (m_truth) {
                     chunk_ep->set_injection_truth(m_truth);
                 }
@@ -263,12 +292,8 @@ public:
         }
         bar.mark_as_completed();
 
-        const auto total_runtime = sweep_timer.stop();
-
-        // Batch merge all chunk HDF5 files into unified result file
-        const double accumulated_flops = detail::merge_ep_sweep_results(
-            tmp_dir, result_file, chunk_cfgs, m_base_cfg, m_min_pd,
-            m_poly_basis, m_ref_ducy, total_runtime, m_rfi_config.is_active());
+        const auto total_runtime       = sweep_timer.stop();
+        const double accumulated_flops = results.finish(total_runtime);
 
         spdlog::info(
             "EPFreqSweep complete: {} chunks processed in {:.2f} seconds "
@@ -301,12 +326,12 @@ private:
 
     /// Before allocating a group: the model total must fit the budget.
     void check_group_budget(const algorithms::detail::EPChunkGroup& group,
-                            SizeType thread_bytes,
+                            SizeType workers_bytes,
                             SizeType buffer_size,
                             SizeType coord_size,
                             SizeType ffa_transient_bytes) const {
         const double total_gb = algorithms::detail::ep_total_gb(
-            m_memory.n_workers, thread_bytes,
+            workers_bytes,
             algorithms::detail::ep_fixed_bytes<FoldType>(
                 m_memory, buffer_size, coord_size, ffa_transient_bytes));
         detail::check_ep_group_budget(
@@ -323,7 +348,7 @@ private:
         const auto model = static_cast<double>(
             algorithms::detail::ep_workspace_bytes<FoldType>(
                 m_memory.nparams, group.nbins, group.nsegments, group.ncoords,
-                group.max_sugg, group.branch_max, m_memory.batch_size));
+                group.max_sugg, group.branch_max, group.batch_size));
         const double actual =
             static_cast<double>(ws.get_memory_usage_gib()) * utils::kBytesPerGB;
         detail::check_ep_workspace_vs_model(group, actual, model);

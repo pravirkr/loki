@@ -665,6 +665,19 @@ void snr_boxcar_3d(DeviceSpan<const float> folds,
 #endif
 }
 
+namespace {
+/// The score modes of snr_boxcar_3d_max.
+void check_score_mode(ScoreMode score_mode, float double_c2) {
+    if (is_wlse_score_mode(score_mode)) {
+        throw std::invalid_argument(
+            "snr_boxcar_3d_max: WLSE score modes require stage-indexed "
+            "EP/DTS pruning and are not supported for single-stage scoring");
+    }
+    error_check::check(utils::is_finite(double_c2) && double_c2 >= 0.0F,
+                       "snr_boxcar_3d_max: double_c2 must be finite and >= 0");
+}
+} // namespace
+
 void snr_boxcar_3d_max(std::span<const float> folds,
                        std::span<const SizeType> widths,
                        std::span<float> scores,
@@ -695,13 +708,7 @@ void snr_boxcar_3d_max(std::span<const float> folds,
                        ScoreMode score_mode,
                        float double_c2,
                        Exec exec) {
-    if (is_wlse_score_mode(score_mode)) {
-        throw std::invalid_argument(
-            "snr_boxcar_3d_max: WLSE score modes require stage-indexed "
-            "EP/DTS pruning and are not supported for single-stage scoring");
-    }
-    error_check::check(utils::is_finite(double_c2) && double_c2 >= 0.0F,
-                       "snr_boxcar_3d_max: double_c2 must be finite and >= 0");
+    check_score_mode(score_mode, double_c2);
     checked_widths(widths, nbins);
     if (exec.backend == Backend::kCPU) {
         detail::snr_boxcar_3d_max_cpu(folds, widths, scores, nprofiles, nbins,
@@ -724,11 +731,24 @@ void snr_boxcar_3d_max(DeviceSpan<const float> folds,
                        SizeType nprofiles,
                        SizeType nbins,
                        Stream stream) {
+    snr_boxcar_3d_max(folds, widths, scores, nprofiles, nbins,
+                      ScoreMode::kBoxcarGlrt, /*double_c2=*/0.0F, stream);
+}
+
+void snr_boxcar_3d_max(DeviceSpan<const float> folds,
+                       DeviceSpan<const uint32_t> widths,
+                       DeviceSpan<float> scores,
+                       SizeType nprofiles,
+                       SizeType nbins,
+                       ScoreMode score_mode,
+                       float double_c2,
+                       Stream stream) {
+    check_score_mode(score_mode, double_c2);
     const Device device = loki::detail::common_device(
         {folds.device, widths.device, scores.device}, "snr_boxcar_3d_max");
 #ifdef LOKI_ENABLE_GPU
     detail::snr_boxcar_3d_max_gpu(folds, widths, scores, nprofiles, nbins,
-                                  stream, device.id);
+                                  stream, device.id, score_mode, double_c2);
 #else
     (void)nprofiles;
     (void)nbins;

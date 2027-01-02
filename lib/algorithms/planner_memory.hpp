@@ -12,6 +12,7 @@
 #include <functional>
 #include <numeric>
 #include <type_traits>
+#include <vector>
 
 #include "loki/common/coord.hpp"
 #include "loki/common/plans.hpp"
@@ -41,7 +42,23 @@ effective_memory_limit_gb(double max_process_memory_gb) noexcept {
     return max_process_memory_gb - kUnmodelledReserveGB;
 }
 
-/// Boxcar widths the fused GPU final-level scorers handle per launch.
+/**
+ * @brief Entries per frequency (up to @p f_max) of the bin table of the GPU
+ * time-domain brute fold: the first sample of every phase bin over the turns
+ * of a segment, with a partial turn at each end and one more that the last
+ * sample may round up to.
+ */
+[[nodiscard]] constexpr SizeType gpu_brute_row_len(SizeType segment_len,
+                                                   SizeType nbins,
+                                                   double tsamp,
+                                                   double f_max) noexcept {
+    const auto turns =
+        static_cast<SizeType>(static_cast<double>(segment_len) * tsamp * f_max);
+    return ((turns + 3) * nbins) + 1;
+}
+
+/// Boxcar widths the fused GPU final-level scorers handle per launch. A chunk
+/// with more takes several; only the double boxcar needs all in one.
 inline constexpr SizeType kGpuFusedMaxWidths = 64;
 
 /**
@@ -56,23 +73,16 @@ inline constexpr SizeType kGpuScoreScratchCap = SizeType{1} << 24U;
 
 /**
  * @brief Whether the GPU sweep scores this chunk with the fused final level
- * (the final fold is never stored). Time-domain folds take any nbins;
- * Fourier folds need nbins in [2, 1024] (on-chip inverse FFT: a direct
- * C2R for powers of two from 32, Bluestein otherwise).
+ * (the final fold is never stored): at any nbins, and with any number of
+ * widths but for the double boxcar.
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] bool
 gpu_fused_score_applies(const plans::FFAPlan<FoldType>& plan) {
     const auto& cfg = plan.get_config();
-    if (plan.get_n_levels() < 2 || plan.get_nsegments().back() != 1 ||
-        cfg.get_n_scoring_widths() > kGpuFusedMaxWidths) {
-        return false;
-    }
-    if constexpr (std::is_same_v<FoldType, ComplexType>) {
-        const SizeType nbins = cfg.get_nbins();
-        return nbins >= 2 && nbins <= 1024;
-    }
-    return true;
+    return plan.get_n_levels() >= 2 && plan.get_nsegments().back() == 1 &&
+           (cfg.get_score_mode() != detection::ScoreMode::kDoubleBoxcarGlrt ||
+            cfg.get_n_scoring_widths() <= kGpuFusedMaxWidths);
 }
 
 /**
@@ -86,6 +96,37 @@ template <SupportedFoldType FoldType>
         return 0;
     }
     return plan.get_n_levels() >= 3 ? 2 : 1;
+}
+
+/**
+ * @brief Whether the sweep of this chunk merges four segments at once below
+ * the two levels it scores (both backends and domains): accel searches. Every
+ * other level then has no grid of its own, so trials are rounded less often
+ * and less is stored. Other searches, and the folds of FFA::execute, merge
+ * every level on its own.
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] bool sweep_merges_four(const plans::FFAPlan<FoldType>& plan) {
+    return plan.get_n_params() == 2 && plan.get_n_levels() >= 3 &&
+           gpu_fused_score_applies(plan);
+}
+
+/**
+ * @brief The levels the sweep of a chunk goes through, from the last one down
+ * to 0 (see sweep_merges_four).
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] std::vector<SizeType>
+sweep_levels(const plans::FFAPlan<FoldType>& plan) {
+    const SizeType last = plan.get_n_levels() - 1;
+    const bool four     = sweep_merges_four(plan);
+    std::vector<SizeType> levels{last};
+    while (levels.back() > 0) {
+        const SizeType level = levels.back();
+        levels.push_back(level -
+                         (four && level + 2 <= last && level >= 2 ? 2 : 1));
+    }
+    return levels;
 }
 
 /**
@@ -114,11 +155,22 @@ gpu_sweep_buffer_size(const plans::FFAPlan<FoldType>& plan) {
 /**
  * @brief Coordinates the GPU sweep stores for a chunk: accel searches whose
  * final level the fused scorer takes resolve that level on the fly, so it
- * is not stored.
+ * is not stored. Merges of four segments have twice as many parents per
+ * coordinate, and only those of one merge are stored at a time.
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] SizeType
 gpu_sweep_coord_size(const plans::FFAPlan<FoldType>& plan) {
+    if (sweep_merges_four(plan)) {
+        const auto ncoords = plan.get_ncoords();
+        SizeType size      = 1;
+        for (const SizeType level : sweep_levels(plan)) {
+            if (level > 0 && level + 2 < plan.get_n_levels()) {
+                size = std::max(size, 2 * SizeType{ncoords[level]});
+            }
+        }
+        return size;
+    }
     if (plan.get_n_params() == 2 && gpu_fused_score_depth(plan) > 0) {
         return plan.get_coord_size() - plan.get_ncoords().back();
     }
@@ -216,6 +268,35 @@ cpu_scored_coord_size(const plans::FFAPlan<FoldType>& plan) {
 }
 
 /**
+ * @brief Most rows of level L-1 that a batch of final rows of a CPU sweep
+ * reads: as many accel trials as the batch spans, on the coarser grid.
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] SizeType
+cpu_sweep_parent_rows(const plans::FFAPlan<FoldType>& plan) {
+    const auto& counts  = plan.get_param_counts();
+    const SizeType rows = counts.back()[0];
+    const SizeType prev = counts[counts.size() - 2][0];
+    return std::min(prev, (cpu_final_coord_batch_rows(plan) * prev / rows) + 2);
+}
+
+/**
+ * @brief Coordinates (elements) a CPU sweep needs. Accel searches that merge
+ * four segments at once resolve both levels they score a batch at a time and
+ * store no others.
+ */
+template <SupportedFoldType FoldType>
+[[nodiscard]] SizeType
+cpu_sweep_coord_size(const plans::FFAPlan<FoldType>& plan) {
+    if (!sweep_merges_four(plan)) {
+        return cpu_scored_coord_size(plan);
+    }
+    const auto& counts = plan.get_param_counts();
+    return (cpu_final_coord_batch_rows(plan) * counts.back()[1]) +
+           (cpu_sweep_parent_rows(plan) * counts[counts.size() - 2][1]);
+}
+
+/**
  * @brief Bytes of the phase-step table of the CPU complex (Fourier) merges.
  *
  * A complex merge rotates a profile by d = exp(-2 pi i shift / nbins). The
@@ -285,11 +366,11 @@ inline constexpr SizeType kCpuFuseMaxLevels = 6;
 
 /**
  * @brief Merge levels a time-domain frequency-only FFA fuses into the brute
- * fold on its plain (non-cone) path (BruteFold::execute_fused_freq): the
- * most, up to kCpuFuseMaxLevels, that keep a tile of 2^k segments per
- * thread and each of whose two scratch tiles fits kCpuFuseScratchBytes. 0
- * for other plans. The engine uses it (unless LOKI_FUSE_LEVELS overrides)
- * and the planner counts its prefix sums.
+ * fold where its base segments are too long for the scratch of a cone band
+ * (core::brute_fold_ffa_fused_freq): the most, up to kCpuFuseMaxLevels, that
+ * keep a tile of 2^k segments per thread and each of whose two scratch tiles
+ * fits kCpuFuseScratchBytes. 0 for other plans. The engine uses it (unless
+ * LOKI_FUSE_LEVELS overrides) and the planner counts its prefix sums.
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] SizeType cpu_fuse_levels(const plans::FFAPlan<FoldType>& plan) {
@@ -417,7 +498,8 @@ cpu_hit_buffer_bytes(const plans::FFAPlan<FoldType>& plan) {
  * and the lane FFT of a thread live for the whole execution and are added.
  * Every term mirrors an allocation in `lib/cpu/kernels_cpu.cpp`,
  * `lib/cpu/ffa_cpu.cpp`, `lib/cpu/boxcar_kernels.hpp` or
- * `lib/cpu/lane_fft_cpu.cpp`; change them together.
+ * `lib/cpu/lane_fft_cpu.cpp`; change them together. Left to the reserve: the
+ * tables of the parent bound (about 1 MB at 1024 bins).
  */
 template <SupportedFoldType FoldType>
 [[nodiscard]] SizeType
@@ -454,8 +536,8 @@ cpu_ffa_thread_scratch_bytes(const plans::FFAPlan<FoldType>& plan) {
         const SizeType budget = cpu_cone_scratch_budget_bytes();
         merge = std::max(merge, (kFourier && !lossy) ? budget : 2 * budget);
         if (!kFourier) {
-            // Fused brute fold of the plain path (execute_unified): two
-            // tiles and the prefix sums of up to four segments.
+            // Fused brute fold below the bands (cpu_fuse_levels): two tiles
+            // and the prefix sums of up to four segments.
             const SizeType nseg =
                 std::min(SizeType{4}, SizeType{1} << cpu_fuse_levels(plan));
             merge = std::max(merge, (2 * kCpuFuseScratchBytes) +

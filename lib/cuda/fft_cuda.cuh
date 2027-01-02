@@ -23,38 +23,22 @@
 
 namespace loki::math {
 
-/// Longest real transform the GPU supports. Each row is transformed on
-/// chip by one block: a power-of-two length directly, any other length by
-/// Bluestein's algorithm through a power-of-two transform of at most 4096
-/// points, which fits the 48 KiB of shared memory of every architecture.
-inline constexpr SizeType kGpuFFTMaxN = 2048;
-
-/// True if the GPU transforms support length @p n_real (2..kGpuFFTMaxN).
-[[nodiscard]] constexpr bool gpu_fft_supported(SizeType n_real) noexcept {
-    return n_real >= 2 && n_real <= kGpuFFTMaxN;
-}
-
-/// Rejects a Fourier-domain GPU search whose @p nbins the GPU FFTs cannot
-/// transform, naming the caller @p what.
-inline void check_gpu_fourier_nbins(SizeType nbins, std::string_view what) {
-    if (!gpu_fft_supported(nbins)) {
-        throw std::invalid_argument(fmt::format(
-            "{}: Fourier-domain folds on the GPU support nbins in [2, {}] "
-            "(got {}); lower nbins_max, use time-domain folds or the CPU "
-            "backend",
-            what, kGpuFFTMaxN, nbins));
-    }
-}
+/// Longest complex transform that one block does on chip: a power-of-two
+/// length directly, any other length by Bluestein's algorithm through a
+/// power-of-two transform of at most 4096 points, which fits the 48 KiB of
+/// shared memory of every architecture. An even real row is half as long.
+/// Longer rows go through cuFFT (RowsRealFFT).
+inline constexpr SizeType kGpuFFTMaxChipN = 2048;
 
 /**
  * @brief Batched 1D R2C and C2R transforms of rows of length n_real.
  *
  * Every row is transformed by its own block-level FFT, so a row's output
  * does not depend on the batch size or on the other rows. Transforms are
- * out of place and leave their input unchanged. There are no plans: the
- * only state is a Bluestein table per length that needs one (bound to the
- * device passed to the constructor), built by prepare_plans or on first
- * use.
+ * out of place and leave their input unchanged. Any length from 2 on. The
+ * only state is a Bluestein table per length that needs one, or the cuFFT
+ * plans of a length too long for a block (bound to the device passed to the
+ * constructor), built by prepare_plans or on first use.
  *
  * Transforms are ordered on the @p stream they are given; one manager may
  * be used from several streams.
@@ -70,7 +54,7 @@ public:
     GpuFFTManager& operator=(const GpuFFTManager&) = delete;
 
     /// Builds the tables of each length in @p n_reals (synchronous).
-    /// @throws std::invalid_argument for an unsupported length.
+    /// @throws std::invalid_argument for a length below 2.
     void prepare_plans(std::span<const SizeType> n_reals);
 
     /// Batched real-to-complex FFT: [batch][n_real] -> [batch][n_real/2+1].
@@ -97,21 +81,11 @@ public:
     [[nodiscard]] bool has_prepared(SizeType n_real) const noexcept;
     /// Number of prepared lengths.
     [[nodiscard]] SizeType n_cached_plans() const noexcept;
-    /// Device bytes of the cached tables.
-    [[nodiscard]] SizeType table_bytes() const noexcept;
 
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
-
-/// Batched R2C through a temporary GpuFFTManager on @p device_id.
-void rfft_batch_cuda(cuda::std::span<const float> real_input,
-                     cuda::std::span<ComplexTypeCUDA> complex_output,
-                     SizeType batch_size,
-                     SizeType n_real,
-                     cudaStream_t stream = nullptr,
-                     int device_id       = 0);
 
 /// Batched C2R (normalized by 1/n_real) through a temporary GpuFFTManager.
 void irfft_batch_cuda(cuda::std::span<const ComplexTypeCUDA> complex_input,

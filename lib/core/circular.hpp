@@ -7,10 +7,8 @@
 #include <tuple>
 #include <vector>
 
-#include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 
-#include "lib/core/branching.hpp"
 #include "lib/utils/workspace_impl.hpp"
 
 namespace loki::core {
@@ -131,22 +129,5 @@ void circ_taylor_transform_batch(
     bool use_conservative_tile,
     double propagator_significance,
     std::array<SizeType, 2>* basis_counts = nullptr);
-
-// mean is the weighted average of the d4..d1 products (including the
-// snap-occupancy factor). max_children is the largest child count of any
-// parent: every width, crackle included, is carried as the kernels refine
-// it, and each level's d4..d1 product is multiplied by the crackle split that
-// hole expansion can apply to every child. With the conservative tile the
-// carried crackle width also widens the others, and so the mean.
-plans::BranchingForecast
-generate_bp_circ_taylor(std::span<const std::vector<double>> param_arr,
-                        std::span<const double> dparams,
-                        double tseg_ffa,
-                        SizeType nsegments,
-                        SizeType nbins,
-                        double eta,
-                        SizeType ref_seg,
-                        bool use_conservative_tile       = false,
-                        const BranchingStageFn& on_stage = {});
 
 } // namespace loki::core

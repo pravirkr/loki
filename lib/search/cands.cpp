@@ -30,7 +30,6 @@
 #include <highfive/H5PropertyList.hpp>
 #include <highfive/highfive.hpp>
 #include <highfive/span.hpp>
-#include <omp.h>
 
 #include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/types.hpp"
@@ -147,61 +146,44 @@ HighFive::CompoundType create_compound_prune_timer_stats() {
 
 } // namespace
 
-// --- FFATimerStats ---
-FFATimerStats::FFATimerStats() {
-    for (const auto& name : kTimerNames) {
+// --- NamedTimers ---
+NamedTimers::NamedTimers(std::initializer_list<const char*> names) {
+    for (const auto* name : names) {
         m_timers[name] = 0.0F;
     }
 }
-float& FFATimerStats::operator[](const std::string& key) {
-    return m_timers[key];
-}
-const float& FFATimerStats::operator[](const std::string& key) const {
-    return m_timers.at(key);
-}
-const float& FFATimerStats::at(const std::string& key) const {
-    return m_timers.at(key);
-}
-float& FFATimerStats::at(const std::string& key) { return m_timers.at(key); }
-bool FFATimerStats::contains(const std::string& key) const {
-    return m_timers.contains(key);
-}
-auto FFATimerStats::begin() const { return m_timers.begin(); }
-auto FFATimerStats::end() const { return m_timers.end(); }
-auto FFATimerStats::begin() { return m_timers.begin(); }
-auto FFATimerStats::end() { return m_timers.end(); }
-float FFATimerStats::total() const {
+float NamedTimers::total() const {
     return std::accumulate(
         m_timers.begin(), m_timers.end(), 0.0F,
         [](float sum, const auto& pair) { return sum + pair.second; });
 }
-void FFATimerStats::reset() {
+void NamedTimers::reset() {
     for (auto& [name, time] : m_timers) {
         time = 0.0F;
     }
 }
-FFATimerStats& FFATimerStats::operator+=(const FFATimerStats& other) {
+NamedTimers& NamedTimers::operator+=(const NamedTimers& other) {
     for (const auto& [name, time] : other.m_timers) {
         m_timers[name] += time;
     }
     return *this;
 }
-
-std::string FFATimerStats::get_concise_timer_summary() const {
+std::vector<std::pair<std::string, float>> NamedTimers::sorted() const {
+    std::vector<std::pair<std::string, float>> times(m_timers.begin(),
+                                                     m_timers.end());
+    std::ranges::sort(times, [](const auto& a, const auto& b) {
+        return a.second > b.second;
+    });
+    return times;
+}
+std::string NamedTimers::get_concise_timer_summary() const {
     const float total_time = total();
     if (total_time == 0.0F) {
         return "Total: 0.0s";
     }
-
-    // Copy timers to a vector to sort them by time
-    std::vector<std::pair<std::string, float>> sorted_times(begin(), end());
-    std::ranges::sort(sorted_times, [](const auto& a, const auto& b) {
-        return a.second > b.second;
-    });
-
     std::string breakdown;
     int count = 0;
-    for (const auto& [name, time] : sorted_times) {
+    for (const auto& [name, time] : sorted()) {
         if (time > 0 && count < 4) {
             if (!breakdown.empty()) {
                 breakdown += " | ";
@@ -221,40 +203,15 @@ void FFAStatsCollection::update_stats(const FFATimerStats& timers,
     m_accumulated_flops += flops;
 }
 std::string FFAStatsCollection::get_concise_timer_summary() const {
-    const float total_time = m_accumulated_timers.total();
-    if (total_time == 0.0F) {
-        return "Total: 0.0s";
-    }
-
-    // Copy timers to a vector to sort them by time
-    std::vector<std::pair<std::string, float>> sorted_times(
-        m_accumulated_timers.begin(), m_accumulated_timers.end());
-    std::ranges::sort(sorted_times, [](const auto& a, const auto& b) {
-        return a.second > b.second;
-    });
-
-    std::string breakdown;
-    int count = 0;
-    for (const auto& [name, time] : sorted_times) {
-        if (time > 0 && count < 4) {
-            if (!breakdown.empty()) {
-                breakdown += " | ";
-            }
-            breakdown +=
-                fmt::format("{}: {:.0f}%", name, (time / total_time) * 100.0F);
-            count++;
-        }
-    }
-    return fmt::format("Total: {:.1f}s ({})", total_time, breakdown);
+    return m_accumulated_timers.get_concise_timer_summary();
 }
 
 std::vector<FFATimerStatsPacked> FFAStatsCollection::get_packed_data() const {
     std::vector<FFATimerStatsPacked> packed_timers;
     if (m_accumulated_timers.total() > 0.0F) {
-        packed_timers.emplace_back(m_accumulated_timers.at("brutefold"),
-                                   m_accumulated_timers.at("ffa"),
-                                   m_accumulated_timers.at("score"),
-                                   m_accumulated_timers.at("io"));
+        packed_timers.emplace_back(
+            m_accumulated_timers["brutefold"], m_accumulated_timers["ffa"],
+            m_accumulated_timers["score"], m_accumulated_timers["io"]);
     }
     return packed_timers;
 }
@@ -278,13 +235,6 @@ double PruneStats::branch_frac() const noexcept {
     }
     return round_dp(
         static_cast<double>(n_leaves) / static_cast<double>(n_branches), 2);
-}
-double PruneStats::phys_frac() const noexcept {
-    if (n_leaves == 0) {
-        return 0.0;
-    }
-    return round_dp(
-        static_cast<double>(n_leaves_phy) / static_cast<double>(n_leaves), 2);
 }
 double PruneStats::surv_frac() const noexcept {
     if (n_leaves_phy == 0) {
@@ -311,46 +261,6 @@ std::string PruneStats::get_summary() const {
     }
     summary += '\n';
     return summary;
-}
-
-// --- PruneTimerStats ---
-PruneTimerStats::PruneTimerStats() {
-    for (const auto& name : kTimerNames) {
-        m_timers[name] = 0.0F;
-    }
-}
-float& PruneTimerStats::operator[](const std::string& key) {
-    return m_timers[key];
-}
-const float& PruneTimerStats::operator[](const std::string& key) const {
-    return m_timers.at(key);
-}
-float& PruneTimerStats::at(const std::string& key) { return m_timers.at(key); }
-const float& PruneTimerStats::at(const std::string& key) const {
-    return m_timers.at(key);
-}
-bool PruneTimerStats::contains(const std::string& key) const {
-    return m_timers.contains(key);
-}
-auto PruneTimerStats::begin() const { return m_timers.begin(); }
-auto PruneTimerStats::end() const { return m_timers.end(); }
-auto PruneTimerStats::begin() { return m_timers.begin(); }
-auto PruneTimerStats::end() { return m_timers.end(); }
-float PruneTimerStats::total() const {
-    return std::accumulate(
-        m_timers.begin(), m_timers.end(), 0.0F,
-        [](float sum, const auto& pair) { return sum + pair.second; });
-}
-void PruneTimerStats::reset() {
-    for (auto& [name, time] : m_timers) {
-        time = 0.0F;
-    }
-}
-PruneTimerStats& PruneTimerStats::operator+=(const PruneTimerStats& other) {
-    for (const auto& [name, time] : other.m_timers) {
-        m_timers[name] += time;
-    }
-    return *this;
 }
 
 // --- PruneStatsCollection ---
@@ -502,56 +412,24 @@ std::string PruneStatsCollection::get_timer_summary() const {
     }
     std::string summary =
         fmt::format("Timing breakdown: {:.2f}s\n", total_time);
-    std::vector<std::pair<std::string, float>> sorted_timers(
-        m_accumulated_timers.begin(), m_accumulated_timers.end());
-    std::ranges::sort(sorted_timers, [](const auto& a, const auto& b) {
-        return a.second > b.second;
-    });
-    for (const auto& [name, time] : sorted_timers) {
+    for (const auto& [name, time] : m_accumulated_timers.sorted()) {
         const auto percent = (time / total_time) * 100.0F;
         summary += fmt::format("  {:10s}: {:6.1f}%\n", name, percent);
     }
     return summary;
 }
 std::string PruneStatsCollection::get_concise_timer_summary() const {
-    const float total_time = m_accumulated_timers.total();
-    if (total_time == 0.0F) {
-        return "Total: 0.0s";
-    }
-
-    // Copy timers to a vector to sort them by time
-    std::vector<std::pair<std::string, float>> sorted_times(
-        m_accumulated_timers.begin(), m_accumulated_timers.end());
-    std::ranges::sort(sorted_times, [](const auto& a, const auto& b) {
-        return a.second > b.second;
-    });
-
-    std::string breakdown;
-    int count = 0;
-    for (const auto& [name, time] : sorted_times) {
-        if (time > 0 && count < 4) {
-            if (!breakdown.empty()) {
-                breakdown += " | ";
-            }
-            breakdown +=
-                fmt::format("{}: {:.0f}%", name, (time / total_time) * 100.0F);
-            count++;
-        }
-    }
-    return fmt::format("Total: {:.1f}s ({})", total_time, breakdown);
+    return m_accumulated_timers.get_concise_timer_summary();
 }
 std::pair<std::vector<PruneStats>, std::vector<PruneTimerStatsPacked>>
 PruneStatsCollection::get_packed_data() const {
     std::vector<PruneTimerStatsPacked> packed_timers;
     if (m_accumulated_timers.total() > 0.0F) {
-        packed_timers.emplace_back(m_accumulated_timers.at("branch"),
-                                   m_accumulated_timers.at("validate"),
-                                   m_accumulated_timers.at("resolve"),
-                                   m_accumulated_timers.at("shift_add"),
-                                   m_accumulated_timers.at("score"),
-                                   m_accumulated_timers.at("transform"),
-                                   m_accumulated_timers.at("batch_add"),
-                                   m_accumulated_timers.at("rfi"));
+        packed_timers.emplace_back(
+            m_accumulated_timers["branch"], m_accumulated_timers["validate"],
+            m_accumulated_timers["resolve"], m_accumulated_timers["shift_add"],
+            m_accumulated_timers["score"], m_accumulated_timers["transform"],
+            m_accumulated_timers["batch_add"], m_accumulated_timers["rfi"]);
     }
     return {m_stats_list, packed_timers};
 }
@@ -951,6 +829,15 @@ void FFAResultWriter::finalize() {
     m_finalized = true;
 }
 
+void FFAResultWriter::write_cell_cap(const CandidateOptions& options,
+                                     std::uint64_t dropped) {
+    const std::scoped_lock lock(m_hdf5_mutex);
+    h5_file().createAttribute("n_cell_dropped", dropped);
+    h5_file().createAttribute("reduced_max_per_cell", options.max_per_cell);
+    h5_file().createAttribute("reduced_cell_bins", options.cell_bins);
+    h5_file().createAttribute("reduced_cell_log_width", options.cell_log_width);
+}
+
 void FFAResultWriter::write_ffa_stats(const FFAStatsCollection& ffa_stats,
                                       float total_runtime) {
     const std::scoped_lock lock(m_hdf5_mutex);
@@ -1022,6 +909,7 @@ void PruneResultWriter::write_metadata(
     // RFI-control configuration
     auto rfi = file.createGroup("rfi_config");
     write_rfi_config(rfi, rfi_config);
+    file.flush(); // closing the file does not report a failed write
 }
 
 template <SupportedFoldType FoldType>
@@ -1096,6 +984,7 @@ void PruneResultWriter::write_run_harvest(
                                HighFive::create_datatype<FoldType>());
         }
     }
+    file.flush();
 }
 
 template void PruneResultWriter::write_run_harvest<float>(
@@ -1107,6 +996,7 @@ void PruneResultWriter::write_runtime(float runtime) {
     const std::scoped_lock lock(m_hdf5_mutex);
     HighFive::File file = open_file();
     file.createAttribute("final_runtime", runtime);
+    file.flush();
 }
 
 void PruneResultWriter::write_run_results(
@@ -1436,6 +1326,7 @@ void PruneResultWriter::write_run_group(
         run_group.createAttribute("reduced_snr_min", reduction->snr_min);
         run_group.createAttribute("reduced_at", std::string("search"));
     }
+    file.flush();
 }
 
 HighFive::File PruneResultWriter::open_file() const {
@@ -1557,75 +1448,6 @@ void merge_prune_result_files(const std::filesystem::path& results_dir,
     }
 }
 
-// TimerStats class implementation
-TimerStats::TimerStats(SizeType num_threads) : m_thread_timers(num_threads) {}
-
-TimerStats::TimerMap& TimerStats::get_thread_local() {
-    const int tid = omp_get_thread_num();
-    return m_thread_timers[static_cast<SizeType>(tid)];
-}
-
-TimerStats::TimerMap TimerStats::aggregate() const {
-    TimerMap result;
-    for (const auto& thread_map : m_thread_timers) {
-        for (const auto& [name, time] : thread_map) {
-            result[name] += time;
-        }
-    }
-    return result;
-}
-
-void TimerStats::reset() {
-    for (auto& thread_map : m_thread_timers) {
-        thread_map.clear();
-    }
-}
-
-void TimerStats::merge(const TimerStats& other) {
-    const auto other_agg = other.aggregate();
-    for (const auto& [name, time] : other_agg) {
-        // Accumulate into first thread's map
-        m_thread_timers[0][name] += time;
-    }
-}
-
-std::string TimerStats::summary(float total_time) const {
-    const auto agg = aggregate();
-
-    if (agg.empty()) {
-        return "No timing data collected.";
-    }
-    const auto n_threads = m_thread_timers.size();
-
-    // Compute total from aggregated timers if not provided
-    if (total_time <= 0.0) {
-        total_time = std::accumulate(
-            agg.begin(), agg.end(), 0.0F,
-            [](float sum, const auto& p) { return sum + p.second; });
-    }
-
-    // Sort by time (descending)
-    std::vector<std::pair<std::string, float>> sorted_times(agg.begin(),
-                                                            agg.end());
-    std::ranges::sort(sorted_times, [](const auto& a, const auto& b) {
-        return a.second > b.second;
-    });
-
-    std::string breakdown;
-    int count = 0;
-    for (const auto& [name, time] : sorted_times) {
-        if (time > 0 && count < 4) {
-            if (!breakdown.empty()) {
-                breakdown += " | ";
-            }
-            breakdown += fmt::format(
-                "{}: {:.0f}%", name,
-                (time / (total_time * static_cast<float>(n_threads))) * 100.0F);
-            count++;
-        }
-    }
-    return fmt::format("Total: {:.1f}s ({})", total_time, breakdown);
-}
 } // namespace loki::search
 
 HIGHFIVE_REGISTER_TYPE(loki::search::FFATimerStatsPacked,

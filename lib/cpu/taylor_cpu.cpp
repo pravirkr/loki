@@ -1,20 +1,13 @@
 #include "lib/core/taylor.hpp"
 
-#include <algorithm>
 #include <cmath>
-#include <cstring>
-#include <numeric>
 #include <span>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
-#include <vector>
 
 #include "loki/common/types.hpp"
 
-#include "lib/core/branching.hpp"
-#include "lib/core/cartesian.hpp"
-#include "lib/core/transforms.hpp"
+#include "lib/cpu/branch_leaves.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/psr_utils.hpp"
 #include "lib/detail/utils.hpp"
@@ -23,489 +16,6 @@
 namespace loki::core {
 
 namespace {
-
-SizeType poly_taylor_branch_accel_batch(std::span<const double> leaves_tree,
-                                        std::span<double> leaves_branch,
-                                        std::span<SizeType> leaves_origins,
-                                        std::pair<double, double> coord_cur,
-                                        SizeType nbins,
-                                        double eta,
-                                        SizeType branch_max,
-                                        SizeType n_leaves,
-                                        memory::BranchingWorkspace& branch_ws) {
-    constexpr SizeType kParams       = 2;
-    constexpr SizeType kParamStride  = 2;
-    constexpr SizeType kLeavesStride = (kParams + 2) * kParamStride;
-
-    error_check::check_equal(leaves_tree.size(), n_leaves * kLeavesStride,
-                             "leaves_tree size mismatch");
-    error_check::check_greater_equal(leaves_branch.size(),
-                                     n_leaves * branch_max * kLeavesStride,
-                                     "leaves_branch size mismatch");
-    error_check::check_greater_equal(leaves_origins.size(),
-                                     n_leaves * branch_max,
-                                     "leaves_origins size mismatch");
-    const auto [_, dt]   = coord_cur; // t_obs_minus_t_ref
-    const double dt2     = dt * dt;
-    const double inv_dt  = 1.0 / dt;
-    const double inv_dt2 = inv_dt * inv_dt;
-    const auto nbins_d   = static_cast<double>(nbins);
-    const double dphi    = eta / nbins_d;
-
-    // Use leaves_branch memory as workspace.
-    const SizeType workspace_size      = leaves_branch.size();
-    const SizeType single_batch_params = n_leaves * kParams;
-
-    // Get spans from workspace
-    std::span<double> const dparam_new =
-        leaves_branch.subspan(0, single_batch_params);
-    error_check::check_less_equal(single_batch_params, workspace_size,
-                                  "workspace size mismatch");
-
-    const double* __restrict__ leaves_tree_ptr = leaves_tree.data();
-    SizeType* __restrict__ leaves_origins_ptr  = leaves_origins.data();
-    double* __restrict__ leaves_branch_ptr     = leaves_branch.data();
-    double* __restrict__ scratch_params   = branch_ws.scratch_params.data();
-    double* __restrict__ scratch_dparams  = branch_ws.scratch_dparams.data();
-    SizeType* __restrict__ scratch_counts = branch_ws.scratch_counts.data();
-    double* __restrict__ shift_bins_ptr   = branch_ws.scratch_shifts.data();
-    double* __restrict__ dparam_new_ptr   = dparam_new.data();
-
-    // Step + Shift
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo = i * kLeavesStride;
-        const SizeType fb = i * kParams;
-
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 3];
-        const auto f0         = leaves_tree_ptr[lo + 6];
-
-        // Compute steps
-        const auto dfactor    = utils::kCval / f0;
-        const auto d2_sig_new = dphi * dfactor * 4.0 * inv_dt2;
-        const auto d1_sig_new = dphi * dfactor * 1.0 * inv_dt;
-
-        // Compute new dparams with limited range
-        dparam_new_ptr[fb + 0] = d2_sig_new;
-        dparam_new_ptr[fb + 1] = d1_sig_new;
-
-        // Compute shift bins
-        shift_bins_ptr[fb + 0] =
-            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
-        shift_bins_ptr[fb + 1] =
-            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
-    }
-
-    // Early Exit: Check if any leaf needs branching
-    bool any_branching = false;
-    for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
-            any_branching = true;
-            break;
-        }
-    }
-    // Fast path: no branching at all
-    if (!any_branching) {
-        std::memcpy(leaves_branch_ptr, leaves_tree_ptr,
-                    n_leaves * kLeavesStride * sizeof(double));
-        for (SizeType i = 0; i < n_leaves; ++i) {
-            leaves_origins_ptr[i] = i;
-        }
-        return n_leaves;
-    }
-
-    // Branching
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const auto lo         = i * kLeavesStride;
-        const auto fb         = i * kParams;
-        const auto d2_cur     = leaves_tree_ptr[lo + 0];
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d1_cur     = leaves_tree_ptr[lo + 2];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 3];
-
-        // Branch d2-d1 parameters
-        psr_utils::branch_one_param_padded(
-            0, d2_cur, d2_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            1, d1_cur, d1_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-    }
-
-    // Fill leaves_origins
-    SizeType out_leaves = 0;
-    const SizeType capacity =
-        std::min(leaves_branch.size() / kLeavesStride, leaves_origins.size());
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo            = i * kLeavesStride;
-        const SizeType fb            = i * kParams;
-        const SizeType n_d2_branches = scratch_counts[fb + 0];
-        const SizeType n_d1_branches = scratch_counts[fb + 1];
-        const SizeType d2_offset     = (fb + 0) * branch_max;
-        const SizeType d1_offset     = (fb + 1) * branch_max;
-        error_check::check_branch_product_fits(
-            out_leaves, n_d2_branches * n_d1_branches, capacity);
-
-        for (SizeType a = 0; a < n_d2_branches; ++a) {
-            for (SizeType b = 0; b < n_d1_branches; ++b) {
-                const SizeType bo         = out_leaves * kLeavesStride;
-                leaves_branch_ptr[bo + 0] = scratch_params[d2_offset + a];
-                leaves_branch_ptr[bo + 1] = scratch_dparams[fb + 0];
-                leaves_branch_ptr[bo + 2] = scratch_params[d1_offset + b];
-                leaves_branch_ptr[bo + 3] = scratch_dparams[fb + 1];
-                // Fill d0 and f0 directly from leaves_tree
-                std::memcpy(leaves_branch_ptr + bo + 4,
-                            leaves_tree_ptr + lo + 4, 4 * sizeof(double));
-
-                leaves_origins_ptr[out_leaves] = i;
-                ++out_leaves;
-            }
-        }
-    }
-
-    return out_leaves;
-}
-
-SizeType poly_taylor_branch_jerk_batch(std::span<const double> leaves_tree,
-                                       std::span<double> leaves_branch,
-                                       std::span<SizeType> leaves_origins,
-                                       std::pair<double, double> coord_cur,
-                                       SizeType nbins,
-                                       double eta,
-                                       SizeType branch_max,
-                                       SizeType n_leaves,
-                                       memory::BranchingWorkspace& branch_ws) {
-    constexpr SizeType kParams       = 3;
-    constexpr SizeType kParamStride  = 2;
-    constexpr SizeType kLeavesStride = (kParams + 2) * kParamStride;
-
-    error_check::check_equal(leaves_tree.size(), n_leaves * kLeavesStride,
-                             "leaves_tree size mismatch");
-    error_check::check_greater_equal(leaves_branch.size(),
-                                     n_leaves * branch_max * kLeavesStride,
-                                     "leaves_branch size mismatch");
-    error_check::check_greater_equal(leaves_origins.size(),
-                                     n_leaves * branch_max,
-                                     "leaves_origins size mismatch");
-    const auto [_, dt]   = coord_cur; // t_obs_minus_t_ref
-    const double dt2     = dt * dt;
-    const double dt3     = dt2 * dt;
-    const double inv_dt  = 1.0 / dt;
-    const double inv_dt2 = inv_dt * inv_dt;
-    const double inv_dt3 = inv_dt2 * inv_dt;
-    const auto nbins_d   = static_cast<double>(nbins);
-    const double dphi    = eta / nbins_d;
-
-    // Use leaves_branch memory as workspace.
-    const SizeType workspace_size      = leaves_branch.size();
-    const SizeType single_batch_params = n_leaves * kParams;
-
-    // Get spans from workspace
-    std::span<double> const dparam_new =
-        leaves_branch.subspan(0, single_batch_params);
-    error_check::check_less_equal(single_batch_params, workspace_size,
-                                  "workspace size mismatch");
-
-    const double* __restrict__ leaves_tree_ptr = leaves_tree.data();
-    SizeType* __restrict__ leaves_origins_ptr  = leaves_origins.data();
-    double* __restrict__ leaves_branch_ptr     = leaves_branch.data();
-    double* __restrict__ scratch_params   = branch_ws.scratch_params.data();
-    double* __restrict__ scratch_dparams  = branch_ws.scratch_dparams.data();
-    SizeType* __restrict__ scratch_counts = branch_ws.scratch_counts.data();
-    double* __restrict__ shift_bins_ptr   = branch_ws.scratch_shifts.data();
-    double* __restrict__ dparam_new_ptr   = dparam_new.data();
-
-    // Step + Shift
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo = i * kLeavesStride;
-        const SizeType fb = i * kParams;
-
-        const auto d3_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 3];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 5];
-        const auto f0         = leaves_tree_ptr[lo + 8];
-
-        const auto dfactor    = utils::kCval / f0;
-        const auto d3_sig_new = dphi * dfactor * 24.0 * inv_dt3;
-        const auto d2_sig_new = dphi * dfactor * 4.0 * inv_dt2;
-        const auto d1_sig_new = dphi * dfactor * 1.0 * inv_dt;
-
-        // Compute new dparams with limited range
-        dparam_new_ptr[fb + 0] = d3_sig_new;
-        dparam_new_ptr[fb + 1] = d2_sig_new;
-        dparam_new_ptr[fb + 2] = d1_sig_new;
-
-        shift_bins_ptr[fb + 0] =
-            (d3_sig_cur - d3_sig_new) * dt3 * nbins_d / (24.0 * dfactor);
-        shift_bins_ptr[fb + 1] =
-            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
-        shift_bins_ptr[fb + 2] =
-            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
-    }
-
-    // Early Exit: Check if any leaf needs branching
-    bool any_branching = false;
-    for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
-            any_branching = true;
-            break;
-        }
-    }
-    // Fast path: no branching at all
-    if (!any_branching) {
-        std::memcpy(leaves_branch_ptr, leaves_tree_ptr,
-                    n_leaves * kLeavesStride * sizeof(double));
-        for (SizeType i = 0; i < n_leaves; ++i) {
-            leaves_origins_ptr[i] = i;
-        }
-        return n_leaves;
-    }
-
-    // Branching
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const auto lo         = i * kLeavesStride;
-        const auto fb         = i * kParams;
-        const auto d3_cur     = leaves_tree_ptr[lo + 0];
-        const auto d3_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d2_cur     = leaves_tree_ptr[lo + 2];
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 3];
-        const auto d1_cur     = leaves_tree_ptr[lo + 4];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 5];
-
-        // Branch d3-d1 parameters
-        psr_utils::branch_one_param_padded(
-            0, d3_cur, d3_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            1, d2_cur, d2_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            2, d1_cur, d1_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-    }
-
-    // Fill leaves_origins
-    SizeType out_leaves = 0;
-    const SizeType capacity =
-        std::min(leaves_branch.size() / kLeavesStride, leaves_origins.size());
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo            = i * kLeavesStride;
-        const SizeType fb            = i * kParams;
-        const SizeType n_d3_branches = scratch_counts[fb + 0];
-        const SizeType n_d2_branches = scratch_counts[fb + 1];
-        const SizeType n_d1_branches = scratch_counts[fb + 2];
-        const SizeType d3_offset     = (fb + 0) * branch_max;
-        const SizeType d2_offset     = (fb + 1) * branch_max;
-        const SizeType d1_offset     = (fb + 2) * branch_max;
-        error_check::check_branch_product_fits(
-            out_leaves, n_d3_branches * n_d2_branches * n_d1_branches,
-            capacity);
-
-        for (SizeType a = 0; a < n_d3_branches; ++a) {
-            for (SizeType b = 0; b < n_d2_branches; ++b) {
-                for (SizeType c = 0; c < n_d1_branches; ++c) {
-                    const SizeType bo         = out_leaves * kLeavesStride;
-                    leaves_branch_ptr[bo + 0] = scratch_params[d3_offset + a];
-                    leaves_branch_ptr[bo + 1] = scratch_dparams[fb + 0];
-                    leaves_branch_ptr[bo + 2] = scratch_params[d2_offset + b];
-                    leaves_branch_ptr[bo + 3] = scratch_dparams[fb + 1];
-                    leaves_branch_ptr[bo + 4] = scratch_params[d1_offset + c];
-                    leaves_branch_ptr[bo + 5] = scratch_dparams[fb + 2];
-                    // Fill d0 and f0 directly from leaves_tree
-                    std::memcpy(leaves_branch_ptr + bo + 6,
-                                leaves_tree_ptr + lo + 6, 4 * sizeof(double));
-
-                    leaves_origins_ptr[out_leaves] = i;
-                    ++out_leaves;
-                }
-            }
-        }
-    }
-
-    return out_leaves;
-}
-
-SizeType poly_taylor_branch_snap_batch(std::span<const double> leaves_tree,
-                                       std::span<double> leaves_branch,
-                                       std::span<SizeType> leaves_origins,
-                                       std::pair<double, double> coord_cur,
-                                       SizeType nbins,
-                                       double eta,
-                                       SizeType branch_max,
-                                       SizeType n_leaves,
-                                       memory::BranchingWorkspace& branch_ws) {
-    constexpr SizeType kParams       = 4;
-    constexpr SizeType kParamStride  = 2;
-    constexpr SizeType kLeavesStride = (kParams + 2) * kParamStride;
-
-    error_check::check_equal(leaves_tree.size(), n_leaves * kLeavesStride,
-                             "leaves_tree size mismatch");
-    error_check::check_greater_equal(leaves_branch.size(),
-                                     n_leaves * branch_max * kLeavesStride,
-                                     "leaves_branch size mismatch");
-    error_check::check_greater_equal(leaves_origins.size(),
-                                     n_leaves * branch_max,
-                                     "leaves_origins size mismatch");
-    const auto [_, dt]   = coord_cur; // t_obs_minus_t_ref
-    const double dt2     = dt * dt;
-    const double dt3     = dt2 * dt;
-    const double dt4     = dt2 * dt2;
-    const double inv_dt  = 1.0 / dt;
-    const double inv_dt2 = inv_dt * inv_dt;
-    const double inv_dt3 = inv_dt2 * inv_dt;
-    const double inv_dt4 = inv_dt2 * inv_dt2;
-    const auto nbins_d   = static_cast<double>(nbins);
-    const double dphi    = eta / nbins_d;
-
-    // Use leaves_branch memory as workspace.
-    const SizeType workspace_size      = leaves_branch.size();
-    const SizeType single_batch_params = n_leaves * kParams;
-
-    // Get spans from workspace
-    std::span<double> const dparam_new =
-        leaves_branch.subspan(0, single_batch_params);
-    error_check::check_less_equal(single_batch_params, workspace_size,
-                                  "workspace size mismatch");
-
-    const double* __restrict__ leaves_tree_ptr = leaves_tree.data();
-    SizeType* __restrict__ leaves_origins_ptr  = leaves_origins.data();
-    double* __restrict__ leaves_branch_ptr     = leaves_branch.data();
-    double* __restrict__ scratch_params   = branch_ws.scratch_params.data();
-    double* __restrict__ scratch_dparams  = branch_ws.scratch_dparams.data();
-    SizeType* __restrict__ scratch_counts = branch_ws.scratch_counts.data();
-    double* __restrict__ shift_bins_ptr   = branch_ws.scratch_shifts.data();
-    double* __restrict__ dparam_new_ptr   = dparam_new.data();
-
-    // Step + Shift
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo = i * kLeavesStride;
-        const SizeType fb = i * kParams;
-
-        const auto d4_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d3_sig_cur = leaves_tree_ptr[lo + 3];
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 5];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 7];
-        const auto f0         = leaves_tree_ptr[lo + 10];
-
-        const auto dfactor    = utils::kCval / f0;
-        const auto d4_sig_new = dphi * dfactor * 192.0 * inv_dt4;
-        const auto d3_sig_new = dphi * dfactor * 24.0 * inv_dt3;
-        const auto d2_sig_new = dphi * dfactor * 4.0 * inv_dt2;
-        const auto d1_sig_new = dphi * dfactor * 1.0 * inv_dt;
-
-        dparam_new_ptr[fb + 0] = d4_sig_new;
-        dparam_new_ptr[fb + 1] = d3_sig_new;
-        dparam_new_ptr[fb + 2] = d2_sig_new;
-        dparam_new_ptr[fb + 3] = d1_sig_new;
-
-        shift_bins_ptr[fb + 0] =
-            (d4_sig_cur - d4_sig_new) * dt4 * nbins_d / (192.0 * dfactor);
-        shift_bins_ptr[fb + 1] =
-            (d3_sig_cur - d3_sig_new) * dt3 * nbins_d / (24.0 * dfactor);
-        shift_bins_ptr[fb + 2] =
-            (d2_sig_cur - d2_sig_new) * dt2 * nbins_d / (4.0 * dfactor);
-        shift_bins_ptr[fb + 3] =
-            (d1_sig_cur - d1_sig_new) * dt * nbins_d / (1.0 * dfactor);
-    }
-
-    // Early Exit: Check if any leaf needs branching
-    bool any_branching = false;
-    for (SizeType i = 0; i < n_leaves * kParams; ++i) {
-        if (shift_bins_ptr[i] >= (eta * (1.0 - utils::kBranchShiftRelTol))) {
-            any_branching = true;
-            break;
-        }
-    }
-    // Fast path: no branching at all
-    if (!any_branching) {
-        std::memcpy(leaves_branch_ptr, leaves_tree_ptr,
-                    n_leaves * kLeavesStride * sizeof(double));
-        for (SizeType i = 0; i < n_leaves; ++i) {
-            leaves_origins_ptr[i] = i;
-        }
-        return n_leaves;
-    }
-
-    // Loop 2: branching
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo     = i * kLeavesStride;
-        const SizeType fb     = i * kParams;
-        const auto d4_cur     = leaves_tree_ptr[lo + 0];
-        const auto d4_sig_cur = leaves_tree_ptr[lo + 1];
-        const auto d3_cur     = leaves_tree_ptr[lo + 2];
-        const auto d3_sig_cur = leaves_tree_ptr[lo + 3];
-        const auto d2_cur     = leaves_tree_ptr[lo + 4];
-        const auto d2_sig_cur = leaves_tree_ptr[lo + 5];
-        const auto d1_cur     = leaves_tree_ptr[lo + 6];
-        const auto d1_sig_cur = leaves_tree_ptr[lo + 7];
-
-        // Branch d4-d1 parameters
-        psr_utils::branch_one_param_padded(
-            0, d4_cur, d4_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            1, d3_cur, d3_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            2, d2_cur, d2_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-        psr_utils::branch_one_param_padded(
-            3, d1_cur, d1_sig_cur, eta, shift_bins_ptr, dparam_new_ptr,
-            scratch_params, scratch_dparams, scratch_counts, fb, branch_max);
-    }
-
-    // Fill leaves_origins
-    SizeType out_leaves = 0;
-    const SizeType capacity =
-        std::min(leaves_branch.size() / kLeavesStride, leaves_origins.size());
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo            = i * kLeavesStride;
-        const SizeType fb            = i * kParams;
-        const SizeType n_d4_branches = scratch_counts[fb + 0];
-        const SizeType n_d3_branches = scratch_counts[fb + 1];
-        const SizeType n_d2_branches = scratch_counts[fb + 2];
-        const SizeType n_d1_branches = scratch_counts[fb + 3];
-        const SizeType d4_offset     = (fb + 0) * branch_max;
-        const SizeType d3_offset     = (fb + 1) * branch_max;
-        const SizeType d2_offset     = (fb + 2) * branch_max;
-        const SizeType d1_offset     = (fb + 3) * branch_max;
-        error_check::check_branch_product_fits(
-            out_leaves,
-            n_d4_branches * n_d3_branches * n_d2_branches * n_d1_branches,
-            capacity);
-
-        for (SizeType a = 0; a < n_d4_branches; ++a) {
-            for (SizeType b = 0; b < n_d3_branches; ++b) {
-                for (SizeType c = 0; c < n_d2_branches; ++c) {
-                    for (SizeType d = 0; d < n_d1_branches; ++d) {
-                        const SizeType bo = out_leaves * kLeavesStride;
-                        leaves_branch_ptr[bo + 0] =
-                            scratch_params[d4_offset + a];
-                        leaves_branch_ptr[bo + 1] = scratch_dparams[fb + 0];
-                        leaves_branch_ptr[bo + 2] =
-                            scratch_params[d3_offset + b];
-                        leaves_branch_ptr[bo + 3] = scratch_dparams[fb + 1];
-                        leaves_branch_ptr[bo + 4] =
-                            scratch_params[d2_offset + c];
-                        leaves_branch_ptr[bo + 5] = scratch_dparams[fb + 2];
-                        leaves_branch_ptr[bo + 6] =
-                            scratch_params[d1_offset + d];
-                        leaves_branch_ptr[bo + 7] = scratch_dparams[fb + 3];
-                        // Fill d0 and f0 directly from leaves_tree
-                        std::memcpy(leaves_branch_ptr + bo + 8,
-                                    leaves_tree_ptr + lo + 8,
-                                    4 * sizeof(double));
-
-                        leaves_origins_ptr[out_leaves] = i;
-                        ++out_leaves;
-                    }
-                }
-            }
-        }
-    }
-
-    return out_leaves;
-}
 
 void poly_taylor_resolve_accel_batch(std::span<const double> leaves_tree,
                                      std::span<SizeType> param_indices,
@@ -917,82 +427,6 @@ void poly_taylor_transform_snap_batch(std::span<double> leaves_tree,
     }
 }
 
-template <SizeType NPARAMS>
-SizeType poly_taylor_branch_batch_impl(std::span<const double> leaves_tree,
-                                       std::span<double> leaves_branch,
-                                       std::span<SizeType> leaves_origins,
-                                       std::pair<double, double> coord_cur,
-                                       SizeType nbins,
-                                       double eta,
-                                       SizeType branch_max,
-                                       SizeType n_leaves,
-                                       memory::BranchingWorkspace& branch_ws) {
-    static_assert(NPARAMS == 2 || NPARAMS == 3 || NPARAMS == 4,
-                  "Unsupported Taylor order");
-    if constexpr (NPARAMS == 2) {
-        return poly_taylor_branch_accel_batch(
-            leaves_tree, leaves_branch, leaves_origins, coord_cur, nbins, eta,
-            branch_max, n_leaves, branch_ws);
-    } else if constexpr (NPARAMS == 3) {
-        return poly_taylor_branch_jerk_batch(
-            leaves_tree, leaves_branch, leaves_origins, coord_cur, nbins, eta,
-            branch_max, n_leaves, branch_ws);
-    } else if constexpr (NPARAMS == 4) {
-        return poly_taylor_branch_snap_batch(
-            leaves_tree, leaves_branch, leaves_origins, coord_cur, nbins, eta,
-            branch_max, n_leaves, branch_ws);
-    }
-}
-
-template <SizeType NPARAMS>
-void poly_taylor_resolve_batch_impl(std::span<const double> leaves_tree,
-                                    std::span<SizeType> param_indices,
-                                    std::span<float> phase_shift,
-                                    std::span<const ParamLimit> param_limits,
-                                    std::pair<double, double> coord_add,
-                                    std::pair<double, double> coord_cur,
-                                    std::pair<double, double> coord_init,
-                                    SizeType n_accel_init,
-                                    SizeType n_freq_init,
-                                    SizeType nbins,
-                                    SizeType n_leaves) {
-    static_assert(NPARAMS == 2 || NPARAMS == 3 || NPARAMS == 4,
-                  "Unsupported Taylor order");
-    if constexpr (NPARAMS == 2) {
-        poly_taylor_resolve_accel_batch(
-            leaves_tree, param_indices, phase_shift, param_limits, coord_add,
-            coord_cur, coord_init, n_accel_init, n_freq_init, nbins, n_leaves);
-    } else if constexpr (NPARAMS == 3) {
-        poly_taylor_resolve_jerk_batch(
-            leaves_tree, param_indices, phase_shift, param_limits, coord_add,
-            coord_cur, coord_init, n_accel_init, n_freq_init, nbins, n_leaves);
-    } else if constexpr (NPARAMS == 4) {
-        poly_taylor_resolve_snap_batch(
-            leaves_tree, param_indices, phase_shift, param_limits, coord_add,
-            coord_cur, coord_init, n_accel_init, n_freq_init, nbins, n_leaves);
-    }
-}
-
-template <SizeType NPARAMS, bool UseConservativeTile>
-void poly_taylor_transform_batch_impl(std::span<double> leaves_tree,
-                                      std::span<SizeType> indices_tree,
-                                      std::pair<double, double> coord_next,
-                                      std::pair<double, double> coord_cur,
-                                      SizeType n_leaves) {
-    static_assert(NPARAMS == 2 || NPARAMS == 3 || NPARAMS == 4,
-                  "Unsupported Taylor order");
-    if constexpr (NPARAMS == 2) {
-        poly_taylor_transform_accel_batch<UseConservativeTile>(
-            leaves_tree, indices_tree, coord_next, coord_cur, n_leaves);
-    } else if constexpr (NPARAMS == 3) {
-        poly_taylor_transform_jerk_batch<UseConservativeTile>(
-            leaves_tree, indices_tree, coord_next, coord_cur, n_leaves);
-    } else if constexpr (NPARAMS == 4) {
-        poly_taylor_transform_snap_batch<UseConservativeTile>(
-            leaves_tree, indices_tree, coord_next, coord_cur, n_leaves);
-    }
-}
-
 } // namespace
 
 SizeType poly_taylor_seed(std::span<const SizeType> param_grid_count_init,
@@ -1057,133 +491,6 @@ SizeType poly_taylor_seed(std::span<const SizeType> param_grid_count_init,
     return n_leaves;
 }
 
-std::vector<SizeType>
-poly_taylor_branch_batch_generic(std::span<const double> leaves_batch,
-                                 std::pair<double, double> coord_cur,
-                                 std::span<double> leaves_branch_batch,
-                                 SizeType nbins,
-                                 double eta,
-                                 SizeType branch_max,
-                                 SizeType n_leaves,
-                                 SizeType n_params) {
-    constexpr SizeType kParamStride = 2U;
-    const SizeType leaves_stride    = (n_params + 2) * kParamStride;
-    error_check::check_equal(leaves_batch.size(), n_leaves * leaves_stride,
-                             "leaves_batch size mismatch");
-    error_check::check_greater_equal(leaves_branch_batch.size(),
-                                     n_leaves * branch_max * leaves_stride,
-                                     "leaves_branch_batch size mismatch");
-
-    const auto [t0_cur, t_obs_minus_t_ref] = coord_cur;
-
-    // Use leaves_branch_batch memory as workspace. Partition workspace into
-    // sections:
-    const SizeType workspace_size      = leaves_branch_batch.size();
-    const SizeType single_batch_params = n_leaves * n_params;
-
-    // Get spans from workspace + other vector allocations
-    std::span<double> const dparam_cur_batch =
-        leaves_branch_batch.subspan(0, single_batch_params);
-    std::span<double> const dparam_new_batch =
-        leaves_branch_batch.subspan(single_batch_params, single_batch_params);
-    std::span<double> const shift_bins_batch = leaves_branch_batch.subspan(
-        single_batch_params * 2, single_batch_params);
-    std::span<double> const f0_batch =
-        leaves_branch_batch.subspan(single_batch_params * 3, n_leaves);
-    std::span<double> const pad_branched_params = leaves_branch_batch.subspan(
-        (single_batch_params * 3) + n_leaves, n_leaves * n_params * branch_max);
-    const auto workspace_acquired_size = (single_batch_params * 3) + n_leaves +
-                                         (n_leaves * n_params * branch_max);
-    error_check::check_less_equal(workspace_acquired_size, workspace_size,
-                                  "workspace size mismatch");
-
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType param_offset = i * leaves_stride;
-        for (SizeType j = 0; j < n_params; ++j) {
-            dparam_cur_batch[(i * n_params) + j] =
-                leaves_batch[(param_offset + (j * kParamStride)) + 1];
-        }
-        f0_batch[i] =
-            leaves_batch[param_offset + ((n_params + 1) * kParamStride)];
-    }
-
-    psr_utils::poly_taylor_step_d_vec(n_params, t_obs_minus_t_ref, nbins, eta,
-                                      f0_batch, dparam_new_batch, 0);
-    psr_utils::poly_taylor_shift_d_vec(dparam_cur_batch, dparam_new_batch,
-                                       t_obs_minus_t_ref, nbins, f0_batch, 0,
-                                       shift_bins_batch, n_leaves, n_params);
-
-    std::vector<double> pad_branched_dparams(n_leaves * n_params);
-    std::vector<SizeType> branched_counts(n_leaves * n_params);
-    // Optimized branching loop - same logic as original but vectorized access
-    for (SizeType i = 0; i < n_leaves; ++i) {
-        const SizeType lo = i * leaves_stride;
-        for (SizeType j = 0; j < n_params; ++j) {
-            const SizeType flat_idx     = (i * n_params) + j;
-            const SizeType param_offset = lo + (j * kParamStride);
-            const double param_cur_val  = leaves_batch[param_offset + 0];
-            const double dparam_cur_val = dparam_cur_batch[flat_idx];
-            const SizeType pad_offset =
-                (i * n_params * branch_max) + (j * branch_max);
-
-            if (shift_bins_batch[flat_idx] >=
-                (eta * (1.0 - utils::kBranchShiftRelTol))) {
-                std::span<double> const slice_span =
-                    pad_branched_params.subspan(pad_offset, branch_max);
-                auto [dparam_act, count] = psr_utils::branch_param_padded(
-                    slice_span, param_cur_val, dparam_cur_val,
-                    dparam_new_batch[flat_idx], branch_max);
-
-                pad_branched_dparams[flat_idx] = dparam_act;
-                branched_counts[flat_idx]      = count;
-            } else {
-                // No branching: only use current value
-                pad_branched_params[pad_offset] = param_cur_val;
-                pad_branched_dparams[flat_idx]  = dparam_cur_val;
-                branched_counts[flat_idx]       = 1;
-            }
-        }
-    }
-
-    // Use the existing robust Cartesian product function
-    const auto [leaves_branch_taylor_batch, batch_origins] =
-        cartesian_prod_padded(pad_branched_params, branched_counts, n_leaves,
-                              n_params, branch_max);
-    const SizeType total_leaves = batch_origins.size();
-
-    // Fill dparams and other parameters using the same logic as original
-    for (SizeType i = 0; i < total_leaves; ++i) {
-        const SizeType origin        = batch_origins[i];
-        const SizeType branch_offset = i * leaves_stride;
-        const SizeType leaf_offset   = origin * leaves_stride;
-        const SizeType d0_branch_offset =
-            branch_offset + (n_params * kParamStride);
-        const SizeType f0_branch_offset = d0_branch_offset + kParamStride;
-        const SizeType d0_leaf_offset = leaf_offset + (n_params * kParamStride);
-        const SizeType f0_leaf_offset = d0_leaf_offset + kParamStride;
-
-        // Fill parameters and dparams
-        for (SizeType j = 0; j < n_params; ++j) {
-            const SizeType leaf_offset_j = branch_offset + (j * kParamStride);
-            leaves_branch_batch[leaf_offset_j + 0] =
-                leaves_branch_taylor_batch[(i * n_params) + j];
-            leaves_branch_batch[leaf_offset_j + 1] =
-                pad_branched_dparams[(origin * n_params) + j];
-        }
-        // Fill d0 and f0 directly from leaves_batch
-        leaves_branch_batch[d0_branch_offset + 0] =
-            leaves_batch[d0_leaf_offset + 0];
-        leaves_branch_batch[d0_branch_offset + 1] =
-            leaves_batch[d0_leaf_offset + 1];
-        leaves_branch_batch[f0_branch_offset + 0] =
-            leaves_batch[f0_leaf_offset + 0];
-        leaves_branch_batch[f0_branch_offset + 1] =
-            leaves_batch[f0_leaf_offset + 1];
-    }
-
-    return batch_origins;
-}
-
 SizeType poly_taylor_branch_batch(std::span<const double> leaves_tree,
                                   std::span<double> leaves_branch,
                                   std::span<SizeType> leaves_origins,
@@ -1194,22 +501,18 @@ SizeType poly_taylor_branch_batch(std::span<const double> leaves_tree,
                                   SizeType n_leaves,
                                   SizeType n_params,
                                   memory::BranchingWorkspace& branch_ws) {
-
-    auto const dispatch = [&]<SizeType N> {
-        return poly_taylor_branch_batch_impl<N>(
-            leaves_tree, leaves_branch, leaves_origins, coord_cur, nbins, eta,
-            branch_max, n_leaves, branch_ws);
+    const auto run = [&]<SizeType N> {
+        return detail::branch_taylor_leaves<N>(
+            leaves_tree, leaves_branch, leaves_origins, coord_cur.second, nbins,
+            eta, branch_max, n_leaves, branch_ws);
     };
     switch (n_params) {
     case 2:
-        return dispatch.template operator()<2>();
-        break;
+        return run.template operator()<2>();
     case 3:
-        return dispatch.template operator()<3>();
-        break;
+        return run.template operator()<3>();
     case 4:
-        return dispatch.template operator()<4>();
-        break;
+        return run.template operator()<4>();
     default:
         throw std::invalid_argument("Unsupported Taylor order");
     }
@@ -1227,20 +530,20 @@ void poly_taylor_resolve_batch(std::span<const double> leaves_branch,
                                SizeType nbins,
                                SizeType n_leaves,
                                SizeType n_params) {
-    auto const dispatch = [&]<SizeType N> {
-        return poly_taylor_resolve_batch_impl<N>(
-            leaves_branch, param_indices, phase_shift, param_limits, coord_add,
-            coord_cur, coord_init, n_accel_init, n_freq_init, nbins, n_leaves);
+    const auto run = [&](const auto& kernel) {
+        kernel(leaves_branch, param_indices, phase_shift, param_limits,
+               coord_add, coord_cur, coord_init, n_accel_init, n_freq_init,
+               nbins, n_leaves);
     };
     switch (n_params) {
     case 2:
-        dispatch.template operator()<2>();
+        run(poly_taylor_resolve_accel_batch);
         break;
     case 3:
-        dispatch.template operator()<3>();
+        run(poly_taylor_resolve_jerk_batch);
         break;
     case 4:
-        dispatch.template operator()<4>();
+        run(poly_taylor_resolve_snap_batch);
         break;
     default:
         throw std::invalid_argument("Unsupported Taylor order");
@@ -1284,29 +587,26 @@ void poly_taylor_transform_batch(std::span<double> leaves_tree,
                                  SizeType n_leaves,
                                  SizeType n_params,
                                  bool use_conservative_tile) {
-    auto dispatch = [&]<SizeType N, bool C> {
-        return poly_taylor_transform_batch_impl<N, C>(
+    const auto run = [&](const auto& flat, const auto& conservative) {
+        (use_conservative_tile ? conservative : flat)(
             leaves_tree, indices_tree, coord_next, coord_cur, n_leaves);
     };
-    auto const launch = [&](bool conservative) {
-        switch (n_params) {
-        case 2:
-            conservative ? dispatch.template operator()<2, true>()
-                         : dispatch.template operator()<2, false>();
-            break;
-        case 3:
-            conservative ? dispatch.template operator()<3, true>()
-                         : dispatch.template operator()<3, false>();
-            break;
-        case 4:
-            conservative ? dispatch.template operator()<4, true>()
-                         : dispatch.template operator()<4, false>();
-            break;
-        default:
-            throw std::invalid_argument("Unsupported Taylor order");
-        }
-    };
-    launch(use_conservative_tile);
+    switch (n_params) {
+    case 2:
+        run(poly_taylor_transform_accel_batch<false>,
+            poly_taylor_transform_accel_batch<true>);
+        break;
+    case 3:
+        run(poly_taylor_transform_jerk_batch<false>,
+            poly_taylor_transform_jerk_batch<true>);
+        break;
+    case 4:
+        run(poly_taylor_transform_snap_batch<false>,
+            poly_taylor_transform_snap_batch<true>);
+        break;
+    default:
+        throw std::invalid_argument("Unsupported Taylor order");
+    }
 }
 
 void poly_taylor_report_batch(std::span<double> leaves_tree,
@@ -1344,200 +644,6 @@ void poly_taylor_report_batch(std::span<double> leaves_tree,
         leaves_tree[leaf_offset + ((n_params - 1) * kParamStride) + 1] =
             f0_batch * dv_final * utils::kInvCval;
     }
-}
-
-std::vector<double>
-generate_bp_poly_taylor_approx(std::span<const SizeType> param_grid_count_init,
-                               std::span<const double> dparams_init,
-                               std::span<const ParamLimit> param_limits,
-                               double tseg_ffa,
-                               SizeType nsegments,
-                               SizeType nbins,
-                               double eta,
-                               SizeType ref_seg,
-                               IndexType isuggest,
-                               bool use_conservative_tile,
-                               SizeType branch_max) {
-    error_check::check_equal(
-        param_grid_count_init.size(), dparams_init.size(),
-        "param_grid_count_init and dparams_init must have the same size");
-    error_check::check_equal(
-        param_grid_count_init.size(), param_limits.size(),
-        "param_grid_count_init and param_limits must have the same size");
-    std::vector<double> branching_pattern(nsegments - 1);
-    const auto n_params      = param_grid_count_init.size();
-    const auto leaves_stride = (n_params + 2) * 2;
-    std::vector<double> branch_leaves(branch_max * leaves_stride);
-    std::vector<double> leaf_data(leaves_stride);
-
-    psr_utils::MiddleOutScheme const snail_scheme(nsegments, ref_seg, tseg_ffa);
-    const auto coord_init = snail_scheme.get_coord(0);
-    SizeType n_leaves     = 1;
-    for (const auto count : param_grid_count_init) {
-        n_leaves *= count;
-    }
-    std::vector<double> seed_leaves(n_leaves * leaves_stride);
-    const auto n_leaves_seed =
-        poly_taylor_seed(param_grid_count_init, dparams_init, param_limits,
-                         seed_leaves, coord_init, n_params);
-    error_check::check_equal(n_leaves_seed, n_leaves, "n_leaves mismatch");
-    // Get isuggest-th leaf
-    if (isuggest < 0) { // Negative index
-        isuggest = static_cast<IndexType>(n_leaves + isuggest);
-    }
-    error_check::check_greater_equal(isuggest, 0,
-                                     "isuggest must be non-negative");
-    error_check::check_less(isuggest, n_leaves,
-                            "isuggest must be less than n_leaves");
-    // Copy isuggest-th leaf to leaf_data
-    auto const leaf = std::span(seed_leaves)
-                          .subspan((leaves_stride * isuggest), leaves_stride);
-    std::ranges::copy(leaf, leaf_data.begin());
-    for (SizeType prune_level = 1; prune_level < nsegments; ++prune_level) {
-        const auto coord_next    = snail_scheme.get_coord(prune_level);
-        const auto coord_cur     = snail_scheme.get_current_coord(prune_level);
-        const auto batch_origins = poly_taylor_branch_batch_generic(
-            leaf_data, coord_cur, branch_leaves, nbins, eta, branch_max, 1,
-            n_params);
-        const auto n_leaves_branch = batch_origins.size();
-        auto const leaves_span =
-            std::span(branch_leaves).first(n_leaves_branch * leaves_stride);
-        std::vector<SizeType> indices_branch(n_leaves_branch);
-        std::iota(indices_branch.begin(), indices_branch.end(), 0U);
-        branching_pattern[prune_level - 1] =
-            static_cast<double>(n_leaves_branch);
-        poly_taylor_transform_batch(leaves_span, indices_branch, coord_next,
-                                    coord_cur, n_leaves_branch, n_params,
-                                    use_conservative_tile);
-        // Copy first leaf to leaf_data
-        auto const first_leaf_span =
-            std::span(branch_leaves).first(leaves_stride);
-        std::ranges::copy(first_leaf_span, leaf_data.begin());
-    }
-    // Check if any branches is truncated due to branch_max
-    if (std::ranges::any_of(branching_pattern, [branch_max](double value) {
-            return static_cast<SizeType>(value) == branch_max;
-        })) {
-        throw std::runtime_error("Branching pattern is truncated due to "
-                                 "branch_max. Increase branch_max.");
-    }
-    return branching_pattern;
-}
-
-plans::BranchingForecast
-generate_bp_poly_taylor(std::span<const std::vector<double>> param_arr,
-                        std::span<const double> dparams,
-                        double tseg_ffa,
-                        SizeType nsegments,
-                        SizeType nbins,
-                        double eta,
-                        SizeType ref_seg,
-                        bool use_conservative_tile,
-                        const BranchingStageFn& on_stage) {
-    error_check::check_equal(param_arr.size(), dparams.size(),
-                             "param_arr and dparams must have the same size");
-    const auto n_params  = dparams.size();
-    const auto& f0_batch = param_arr.back(); // Last array is frequency
-    const auto n_freqs   = f0_batch.size();  // Number of frequency bins
-
-    // Snail Scheme
-    psr_utils::MiddleOutScheme const snail_scheme(nsegments, ref_seg, tseg_ffa);
-    std::vector<double> weights(n_freqs, 1.0);
-    std::vector<double> branching_pattern(nsegments - 1);
-    SizeType max_children = 0;
-
-    // Initialize dparam_cur_batch - each frequency gets the same dparams
-    std::vector<double> dparam_cur_batch(n_freqs * n_params);
-    for (SizeType i = 0; i < n_freqs; ++i) {
-        std::ranges::copy(dparams, dparam_cur_batch.begin() +
-                                       static_cast<IndexType>(i * n_params));
-    }
-    // f = f0(1 - v / C) => dv = -(C/f0) * df
-    for (SizeType i = 0; i < n_freqs; ++i) {
-        dparam_cur_batch[(i * n_params) + n_params - 1] =
-            dparam_cur_batch[(i * n_params) + n_params - 1] *
-            (utils::kCval / f0_batch[i]);
-    }
-
-    std::vector<double> dparam_new_batch(n_freqs * n_params, 0.0);
-    std::vector<double> shift_bins_batch(n_freqs * n_params, 0.0);
-    std::vector<double> dparam_cur_next(n_freqs * n_params, 0.0);
-    std::vector<double> n_branches(n_freqs, 1);
-    const auto n_params_d = n_params + 1;
-    std::vector<double> dparam_d_vec(n_freqs * n_params_d, 0.0);
-
-    for (SizeType prune_level = 1; prune_level < nsegments; ++prune_level) {
-        const auto coord_next = snail_scheme.get_coord(prune_level);
-        const auto coord_cur  = snail_scheme.get_current_coord(prune_level);
-        const auto [_, t_obs_minus_t_ref] = coord_cur;
-
-        // Calculate optimal parameter steps and shift
-        psr_utils::poly_taylor_step_d_vec(n_params, t_obs_minus_t_ref, nbins,
-                                          eta, f0_batch, dparam_new_batch, 0);
-        psr_utils::poly_taylor_shift_d_vec(
-            dparam_cur_batch, dparam_new_batch, t_obs_minus_t_ref, nbins,
-            f0_batch, 0, shift_bins_batch, n_freqs, n_params);
-
-        std::ranges::fill(n_branches, 1.0);
-        // Determine branching needs
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            for (SizeType j = 0; j < n_params; ++j) {
-                const auto idx = (i * n_params) + j;
-                if (shift_bins_batch[idx] <
-                    (eta * (1.0 - utils::kBranchShiftRelTol))) {
-                    dparam_cur_next[idx] = dparam_cur_batch[idx];
-                    continue;
-                }
-                const auto ratio =
-                    dparam_cur_batch[idx] / dparam_new_batch[idx];
-                const SizeType num_points = std::max(
-                    1UL,
-                    static_cast<SizeType>(std::ceil(ratio - utils::kFloatEps)));
-                n_branches[i] *= static_cast<double>(num_points);
-                dparam_cur_next[idx] =
-                    dparam_cur_batch[idx] / static_cast<double>(num_points);
-            }
-        }
-
-        // Worst leaf at this stage, before the frequencies are averaged.
-        if (!n_branches.empty()) {
-            const auto stage_max = static_cast<SizeType>(
-                std::llround(*std::ranges::max_element(n_branches)));
-            max_children = std::max(max_children, stage_max);
-        }
-
-        // Compute average branching factor and update weights
-        double children = 0.0;
-        double parents  = 0.0;
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            children += weights[i] * n_branches[i];
-            parents += weights[i];
-            weights[i] *= n_branches[i];
-        }
-        branching_pattern[prune_level - 1] = children / parents;
-        if (on_stage) {
-            on_stage(prune_level - 1, weights);
-        }
-
-        // Transform dparams to the next segment
-        const auto delta_t = coord_next.first - coord_cur.first;
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            for (SizeType j = 0; j < n_params; ++j) {
-                dparam_d_vec[(i * n_params_d) + j] =
-                    dparam_cur_next[(i * n_params) + j];
-            }
-        }
-        auto dparam_d_vec_new = core::shift_taylor_errors_batch(
-            dparam_d_vec, delta_t, use_conservative_tile, n_freqs, n_params_d);
-        // Copy back to dparam_cur_batch (excluding last dimension)
-        for (SizeType i = 0; i < n_freqs; ++i) {
-            for (SizeType j = 0; j < n_params; ++j) {
-                dparam_cur_batch[(i * n_params) + j] =
-                    dparam_d_vec_new[(i * n_params_d) + j];
-            }
-        }
-    }
-    return {.mean = std::move(branching_pattern), .max_children = max_children};
 }
 
 } // namespace loki::core

@@ -28,9 +28,7 @@ public:
      * @brief Owns its workspaces (one per CPU thread).
      *
      * The CPU thread count comes from @p cfg; @p exec selects the backend
-     * and device. The pulsar mask and the early harvest of @p rfi_config
-     * run on both backends; its impulsive veto is CPU-only and rejected on
-     * the GPU with std::invalid_argument.
+     * and device. @p rfi_config works on both backends.
      */
     EPMultiPass(search::PulsarSearchConfig cfg,
                 std::span<const float> threshold_scheme,

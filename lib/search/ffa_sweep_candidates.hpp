@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -11,11 +12,14 @@
 
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
+#include "loki/search/candidates.hpp"
 #include "loki/search/configs.hpp"
 
-#include "lib/core/transforms.hpp"
 #include "lib/detail/error_check.hpp"
+#include "lib/detail/math.hpp"
 #include "lib/detail/psr_utils.hpp"
+#include "lib/detail/utils.hpp"
+#include "lib/search/candidate_processing.hpp"
 #include "lib/search/cands.hpp"
 
 namespace loki::search {
@@ -38,9 +42,10 @@ struct RegionDecode {
     SizeType ncoords{};
     SizeType nbins{};
     SizeType nsegments{};
-    double
-        delta_t_epoch{}; ///< Shift from tree midpoint to observation midpoint.
-    double gflops{};     ///< FFA plus scoring cost for this chunk.
+    /// dt^k / k! for the shift dt from the tree's midpoint to the
+    /// observation's; empty without one.
+    std::vector<double> epoch_shift;
+    double gflops{}; ///< FFA plus scoring cost for this chunk.
 
     /// @brief Number of raw scores this chunk produces (ncoords * n_widths).
     [[nodiscard]] SizeType get_n_scores() const noexcept {
@@ -74,8 +79,12 @@ build_region_decode_table(std::span<const search::FFASearchConfig> cfgs) {
         dec.nbins         = cfg.get_nbins();
         dec.nsegments     = plan.get_nsegments().back();
         if (dec.nsegments == 1 && cfg.get_nparams() >= 2) {
-            dec.delta_t_epoch =
+            const double dt =
                 0.5 * (cfg.get_tobs() - plan.get_tsegments().back());
+            for (SizeType k = 0; dt != 0.0 && k < cfg.get_nparams(); ++k) {
+                dec.epoch_shift.push_back(
+                    std::pow(dt, k) / static_cast<double>(math::factorial(k)));
+            }
         }
 
         // Scoring cost (data arithmetic only): per bin, a prefix sum and a
@@ -189,6 +198,106 @@ private:
     }
 };
 
+/// The parameters of grid point @p coord_idx of a chunk, at the midpoint of
+/// the observation. Never inlined: the cell cap and the written rows need the
+/// same bits, which fast-math does not promise for two inlined copies.
+[[gnu::noinline]] inline void decode_params(const RegionDecode& dec,
+                                            SizeType coord_idx,
+                                            std::span<double> params) {
+    for (SizeType j = 0; j < params.size(); ++j) {
+        const SizeType param_idx = coord_idx / dec.param_strides[j];
+        coord_idx -= param_idx * dec.param_strides[j];
+        params[j] = psr_utils::get_param_val_at_idx(
+            dec.param_limits[j], dec.param_counts[j], param_idx);
+    }
+    // core::shift_taylor_params_d_f with its powers tabulated: a bright source
+    // brings 10^8 candidates.
+    if (!dec.epoch_shift.empty()) {
+        const auto shifted = [&](SizeType row) {
+            double sum = 0.0;
+            for (SizeType j = 0; j <= row && j + 1 < params.size(); ++j) {
+                sum += params[j] * dec.epoch_shift[row - j];
+            }
+            return sum;
+        };
+        params.back() *= 1.0 - (shifted(params.size() - 1) / utils::kCval);
+        for (SizeType row = params.size() - 2; row > 0; --row) {
+            params[row] = shifted(row);
+        }
+    }
+}
+
+/**
+ * @brief Applies the cell cap of candidate publication (detail::CellCap) to a
+ * sweep's candidates before they are written.
+ *
+ * @details A bright source passes 10^8 candidates, of which publication keeps
+ * a few hundred. Whatever part of a sweep it sees, the cap drops a candidate
+ * only for max_per_cell brighter ones of its cell, which publication would
+ * keep in its place, so the published product does not change.
+ */
+class SweepCellCap {
+public:
+    SweepCellCap(CandidateOptions options, double tobs)
+        : m_options(std::move(options)),
+          m_cap(m_options, tobs),
+          // A block fits the half of memory_gb that CellCap uses even if every
+          // trial has a cell of its own.
+          m_block(std::max(SizeType{1},
+                           static_cast<SizeType>(
+                               m_options.memory_gb * utils::kBytesPerGB / 2 /
+                               (detail::CellCap::kBytesPerTrial +
+                                detail::CellCap::kBytesPerCell)))) {}
+
+    /// Drops the candidates of @p buf that the cap does not keep.
+    void reduce(CandidateBuffer& buf,
+                std::span<const RegionDecode> decode_table) {
+        // Kept candidates go back to the front, behind the ones being read.
+        const auto scores     = buf.get_scores();
+        const auto local_idx  = buf.get_local_indices();
+        const auto region_ids = buf.get_region_ids();
+        buf.clear();
+        std::vector<double> params(decode_table[0].param_counts.size());
+        for (SizeType start = 0; start < scores.size(); start += m_block) {
+            const auto end = std::min(scores.size(), start + m_block);
+            for (SizeType i = start; i < end; ++i) {
+                const auto region = region_ids[i];
+                const auto& dec   = decode_table[region];
+                decode_params(dec, local_idx[i] / dec.n_widths, params);
+                if (scores[i] < m_cap.floor_snr(region, params.back())) {
+                    ++m_dropped;
+                    continue;
+                }
+                m_cap.add(detail::ffa_candidate(
+                    params,
+                    (static_cast<std::uint64_t>(region) << 32U) | local_idx[i],
+                    scores[i],
+                    static_cast<std::uint32_t>(
+                        dec.widths[local_idx[i] % dec.n_widths]),
+                    static_cast<std::uint32_t>(dec.nbins)));
+            }
+            for (const auto& c : m_cap.take()) {
+                buf.push(c.snr, c.source_index, c.source_region);
+            }
+        }
+    }
+    [[nodiscard]] const CandidateOptions& get_options() const noexcept {
+        return m_options;
+    }
+    [[nodiscard]] std::uint64_t get_dropped() const noexcept {
+        return m_dropped + m_cap.dropped();
+    }
+
+private:
+    CandidateOptions m_options;
+    detail::CellCap m_cap;
+    SizeType m_block;
+    std::uint64_t m_dropped{};
+};
+
+/// Rows worth a write of their own (a chunk of the result file).
+inline constexpr SizeType kFlushRows = SizeType{1} << 16U;
+
 /**
  * @brief Decode every buffered candidate and append it to the result file.
  *
@@ -205,6 +314,9 @@ private:
  * @param width_scratch Staging buffer of size batch (width in bins).
  * @param nbins_scratch Staging buffer of size batch (fold bins for chunk).
  * @param n_params Number of search parameters.
+ * @param cap Applied to the buffer first, if given; unless @p last, the
+ * buffer is then written only when too many candidates remain, else kept.
+ * @param last No candidates follow: also record what the cap did.
  */
 inline void flush_candidates(CandidateBuffer& buf,
                              std::span<const RegionDecode> decode_table,
@@ -212,7 +324,18 @@ inline void flush_candidates(CandidateBuffer& buf,
                              std::span<double> param_sets_scratch,
                              std::span<std::uint32_t> width_scratch,
                              std::span<std::uint32_t> nbins_scratch,
-                             SizeType n_params) {
+                             SizeType n_params,
+                             SweepCellCap* cap = nullptr,
+                             bool last         = true) {
+    if (cap != nullptr) {
+        cap->reduce(buf, decode_table);
+        if (last) {
+            writer.write_cell_cap(cap->get_options(), cap->get_dropped());
+        } else if (buf.get_size() <
+                   std::min(kFlushRows, buf.get_capacity() / 2)) {
+            return;
+        }
+    }
     if (buf.get_size() == 0) {
         return;
     }
@@ -241,24 +364,8 @@ inline void flush_candidates(CandidateBuffer& buf,
             detection_ids[k] = (static_cast<std::uint64_t>(region_id) << 32U) |
                                static_cast<std::uint64_t>(score_idx);
 
-            // Reconstruct parameters from coord_idx using index arithmetic
-            SizeType remaining = coord_idx;
-            for (SizeType j = 0; j < n_params; ++j) {
-                const SizeType param_idx = remaining / dec.param_strides[j];
-                remaining -= param_idx * dec.param_strides[j];
-                param_sets_scratch[(k * n_params) + j] =
-                    psr_utils::get_param_val_at_idx(
-                        dec.param_limits[j], dec.param_counts[j], param_idx);
-            }
-            if (n_params >= 2 && dec.delta_t_epoch != 0.0) {
-                const auto [shifted, delay] = core::shift_taylor_params_d_f(
-                    param_sets_scratch.subspan(k * n_params, n_params),
-                    dec.delta_t_epoch);
-                (void)delay;
-                std::ranges::copy(shifted,
-                                  param_sets_scratch.begin() +
-                                      static_cast<IndexType>(k * n_params));
-            }
+            decode_params(dec, coord_idx,
+                          param_sets_scratch.subspan(k * n_params, n_params));
             width_scratch[k] =
                 static_cast<std::uint32_t>(dec.widths[width_idx]);
             nbins_scratch[k] = static_cast<std::uint32_t>(dec.nbins);

@@ -39,22 +39,16 @@ float resolve_double_c2(const search::PulsarSearchConfig& cfg) {
 } // namespace
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
+PruneDPFunctsCUDA<FoldTypeCUDA>::PruneDPFunctsCUDA(
     std::span<const SizeType> param_grid_count_init,
     std::span<const double> dparams_init,
-    SizeType nseg_ffa,
-    double tseg_ffa,
     search::PulsarSearchConfig cfg,
     SizeType batch_size,
     SizeType branch_max,
-    int device_id,
     cudaStream_t stream)
-    : m_nseg_ffa(nseg_ffa),
-      m_tseg_ffa(tseg_ffa),
-      m_cfg(std::move(cfg)),
+    : m_cfg(std::move(cfg)),
       m_batch_size(batch_size),
       m_branch_max(branch_max) {
-    (void)device_id;
     search::detail::check_ep_supported(m_cfg, "CUDA EP");
     search::detail::check_ep_seed_grid(param_grid_count_init, "CUDA EP");
     m_boxcar_widths_d = m_cfg.get_scoring_widths();
@@ -67,7 +61,7 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
         uint32_t* key_h = nullptr;
         cuda_utils::check_cuda_call(
             cudaMallocHost(&key_h, sizeof(uint32_t)),
-            "BasePruneDPFunctsCUDA: report_max cudaMallocHost failed");
+            "PruneDPFunctsCUDA: report_max cudaMallocHost failed");
         *key_h             = 0U;
         m_report_max_key_h = {key_h, [](uint32_t* p) { cudaFreeHost(p); }};
     }
@@ -82,7 +76,7 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
     // The pruning kernels index the last two (accel, freq) grid counts.
     error_check::check_greater_equal(
         n_counts, 2,
-        "BasePruneDPFunctsCUDA: need at least the accel and freq grids");
+        "PruneDPFunctsCUDA: need at least the accel and freq grids");
     m_n_accel_init = param_grid_count_init[n_counts - 2];
     m_n_freq_init  = param_grid_count_init[n_counts - 1];
     m_param_grid_count_init_d.resize(param_grid_count_init.size());
@@ -101,13 +95,10 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
         cuda_utils::check_cuda_call(
             cudaMallocHost(&stats_h, stats_bytes + counts_bytes +
                                          dparams_bytes + limits_bytes),
-            "BasePruneDPFunctsCUDA: cudaMallocHost failed");
-        m_stats_h         = {stats_h, [](uint32_t* p) { cudaFreeHost(p); }};
-        cudaEvent_t ready = nullptr;
-        cuda_utils::check_cuda_call(
-            cudaEventCreateWithFlags(&ready, cudaEventDisableTiming),
-            "BasePruneDPFunctsCUDA: cudaEventCreate failed");
-        m_stats_ready = {ready, [](cudaEvent_t e) { cudaEventDestroy(e); }};
+            "PruneDPFunctsCUDA: cudaMallocHost failed");
+        m_stats_h     = {stats_h, [](uint32_t* p) { cudaFreeHost(p); }};
+        m_stats_ready = cuda_utils::create_event(
+            "PruneDPFunctsCUDA: cudaEventCreate failed");
     }
 
     auto* const stage_h =
@@ -116,7 +107,11 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
     std::memcpy(stage_h + counts_bytes, dparams_init.data(), dparams_bytes);
     std::memcpy(stage_h + counts_bytes + dparams_bytes, param_limits.data(),
                 limits_bytes);
+    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
+        m_fft = ffa_fourier_fft(m_cfg.get_nbins(), m_fft_table_d);
+    }
 
+    const cuda_utils::DrainOnUnwind drain(stream); // the copies read m_stats_h
     cuda_utils::check_cuda_call(
         cudaMemcpyAsync(
             thrust::raw_pointer_cast(m_param_grid_count_init_d.data()), stage_h,
@@ -132,62 +127,42 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::BasePruneDPFunctsCUDA(
                         stage_h + counts_bytes + dparams_bytes, limits_bytes,
                         cudaMemcpyHostToDevice, stream),
         "cudaMemcpyAsync param limits failed");
-
-    const auto nbins = m_cfg.get_nbins();
-    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        if (ffa_fourier_needs_bluestein(nbins)) {
-            const auto table = ffa_fourier_bluestein_table(nbins);
-            m_bluestein_d.assign(table.begin(), table.end());
-        }
-    }
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void BasePruneDPFunctsCUDA<FoldTypeCUDA>::final_widths(
+void PruneDPFunctsCUDA<FoldTypeCUDA>::final_widths(
     cuda::std::span<const FoldTypeCUDA> folds,
     cuda::std::span<uint32_t> widths,
     cuda::std::span<float> scores,
     cudaStream_t stream) {
-    const auto n          = widths.size();
+    score_rows(folds, widths.size(), scores, stream, widths.data());
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void PruneDPFunctsCUDA<FoldTypeCUDA>::score_rows(
+    cuda::std::span<const FoldTypeCUDA> folds,
+    SizeType n_rows,
+    cuda::std::span<float> scores,
+    cudaStream_t stream,
+    uint32_t* winning_widths) {
     const auto nbins      = m_cfg.get_nbins();
     const auto score_mode = m_cfg.get_score_mode();
     const float c2        = resolve_double_c2(m_cfg);
     if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
         ep_score_rows_fourier_cuda(
-            folds.data(), n, nbins,
+            folds.data(), n_rows, nbins,
             thrust::raw_pointer_cast(m_boxcar_widths_d.data()),
-            m_boxcar_widths_d.size(), scores.data(),
-            m_bluestein_d.empty()
-                ? nullptr
-                : thrust::raw_pointer_cast(m_bluestein_d.data()),
-            stream, widths.data(), score_mode, c2);
+            m_boxcar_widths_d.size(), scores.data(), m_fft, stream,
+            winning_widths, score_mode, c2);
     } else {
         detection::snr_boxcar_3d_max_cuda_d(
-            folds, cuda_utils::as_span(m_boxcar_widths_d), scores, n, nbins,
-            stream, widths.data(), score_mode, c2);
+            folds, cuda_utils::as_span(m_boxcar_widths_d), scores, n_rows,
+            nbins, stream, winning_widths, score_mode, c2);
     }
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void BasePruneDPFunctsCUDA<FoldTypeCUDA>::score_complex_rows(
-    cuda::std::span<const ComplexTypeCUDA> folds,
-    SizeType n_rows,
-    cuda::std::span<float> scores,
-    cudaStream_t stream)
-    requires(std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>)
-{
-    const auto nbins = m_cfg.get_nbins();
-    ep_score_rows_fourier_cuda(
-        folds.data(), n_rows, nbins,
-        thrust::raw_pointer_cast(m_boxcar_widths_d.data()),
-        m_boxcar_widths_d.size(), scores.data(),
-        m_bluestein_d.empty() ? nullptr
-                              : thrust::raw_pointer_cast(m_bluestein_d.data()),
-        stream, nullptr, m_cfg.get_score_mode(), resolve_double_c2(m_cfg));
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void BasePruneDPFunctsCUDA<FoldTypeCUDA>::score_folds_wlse(
+void PruneDPFunctsCUDA<FoldTypeCUDA>::score_folds_wlse(
     cuda::std::span<const FoldTypeCUDA> folds,
     SizeType n_rows,
     cuda::std::span<float> scores,
@@ -202,12 +177,8 @@ void BasePruneDPFunctsCUDA<FoldTypeCUDA>::score_folds_wlse(
         ep_score_rows_fourier_cuda(
             folds.data(), n_rows, nbins,
             thrust::raw_pointer_cast(m_boxcar_widths_d.data()),
-            m_boxcar_widths_d.size(), scores.data(),
-            m_bluestein_d.empty()
-                ? nullptr
-                : thrust::raw_pointer_cast(m_bluestein_d.data()),
-            stream, nullptr, m_cfg.get_score_mode(), 0.0F, priors_ptr,
-            wlse_tau);
+            m_boxcar_widths_d.size(), scores.data(), m_fft, stream, nullptr,
+            m_cfg.get_score_mode(), 0.0F, priors_ptr, wlse_tau);
     } else {
         ep_score_rows_time_cuda(
             folds.data(), n_rows, nbins,
@@ -218,7 +189,7 @@ void BasePruneDPFunctsCUDA<FoldTypeCUDA>::score_folds_wlse(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-float BasePruneDPFunctsCUDA<FoldTypeCUDA>::get_scorer_scratch_memory_gib()
+float PruneDPFunctsCUDA<FoldTypeCUDA>::get_scorer_scratch_memory_gib()
     const noexcept {
     const auto bytes = m_tile_state_d.size() * sizeof(unsigned long long);
     return static_cast<float>(bytes) / static_cast<float>(utils::kBytesPerGB);
@@ -226,7 +197,7 @@ float BasePruneDPFunctsCUDA<FoldTypeCUDA>::get_scorer_scratch_memory_gib()
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 cuda::std::span<const FoldTypeCUDA>
-BasePruneDPFunctsCUDA<FoldTypeCUDA>::load_segment(
+PruneDPFunctsCUDA<FoldTypeCUDA>::load_segment(
     cuda::std::span<const FoldTypeCUDA> ffa_fold, SizeType seg_idx) const {
     const auto nbins   = m_cfg.get_nbins();
     const auto nbins_f = m_cfg.get_nbins_f();
@@ -240,19 +211,7 @@ BasePruneDPFunctsCUDA<FoldTypeCUDA>::load_segment(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::validate(
-    cuda::std::span<double> /*leaves_branch*/,
-    cuda::std::span<uint32_t> /*leaves_origins*/,
-    cuda::std::span<uint8_t> /*validation_mask*/,
-    std::pair<double, double> /*coord_cur*/,
-    SizeType n_leaves,
-    memory::CUBScratchArena& /*scratch_ws*/,
-    cudaStream_t /*stream*/) const noexcept {
-    return n_leaves;
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add(
+void PruneDPFunctsCUDA<FoldTypeCUDA>::shift_add(
     cuda::std::span<const FoldTypeCUDA> folds_tree,
     cuda::std::span<const uint32_t> indices_tree,
     cuda::std::span<const uint8_t> validation_mask,
@@ -280,7 +239,7 @@ void BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
+SizeType PruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
     cuda::std::span<const FoldTypeCUDA> folds_tree,
     cuda::std::span<const uint32_t> indices_tree,
     cuda::std::span<const uint8_t> validation_mask,
@@ -346,11 +305,9 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
         .physical_start_idx = static_cast<uint32_t>(physical_start_idx),
         .capacity           = static_cast<uint32_t>(capacity),
         .nbins              = static_cast<uint32_t>(m_cfg.get_nbins()),
-        .bluestein      = m_bluestein_d.empty()
-                              ? nullptr
-                              : thrust::raw_pointer_cast(m_bluestein_d.data()),
-        .score_mode     = m_cfg.get_score_mode(),
-        .double_c2      = resolve_double_c2(m_cfg),
+        .fft                = m_fft,
+        .score_mode         = m_cfg.get_score_mode(),
+        .double_c2          = resolve_double_c2(m_cfg),
         .wlse_priors    = wlse_active
                               ? thrust::raw_pointer_cast(m_wlse_priors_d.data())
                               : nullptr,
@@ -393,7 +350,7 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::shift_add_score(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::decode_stats(
+SizeType PruneDPFunctsCUDA<FoldTypeCUDA>::decode_stats(
     MinMaxFloat* minmax, SizeType* n_valid_out, float* report_max_out) const {
     const uint32_t* const stats_h = m_stats_h.get();
     if (minmax != nullptr) {
@@ -418,110 +375,92 @@ SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::decode_stats(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-SizeType BasePruneDPFunctsCUDA<FoldTypeCUDA>::collect_shift_add_score(
+SizeType PruneDPFunctsCUDA<FoldTypeCUDA>::collect_shift_add_score(
     MinMaxFloat& minmax, SizeType* n_valid_out, float* report_max_out) {
     cuda_utils::check_cuda_call(cudaEventSynchronize(m_stats_ready.get()),
                                 "collect_shift_add_score: sync failed");
     return decode_stats(&minmax, n_valid_out, report_max_out);
 }
 
-// Intermediate implementation for Taylor basis
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void BaseTaylorPruneDPFunctsCUDA<FoldTypeCUDA>::seed(
+void PruneDPFunctsCUDA<FoldTypeCUDA>::seed(
     cuda::std::span<const FoldTypeCUDA> fold_segment,
     cuda::std::span<double> seed_leaves,
     cuda::std::span<float> seed_scores,
     std::pair<double, double> coord_init,
     cudaStream_t stream) {
-    poly_taylor_seed_cuda(cuda_utils::as_span(this->m_param_grid_count_init_d),
-                          cuda_utils::as_span(this->m_dparams_init_d),
-                          cuda_utils::as_span(this->m_param_limits_d),
-                          seed_leaves, coord_init, this->m_n_coords_init,
-                          this->m_cfg.get_nparams(), stream);
+    poly_taylor_seed_cuda(cuda_utils::as_span(m_param_grid_count_init_d),
+                          cuda_utils::as_span(m_dparams_init_d),
+                          cuda_utils::as_span(m_param_limits_d), seed_leaves,
+                          coord_init, m_n_coords_init, m_cfg.get_nparams(),
+                          stream);
+    seeds_to_basis(seed_leaves, coord_init, stream);
     // Fold segment is (n_leaves, 2, nbins)
-    const auto nbins   = this->m_cfg.get_nbins();
-    const auto nbins_f = this->m_cfg.get_nbins_f();
-
-    // Calculate scores
-    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        const auto nfft = 2 * this->m_n_coords_init;
-        error_check::check_equal(fold_segment.size(), nfft * nbins_f,
-                                 "fold_segment size mismatch");
-        this->score_complex_rows(fold_segment, this->m_n_coords_init,
-                                 seed_scores, stream);
-    } else {
-        error_check::check_equal(fold_segment.size(),
-                                 this->m_n_coords_init * 2 * nbins,
-                                 "fold_segment size mismatch");
-        detection::snr_boxcar_3d_max_cuda_d(
-            fold_segment, cuda_utils::as_span(this->m_boxcar_widths_d),
-            seed_scores, this->m_n_coords_init, nbins, stream, nullptr,
-            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
-    }
+    const auto nbins = std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>
+                           ? m_cfg.get_nbins_f()
+                           : m_cfg.get_nbins();
+    error_check::check_equal(fold_segment.size(), m_n_coords_init * 2 * nbins,
+                             "fold_segment size mismatch");
+    score_rows(fold_segment, m_n_coords_init, seed_scores, stream);
 }
 
-// Intermediate implementation for Taylor basis
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void BaseChebyshevPruneDPFunctsCUDA<FoldTypeCUDA>::seed(
-    cuda::std::span<const FoldTypeCUDA> fold_segment,
-    cuda::std::span<double> seed_leaves,
-    cuda::std::span<float> seed_scores,
-    std::pair<double, double> coord_init,
+void PruneDPFunctsCUDA<FoldTypeCUDA>::ascend(
+    cuda::std::span<const FoldTypeCUDA> folds_ffa,
+    cuda::std::span<const double> leaves_tree,
+    cuda::std::span<FoldTypeCUDA> folds_tree,
+    cuda::std::span<float> scores_tree,
+    cuda::std::span<float> scores_ep_tree,
+    cuda::std::span<const uint32_t> idx_segments,
+    cuda::std::span<const cuda::std::pair<double, double>> coord_segments,
+    std::pair<double, double> coord_cur,
+    cuda::std::span<uint32_t> scratch_param_indices,
+    cuda::std::span<float> scratch_phase_shift,
+    SizeType n_leaves,
     cudaStream_t stream) {
-    // First seed in Taylor basis
-    poly_taylor_seed_cuda(cuda_utils::as_span(this->m_param_grid_count_init_d),
-                          cuda_utils::as_span(this->m_dparams_init_d),
-                          cuda_utils::as_span(this->m_param_limits_d),
-                          seed_leaves, coord_init, this->m_n_coords_init,
-                          this->m_cfg.get_nparams(), stream);
-    // Then convert to Chebyshev basis
-    poly_taylor_to_cheby_batch_cuda(seed_leaves, coord_init,
-                                    this->m_n_coords_init,
-                                    this->m_cfg.get_nparams(), stream);
-    // Fold segment is (n_leaves, 2, nbins)
-    const auto nbins   = this->m_cfg.get_nbins();
-    const auto nbins_f = this->m_cfg.get_nbins_f();
+    const auto nbins      = m_cfg.get_nbins();
+    const auto nbins_f    = m_cfg.get_nbins_f();
+    const auto n_segments = idx_segments.size();
 
-    // Calculate scores
+    ascend_resolve(leaves_tree, scratch_param_indices, scratch_phase_shift,
+                   coord_segments, coord_cur, n_leaves, stream);
+
+    // Copy scores to scores_ep for future backup
+    cuda_utils::check_cuda_call(
+        cudaMemcpyAsync(scores_ep_tree.data(), scores_tree.data(),
+                        n_leaves * sizeof(float), cudaMemcpyDeviceToDevice,
+                        stream),
+        "cudaMemcpyAsync scores_ep_tree failed");
+
     if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        const auto nfft = 2 * this->m_n_coords_init;
-        error_check::check_equal(fold_segment.size(), nfft * nbins_f,
+        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins_f,
                                  "fold_segment size mismatch");
-        this->score_complex_rows(fold_segment, this->m_n_coords_init,
-                                 seed_scores, stream);
+        core::shift_add_ascend_linear_complex_batch_cuda(
+            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
+            scratch_phase_shift.data(), folds_tree.data(), nbins_f, nbins,
+            m_n_coords_init, n_leaves, n_segments, stream);
     } else {
-        error_check::check_equal(fold_segment.size(),
-                                 this->m_n_coords_init * 2 * nbins,
+        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins,
                                  "fold_segment size mismatch");
-        detection::snr_boxcar_3d_max_cuda_d(
-            fold_segment, cuda_utils::as_span(this->m_boxcar_widths_d),
-            seed_scores, this->m_n_coords_init, nbins, stream, nullptr,
-            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
+        core::shift_add_ascend_linear_batch_cuda(
+            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
+            scratch_phase_shift.data(), folds_tree.data(), nbins,
+            m_n_coords_init, n_leaves, n_segments, stream);
     }
+    score_rows(folds_tree, n_leaves, scores_tree, stream);
 }
 
-// Specialized implementation for Polynomial searches in Taylor Basis
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::PrunePolyTaylorDPFunctsCUDA(
-    std::span<const SizeType> param_grid_count_init,
-    std::span<const double> dparams_init,
-    SizeType nseg_ffa,
-    double tseg_ffa,
-    search::PulsarSearchConfig cfg,
-    SizeType batch_size,
-    SizeType branch_max,
-    int device_id,
-    cudaStream_t stream)
-    : Base(param_grid_count_init,
-           dparams_init,
-           nseg_ffa,
-           tseg_ffa,
-           std::move(cfg),
-           batch_size,
-           branch_max,
-           device_id,
-           stream) {}
+void PruneDPFunctsCUDA<FoldTypeCUDA>::report(
+    cuda::std::span<double> leaves_tree,
+    std::pair<double, double> coord_report,
+    SizeType n_leaves,
+    cudaStream_t stream) const {
+    poly_taylor_report_batch_cuda(leaves_tree, coord_report, n_leaves,
+                                  m_cfg.get_nparams(), stream);
+}
 
+// Polynomial searches in Taylor Basis
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::branch(
     cuda::std::span<double> leaves_tree,
@@ -551,14 +490,11 @@ void PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::resolve(
     std::pair<double, double> coord_init,
     SizeType n_leaves,
     cudaStream_t stream) const {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_n_accel_init;
-    const auto n_freq_init  = this->m_n_freq_init;
     poly_taylor_resolve_batch_cuda(
         leaves_branch, validation_mask, param_indices, phase_shift,
         cuda_utils::as_span(this->m_param_limits_d), coord_add, coord_cur,
-        coord_init, n_accel_init, n_freq_init, this->m_cfg.get_nbins(),
-        n_leaves, this->m_cfg.get_nparams(), stream);
+        coord_init, this->m_n_accel_init, this->m_n_freq_init,
+        this->m_cfg.get_nbins(), n_leaves, this->m_cfg.get_nparams(), stream);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -576,119 +512,22 @@ void PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::transform(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::resolve_transform(
-    cuda::std::span<double> leaves_branch,
-    cuda::std::span<const uint8_t> validation_mask,
+void PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::ascend_resolve(
+    cuda::std::span<const double> leaves_tree,
     cuda::std::span<uint32_t> param_indices,
     cuda::std::span<float> phase_shift,
-    std::pair<double, double> coord_add,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> coord_init,
-    std::pair<double, double> coord_next,
-    SizeType n_leaves,
-    cudaStream_t stream) const {
-    poly_taylor_resolve_transform_batch_cuda(
-        leaves_branch, validation_mask, param_indices, phase_shift,
-        cuda_utils::as_span(this->m_param_limits_d), coord_add, coord_cur,
-        coord_init, coord_next, this->m_n_accel_init, this->m_n_freq_init,
-        this->m_cfg.get_nbins(), n_leaves, this->m_cfg.get_nparams(),
-        this->m_cfg.get_use_conservative_tile(), stream);
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::ascend(
-    cuda::std::span<const FoldTypeCUDA> folds_ffa,
-    cuda::std::span<const double> leaves_tree,
-    cuda::std::span<FoldTypeCUDA> folds_tree,
-    cuda::std::span<float> scores_tree,
-    cuda::std::span<float> scores_ep_tree,
-    cuda::std::span<const uint32_t> idx_segments,
     cuda::std::span<const cuda::std::pair<double, double>> coord_segments,
     std::pair<double, double> coord_cur,
-    cuda::std::span<uint32_t> scratch_param_indices,
-    cuda::std::span<float> scratch_phase_shift,
-    SizeType n_leaves,
-    cudaStream_t stream) {
-    const auto n_params      = this->m_cfg.get_nparams();
-    const auto n_accel_init  = this->m_n_accel_init;
-    const auto n_freq_init   = this->m_n_freq_init;
-    const auto nbins         = this->m_cfg.get_nbins();
-    const auto nbins_f       = this->m_cfg.get_nbins_f();
-    const auto n_segments    = idx_segments.size();
-    const auto n_coords_init = this->m_n_coords_init;
-
-    poly_taylor_ascend_resolve_batch_cuda(
-        leaves_tree, scratch_param_indices, scratch_phase_shift,
-        cuda_utils::as_span(this->m_param_limits_d), coord_segments, coord_cur,
-        n_accel_init, n_freq_init, nbins, n_leaves, n_params, n_segments,
-        stream);
-
-    // Copy scores to scores_ep for future backup
-    cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(scores_ep_tree.data(), scores_tree.data(),
-                        n_leaves * sizeof(float), cudaMemcpyDeviceToDevice,
-                        stream),
-        "cudaMemcpyAsync scores_ep_tree failed");
-
-    // Calculate scores
-    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins_f,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_complex_batch_cuda(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins_f, nbins,
-            n_coords_init, n_leaves, n_segments, stream);
-        this->score_complex_rows(folds_tree, n_leaves, scores_tree, stream);
-
-    } else {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_batch_cuda(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins, n_coords_init,
-            n_leaves, n_segments, stream);
-        detection::snr_boxcar_3d_max_cuda_d(
-            folds_tree, cuda_utils::as_span(this->m_boxcar_widths_d),
-            scores_tree, n_leaves, nbins, stream, nullptr,
-            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
-    }
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>::report(
-    cuda::std::span<double> leaves_tree,
-    std::pair<double, double> coord_report,
     SizeType n_leaves,
     cudaStream_t stream) const {
-    if (n_leaves == 0) {
-        return;
-    }
-    poly_taylor_report_batch_cuda(leaves_tree, coord_report, n_leaves,
-                                  this->m_cfg.get_nparams(), stream);
+    poly_taylor_ascend_resolve_batch_cuda(
+        leaves_tree, param_indices, phase_shift,
+        cuda_utils::as_span(this->m_param_limits_d), coord_segments, coord_cur,
+        this->m_n_accel_init, this->m_n_freq_init, this->m_cfg.get_nbins(),
+        n_leaves, this->m_cfg.get_nparams(), coord_segments.size(), stream);
 }
 
-// Specialized implementation for Polynomial searches in Chebyshev Basis
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::PrunePolyChebyshevDPFunctsCUDA(
-    std::span<const SizeType> param_grid_count_init,
-    std::span<const double> dparams_init,
-    SizeType nseg_ffa,
-    double tseg_ffa,
-    search::PulsarSearchConfig cfg,
-    SizeType batch_size,
-    SizeType branch_max,
-    int device_id,
-    cudaStream_t stream)
-    : Base(param_grid_count_init,
-           dparams_init,
-           nseg_ffa,
-           tseg_ffa,
-           std::move(cfg),
-           batch_size,
-           branch_max,
-           device_id,
-           stream) {}
-
+// Polynomial searches in Chebyshev Basis
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::branch(
     cuda::std::span<double> leaves_tree,
@@ -719,14 +558,11 @@ void PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::resolve(
     std::pair<double, double> coord_init,
     SizeType n_leaves,
     cudaStream_t stream) const {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_n_accel_init;
-    const auto n_freq_init  = this->m_n_freq_init;
     poly_chebyshev_resolve_batch_cuda(
         leaves_branch, validation_mask, param_indices, phase_shift,
         cuda_utils::as_span(this->m_param_limits_d), coord_add, coord_cur,
-        coord_init, n_accel_init, n_freq_init, this->m_cfg.get_nbins(),
-        n_leaves, this->m_cfg.get_nparams(), stream);
+        coord_init, this->m_n_accel_init, this->m_n_freq_init,
+        this->m_cfg.get_nbins(), n_leaves, this->m_cfg.get_nparams(), stream);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -747,62 +583,29 @@ void PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::transform(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::ascend(
-    cuda::std::span<const FoldTypeCUDA> folds_ffa,
+void PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::ascend_resolve(
     cuda::std::span<const double> leaves_tree,
-    cuda::std::span<FoldTypeCUDA> folds_tree,
-    cuda::std::span<float> scores_tree,
-    cuda::std::span<float> scores_ep_tree,
-    cuda::std::span<const uint32_t> idx_segments,
+    cuda::std::span<uint32_t> param_indices,
+    cuda::std::span<float> phase_shift,
     cuda::std::span<const cuda::std::pair<double, double>> coord_segments,
     std::pair<double, double> coord_cur,
-    cuda::std::span<uint32_t> scratch_param_indices,
-    cuda::std::span<float> scratch_phase_shift,
     SizeType n_leaves,
-    cudaStream_t stream) {
-    const auto n_params      = this->m_cfg.get_nparams();
-    const auto n_accel_init  = this->m_n_accel_init;
-    const auto n_freq_init   = this->m_n_freq_init;
-    const auto nbins         = this->m_cfg.get_nbins();
-    const auto nbins_f       = this->m_cfg.get_nbins_f();
-    const auto n_segments    = idx_segments.size();
-    const auto n_coords_init = this->m_n_coords_init;
-
+    cudaStream_t stream) const {
     poly_chebyshev_ascend_resolve_batch_cuda(
-        leaves_tree, scratch_param_indices, scratch_phase_shift,
+        leaves_tree, param_indices, phase_shift,
         cuda_utils::as_span(this->m_param_limits_d), coord_segments, coord_cur,
-        n_accel_init, n_freq_init, nbins, n_leaves, n_params, n_segments,
-        stream);
+        this->m_n_accel_init, this->m_n_freq_init, this->m_cfg.get_nbins(),
+        n_leaves, this->m_cfg.get_nparams(), coord_segments.size(), stream);
+}
 
-    // Copy scores to scores_ep for future backup
-    cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(scores_ep_tree.data(), scores_tree.data(),
-                        n_leaves * sizeof(float), cudaMemcpyDeviceToDevice,
-                        stream),
-        "cudaMemcpyAsync scores_ep_tree failed");
-
-    // Calculate scores
-    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins_f,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_complex_batch_cuda(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins_f, nbins,
-            n_coords_init, n_leaves, n_segments, stream);
-        this->score_complex_rows(folds_tree, n_leaves, scores_tree, stream);
-
-    } else {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_batch_cuda(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins, n_coords_init,
-            n_leaves, n_segments, stream);
-        detection::snr_boxcar_3d_max_cuda_d(
-            folds_tree, cuda_utils::as_span(this->m_boxcar_widths_d),
-            scores_tree, n_leaves, nbins, stream, nullptr,
-            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
-    }
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::seeds_to_basis(
+    cuda::std::span<double> seed_leaves,
+    std::pair<double, double> coord_init,
+    cudaStream_t stream) const {
+    poly_taylor_to_cheby_batch_cuda(seed_leaves, coord_init,
+                                    this->m_n_coords_init,
+                                    this->m_cfg.get_nparams(), stream);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -817,33 +620,11 @@ void PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>::report(
     // First convert the Chebyshev leaves to Taylor leaves
     poly_cheby_to_taylor_batch_cuda(leaves_tree, coord_report, n_leaves,
                                     this->m_cfg.get_nparams(), stream);
-    // Now call the Taylor report batch
-    poly_taylor_report_batch_cuda(leaves_tree, coord_report, n_leaves,
-                                  this->m_cfg.get_nparams(), stream);
+    PruneDPFunctsCUDA<FoldTypeCUDA>::report(leaves_tree, coord_report, n_leaves,
+                                            stream);
 }
 
-// Specialized implementation for Circular orbit search in Taylor basis
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::PruneCircTaylorDPFunctsCUDA(
-    std::span<const SizeType> param_grid_count_init,
-    std::span<const double> dparams_init,
-    SizeType nseg_ffa,
-    double tseg_ffa,
-    search::PulsarSearchConfig cfg,
-    SizeType batch_size,
-    SizeType branch_max,
-    int device_id,
-    cudaStream_t stream)
-    : Base(param_grid_count_init,
-           dparams_init,
-           nseg_ffa,
-           tseg_ffa,
-           std::move(cfg),
-           batch_size,
-           branch_max,
-           device_id,
-           stream) {}
-
+// Circular orbit search in Taylor basis
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::branch(
     cuda::std::span<double> leaves_tree,
@@ -866,9 +647,7 @@ SizeType PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::branch(
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::validate(
     cuda::std::span<double> leaves_branch,
-    cuda::std::span<uint32_t> /*leaves_origins*/,
     cuda::std::span<uint8_t> validation_mask,
-    std::pair<double, double> /*coord_cur*/,
     SizeType n_leaves,
     memory::CUBScratchArena& scratch_ws,
     cudaStream_t stream) const noexcept {
@@ -883,9 +662,7 @@ SizeType PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::validate(
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::validate_async(
     cuda::std::span<double> leaves_branch,
-    cuda::std::span<uint32_t> /*leaves_origins*/,
     cuda::std::span<uint8_t> validation_mask,
-    std::pair<double, double> /*coord_cur*/,
     SizeType n_leaves,
     cudaStream_t stream) const noexcept {
     circ_taylor_validate_async_cuda(
@@ -907,14 +684,12 @@ void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::resolve(
     std::pair<double, double> coord_init,
     SizeType n_leaves,
     cudaStream_t stream) const {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_n_accel_init;
-    const auto n_freq_init  = this->m_n_freq_init;
     circ_taylor_resolve_batch_cuda(
         leaves_branch, validation_mask, param_indices, phase_shift,
         cuda_utils::as_span(this->m_param_limits_d), coord_add, coord_cur,
-        coord_init, n_accel_init, n_freq_init, this->m_cfg.get_nbins(),
-        n_leaves, this->m_cfg.get_propagator_significance(), stream);
+        coord_init, this->m_n_accel_init, this->m_n_freq_init,
+        this->m_cfg.get_nbins(), n_leaves,
+        this->m_cfg.get_propagator_significance(), stream);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -932,75 +707,20 @@ void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::transform(
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::ascend(
-    cuda::std::span<const FoldTypeCUDA> folds_ffa,
+void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::ascend_resolve(
     cuda::std::span<const double> leaves_tree,
-    cuda::std::span<FoldTypeCUDA> folds_tree,
-    cuda::std::span<float> scores_tree,
-    cuda::std::span<float> scores_ep_tree,
-    cuda::std::span<const uint32_t> idx_segments,
+    cuda::std::span<uint32_t> param_indices,
+    cuda::std::span<float> phase_shift,
     cuda::std::span<const cuda::std::pair<double, double>> coord_segments,
     std::pair<double, double> coord_cur,
-    cuda::std::span<uint32_t> scratch_param_indices,
-    cuda::std::span<float> scratch_phase_shift,
-    SizeType n_leaves,
-    cudaStream_t stream) {
-    const auto n_params      = this->m_cfg.get_nparams();
-    const auto n_accel_init  = this->m_n_accel_init;
-    const auto n_freq_init   = this->m_n_freq_init;
-    const auto nbins         = this->m_cfg.get_nbins();
-    const auto nbins_f       = this->m_cfg.get_nbins_f();
-    const auto n_segments    = idx_segments.size();
-    const auto n_coords_init = this->m_n_coords_init;
-
-    circ_taylor_ascend_resolve_batch_cuda(
-        leaves_tree, scratch_param_indices, scratch_phase_shift,
-        cuda_utils::as_span(this->m_param_limits_d), coord_segments, coord_cur,
-        n_accel_init, n_freq_init, nbins, n_leaves, n_segments,
-        this->m_cfg.get_propagator_significance(), stream);
-
-    // Copy scores to scores_ep for future backup
-    cuda_utils::check_cuda_call(
-        cudaMemcpyAsync(scores_ep_tree.data(), scores_tree.data(),
-                        n_leaves * sizeof(float), cudaMemcpyDeviceToDevice,
-                        stream),
-        "cudaMemcpyAsync scores_ep_tree failed");
-
-    // Calculate scores
-    if constexpr (std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>) {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins_f,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_complex_batch_cuda(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins_f, nbins,
-            n_coords_init, n_leaves, n_segments, stream);
-        this->score_complex_rows(folds_tree, n_leaves, scores_tree, stream);
-
-    } else {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_batch_cuda(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins, n_coords_init,
-            n_leaves, n_segments, stream);
-        detection::snr_boxcar_3d_max_cuda_d(
-            folds_tree, cuda_utils::as_span(this->m_boxcar_widths_d),
-            scores_tree, n_leaves, nbins, stream, nullptr,
-            this->m_cfg.get_score_mode(), resolve_double_c2(this->m_cfg));
-    }
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-void PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>::report(
-    cuda::std::span<double> leaves_tree,
-    std::pair<double, double> coord_report,
     SizeType n_leaves,
     cudaStream_t stream) const {
-    if (n_leaves == 0) {
-        return;
-    }
-    poly_taylor_report_batch_cuda(leaves_tree, coord_report, n_leaves,
-                                  this->m_cfg.get_nparams(), stream);
+    circ_taylor_ascend_resolve_batch_cuda(
+        leaves_tree, param_indices, phase_shift,
+        cuda_utils::as_span(this->m_param_limits_d), coord_segments, coord_cur,
+        this->m_n_accel_init, this->m_n_freq_init, this->m_cfg.get_nbins(),
+        n_leaves, coord_segments.size(),
+        this->m_cfg.get_propagator_significance(), stream);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -1008,28 +728,28 @@ std::unique_ptr<PruneDPFunctsCUDA<FoldTypeCUDA>>
 create_prune_dp_functs_cuda(std::string_view poly_basis,
                             std::span<const SizeType> param_grid_count_init,
                             std::span<const double> dparams_init,
-                            SizeType nseg_ffa,
-                            double tseg_ffa,
+                            SizeType /*nseg_ffa*/,
+                            double /*tseg_ffa*/,
                             search::PulsarSearchConfig cfg,
                             SizeType batch_size,
                             SizeType branch_max,
-                            int device_id,
+                            int /*device_id*/,
                             cudaStream_t stream) {
     const auto n_params = cfg.get_nparams();
     if (poly_basis == "taylor" && n_params <= 4) {
         return std::make_unique<PrunePolyTaylorDPFunctsCUDA<FoldTypeCUDA>>(
-            param_grid_count_init, dparams_init, nseg_ffa, tseg_ffa,
-            std::move(cfg), batch_size, branch_max, device_id, stream);
+            param_grid_count_init, dparams_init, std::move(cfg), batch_size,
+            branch_max, stream);
     }
     if (poly_basis == "taylor" && n_params == 5) {
         return std::make_unique<PruneCircTaylorDPFunctsCUDA<FoldTypeCUDA>>(
-            param_grid_count_init, dparams_init, nseg_ffa, tseg_ffa,
-            std::move(cfg), batch_size, branch_max, device_id, stream);
+            param_grid_count_init, dparams_init, std::move(cfg), batch_size,
+            branch_max, stream);
     }
     if (poly_basis == "chebyshev" && n_params <= 4) {
         return std::make_unique<PrunePolyChebyshevDPFunctsCUDA<FoldTypeCUDA>>(
-            param_grid_count_init, dparams_init, nseg_ffa, tseg_ffa,
-            std::move(cfg), batch_size, branch_max, device_id, stream);
+            param_grid_count_init, dparams_init, std::move(cfg), batch_size,
+            branch_max, stream);
     }
     throw std::runtime_error(fmt::format(
         "Unknown poly_basis: '{}'. Valid options: 'taylor', 'chebyshev'",
@@ -1037,16 +757,8 @@ create_prune_dp_functs_cuda(std::string_view poly_basis,
 }
 
 // Explicit template instantiations
-// Base classes need explicit instantiation for linker
-template class BasePruneDPFunctsCUDA<float>;
-template class BasePruneDPFunctsCUDA<ComplexTypeCUDA>;
-template class BaseTaylorPruneDPFunctsCUDA<float>;
-template class BaseTaylorPruneDPFunctsCUDA<ComplexTypeCUDA>;
-
-template class BaseChebyshevPruneDPFunctsCUDA<float>;
-template class BaseChebyshevPruneDPFunctsCUDA<ComplexTypeCUDA>;
-
-// Leaf classes
+template class PruneDPFunctsCUDA<float>;
+template class PruneDPFunctsCUDA<ComplexTypeCUDA>;
 template class PrunePolyTaylorDPFunctsCUDA<float>;
 template class PrunePolyTaylorDPFunctsCUDA<ComplexTypeCUDA>;
 template class PruneCircTaylorDPFunctsCUDA<float>;

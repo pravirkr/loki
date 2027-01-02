@@ -31,12 +31,13 @@ struct FinalSource {
     uint32_t ncoords_prev;      // coordinates of the level below the final one
     uint32_t ncoords_src;       // coordinates of the source level
     uint32_t bin_mask;          // nbins - 1 for a power-of-two nbins, else 0
+    FFALevelWindow source;      // columns stored of the source level (depth 2)
 
-    // Element offsets of the source rows (the source level has fewer than
-    // 2^32 elements) and their total bin shifts: two nested rotations by s1
-    // then s2 are one rotation by (s1 + s2) mod nbins.
+    // The source profiles (their elements may need 64-bit offsets) and their
+    // total bin shifts: two nested rotations by s1 then s2 are one rotation by
+    // (s1 + s2) mod nbins.
     struct Rows {
-        uint32_t off[kRows];
+        uint32_t row[kRows];
         uint32_t shift[kRows];
     };
 
@@ -49,23 +50,26 @@ struct FinalSource {
     __device__ __forceinline__ Rows get_from_th(const TailHead& th,
                                                 uint32_t nbins) const {
         Rows r{};
-        const uint32_t stride = 2 * nbins;
         if constexpr (kDepth == 1) {
-            r.off[0]   = th.i_tail * stride;
-            r.off[1]   = (ncoords_src + th.i_head) * stride;
+            r.row[0]   = th.i_tail;
+            r.row[1]   = ncoords_src + th.i_head;
             r.shift[0] = th.shift_tail;
             r.shift[1] = th.shift_head;
         } else {
             const TailHead pt = prev_parents.get(th.i_tail, nbins);
             const TailHead ph = prev_parents.get(th.i_head, nbins);
-            r.off[0]          = pt.i_tail * stride;
-            r.off[1]          = (ncoords_src + pt.i_head) * stride;
-            r.off[2]          = ((2 * ncoords_src) + ph.i_tail) * stride;
-            r.off[3]          = ((3 * ncoords_src) + ph.i_head) * stride;
-            r.shift[0]        = add_shift(th.shift_tail, pt.shift_tail, nbins);
-            r.shift[1]        = add_shift(th.shift_tail, pt.shift_head, nbins);
-            r.shift[2]        = add_shift(th.shift_head, ph.shift_tail, nbins);
-            r.shift[3]        = add_shift(th.shift_head, ph.shift_head, nbins);
+            const auto stored = [&](uint32_t segment, uint32_t i) {
+                return source.first != nullptr ? source.at(segment, i)
+                                               : (segment * ncoords_src) + i;
+            };
+            r.row[0]   = stored(0, pt.i_tail);
+            r.row[1]   = stored(1, pt.i_head);
+            r.row[2]   = stored(2, ph.i_tail);
+            r.row[3]   = stored(3, ph.i_head);
+            r.shift[0] = add_shift(th.shift_tail, pt.shift_tail, nbins);
+            r.shift[1] = add_shift(th.shift_tail, pt.shift_head, nbins);
+            r.shift[2] = add_shift(th.shift_head, ph.shift_tail, nbins);
+            r.shift[3] = add_shift(th.shift_head, ph.shift_head, nbins);
         }
         return r;
     }
@@ -78,7 +82,7 @@ struct FinalSource {
         Rows r;
 #pragma unroll
         for (int i = 0; i < kRows; ++i) {
-            r.off[i]   = __shfl_sync(0xFFFFFFFF, mine.off[i], src);
+            r.row[i]   = __shfl_sync(0xFFFFFFFF, mine.row[i], src);
             r.shift[i] = __shfl_sync(0xFFFFFFFF, mine.shift[i], src);
         }
         return r;
@@ -100,21 +104,29 @@ struct FinalSource {
                                          uint32_t nbins,
                                          float& e,
                                          float& v) const {
-        const float* a = fold + r.off[0] + rot(n, r.shift[0], nbins, bin_mask);
-        const float* b = fold + r.off[1] + rot(n, r.shift[1], nbins, bin_mask);
+        const size_t stride = 2 * static_cast<size_t>(nbins);
+        const auto at       = [&](int i) {
+            return fold + (r.row[i] * stride) +
+                   rot(n, r.shift[i], nbins, bin_mask);
+        };
+        const float* a = at(0);
+        const float* b = at(1);
         if constexpr (kDepth == 1) {
             e = a[0] + b[0];
             v = a[nbins] + b[nbins];
         } else {
-            const float* c =
-                fold + r.off[2] + rot(n, r.shift[2], nbins, bin_mask);
-            const float* d =
-                fold + r.off[3] + rot(n, r.shift[3], nbins, bin_mask);
-            e = (a[0] + b[0]) + (c[0] + d[0]);
-            v = (a[nbins] + b[nbins]) + (c[nbins] + d[nbins]);
+            const float* c = at(2);
+            const float* d = at(3);
+            e              = (a[0] + b[0]) + (c[0] + d[0]);
+            v              = (a[nbins] + b[nbins]) + (c[nbins] + d[nbins]);
         }
     }
 };
+
+// Most profiles of a block in the warp regime, and the shared memory their
+// source rows take.
+constexpr uint32_t kMaxBlockProfiles = 8;
+constexpr SizeType kBlockRowsBytes   = kMaxBlockProfiles * 8 * sizeof(uint32_t);
 
 // Warp-regime variant: one warp per profile (blocks hold a few large profiles),
 // lanes over bins, e and v rows.
@@ -131,7 +143,8 @@ merge_final_to_smem_warp(const float* __restrict__ fold,
                          uint32_t pitch) {
     // The block's profiles resolve their rows in parallel (thread i takes
     // profile i), then each warp reads its profile's rows.
-    constexpr uint32_t kMaxBlockProfiles = 8;
+    static_assert(kMaxBlockProfiles * sizeof(typename Src::Rows) <=
+                  kBlockRowsBytes);
     __shared__ typename Src::Rows s_rows[kMaxBlockProfiles];
     if (threadIdx.x < nprof) {
         s_rows[threadIdx.x] =
@@ -236,7 +249,7 @@ __global__ __launch_bounds__(kSerialProfiles) void kernel_final_score_serial(
     if constexpr (kDouble) {
         score_ev_double_glrt_serial_ffa(
             s_warp + (lane_id * pitch), s_v_warp + (lane_id * pitch), 1.0F,
-            static_cast<int>(nbins), s_wc, my_coord * args.nwidths, args,
+            static_cast<int>(nbins), s_wc, score_base(my_coord, args), args,
             eta_floor);
     } else if (!gate.on ||
                gate_lane(s_warp + (lane_id * pitch),
@@ -244,7 +257,7 @@ __global__ __launch_bounds__(kSerialProfiles) void kernel_final_score_serial(
         score_ev_serial<NW>(s_warp + (lane_id * pitch),
                             s_v_warp + (lane_id * pitch), 1.0F,
                             static_cast<int>(nbins), s_wc,
-                            my_coord * args.nwidths, args, eta_floor);
+                            score_base(my_coord, args), args, eta_floor);
     }
 }
 
@@ -280,17 +293,81 @@ __global__ void kernel_final_score_warp(const float* __restrict__ fold_in,
         score_ev_double_glrt_warp_ffa(
             s_e + (warp_id * nbins), s_v + (warp_id * nbins), args.fold_scale,
             static_cast<int>(nbins), s_wc,
-            tile_order(p0 + warp_id, args) * args.nwidths, args, lane_id,
+            score_base(tile_order(p0 + warp_id, args), args), args, lane_id,
             eta_floor);
     } else if (!gate.on ||
                gate_warp(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
                          nbins, lane_id, gate)) {
         score_ev_warp<NW>(s_e + (warp_id * nbins), s_v + (warp_id * nbins),
                           args.fold_scale, static_cast<int>(nbins), s_wc,
-                          tile_order(p0 + warp_id, args) * args.nwidths, args,
-                          lane_id, eta_floor);
+                          score_base(tile_order(p0 + warp_id, args), args),
+                          args, lane_id, eta_floor);
     }
 }
+
+// Merges profiles into rows of device memory, a warp each.
+template <class Src>
+__global__ void kernel_final_rows(const float* __restrict__ fold_in,
+                                  Src src,
+                                  uint32_t begin,
+                                  uint32_t nprof,
+                                  uint32_t nbins,
+                                  FFAFinalScoreArgs args,
+                                  float* __restrict__ rows) {
+    const uint32_t p =
+        (blockIdx.x * (blockDim.x / kWarpSize)) + (threadIdx.x / kWarpSize);
+    if (p >= nprof) {
+        return;
+    }
+    const typename Src::Rows r = src.get(tile_order(begin + p, args), nbins);
+    float* e                   = rows + (static_cast<size_t>(p) * 2 * nbins);
+    for (uint32_t i = threadIdx.x % kWarpSize; i < nbins; i += kWarpSize) {
+        src.eval(fold_in, r, i, nbins, e[i], e[nbins + i]);
+    }
+}
+
+// kernel_final_score_warp for merged rows in device memory.
+template <bool kDouble>
+__global__ void kernel_score_rows(float* __restrict__ rows,
+                                  uint32_t begin,
+                                  uint32_t nprof,
+                                  uint32_t nbins,
+                                  FFAFinalScoreArgs args,
+                                  float eta_floor,
+                                  GateParams gate) {
+    __shared__ WidthConsts s_wc;
+    load_width_consts(args, static_cast<int>(nbins), s_wc);
+    __syncthreads();
+    const uint32_t p =
+        (blockIdx.x * (blockDim.x / kWarpSize)) + (threadIdx.x / kWarpSize);
+    if (p >= nprof) {
+        return;
+    }
+    const auto lane     = static_cast<int>(threadIdx.x % kWarpSize);
+    const uint32_t base = score_base(tile_order(begin + p, args), args);
+    float* e            = rows + (static_cast<size_t>(p) * 2 * nbins);
+    float* v            = e + nbins;
+    if constexpr (kDouble) {
+        score_ev_double_glrt_warp_ffa(e, v, args.fold_scale,
+                                      static_cast<int>(nbins), s_wc, base, args,
+                                      lane, eta_floor);
+    } else if (!gate.on || gate_warp(e, v, nbins, lane, gate)) {
+        score_ev_warp<8>(e, v, args.fold_scale, static_cast<int>(nbins), s_wc,
+                         base, args, lane, eta_floor);
+    }
+}
+
+// Shared memory of a profile, and that of a block next to the width table and
+// the source rows: every architecture has 48 KiB. The rows start at a multiple
+// of 16 bytes.
+constexpr SizeType row_bytes(SizeType nbins) {
+    return 2 * nbins * sizeof(float);
+}
+constexpr SizeType kRowsBudget =
+    ((48U * 1024U) - sizeof(WidthConsts) - kBlockRowsBytes) / 16 * 16;
+
+// Blocks of 4 profiles.
+constexpr uint32_t kRowsBlock = 4 * kWarpSize;
 
 template <class Src, uint32_t NW, bool kDouble = false>
 void launch_final_score_nw(const float* fold_in,
@@ -327,11 +404,24 @@ void launch_final_score_nw(const float* fold_in,
         return;
     }
     // As many warps (profiles) per block as fit 48 KiB with the static
-    // width table, at most 8.
-    const SizeType per_profile = 2 * nbins * sizeof(float);
-    const SizeType budget      = (48U * 1024U) - sizeof(WidthConsts);
-    const SizeType nwarps = std::clamp<SizeType>(budget / per_profile, 1, 8);
-    const SizeType smem   = nwarps * per_profile;
+    // tables.
+    const SizeType per_profile = row_bytes(nbins);
+    if (!ffa_final_score_time_on_chip(nbins)) {
+        ffa_score_through_rows(
+            end, nbins, per_profile, args, stream,
+            [&](SizeType begin, SizeType count, float* rows) {
+                kernel_final_rows<Src>
+                    <<<(count + 3) / 4, kRowsBlock, 0, stream>>>(
+                        fold_in, src, static_cast<uint32_t>(begin),
+                        static_cast<uint32_t>(count), nb, args, rows);
+                cuda_utils::check_last_cuda_error(
+                    "kernel_final_rows launch failed");
+            });
+        return;
+    }
+    const SizeType nwarps =
+        std::clamp<SizeType>(kRowsBudget / per_profile, 1, kMaxBlockProfiles);
+    const SizeType smem = nwarps * per_profile;
     const dim3 grid((nrange + nwarps - 1) / nwarps);
     const dim3 block(static_cast<uint32_t>(nwarps * kWarpSize));
     cuda_utils::check_kernel_launch_params(grid, block, smem);
@@ -358,7 +448,7 @@ void launch_final_score(const float* fold_in,
         SizeType{args.nwidths}, SizeType{kMaxWidths},
         "ffa_final_score_cuda: too many boxcar widths");
     error_check::check_less_equal(
-        ncoords_cur * args.nwidths, SizeType{UINT32_MAX},
+        final_score_indices(ncoords_cur, args), SizeType{UINT32_MAX},
         "ffa_final_score_cuda: score index exceeds 32 bits");
     constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
     if (args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt) {
@@ -386,10 +476,10 @@ void launch_final_score(const float* fold_in,
     }
 }
 
-template <class FinalParents, class Parents, class CoordPtrs>
+template <class FinalParents, class Parents>
 void dispatch_final_score(const float* fold_in,
-                          FinalParents final_parents,
-                          CoordPtrs coords_prev,
+                          const FinalParents& final_parents,
+                          const Parents& prev_parents,
                           SizeType ncoords_cur,
                           SizeType ncoords_prev,
                           SizeType ncoords_src,
@@ -397,28 +487,33 @@ void dispatch_final_score(const float* fold_in,
                           SizeType nbins,
                           const FFAFinalScoreArgs& args,
                           cudaStream_t stream) {
-    // Source-row element offsets are 32-bit.
+    // Source rows are 32-bit.
     const SizeType nseg_src = depth == 2 ? 4 : 2;
+    const SizeType stored   = args.source.first != nullptr
+                                  ? SizeType{args.source.per_segment()}
+                                  : ncoords_src;
     error_check::check_less_equal(
-        nseg_src * ncoords_src * 2 * nbins, SizeType{UINT32_MAX},
-        "ffa_final_score_cuda: source level exceeds 32-bit offsets");
+        nseg_src * stored, SizeType{UINT32_MAX},
+        "ffa_final_score_cuda: source rows exceed 32 bits");
     const auto bin_mask =
         static_cast<uint32_t>((nbins & (nbins - 1)) == 0 ? nbins - 1 : 0);
     if (depth == 1) {
         const FinalSource<FinalParents, Parents, 1> src{
             .final_parents = final_parents,
-            .prev_parents  = Parents{coords_prev},
+            .prev_parents  = prev_parents,
             .ncoords_prev  = static_cast<uint32_t>(ncoords_prev),
             .ncoords_src   = static_cast<uint32_t>(ncoords_prev),
-            .bin_mask      = bin_mask};
+            .bin_mask      = bin_mask,
+            .source        = args.source};
         launch_final_score(fold_in, src, ncoords_cur, nbins, args, stream);
     } else if (depth == 2) {
         const FinalSource<FinalParents, Parents, 2> src{
             .final_parents = final_parents,
-            .prev_parents  = Parents{coords_prev},
+            .prev_parents  = prev_parents,
             .ncoords_prev  = static_cast<uint32_t>(ncoords_prev),
             .ncoords_src   = static_cast<uint32_t>(ncoords_src),
-            .bin_mask      = bin_mask};
+            .bin_mask      = bin_mask,
+            .source        = args.source};
         launch_final_score(fold_in, src, ncoords_cur, nbins, args, stream);
     } else {
         throw std::invalid_argument("ffa_final_score_cuda: depth must be 1 "
@@ -427,6 +522,28 @@ void dispatch_final_score(const float* fold_in,
 }
 
 } // namespace
+
+bool ffa_final_score_time_on_chip(SizeType nbins) noexcept {
+    return row_bytes(nbins) <= kRowsBudget;
+}
+
+void ffa_score_rows_cuda(float* rows,
+                         SizeType begin,
+                         SizeType nprofiles,
+                         SizeType nbins,
+                         const FFAFinalScoreArgs& args,
+                         cudaStream_t stream) {
+    constexpr float kEtaFloor = loki::detection::detail::kGlrtDefaultEtaFloor;
+    const bool two =
+        args.score_mode == loki::detection::ScoreMode::kDoubleBoxcarGlrt;
+    const auto nb = static_cast<uint32_t>(nbins);
+    const auto kernel =
+        two ? kernel_score_rows<true> : kernel_score_rows<false>;
+    kernel<<<(nprofiles + 3) / 4, kRowsBlock, 0, stream>>>(
+        rows, static_cast<uint32_t>(begin), static_cast<uint32_t>(nprofiles),
+        nb, args, kEtaFloor, gate_params(args, args.fold_scale, nb, kEtaFloor));
+    cuda_utils::check_last_cuda_error("kernel_score_rows launch failed");
+}
 
 void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           coord::FFACoordDPtrs coords_final,
@@ -438,14 +555,14 @@ void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           SizeType nbins,
                           const FFAFinalScoreArgs& args,
                           cudaStream_t stream) {
-    dispatch_final_score<detail::AccelParents, detail::AccelParents>(
-        fold_in, detail::AccelParents{coords_final}, coords_prev, ncoords_cur,
-        ncoords_prev, ncoords_src, depth, nbins, args, stream);
+    dispatch_final_score(fold_in, detail::AccelParents{coords_final},
+                         detail::AccelParents{coords_prev}, ncoords_cur,
+                         ncoords_prev, ncoords_src, depth, nbins, args, stream);
 }
 
 void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           const FFAAccelResolveLevel& final_level,
-                          coord::FFACoordDPtrs coords_prev,
+                          const FFAAccelResolveLevel& prev_level,
                           SizeType ncoords_cur,
                           SizeType ncoords_prev,
                           SizeType ncoords_src,
@@ -453,9 +570,9 @@ void ffa_final_score_cuda(const float* __restrict__ fold_in,
                           SizeType nbins,
                           const FFAFinalScoreArgs& args,
                           cudaStream_t stream) {
-    dispatch_final_score<detail::AccelParentsComputed, detail::AccelParents>(
-        fold_in, detail::AccelParentsComputed{final_level}, coords_prev,
-        ncoords_cur, ncoords_prev, ncoords_src, depth, nbins, args, stream);
+    dispatch_final_score(fold_in, detail::AccelParentsComputed{final_level},
+                         detail::AccelParentsComputed{prev_level}, ncoords_cur,
+                         ncoords_prev, ncoords_src, depth, nbins, args, stream);
 }
 
 void ffa_freq_final_score_cuda(const float* __restrict__ fold_in,
@@ -468,9 +585,9 @@ void ffa_freq_final_score_cuda(const float* __restrict__ fold_in,
                                SizeType nbins,
                                const FFAFinalScoreArgs& args,
                                cudaStream_t stream) {
-    dispatch_final_score<detail::FreqParents, detail::FreqParents>(
-        fold_in, detail::FreqParents{coords_final}, coords_prev, ncoords_cur,
-        ncoords_prev, ncoords_src, depth, nbins, args, stream);
+    dispatch_final_score(fold_in, detail::FreqParents{coords_final},
+                         detail::FreqParents{coords_prev}, ncoords_cur,
+                         ncoords_prev, ncoords_src, depth, nbins, args, stream);
 }
 
 } // namespace loki::core

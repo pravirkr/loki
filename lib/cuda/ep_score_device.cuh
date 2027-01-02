@@ -74,7 +74,7 @@ __device__ inline uint32_t tile_exclusive_prefix(unsigned long long* state,
     return exclusive;
 }
 
-/// Boxcar widths scored per register group by the fused EP kernels (more
+/// Boxcar widths scored per register group by the time-domain EP kernel (more
 /// widths are scored in further groups, the maximum being order-free). 8 was
 /// the fastest of 4, 8, 16 and 32 at every nbins: wider groups cost registers
 /// and slow the whole kernel (32 widths took up to 2x the time of groups

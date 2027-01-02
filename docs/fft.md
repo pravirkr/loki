@@ -4,7 +4,8 @@ This page covers where loki transforms profiles between the time and Fourier
 domains, which code does each transform, and how the fused inverse FFTs of the
 FFA sweeps work. Read it before changing `lib/cpu/fft_cpu.cpp`,
 `lib/cpu/lane_fft*`, `lib/cuda/fft_cuda.cu`, `lib/cuda/fft_long_cuda.cu`,
-`lib/cuda/ffa_portable_fft.cuh` or `lib/cuda/ffa_score_fourier_*`.
+`lib/cuda/ffa_mixed_fft.cuh`, `lib/cuda/ffa_portable_fft.cuh` or
+`lib/cuda/ffa_score_fourier_*`.
 
 ## Conventions
 
@@ -34,12 +35,13 @@ FFA sweeps work. Read it before changing `lib/cpu/fft_cpu.cpp`,
 | --- | --- | --- |
 | CPU, batched rows up to 1024 points | lane FFT (`lib/cpu/lane_fft.hpp`) | FFA lossy brute fold (R2C), `FFA::execute` and the fused final level (C2R), EP pruning (C2R, fused with the scorer), `CpuFFT` for these lengths. |
 | CPU, longer rows (`lib/cpu/fft_cpu.cpp`) | pocketfft | Preprocessing's whole-series transforms; `CpuFFT` for lengths above 1024. |
-| GPU, batched (`lib/cuda/fft_cuda.cu`) | `PortableFFT` (`GpuFFTManager`) | Lossy brute fold (R2C), unfused FFA chunks and `FFA::execute` (C2R). |
-| GPU, fused FFA Fourier scorer | `PortableFFT` (`ffa_portable_fft.cuh`) | On chip, inside the final-level kernel. |
+| GPU, batched (`lib/cuda/fft_cuda.cu`) | `PortableFFT` (`GpuFFTManager`), cuFFT for long rows | Lossy brute fold (R2C), `FFA::execute` and final levels too long for shared memory (C2R). |
+| GPU, fused FFA Fourier scorer and parent bound, fused EP step | `mixed_inverse` (`ffa_mixed_fft.cuh`) | On chip, inside the kernels. |
 | GPU, whole series (`lib/cuda/fft_long_cuda.cu`) | cuFFT (`LongRealFFT`) | Preprocessing's whole-series transforms on a CUDA `Exec`. |
 
 The search kernels use no vendor FFT library: their transforms are short and
-fuse into device code. cuFFT is used only for whole-series transforms; see below.
+fuse into device code. cuFFT is used for whole-series transforms and for
+profiles of more bins than a block holds; see below.
 pocketfft (C++ branch, header-only, BSD-3-Clause) is pinned in
 `cmake/LokiDependencies.cmake` and included by `lib/cpu/fft_cpu.cpp` only;
 the C++ tests also use it as their reference.
@@ -92,6 +94,9 @@ a vertical SIMD operation with no shuffles.
   then the odd radices 3, 5, 7, 11 and 13 (one generic kernel that pairs
   `x[j]` with `x[R - j]`). Twiddles, chirps and the Bluestein kernel are
   computed in double.
+  Of an inverse, harmonic 0 (the means) stays out of Bluestein's algorithm and
+  is added at the end: `v` is mostly mean, and its rounding moved S/N by up to
+  5e-5 (relative) at 23 bins and 2e-5 at 365, against 2e-6 and below now.
 - Every point is one 64-byte line per buffer, so a sub-transform of the
   first stage (every radix-th line) is closed under the later stages: for
   power-of-two lengths 256 to 1024 they run sub-transform by sub-transform,
@@ -106,7 +111,7 @@ a vertical SIMD operation with no shuffles.
   equal a scan of the stored fold bit for bit
   (`tests/cpp/api/ffa_fused_t.cpp`).
 - **Fused EP pruning step (CPU).** The CPU prune functors
-  (`BasePruneDPFuncts::shift_add_score`, `lib/cpu/dynamic_cpu.cpp`) work in
+  (`PruneDPFuncts::shift_add_score`, `lib/cpu/dynamic_cpu.cpp`) work in
   tiles of 16 leaves: shift-add into an L1 tile, `EVTransform::inverse`, the
   maximum over widths straight from the lane layout
   (`BoxcarScorer3D::score_lanes_max`), and only passing folds are copied out,
@@ -144,14 +149,16 @@ on a GPU `Exec` wraps one.
 - The complex length is transformed directly when it is a power of two
   `>= 32`, and with Bluestein's algorithm otherwise (the table of
   `ffa_fourier_bluestein_table`).
-- **Lengths:** 2 to `kGpuFFTMaxN = 2048`. Bluestein then needs `M <= 4096`
-  points, 32 KiB of shared memory per block, which every supported
-  architecture has. Fourier-domain GPU searches with a larger `nbins` are
-  rejected when they are built (`check_gpu_fourier_nbins`).
+- **Lengths:** any. Complex lengths up to `kGpuFFTMaxChipN = 2048` (even rows
+  up to 4096, odd ones up to 2048) run on chip: Bluestein then needs
+  `M <= 4096` points, 32 KiB of shared memory per block, which every supported
+  architecture has. Longer rows go through cuFFT in batches of a fixed size
+  (`RowsRealFFT`, `lib/cuda/fft_long_cuda.cuh`: a buffer of 8 MiB and the
+  plans' work area), with the same conventions.
 - **Speed:** memory-bound, on par with cuFFT (L40S, W2L sweep R2C: 52.4
   against 52.8 ms).
 - **Accuracy:** float level against the host FFT for every length tested,
-  2 to 2048 (`tests/cpp/internal/fft_t.cpp`).
+  2 to 5000 (`tests/cpp/internal/fft_cuda_t.cpp`).
 
 ## Fused Fourier final level (CUDA FFA sweep)
 
@@ -185,68 +192,87 @@ Nyquist. It then forms `X_e + i X_v` and runs one complex inverse DFT. The
 result is `z = e + i v`, so a single transform yields both rows. The inverse
 uses the forward FFT: `IDFT(x) = conj(FFT(conj(x)))`.
 
-### Direct transform and Bluestein
+### The transform (`ffa_mixed_fft.cuh`)
 
-- **Power-of-two `nbins` in [32, 1024]:** the inverse is a direct `M = N`
-  point complex FFT.
-- **Any other `nbins` in [2, 1024]:** the inverse uses Bluestein's algorithm.
-  - Since `k n = (k^2 + n^2 - (n - k)^2) / 2`:
+One kernel takes every length: `make_mixed_fft(nbins)` gives the plan on the
+host, `ffa_fourier_fft_table(nbins)` its table, and both are run-time arguments.
+The parent bound (`ffa_parent_bound_cuda.cu`) uses the same plan and table.
 
-    ```python
+- A length `m = r0 r1 r2` with radices from 2 to 16 is transformed directly,
+  in one to three passes. That covers the powers of two and most lengths
+  without a prime factor above 13 (`nbins <= 16`: one pass; 48, 72, 81, 108,
+  121, 128, 256: two; 162, 243, 512, 1000, 1024: three).
+- Other lengths (365, 410, 547, 820) use Bluestein's algorithm. Since
+  `k n = (k^2 + n^2 - (n - k)^2) / 2`:
 
-    x[n] = c[n] * sum_k (X[k] c[k]) conj(c[n - k]),   c[j] = exp(i pi j^2 / N)
-    ```
+  ```python
 
-    This is a circular convolution. It is exact when its length
-    `M >= 2N - 1`. The kernel uses `M = max(32, bit_ceil(2N - 1))`, a power of
-    two up to 2048.
-  - Per profile it runs:
-    1. `a = (X_e + i X_v) * c`;
-    2. `A = FFT_M(a)`;
-    3. `B = conj(A * K)`, where `K` is the table below;
-    4. `D = FFT_M(B)`;
-    5. `z = conj(D) * c`.
-  - The table comes from `ffa_fourier_bluestein_table(nbins)`, built on the
-    host in double precision. It holds `c[0..N)`, then
-    `K = FFT_M(conj(c[|j|]) wrapped circularly) / M`, at most 3072 complex
-    floats.
-  - The workspace (`FFAWorkspaceCUDA::bluestein_table`) keeps one table per
-    `nbins`. The sweep uploads every chunk's table before its pipeline
-    starts. The kernel reads the table through the L1 cache.
-  - The chirp phase is computed from `j^2 mod 2N` in integers, so it is exact
-    for large `j`.
-  - Bluestein does roughly 2.5-5x the arithmetic of a direct transform of a
-    similar size. It is still far faster than the unfused route, which
-    writes the whole complex fold to global memory and reads it back.
-- **`nbins > 1024`** (up to 2048): the chunk is planned unfused and goes
-  through the batched C2R of `GpuFFTManager` (`gpu_fused_score_applies` in
-  `planner_memory.hpp`).
+  x[n] = c[n] * sum_k (X[k] c[k]) conj(c[n - k]),   c[j] = exp(i pi j^2 / N)
+  ```
+
+  This is a circular convolution, exact when its length `m >= 2N - 1`. `m` is
+  a length with a direct transform, not a power of two (735 for 365 bins). The
+  chirp phase comes from `j^2 mod 2N` in integers.
+- The data are the array `[r0][r1][r2]` in shared memory, with odd pitches: an
+  even one would send the lanes of a warp to the same banks. A pass runs DFTs
+  along one axis, in place, and multiplies by twiddles from the table (exact
+  roots, each rounded once). The last pass gives natural order.
+- Bluestein's algorithm never reorders its data: the kernel's transform is
+  stored in the order of the passes, the last pass down, the product and the
+  first pass up are one pass, and the way up runs the passes backwards.
+- The plan takes the fewest passes, then the fewest points per transform that a
+  block finishes at once.
+- **Table:** `m` roots; for Bluestein also the chirp and the transform of its
+  kernel (at most about 10000 complex values). The workspace
+  (`FFAWorkspaceCUDA::fft_table`) keeps one per `nbins`, uploaded before the
+  pipeline starts. The kernels read it through the L1 cache.
+- **Many bins:** blocks have 128 threads, or 256 where the last pass has more
+  butterflies than that. This covers every `nbins` up to 2048 and, without
+  Bluestein's algorithm, some up to 4096 (4096 itself). For other lengths
+  batches of final profiles are merged into the free fold buffer, transformed
+  by `GpuFFTManager` and scored there (`ffa_score_through_rows`), like
+  time-domain profiles whose rows exceed 48 KiB.
+
+**Accuracy.** Relative to a DFT in double, the L2 error of `e` is about 1e-7
+for a direct transform and 2e-7 with Bluestein. In a search `v` is far above `e`
+(per bin, 1e6 times its variance), and rounding of `v` reaches `e` in their
+common transform. A direct transform keeps a constant `v` out exactly.
+Bluestein's algorithm would leak about 1e-7 of it, 1e-5 to 2e-5 in S/N, so the
+means of `e` and `v` stay out of the transform and are added at the end.
+
+**The margin of the parent bound** is `16 u` per radix-2 step, relative to the L2
+norm (`u = 2^-24`), with `log2(m)` steps, or `2 log2(m) + 7` for Bluestein's
+algorithm. It covers the first-order worst case of every length. The
+roundings that each input meets, weighted with the coefficients, give the norm
+of the error of a DFT of prime length: 1, 6.7, 11.4, 15.8, 25.2 and `30.1 u` for
+2, 3, 5, 7, 11 and 13. Each prime factor adds a rotation (`4 u`), and
+Bluestein's kernel amplifies the error of the first transform by at most 2.2.
+The largest sum is 58 % of the margin for a direct transform and stays below it
+for Bluestein's algorithm. The largest measured error over all lengths is `0.53 u`
+per step.
 
 ### Kernel shape and occupancy
 
-- Each block handles `kPB` profiles, in rounds of `F` (one transform per
-  profile). Every round:
-  1. merges the harmonics into per-transform half-spectrum buffers;
-  2. builds the FFT input from them;
-  3. runs the transform(s);
-  4. writes the rows.
-- After the last round, warps score the stored rows. The thread scorer is
-  used when `nbins <= 64` with at least 2^16 profiles, matching
-  `score_and_filter_cuda_d`.
-- Barriers inside a round cover only the threads of one transform
-  (`FFT::sync`). A transform of 32 threads or fewer uses a warp barrier. The
-  block barrier comes after the rounds, before scoring.
-- The per-block row budget is 12 KiB (`RowLayout::kMaxRowBytes`). These
-  kernels are latency bound, and occupancy is limited by shared memory per
-  thread. Cutting the budget from 40 KiB to 12 KiB doubled the achieved
-  occupancy of the dominant Bluestein kernel (17% to 33%).
-- Layouts: `PortableC2C<M>` uses 128 threads per block, with 4 elements per
-  thread for `M <= 128`, 8 for `M` up to 1024, and 16 for 2048.
-  - 64-thread blocks were 20% slower, because they doubled the shared memory
-    per thread.
-  - 256-thread blocks were mixed.
-- The largest configuration uses about 33 KiB of shared memory, so every
-  kernel fits the 48 KiB per-block limit of pre-Volta GPUs.
+- A block has `T` = 128 threads (256 for lengths that do not fit 128) and takes
+  `fit` profiles: as many as their last passes have butterflies for its threads,
+  `T r / m` for a last radix `r`. Then every
+  thread holds its butterfly in registers and the rows replace the transforms
+  in place, so a block needs one buffer of about `8 nbins` bytes per profile.
+- Steps: load the coordinates, merge the harmonics straight into the transforms
+  (each profile has `T / fit` lanes), transform, first pass over all
+  profiles, then the boxcars for the profiles that are left, a warp each. A
+  block without any returns before that.
+- The butterflies of all transforms of a block are numbered through, so the
+  threads are shared evenly for any length.
+- These kernels are latency bound: the number of blocks on a device decides,
+  and registers limit it as much as shared memory. A value that only one side of
+  a branch defines stays live from the start of the kernel (255 registers
+  instead of 96, three times slower), so idle threads repeat a butterfly
+  instead of skipping it. The boxcars take four widths at a time for the same
+  reason.
+- Every kernel has a configuration within the 48 KiB per-block limit of
+  pre-Volta GPUs. Above 1024 bins the finer grid of the parent bound needs more
+  and is left out where the device does not allow it.
   `cuda_utils::set_kernel_dynamic_smem` fails with a clear message if a
   future configuration does not fit the device.
 
@@ -265,23 +291,29 @@ time-domain folds. Their block bookkeeping is shared
    `kernel_shift_add_linear_complex` and the ascend kernel also use). Time-domain folds use the
    whole-bin shift of `kernel_shift_add_linear`. Either way the merged
    folds are bit-identical to the unfused path;
-2. (Fourier) invert `X_e + i X_v` on chip, direct or Bluestein, as the FFA
-   kernel does;
+2. (Fourier) invert `X_e + i X_v` on chip with the transform of the FFA
+   kernels (see [The transform](#the-transform-ffa_mixed_fftcuh)); the plan
+   and the table are run-time arguments, one kernel takes every length. The
+   means of `e` and `v` stay out of the transform and are added to the rows:
+   the mean of `v` is some 1e6 times the profile of `e`, and its rounding
+   would end up in `e`;
 3. score the profile with the same scorers and the same regime rule as
-   `score_and_filter_max_cuda_d` (the maximum over the widths), and
+   `snr_boxcar_3d_max_cuda_d` (the maximum over the widths), and
    compare it with the threshold. Any number of widths is supported: the
    width constants live in dynamic shared memory, and after one prefix sum
-   the widths are scored in register groups of `kEPWidthGroup` = 8 (the
-   fastest of 4, 8, 16 and 32 at every nbins; the maximum is order-free).
+   the widths are scored in register groups of `kEPWidthGroup` = 8 in the
+   time domain and 4 in the Fourier kernel, where fewer registers let more
+   blocks run at once (the maximum is order-free).
    With `use_boxcar_kadane` the Kadane scorer (`kadane_glrt_device.cuh`)
    replaces the boxcar: see below;
 4. count the passing leaves and the min/max score of the valid ones
    (block atomics; the min/max use an order-preserving key, so they are
    exact).
 
-The Fourier kernel keeps the FFA kernel's block shape, rounds and row
-budget, and loads the next round's harmonics into registers before the
-current round's transform. The time-domain kernel has 128 threads; it
+The Fourier kernel has blocks of 128 threads and takes as many leaves per
+block as transforms fit its shared memory, at most 32. A small batch is spread
+over more blocks with fewer leaves, from the number of blocks the device says
+it can hold. The time-domain kernel has 128 threads; it
 forms the e and v rows of 32 leaves (thread scorer) or of up to 16 leaves
 in 12 KiB (warp scorer) in shared memory.
 
@@ -331,7 +363,8 @@ boxcar scores are bit-identical between them. Fourier scores agree to
 about 1e-6 in S/N. A fractional shift makes the Nyquist harmonic's imaginary
 part nonzero; the on-chip C2R always drops it, as `numpy.fft.irfft` does, so
 the result does not depend on the batch size. Against the CPU, matched EP
-Fourier scores agree within about 1e-5 (2^25 jerk benchmark).
+Fourier scores agree within about 1e-5 (2^25 jerk benchmark). FFA scores drift
+further apart with very many bins: by up to 2.3e-5 at 8192.
 
 ## PortableFFT
 
@@ -361,15 +394,15 @@ The algorithm is a Stockham FFT with register radix-E passes.
 - Pass twiddles: `sincospif(-2 k / (Ns R))` of the exact fraction, raised to
   powers `r < R` by recurrence. No tables are needed, and the arithmetic is
   FP32.
-- Accuracy: across every `nbins` from 2 to 1024, the fused scores differ from
-  a batched C2R plus `score_and_filter_cuda_d` by at most 3.7e-6 in S/N
-  (median 7e-7).
+- It serves the batched transforms. The fused FFA and EP kernels used it
+  before `ffa_mixed_fft.cuh`.
 
 ## Why not cuFFTDx, or cuFFT callbacks
 
 - **cuFFT** is a host library. It cannot run inside a kernel, so it cannot be
   fused with the merge and the scorer. (It does run preprocessing's whole-series
-  transforms, where nothing needs to fuse.)
+  transforms and, in batches, the profiles too long for the kernels
+  (`RowsRealFFT`), where nothing needs to fuse.)
   - Load callbacks could fold the last merge into the transform. Scoring
     needs whole profiles, though, so the time series would still be written
     out and read back.
@@ -411,10 +444,12 @@ The algorithm is a Stockham FFT with register radix-E passes.
     C2R (`irfft_batch_cuda`) and `score_and_filter_cuda_d`, at a tolerance
     of 1e-5;
   - power-of-two and other `nbins`;
-  - depth 1 and 2, freq-only and accel, both scorer regimes;
-  - a sweep over every `nbins` from 2 to 1024.
+  - depth 1 and 2, freq-only and accel;
+  - a sweep over every `nbins` from 2 to 1024, and a few lengths above.
+- `tests/cpp/internal/ffa_mixed_fft_cuda_t.cpp`: the transform of the fused
+  kernels against a DFT in double.
 - `tests/cpp/internal/ep_score_cuda_t.cpp`: the fused EP step against the
-  unfused chain (shift-add, batched C2R, `score_and_filter_max_cuda_d`):
+  unfused chain (shift-add, batched C2R, `snr_boxcar_3d_max_cuda_d`):
   - Fourier: every `nbins` from 2 to 1024; both scorer regimes; more than
     32 widths;
   - time domain: bit for bit;
@@ -431,7 +466,8 @@ The algorithm is a Stockham FFT with register radix-E passes.
 Measured on an L40S (`nthreads = 1`, 10 GB budget, wall time, 2^25
 samples, accel search, Fourier folds). The previous release ran these
 unfused (cuFFT inverse plus a separate scorer), and every other stage of the
-sweep was also slower then. A cuFFTDx version of the fused kernel was 2-7%
+sweep was also slower then. The fused kernels have since moved from PortableFFT
+to `ffa_mixed_fft.cuh`, which is faster. A cuFFTDx version of the fused kernel was 2-7%
 faster than PortableFFT.
 
 | `nbins` | Previous release | Fused, PortableFFT |

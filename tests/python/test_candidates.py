@@ -440,6 +440,61 @@ def test_failed_postprocessing_keeps_the_spool(tmp_path: Path, backend: str) -> 
         )
 
 
+def test_cell_cap_in_the_sweep_gives_the_product_of_every_detection(
+    tmp_path: Path, backend: str
+) -> None:
+    rng = np.random.default_rng(46)
+    n = 8192
+    samples = rng.normal(size=n).astype(np.float32)
+    samples[np.arange(n) % 100 < 5] += 2
+    cfg = libloki.configs.FFASearchConfig(
+        n,
+        0.001,
+        32,
+        1,
+        np.array([[-2e6, 2e6], [9.0, 14.0]]),
+        use_fourier=True,
+        nthreads=1,
+        snr_min=2,
+        max_passing_candidates=1000,  # the sweep caps many partial buffers
+    )
+    options = libloki.configs.CandidateOptions()
+    options.max_per_cell = 4
+    options.cell_bins = 4.0
+    options.dominance_kappa = 1.5
+
+    def run(prefix: str, *, enabled: bool) -> Path:
+        options.enabled = enabled
+        libloki.ffa.FFAFreqSweep(
+            cfg, show_progress=False, candidates=options, backend=backend
+        ).execute(samples, np.ones(n, np.float32), tmp_path, prefix)
+        return tmp_path / f"{prefix}_ffa_results.h5"
+
+    flat = run("flat", enabled=False)
+    capped = run("capped", enabled=True)
+    whole = tmp_path / "whole.h5"
+    libloki.ffa.FFAFreqSweep.publish_candidates(flat, whole, candidates=options)
+    with h5py.File(capped) as a, h5py.File(whole) as b:
+        assert b.attrs["n_cell_dropped"] > 5000
+        for name in ("n_cell_dropped", "n_dominated", "n_detections"):
+            assert a.attrs[name] == b.attrs[name]
+        assert set(a["search"].attrs) == set(b["search"].attrs)
+        for table in ("detections", "clusters", "candidates"):
+            for name in b[table]:
+                np.testing.assert_array_equal(a[table][name][:], b[table][name][:])
+
+    # The dropped detections are gone: publication cannot keep more of them.
+    options.temporary_directory = str(flat)  # not a directory: fails to publish
+    with pytest.raises(Exception):  # noqa: B017
+        run("kept", enabled=True)
+    options.temporary_directory = ""
+    options.max_per_cell = 5
+    with pytest.raises(ValueError, match="at most that max_per_cell"):
+        libloki.ffa.FFAFreqSweep.publish_candidates(
+            tmp_path / "kept_ffa_spool.h5", whole, candidates=options
+        )
+
+
 @pytest.mark.parametrize("use_fourier", [False, True])
 def test_accelerated_ffa_export_matches_native_parameters(
     tmp_path: Path, backend: str, use_fourier: bool

@@ -14,7 +14,6 @@
 
 #include <boost/math/distributions/chi_squared.hpp>
 #include <boost/math/distributions/normal.hpp>
-#include <boost/math/special_functions/binomial.hpp>
 #include <boost/math/special_functions/factorials.hpp>
 
 #include "loki/common/types.hpp"
@@ -44,11 +43,6 @@ template <typename T> constexpr T factorial(const T n) {
     } else {
         return std::tgamma(n + 1);
     }
-}
-
-template <typename T> T norm_isf(T p) {
-    const boost::math::normal_distribution<T> norm_dist;
-    return boost::math::quantile(boost::math::complement(norm_dist, p));
 }
 
 template <std::floating_point T> class StatLookupTables {
@@ -153,38 +147,10 @@ private:
         m_chi_sq_minus_logsf_table;
 };
 
-/** Generate a table of Chebyshev polynomial coefficients and their derivatives.
- * @param order_max Maximum polynomial order (T_0 to T_order_max).
- * @param n_derivs Number of derivatives to compute (0th is the polynomial
- * itself).
- * @return 3D tensor of shape (n_derivs + 1, order_max + 1, order_max + 1).
- */
-std::vector<float> generate_cheb_table(SizeType order_max, SizeType n_derivs);
-
-/** Generate generalized Chebyshev polynomials with shift and scale.
- * @param poly_order Maximum polynomial order.
- * @param t0 Shift parameter (center of the domain).
- * @param scale Scale parameter for the domain.
- * @return 2D matrix of shape (poly_order + 1, poly_order + 1).
- */
-std::vector<float>
-generalized_cheb_pols(SizeType poly_order, float t0, float scale);
-
-constexpr bool is_power_of_two(SizeType n) noexcept {
-    return (n != 0U) && ((n & (n - 1)) == 0U);
-}
-
-// Compute the connection matrix S for the Chebyshev polynomials.
-// @param k_max Maximum polynomial order.
-// @param coeff_order  0=ascending, 1=descending
-// @return 2D matrix of shape (k_max + 1, k_max + 1).
-std::vector<double> compute_connection_matrix_s(SizeType k_max,
-                                                SizeType coeff_order = 1U);
-
 using StatTables = StatLookupTables<float>;
 
 /**
- * @brief Normal and bounded-uniform samples drawn from a caller-owned PCG32.
+ * @brief Normal samples drawn from a caller-owned PCG32.
  *
  * Stateless: the caller owns the stream, so results depend only on how the
  * stream was seeded, never on which thread runs the code or on earlier
@@ -206,24 +172,6 @@ public:
     [[nodiscard]] static std::span<const float> lut() {
         std::call_once(s_lut_init_flag, &NormalSampler::init_lut);
         return s_lut;
-    }
-
-    /// Uniform index in [0, max_value] (Lemire's bounded method).
-    [[nodiscard]] static SizeType uniform_index(PCG32& rng,
-                                                SizeType max_value) noexcept {
-        const uint64_t range = static_cast<uint64_t>(max_value) + 1ULL;
-        uint64_t x           = rng();
-        uint64_t m           = x * range;
-        auto l               = static_cast<uint32_t>(m);
-        if (l < range) {
-            const uint64_t t = (1ULL << 32U) % range;
-            while (l < t) {
-                x = rng();
-                m = x * range;
-                l = static_cast<uint32_t>(m);
-            }
-        }
-        return static_cast<SizeType>(m >> 32U);
     }
 
 private:

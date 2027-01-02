@@ -26,15 +26,6 @@ namespace loki::algorithms {
 
 namespace {
 
-/// The GPU engine has no impulsive veto; refuse rather than ignore it.
-[[maybe_unused]] void check_gpu_supports(const PruneRFIConfig& rfi_config,
-                                         Backend backend) {
-    if (rfi_config.impulsive_veto) {
-        loki::detail::throw_unimplemented(
-            "EPMultiPass (rfi_config.impulsive_veto)", backend);
-    }
-}
-
 template <SupportedFoldType FoldType>
 std::unique_ptr<detail::EPMultiPassEngine<FoldType>>
 make_ep_engine(search::PulsarSearchConfig cfg,
@@ -58,7 +49,6 @@ make_ep_engine(search::PulsarSearchConfig cfg,
     }
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
-        check_gpu_supports(rfi_config, exec.backend);
         return detail::make_ep_gpu<FoldType>(
             std::move(cfg), threshold_scheme, n_runs, std::move(ref_segs),
             ascend_levels, max_sugg, batch_size, poly_basis, exec.device,
@@ -102,7 +92,6 @@ make_ep_engine(std::span<memory::EPWorkspace<FoldType>> workspaces,
     }
 #ifdef LOKI_ENABLE_GPU
     if (exec.backend == loki::detail::kGPUBackend) {
-        check_gpu_supports(rfi_config, exec.backend);
         if (workspaces.size() != 1) {
             throw std::invalid_argument(
                 "EPMultiPass: the GPU backend runs on a single stream and "

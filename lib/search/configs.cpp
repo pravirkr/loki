@@ -774,8 +774,9 @@ nthreads = 4
 # Maximum memory cap in GB used for chunk planning
 max_process_memory_gb = 8.0
 
-# Host memory cap in GB of a CUDA EP search (search ep only); FFA searches
-# ignore it.
+# Host memory cap in GB of a CUDA search; unset = no cap. The search stops
+# before it loads the series when its host-memory forecast is above it.
+# Ignored on the CPU, where max_process_memory_gb caps host memory.
 # max_host_memory_gb = 16.0
 
 # Geometric growth factor of the period range from one search region to the
@@ -2970,8 +2971,7 @@ tree_capacity_factor = 1.0
 # run. Set to 0 to disable completely.
 late_archive_top_k = 64
 
-# RFI control of the pruning (impulsive_veto: CPU only). Omit the table for
-# none.
+# RFI control of the pruning. Omit the table for none.
 # pulsar_mask: frequency windows [f_lo, f_hi] in Hz, masked at every
 #   acceleration. n_harmonics also masks f*k and f/k for k in [2, n], for
 #   the mask windows and for every harvest window. fractional_harmonics masks
@@ -3154,8 +3154,6 @@ EPSearchConfig
 EPTomlConfig::to_ep_search_config(std::optional<SizeType> override_nsamps,
                                   std::optional<double> override_tsamp) const {
     validate_ep_config(*this);
-    // Checked here, not on parse: the command line may still set the backend.
-    check_rfi_backend();
     // Checked here, not on parse: the command line may still set the runs.
     if (n_runs.has_value() && ref_segs.has_value()) {
         throw std::invalid_argument(
@@ -3283,17 +3281,6 @@ algorithms::PruneRFIConfig EPRFIOptions::to_prune_rfi_config() const {
 algorithms::PruneRFIConfig EPTomlConfig::prune_rfi_config() const {
     return rfi.has_value() ? rfi->to_prune_rfi_config()
                            : algorithms::PruneRFIConfig{};
-}
-
-void EPTomlConfig::check_rfi_backend() const {
-    if (rfi.has_value() && rfi->is_active() && rfi->impulsive_veto &&
-        backend != Backend::kCPU) {
-        throw std::invalid_argument(
-            fmt::format("[ep.rfi] impulsive_veto runs on the CPU only, but "
-                        "performance.backend = \"{}\": use backend = \"cpu\" "
-                        "(--backend cpu), or set impulsive_veto = false",
-                        to_string(backend)));
-    }
 }
 
 } // namespace loki::search

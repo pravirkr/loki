@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <ios>
 #include <random>
 #include <stdexcept>
@@ -26,23 +27,62 @@ using loki::algorithms::FFAFourier;
 using loki::algorithms::FFATime;
 using loki::search::PulsarSearchConfig;
 
-TEST_CASE("FFA::execute_scored needs the CPU backend", "[ffa][backend][cuda]") {
+TEST_CASE("FFA::execute_scored on CUDA matches a scan of its stored fold",
+          "[ffa][backend][cuda]") {
     if (!loki::is_available(Backend::kCUDA)) {
         SKIP("needs a CUDA build");
     }
-    constexpr SizeType kNsamps = 1U << 12U;
-    const std::vector<float> ts(kNsamps, 1.0F);
-    const std::vector<ParamLimit> limits = {{.min = 5.0, .max = 10.0}};
+    constexpr SizeType kNsamps = 1U << 13U;
+    constexpr SizeType kNbins  = 32;
+    std::mt19937 rng(42);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    std::vector<float> ts_e(kNsamps);
+    const std::vector<float> ts_v(kNsamps, 1.0F);
+    std::ranges::generate(ts_e, [&] { return dist(rng); });
+    const bool accel       = GENERATE(false, true);
+    const bool use_fourier = GENERATE(false, true);
+    CAPTURE(accel, use_fourier);
+    std::vector<ParamLimit> limits = {{.min = 5.0, .max = 14.0}};
+    if (accel) {
+        limits.insert(limits.begin(), {.min = -200.0, .max = 200.0});
+    }
     const PulsarSearchConfig cfg(
-        kNsamps, 1.0e-3, /*nbins=*/32, /*eta=*/0.5, limits,
-        /*ducy_max=*/0.2, /*wtsp=*/1.5, /*use_fourier=*/false, /*nthreads=*/1,
+        kNsamps, 1.0e-3, kNbins, /*eta=*/0.5, limits,
+        /*ducy_max=*/0.2, /*wtsp=*/1.5, use_fourier, /*nthreads=*/1,
         /*max_process_memory_gb=*/4.0, /*region_growth_factor=*/2.0,
         /*nbins_max=*/1024, /*nbins_min_lossy_bf=*/32, /*bseg_brute=*/128);
-    FFATime ffa(cfg, /*show_progress=*/false, Exec::cuda(0));
-    std::vector<loki::detection::SnrHit> hits;
-    CHECK_THROWS_AS(
-        ffa.execute_scored(ts, ts, 5.0F, cfg.get_scoring_widths(), hits),
-        std::invalid_argument);
+    const auto widths          = cfg.get_scoring_widths();
+    constexpr float kThreshold = 2.0F;
+    const auto check           = [&](auto& ffa, SizeType buffer_size) {
+        // What `hits` holds before is replaced.
+        std::vector<loki::detection::SnrHit> hits(1);
+        ffa.execute_scored(ts_e, ts_v, kThreshold, widths, hits);
+        std::vector<float> fold(buffer_size);
+        ffa.execute(ts_e, ts_v, std::span<float>(fold));
+        const auto ncoords = ffa.get_plan().get_ncoords().back();
+        std::vector<float> scores(ncoords * widths.size());
+        loki::detection::snr_boxcar_3d(
+            std::span<const float>(fold).first(ncoords * 2 * kNbins), widths,
+            scores, ncoords, kNbins, Exec::cuda(0));
+        SizeType n = 0;
+        for (SizeType i = 0; i < scores.size(); ++i) {
+            if (scores[i] >= kThreshold) {
+                REQUIRE(n < hits.size());
+                REQUIRE(hits[n].score_index == i);
+                REQUIRE(hits[n].snr == scores[i]);
+                ++n;
+            }
+        }
+        CHECK(n > 0);
+        CHECK(n == hits.size());
+    };
+    if (use_fourier) {
+        FFAFourier ffa(cfg, /*show_progress=*/false, Exec::cuda(0));
+        check(ffa, 2 * ffa.get_plan().get_buffer_size());
+    } else {
+        FFATime ffa(cfg, /*show_progress=*/false, Exec::cuda(0));
+        check(ffa, ffa.get_plan().get_buffer_size());
+    }
 }
 
 TEST_CASE("FFA backend dispatch CPU", "[ffa][backend]") {

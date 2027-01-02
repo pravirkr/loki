@@ -23,7 +23,6 @@
 #include <vector>
 
 #include <cuda/std/span>
-#include <cuda/std/utility>
 #include <cuda_runtime.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -352,6 +351,39 @@ kernel_mask_resolved(const uint32_t* __restrict__ param_idx,
     }
 }
 
+/// Impulsive veto of the passing leaves (@p flags) of a batch, on their scores
+/// and those of their parents (logical tree index @p origins). Clears both
+/// flags of a rejected leaf and counts it.
+__global__ void kernel_veto_impulsive(const float* __restrict__ scores,
+                                      const float* __restrict__ tree_scores,
+                                      const uint32_t* __restrict__ origins,
+                                      SizeType start,
+                                      SizeType capacity,
+                                      SizeType n_seg,
+                                      double kappa,
+                                      float min_snr,
+                                      SizeType n,
+                                      uint8_t* __restrict__ flags,
+                                      uint8_t* __restrict__ valid,
+                                      unsigned long long* __restrict__ count) {
+    const SizeType i =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    int vetoed = 0;
+    if (i < n && flags[i] != 0) {
+        const SizeType j   = start + origins[i];
+        const float parent = tree_scores[j < capacity ? j : j - capacity];
+        if (is_impulsive_segment(scores[i], parent, n_seg, kappa, min_snr)) {
+            flags[i] = 0;
+            valid[i] = 0;
+            vetoed   = 1;
+        }
+    }
+    const int block_vetoed = __syncthreads_count(vetoed);
+    if (threadIdx.x == 0 && block_vetoed > 0) {
+        atomicAdd(count, static_cast<unsigned long long>(block_vetoed));
+    }
+}
+
 /// Lists the entries j < n (slot (start + j) mod capacity of @p scores) with
 /// a score >= @p threshold and, if @p flags is not null, flags[j] set.
 __global__ void kernel_list_harvest(const float* __restrict__ scores,
@@ -471,8 +503,6 @@ public:
         if (m_rfi != nullptr) {
             error_check::check(m_mask_base != nullptr,
                                "PruneCUDAImpl: RFI control needs a base mask");
-            error_check::check(!m_rfi->impulsive_veto,
-                               "PruneCUDAImpl: the impulsive veto is CPU only");
             m_counters_d.resize(2);
         }
         error_check::check_less_equal(m_cfg.get_nparams(), 5,
@@ -665,7 +695,7 @@ private:
     search::PruneStatsCollection m_pstats;
     std::unique_ptr<core::PruneDPFunctsCUDA<FoldTypeCUDA>> m_prune_funcs;
 
-    // RFI control (CPU semantics, see PruneRFIConfig; no impulsive veto).
+    // RFI control (CPU semantics, see PruneRFIConfig).
     // The host mask is authoritative; m_mask_d is its copy for the kernels.
     const PruneRFIConfig* m_rfi{nullptr};
     const search::GridMask* m_mask_base{nullptr};
@@ -899,6 +929,43 @@ private:
             n_leaves,
             count ? thrust::raw_pointer_cast(m_counters_d.data()) : nullptr);
         cuda_utils::check_last_cuda_error("EP RFI mask kernel failed");
+    }
+
+    /// The veto compares report scores that differ from the pruning scores.
+    [[nodiscard]] bool carries_report_scores() const noexcept {
+        return m_rfi != nullptr && m_rfi->impulsive_veto &&
+               detection::is_wlse_score_mode(m_cfg.get_score_mode());
+    }
+
+    /// Impulsive veto of the batch's passing leaves, whose scores are
+    /// @p scores_d. Returns the number of leaves rejected.
+    SizeType veto_impulsive(const float* scores_d, SizeType n_leaves) {
+        auto& prune_ws         = get_workspace().prune;
+        const auto& world_tree = get_workspace().world_tree;
+        const auto tree_scores = carries_report_scores()
+                                     ? world_tree.get_scores_ep_span()
+                                     : world_tree.get_scores_span();
+        auto* const count_d = thrust::raw_pointer_cast(m_counters_d.data()) + 1;
+        cuda_utils::check_cuda_call(
+            cudaMemsetAsync(count_d, 0, sizeof(unsigned long long), m_stream),
+            "EP veto count reset failed");
+        kernel_veto_impulsive<<<rfi_grid(n_leaves), kRfiBlock, 0, m_stream>>>(
+            scores_d, tree_scores.data(),
+            thrust::raw_pointer_cast(prune_ws.branched_indices_d.data()),
+            world_tree.get_physical_start_idx(), world_tree.get_capacity(),
+            m_prune_level, m_rfi->impulsive_kappa, m_rfi->impulsive_min_snr,
+            n_leaves, thrust::raw_pointer_cast(prune_ws.filtered_mask_d.data()),
+            thrust::raw_pointer_cast(prune_ws.validation_mask_d.data()),
+            count_d);
+        cuda_utils::check_last_cuda_error("EP veto kernel failed");
+        unsigned long long n_vetoed = 0;
+        cuda_utils::check_cuda_call(
+            cudaMemcpyAsync(&n_vetoed, count_d, sizeof(n_vetoed),
+                            cudaMemcpyDeviceToHost, m_stream),
+            "EP veto count copy failed");
+        cuda_utils::check_cuda_call(cudaStreamSynchronize(m_stream),
+                                    "EP veto count wait failed");
+        return static_cast<SizeType>(n_vetoed);
     }
 
     /// Where harvest candidates are read from: entry j < n is slot
@@ -1253,6 +1320,11 @@ private:
                           ref_seg, n_seeds_masked, n_leaves, m_mask.count());
         }
 
+        world_tree.carry_report_scores(carries_report_scores());
+        if (carries_report_scores()) {
+            world_tree.reset_report_scores(stream);
+        }
+
         // Initialize the prune stats
         m_pstats = search::PruneStatsCollection();
         if (m_cfg.get_nparams() == kCircularParams) {
@@ -1304,6 +1376,10 @@ private:
                 std::ranges::find(ascend_levels, m_prune_level) !=
                     ascend_levels.end()) {
                 ascend_survivors_batched(ffa_fold, m_stream);
+                // The next veto compares with the ascended parents.
+                if (iter + 1 < nsegments - 1 && carries_report_scores()) {
+                    get_workspace().world_tree.reset_report_scores(m_stream);
+                }
             }
             // From the host's counts: nothing here waits for the GPU.
             bar.set_score(m_pstats.get_stats(m_prune_level)
@@ -1854,6 +1930,7 @@ private:
             .n_leaves_phy      = stats.n_leaves_phy,
             .n_leaves_surv     = world_tree.get_size(),
             .n_leaves_masked   = stats.n_leaves_masked,
+            .n_leaves_vetoed   = stats.n_leaves_vetoed,
             .n_harvested       = stats.n_harvested,
             .n_overloads       = world_tree.overload_count() - n_overloads,
         };
@@ -2221,9 +2298,8 @@ private:
                 }
                 const SizeType n_val = m_prune_funcs->validate(
                     cuda_utils::as_span(prune_ws.branched_leaves_d),
-                    cuda_utils::as_span(prune_ws.branched_indices_d),
-                    cuda_utils::as_span(prune_ws.validation_mask_d), coord_cur,
-                    n_branch, scratch_ws, stream);
+                    cuda_utils::as_span(prune_ws.validation_mask_d), n_branch,
+                    scratch_ws, stream);
                 if (n_val == 0) {
                     continue;
                 }
@@ -2645,6 +2721,9 @@ private:
         // Early harvest at this level (the batch's max score gates the work).
         const auto harvest_threshold = get_harvest_threshold(m_prune_level);
         const bool harvest_active    = is_harvest_enabled(harvest_threshold);
+        const bool veto_active  = m_rfi != nullptr && m_rfi->impulsive_veto &&
+                                  m_prune_level >= m_rfi->impulsive_min_level;
+        const bool carry_report = carries_report_scores();
 
         const bool is_wlse =
             detection::is_wlse_score_mode(m_cfg.get_score_mode());
@@ -2655,7 +2734,7 @@ private:
                     : 0.0F;
         const bool track_report_scores =
             detection::detail::wlse_prunes(m_cfg.get_score_mode(), wlse_tau) &&
-            harvest_active;
+            (harvest_active || carry_report);
         if (track_report_scores &&
             m_branched_report_scores_d.size() < prune_ws.max_branched_leaves) {
             m_branched_report_scores_d.resize(prune_ws.max_branched_leaves);
@@ -2829,16 +2908,17 @@ private:
             // fused shift-add-score kernel and read back with its stats).
             m_prune_funcs->validate_async(
                 cuda_utils::as_span(prune_ws.branched_leaves_d),
-                cuda_utils::as_span(prune_ws.branched_indices_d),
-                cuda_utils::as_span(prune_ws.validation_mask_d), coord_cur,
-                n_leaves_batch, stream);
+                cuda_utils::as_span(prune_ws.validation_mask_d), n_leaves_batch,
+                stream);
 
             // Direct path: when even an all-passing batch fits the free
             // slots (add_batch_scattered's fast path), the fused kernel
             // writes the survivors into the tree itself, in the order of
             // the compaction below, and only those survivors are transformed
-            // once collected.
-            const bool direct = n_leaves_batch <= world_tree.get_space_left();
+            // once collected. The veto needs the parents of the survivors,
+            // which the direct path does not keep.
+            const bool direct = !veto_active && !carry_report &&
+                                n_leaves_batch <= world_tree.get_space_left();
             if (direct) {
                 m_prune_funcs->resolve(
                     cuda_utils::as_span(prune_ws.branched_leaves_d),
@@ -2922,27 +3002,33 @@ private:
 
             accumulate_min_max(batch_minmax);
 
-            const float harvest_gate_max =
+            const float report_max =
                 track_report_scores ? batch_report_max : batch_minmax.max;
+            const auto report_scores = cuda_utils::as_span(
+                track_report_scores ? m_branched_report_scores_d
+                                    : prune_ws.branched_scores_d);
+            if (veto_active && n_leaves_passing > 0 &&
+                report_max >= m_rfi->impulsive_min_snr) {
+                const auto n_vetoed =
+                    veto_impulsive(report_scores.data(), n_leaves_batch);
+                n_leaves_passing -= n_vetoed;
+                stats.n_leaves_vetoed += n_vetoed;
+            }
             if (harvest_active && n_leaves_passing > 0 &&
-                harvest_gate_max >= harvest_threshold) {
+                report_max >= harvest_threshold) {
                 SizeType n_listed         = 0;
                 const auto physical_start = world_tree.get_physical_start_idx();
                 const auto tree_capacity  = world_tree.get_capacity();
                 const auto n_h            = harvest_entries(
-                    HarvestSource{
-                        .leaves = thrust::raw_pointer_cast(
-                            prune_ws.branched_leaves_d.data()),
-                        .scores = thrust::raw_pointer_cast(
-                            (track_report_scores ? m_branched_report_scores_d
-                                                 : prune_ws.branched_scores_d)
-                                .data()),
-                        .flags = thrust::raw_pointer_cast(
-                            prune_ws.filtered_mask_d.data()),
-                        .clear_valid = thrust::raw_pointer_cast(
-                            prune_ws.validation_mask_d.data()),
-                        .capacity = n_leaves_batch,
-                        .n        = n_leaves_batch},
+                    HarvestSource{.leaves = thrust::raw_pointer_cast(
+                                      prune_ws.branched_leaves_d.data()),
+                                  .scores = report_scores.data(),
+                                  .flags  = thrust::raw_pointer_cast(
+                                      prune_ws.filtered_mask_d.data()),
+                                  .clear_valid = thrust::raw_pointer_cast(
+                                      prune_ws.validation_mask_d.data()),
+                                  .capacity = n_leaves_batch,
+                                  .n        = n_leaves_batch},
                     harvest_threshold, coord_cur, seg_idx_cur,
                     [&](SizeType j, FoldTypeCUDA* dst) {
                         // The fused kernel kept no folds: recompute entry j.
@@ -3088,7 +3174,8 @@ private:
                             scores,
                             cuda_utils::as_span(prune_ws.passing_indices_d),
                             current_threshold, passing,
-                            m_cfg.get_overflow_keep_fraction(), stream);
+                            m_cfg.get_overflow_keep_fraction(), stream,
+                            report_scores.subspan(off, count));
                     }
                     if (passing < selected ||
                         world_tree.get_space_left() == 0) {
@@ -3385,10 +3472,6 @@ private:
         if (!rfi_config.is_active()) {
             return;
         }
-        error_check::check(!rfi_config.impulsive_veto,
-                           "EPMultiPassCudaCore: the impulsive veto is CPU "
-                           "only; disable [ep.rfi] impulsive_veto or use the "
-                           "CPU backend");
         m_rfi_config = rfi_config.expand_harvest(m_threshold_scheme);
         m_rfi_config.validate(nsegments);
         const auto n_params = m_cfg.get_nparams();
@@ -3405,11 +3488,13 @@ private:
                                 m_rfi_config.fractional_harmonics);
         spdlog::info(
             "EPMultiPassCudaCore: RFI control: {} mask window(s) ({} "
-            "harmonics{}) -> {} of {} grid cells masked; harvesting {}",
+            "harmonics{}) -> {} of {} grid cells masked; harvesting {}; "
+            "impulsive veto {}",
             m_rfi_config.pulsar_mask.size(), m_rfi_config.n_harmonics,
             m_rfi_config.fractional_harmonics ? ", fractional" : "",
             m_mask_base.count(), m_mask_base.get_n_cells(),
-            m_rfi_config.has_harvest() ? "on" : "off");
+            m_rfi_config.has_harvest() ? "on" : "off",
+            m_rfi_config.impulsive_veto ? "on" : "off");
     }
 
     // EP workspace ownership

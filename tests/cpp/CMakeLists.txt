@@ -7,7 +7,8 @@ else()
   CPMFindPackage(
     NAME Catch2
     VERSION 3.16.0
-    GITHUB_REPOSITORY catchorg/Catch2
+    URL https://github.com/catchorg/Catch2/archive/refs/tags/v3.16.0.tar.gz
+    URL_HASH SHA256=0957cae5821b17ce07f0833aaa52b5137643a8382203221f363a8303c109af34
     OPTIONS "CATCH_INSTALL_DOCS OFF" "CATCH_INSTALL_EXTRAS OFF"
   )
 endif()
@@ -87,6 +88,7 @@ if(LOKI_USE_CUDA)
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ep_score_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_fused_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_final_score_cuda_t.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_mixed_fft_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/kadane_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/ffa_resolve_cuda_t.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/fourier_phasor_cuda_t.cpp

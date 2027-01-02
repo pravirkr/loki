@@ -1,5 +1,5 @@
+#include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -8,43 +8,17 @@
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
 #include <thrust/device_vector.h>
-#include <thrust/execution_policy.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/transform.h>
 
 #include "loki/common/backend.hpp"
 #include "loki/common/types.hpp"
 
 #include "lib/algorithms/fold_engine.hpp"
+#include "lib/algorithms/planner_memory.hpp"
 #include "lib/cuda/cuda_utils.cuh"
-#include "lib/cuda/kernel_utils.cuh"
 #include "lib/cuda/kernels_cuda.cuh"
 #include "lib/detail/error_check.hpp"
 
 namespace loki::algorithms {
-
-namespace {
-
-// Thrust functor for computing phase indices
-struct ComputePhase {
-    const double* __restrict__ freq_arr;
-    double tsamp, t_ref;
-    uint32_t segment_len, nbins;
-
-    // 64-bit index: nfreqs * segment_len can exceed 32 bits.
-    __device__ uint32_t operator()(SizeType idx) const {
-        const auto ifreq = static_cast<uint32_t>(idx / segment_len);
-        const auto isamp = static_cast<uint32_t>(
-            idx - (static_cast<SizeType>(ifreq) * segment_len));
-        const double proper_time = (static_cast<double>(isamp) * tsamp) - t_ref;
-        const float phase        = utils::get_phase_idx_device(
-            proper_time, freq_arr[ifreq], nbins, 0.0);
-        const uint32_t shift = __float2uint_rz(phase + 0.5F);
-        return (shift == nbins) ? 0 : shift;
-    }
-};
-
-} // namespace
 
 template <SupportedFoldType FoldType>
 class BruteFoldCudaEngine : public detail::BruteFoldEngine<FoldType> {
@@ -59,8 +33,7 @@ public:
                         double tsamp,
                         double t_ref,
                         int device_id)
-        : detail::BruteFoldEngine<FoldType>(loki::detail::kGPUBackend),
-          m_freq_arr(freq_arr.begin(), freq_arr.end()),
+        : m_freq_arr(freq_arr.begin(), freq_arr.end()),
           m_segment_len(segment_len),
           m_nbins(nbins),
           m_nsamps(nsamps),
@@ -73,14 +46,29 @@ public:
                                    "BruteFoldCudaEngine: nsamps must be > 0");
         error_check::check_greater(
             m_segment_len, 0, "BruteFoldCudaEngine: segment_len must be > 0");
+        error_check::check_greater(m_nbins, 0,
+                                   "BruteFoldCudaEngine: nbins must be > 0");
+        error_check::check_greater_equal(
+            std::ranges::min(m_freq_arr), 0.0,
+            "BruteFoldCudaEngine: frequencies must be >= 0");
         cuda_utils::CudaSetDeviceGuard device_guard(m_device_id);
         m_nfreqs     = m_freq_arr.size();
         m_nsegments  = (m_nsamps + m_segment_len - 1) / m_segment_len;
         m_freq_arr_d = thrust::device_vector<double>(m_freq_arr);
         if constexpr (std::is_same_v<FoldType, float>) {
-            // Time domain - allocate phase map
-            m_phase_map_d.resize(m_nfreqs * m_segment_len, 0U);
-            compute_phase();
+            // Time domain: the samples of every phase bin
+            m_row_len = detail::gpu_brute_row_len(
+                m_segment_len, m_nbins, m_tsamp, std::ranges::max(m_freq_arr));
+            m_starts_d.resize(m_nfreqs * m_row_len);
+            core::brute_fold_bin_starts_cuda(
+                thrust::raw_pointer_cast(m_freq_arr_d.data()), m_nfreqs,
+                m_segment_len, m_nbins, m_row_len, m_tsamp, m_t_ref,
+                thrust::raw_pointer_cast(m_starts_d.data()),
+                cudaStreamPerThread);
+            // execute() may run on another stream.
+            cuda_utils::check_cuda_call(
+                cudaStreamSynchronize(cudaStreamPerThread),
+                "cudaStreamSynchronize failed");
         } else {
             // Fourier domain
             m_nbins_f = (nbins / 2) + 1;
@@ -89,7 +77,7 @@ public:
 
     ~BruteFoldCudaEngine() override {
         cuda_utils::release_on_device(m_device_id, m_freq_arr_d, m_ts_e_d,
-                                      m_ts_v_d, m_fold_d, m_phase_map_d);
+                                      m_ts_v_d, m_fold_d, m_starts_d);
     }
     BruteFoldCudaEngine(const BruteFoldCudaEngine&)            = delete;
     BruteFoldCudaEngine& operator=(const BruteFoldCudaEngine&) = delete;
@@ -182,7 +170,8 @@ private:
     thrust::device_vector<DeviceFoldType> m_fold_d;
 
     // Time domain only
-    thrust::device_vector<uint32_t> m_phase_map_d;
+    SizeType m_row_len{0};
+    thrust::device_vector<uint32_t> m_starts_d;
 
     // Fourier domain only
     SizeType m_nbins_f;
@@ -201,34 +190,6 @@ private:
             "BruteFoldCudaEngine: fold must have size fold_size");
     }
 
-    void compute_phase() {
-        constexpr auto kU32Max =
-            static_cast<SizeType>(std::numeric_limits<uint32_t>::max());
-        error_check::check_less_equal(
-            m_segment_len, kU32Max,
-            "BruteFold segment length does not fit in a 32-bit phase index");
-        error_check::check_less_equal(
-            m_nfreqs, kU32Max,
-            "BruteFold frequency count does not fit in a 32-bit index");
-        error_check::check_less_equal(
-            m_nbins, kU32Max / 2,
-            "BruteFold bin count does not fit in a 32-bit index");
-        auto first = thrust::counting_iterator<SizeType>(0);
-        auto last =
-            thrust::counting_iterator<SizeType>(m_nfreqs * m_segment_len);
-        ComputePhase functor{
-            .freq_arr    = thrust::raw_pointer_cast(m_freq_arr_d.data()),
-            .tsamp       = m_tsamp,
-            .t_ref       = m_t_ref,
-            .segment_len = static_cast<uint32_t>(m_segment_len),
-            .nbins       = static_cast<uint32_t>(m_nbins),
-        };
-        thrust::transform(thrust::device, first, last, m_phase_map_d.begin(),
-                          functor);
-        cuda_utils::check_last_cuda_error("thrust::transform failed");
-        spdlog::debug("BruteFoldCudaEngine: Phase map computed");
-    }
-
     void execute_d(cuda::std::span<const float> ts_e,
                    cuda::std::span<const float> ts_v,
                    cuda::std::span<DeviceFoldType> fold,
@@ -237,14 +198,15 @@ private:
         if constexpr (std::is_same_v<FoldType, float>) {
             core::brute_fold_ts_cuda(
                 ts_e.data(), ts_v.data(), fold.data(),
-                thrust::raw_pointer_cast(m_phase_map_d.data()), m_nsegments,
-                m_nfreqs, m_segment_len, m_nbins, stream, m_nsamps);
+                thrust::raw_pointer_cast(m_starts_d.data()), m_nsegments,
+                m_nfreqs, m_segment_len, m_nbins, m_row_len, stream, m_nsamps,
+                /*split_long_segments=*/true);
         } else {
             core::brute_fold_ts_complex_cuda(
                 ts_e.data(), ts_v.data(), fold.data(),
                 thrust::raw_pointer_cast(m_freq_arr_d.data()), m_nfreqs,
                 m_nsegments, m_segment_len, m_nbins_f, m_tsamp, m_t_ref, stream,
-                m_nsamps);
+                m_nsamps, /*split_long_segments=*/true);
         }
         spdlog::debug(
             "BruteFoldCudaEngine: Device execution complete on stream");

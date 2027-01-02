@@ -112,10 +112,11 @@ std::vector<RegionDesign> make_designs(const PulsarSearchConfig& cfg,
 EPMemoryContext make_ctx(const PulsarSearchConfig& cfg,
                          int n_workers          = 0,
                          EPHarvestBound harvest = {}) {
-    return {.nparams   = cfg.get_nparams(),
-            .nsamps    = cfg.get_nsamps(),
-            .n_workers = n_workers > 0 ? n_workers : cfg.get_nthreads(),
-            .harvest   = harvest};
+    return {.nparams        = cfg.get_nparams(),
+            .nsamps         = cfg.get_nsamps(),
+            .n_workers      = n_workers > 0 ? n_workers : cfg.get_nthreads(),
+            .harvest        = harvest,
+            .share_ffa_fold = true};
 }
 
 /// A stand-in for the CUB sizing query, so the CUDA policy runs without a
@@ -331,6 +332,25 @@ TEST_CASE("EP chunking searches a smaller shared size when the replan is "
     check_plan_fits(plan, ctx, kLimitGb);
 }
 
+TEST_CASE("EP chunking keeps the batch when a replan ends above the limit",
+          "[ep_chunking]") {
+    // The final FFA buffer holds the folds of one tree less than the fixed one
+    // that the chunks were fitted next to. A smaller fixed size fits.
+    constexpr double kLimitGb = 0.0345;
+    const auto cfg            = make_cfg(20.0, 300.0, /*nthreads=*/4);
+    const std::vector<RegionDesign> designs{
+        make_design(cfg, 72.546, 81.535, 128, 421.0F),
+        make_design(cfg, 138.324, 162.322, 32, 135.0F),
+        make_design(cfg, 132.561, 178.197, 128, 5.56F)};
+    auto ctx       = make_ctx(cfg);
+    ctx.batch_size = 128;
+    const auto plan =
+        plan_chunks<float>(cfg, "taylor", designs, 0.0, kLimitGb, ctx);
+    REQUIRE(plan.peak_memory_gb <= kLimitGb);
+    REQUIRE(plan.shared_cap_scale < 1.0);
+    REQUIRE(plan.chunk_stats.front().batch_size == 128);
+}
+
 TEST_CASE("EP chunking CUDA policy fits the limit and counts the transient",
           "[ep_chunking]") {
     constexpr double kLimitGb = 2.0;
@@ -506,6 +526,23 @@ TEST_CASE("EP forecasts account for adjacent populations, once per chunk",
           chunk.predicted_live + chunk.batch_size * chunk.branch_max);
 }
 
+TEST_CASE("CPU EP lowers the batch when a minimum chunk cannot fit",
+          "[ep_chunking]") {
+    const auto cfg     = make_cfg(140.0, 145.0, 1);
+    const auto designs = make_designs(cfg, 1000.0);
+    const auto ctx     = make_ctx(cfg);
+    const auto ample =
+        plan_chunks<float>(cfg, "taylor", designs, 0.0, 8.0, ctx);
+    REQUIRE(!ample.chunk_cfgs.empty());
+    CHECK(ample.chunk_cfgs.front().batch_size == ctx.batch_size);
+    const double limit_gb = 0.5 * ample.peak_memory_gb;
+    const auto tight =
+        plan_chunks<float>(cfg, "taylor", designs, 0.0, limit_gb, ctx);
+    REQUIRE(!tight.chunk_cfgs.empty());
+    CHECK(tight.chunk_cfgs.front().batch_size < ctx.batch_size);
+    check_plan_fits(tight, ctx, limit_gb);
+}
+
 TEST_CASE("CUDA batch keeps the work per batch at 2^22 parent-bins",
           "[ep_chunking]") {
     using loki::algorithms::detail::ep_cuda_batch_for_nbins;
@@ -537,8 +574,8 @@ TEST_CASE("CUDA EP lowers the batch when a minimum chunk cannot fit",
     const auto tight =
         plan_chunks<float>(cfg, "taylor", designs, 0.0, 0.03, ctx);
     std::erase(logger->sinks(), sink);
-    CHECK(ample_log.find("CUDA batch is at most") == std::string::npos);
-    CHECK(log.str().find("CUDA batch is at most") != std::string::npos);
+    CHECK(ample_log.find("the batch is at most") == std::string::npos);
+    CHECK(log.str().find("the batch is at most") != std::string::npos);
     REQUIRE(!ample.chunk_cfgs.empty());
     CHECK(ample.chunk_cfgs.front().batch_size == ctx.batch_size);
     REQUIRE(!tight.chunk_cfgs.empty());
@@ -761,24 +798,14 @@ TEST_CASE("Branching over runs of cells equals the cell-by-cell simulation",
     }
     const auto check = [&](BranchingBasis basis, std::vector<double> dparams,
                            bool conservative) {
-        std::vector<std::vector<double>> grid(dparams.size(), {0.0});
-        grid.back() = freqs;
         std::vector<std::vector<double>> stages;
         const loki::core::BranchingStageFn on_cells =
             [&](SizeType, std::span<const double> w) {
                 stages.emplace_back(w.begin(), w.end());
             };
-        const auto cells =
-            basis == BranchingBasis::kCircTaylor
-                ? loki::core::generate_bp_circ_taylor(grid, dparams, kTseg,
-                                                      kSegments, kNbins, 1.0, 0,
-                                                      conservative, on_cells)
-            : basis == BranchingBasis::kPolyChebyshev
-                ? loki::core::generate_bp_poly_chebyshev(
-                      grid, dparams, kTseg, kSegments, kNbins, 1.0, 0, on_cells)
-                : loki::core::generate_bp_poly_taylor(grid, dparams, kTseg,
-                                                      kSegments, kNbins, 1.0, 0,
-                                                      conservative, on_cells);
+        const auto cells = loki::core::simulate_branching_cells(
+            basis, freqs, dparams, kTseg, kSegments, kNbins, 1.0, 0,
+            conservative, on_cells);
         SizeType n_equal = 0;
         SizeType n_runs  = 0;
         const auto runs  = loki::core::simulate_branching_runs(

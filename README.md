@@ -156,7 +156,9 @@ target_link_libraries(my_app PRIVATE loki::loki)
 ```
 
 `find_package(loki 0.1)` accepts any 0.1.x and no other minor version. The
-shared library's soname (`libloki.so.0.1`) follows the same rule.
+shared library's soname (`libloki.so.0.1`) follows the same rule. A static
+loki also needs the development files of HDF5 and OpenMP, and the CUDA toolkit
+if it was built with CUDA, where it is linked.
 
 When loki was built **with CUDA**, the same `loki::loki` target contains the GPU engines. Callers pass `loki::Exec::cpu()` or `loki::Exec::cuda(device)` (Python: `backend="cpu"` / `backend="cuda"`, `device=0`). `loki::available_backends()` reports which backends this build contains. The installed headers are identical in every build and include no CUDA header; the backend macros are private to the library.
 

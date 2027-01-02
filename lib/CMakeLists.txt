@@ -39,6 +39,9 @@ set_target_properties(
   ${LOKI_LIBRARY_NAME}
   PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
 )
+# An installed shared library finds its own libraries (HDF5, OpenMP, CUDA): its
+# users neither link nor look for them.
+set_target_properties(${LOKI_LIBRARY_NAME} PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
 
 # The backend macros are PRIVATE: they only select which engines the facades
 # can build. Installed headers are identical in every build; callers ask
@@ -54,8 +57,8 @@ set(LOKI_BACKEND_DEFINITIONS
 )
 target_compile_definitions(${LOKI_LIBRARY_NAME} PRIVATE ${LOKI_BACKEND_DEFINITIONS})
 
-# The release that writes a result file or a plan cache.
-set_property(SOURCE algorithms/ep_regions.cpp io/candidate_results.cpp
+# loki::version(), and the release that writes a result file or a plan cache.
+set_property(SOURCE algorithms/ep_regions.cpp common/build_info.cpp io/candidate_results.cpp
                     pipelines/ep_sweep_common.cpp search/cands.cpp search/provenance.cpp
              APPEND PROPERTY COMPILE_DEFINITIONS LOKI_PRODUCER_VERSION="${PROJECT_VERSION}")
 
@@ -153,10 +156,10 @@ if(LOKI_USE_CUDA)
     target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:mathdx::curanddx>)
   endif()
   # The CUDA runtime is linked statically (no libcudart at run time). cuFFT runs
-  # the whole-series preprocessing transforms (lib/cuda/fft_long_cuda.cu only)
-  # and is the shared libcufft, so a CUDA build needs the driver's libcuda and
-  # libcufft at run time. PRIVATE for shared loki, link-only PUBLIC for static
-  # loki.
+  # the whole-series preprocessing transforms and profiles too long for a block
+  # (lib/cuda/fft_long_cuda.cu only) and is the shared libcufft, so a CUDA build
+  # needs the driver's libcuda and libcufft at run time. PRIVATE for shared
+  # loki, link-only PUBLIC for static loki.
   if(BUILD_SHARED_LIBS)
     target_link_libraries(${LOKI_LIBRARY_NAME} PRIVATE CUDA::cudart_static CUDA::cufft)
   else()

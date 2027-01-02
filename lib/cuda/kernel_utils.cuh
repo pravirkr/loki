@@ -90,101 +90,6 @@ __device__ __forceinline__ uint32_t get_nearest_idx_analytical_device(
     return static_cast<uint32_t>(idx);
 }
 
-// Nearest linear scan
-__device__ __forceinline__ uint32_t
-nearest_linear_scan(const float* __restrict__ arr, uint32_t n, float val) {
-    uint32_t best = 0;
-    float best_d  = fabsf(arr[0] - val);
-
-#pragma unroll
-    for (uint32_t i = 1; i < n; ++i) {
-        float d = fabsf(arr[i] - val);
-        if (d < best_d) {
-            best_d = d;
-            best   = i;
-        }
-    }
-    return best;
-}
-
-__device__ __forceinline__ uint32_t
-lower_bound_scanf(const float* __restrict__ arr, uint32_t n, float val) {
-    uint32_t l = 0, r = n;
-    while (l < r) {
-        uint32_t m = (l + r) >> 1U;
-        if (arr[m] < val) {
-            l = m + 1;
-        } else {
-            r = m;
-        }
-    }
-    if (l == n) {
-        return n - 1;
-    }
-    if (l > 0) {
-        const float dp = fabsf(val - arr[l - 1]);
-        const float dc = fabsf(arr[l] - val);
-        if (dp <= dc) {
-            --l;
-        }
-    }
-    return l;
-}
-
-__device__ __forceinline__ uint32_t
-lower_bound_scan(const double* __restrict__ arr, uint32_t n, double val) {
-    uint32_t l = 0, r = n;
-    while (l < r) {
-        uint32_t m = (l + r) >> 1U;
-        if (arr[m] < val) {
-            l = m + 1;
-        } else {
-            r = m;
-        }
-    }
-    if (l == n) {
-        return n - 1;
-    }
-    if (l > 0) {
-        const double dp = fabs(val - arr[l - 1]);
-        const double dc = fabs(arr[l] - val);
-        if (dp <= dc) {
-            --l;
-        }
-    }
-    return l;
-}
-
-// Nearest binary scan
-__device__ __forceinline__ uint32_t
-binary_search_device(const float* __restrict__ arr, uint32_t n, float target) {
-    if (n == 0) {
-        return 0;
-    }
-    uint32_t left   = 0;
-    uint32_t right  = n - 1;
-    uint32_t best   = 0;
-    float best_dist = fabsf(arr[0] - target);
-
-    while (left <= right) {
-        uint32_t mid = (left + right) >> 1U;
-        float dist   = fabsf(arr[mid] - target);
-
-        if (dist < best_dist) {
-            best      = mid;
-            best_dist = dist;
-        }
-
-        if (arr[mid] < target) {
-            left = mid + 1;
-        } else {
-            right = mid - 1;
-        }
-    }
-
-    return best;
-}
-
 // Helper: Find the index 'i' such that data[i] <= value < data[i+1]
 __device__ __forceinline__ uint32_t binary_search_cartesian(
     const uint32_t* __restrict__ data, uint32_t n, uint32_t value) {
@@ -226,23 +131,6 @@ __device__ __forceinline__ uint32_t find_ffa_level(
         }
     }
     return lo;
-}
-
-__device__ __forceinline__ float get_phase_idx_device1(double proper_time,
-                                                       double freq,
-                                                       uint32_t nbins,
-                                                       double delay) {
-    const double total_phase = (proper_time - delay) * freq;
-    double ipart;
-    double norm_phase = modf(total_phase, &ipart);
-    if (norm_phase < 0.0) {
-        norm_phase += 1.0;
-    }
-    double iphase = norm_phase * static_cast<double>(nbins);
-    if (iphase >= static_cast<double>(nbins)) {
-        iphase = 0.0;
-    }
-    return static_cast<float>(iphase);
 }
 
 __device__ __forceinline__ float get_phase_idx_device(double proper_time,
@@ -414,23 +302,6 @@ __device__ __forceinline__ void load_block_cooperative_map_device(
             (last_idx < n_leaves) ? global_offsets[last_idx] : 0xFFFFFFFF;
     }
     __syncthreads();
-}
-
-// Lanes of the warp holding the same @p value (__match_any_sync, sm_70+;
-// the same mask from 32 shuffles on older GPUs). Whole warp only.
-__device__ __forceinline__ unsigned warp_match_any(uint32_t value) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-    return __match_any_sync(0xFFFFFFFFU, value);
-#else
-    unsigned peers = 0;
-#pragma unroll
-    for (int src = 0; src < 32; ++src) {
-        if (__shfl_sync(0xFFFFFFFFU, value, src) == value) {
-            peers |= 1U << static_cast<unsigned>(src);
-        }
-    }
-    return peers;
-#endif
 }
 
 /// Output proxy for cub::DeviceScan::ExclusiveSum that stores

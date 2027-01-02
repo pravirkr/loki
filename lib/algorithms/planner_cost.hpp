@@ -2,7 +2,7 @@
 
 /**
  * @file planner_cost.hpp
- * @brief Run-time model of an FFA frequency-sweep chunk on the CPU. Internal.
+ * @brief Run-time model of an FFA frequency-sweep chunk. Internal.
  */
 
 #include <cstddef>
@@ -12,6 +12,7 @@
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 
+#include "lib/algorithms/ffa_windows.hpp"
 #include "lib/algorithms/planner_memory.hpp"
 
 namespace loki::algorithms::detail {
@@ -38,35 +39,33 @@ namespace loki::algorithms::detail {
 /**
  * @brief Seconds per work unit of each FFA stage, plus a fixed cost per chunk.
  *
- * A level's work unit is one output element of the (e, v) pair,
- * nsegments * ncoords * 2 * nbins, the count `LOKI_FFA_LEVEL_TIMING` logs.
- * The weights come from that timing on one core (Xeon Gold 6348H, nthreads =
- * 1, accel sweeps W3 and W4 of the CPU FFA cycle); they set the trade-off
- * between chunks, not an absolute run time, so their ratios matter more than
- * their values.
+ * The work unit of a level is one output element of the (e, v) pair,
+ * nsegments * ncoords * 2 * nbins. The weights are times of accel searches
+ * (2^23 to 2^25 samples, 32 to 512 bins, threshold 7) divided by their units:
+ * kernel times on an RTX 6000 Ada, LOKI_FFA_LEVEL_TIMING times the threads on
+ * an EPYC 9654. They set the trade-off between chunks, so their ratios matter
+ * more than their values.
  */
 struct ChunkCostModel {
     double brute_s;     ///< brute fold, per level-0 unit
-    double merge_s;     ///< stored merge levels, per unit
-    double prev_s;      ///< level L-1 merged in scratch (two fused levels)
-    double final_s;     ///< final level merged and scored, per unit
+    double merge_s;     ///< stored levels above it
+    double final_s;     ///< the levels merged and scored at once, per unit of
+                        ///< the final one
     double per_chunk_s; ///< fixed cost of a chunk (plan, tables, engine)
 };
 
-/// CPU sweep cost model for the time or the Fourier domain.
+/// CPU sweep cost model for the time or the Fourier domain (one thread).
 [[nodiscard]] constexpr ChunkCostModel
 cpu_chunk_cost_model(bool use_fourier) noexcept {
     if (use_fourier) {
-        return {.brute_s     = 4.9e-9,
-                .merge_s     = 0.81e-9,
-                .prev_s      = 0.88e-9,
-                .final_s     = 1.2e-9,
+        return {.brute_s     = 2.5e-9,
+                .merge_s     = 1.9e-9,
+                .final_s     = 1.0e-9,
                 .per_chunk_s = 0.03};
     }
-    return {.brute_s     = 3.2e-9,
-            .merge_s     = 0.68e-9,
-            .prev_s      = 0.4e-9,
-            .final_s     = 0.65e-9,
+    return {.brute_s     = 2.0e-9,
+            .merge_s     = 1.5e-9,
+            .final_s     = 0.2e-9,
             .per_chunk_s = 0.03};
 }
 
@@ -74,50 +73,56 @@ cpu_chunk_cost_model(bool use_fourier) noexcept {
 [[nodiscard]] constexpr ChunkCostModel
 gpu_chunk_cost_model(bool use_fourier) noexcept {
     if (use_fourier) {
-        return {.brute_s     = 0.30e-9,
-                .merge_s     = 0.055e-9,
-                .prev_s      = 0.055e-9,
-                .final_s     = 0.080e-9,
+        return {.brute_s     = 0.15e-9,
+                .merge_s     = 0.008e-9,
+                .final_s     = 0.0025e-9,
                 .per_chunk_s = 0.001};
     }
-    return {.brute_s     = 0.20e-9,
-            .merge_s     = 0.045e-9,
-            .prev_s      = 0.045e-9,
-            .final_s     = 0.045e-9,
+    return {.brute_s     = 0.10e-9,
+            .merge_s     = 0.006e-9,
+            .final_s     = 0.001e-9,
             .per_chunk_s = 0.001};
 }
 
 /**
  * @brief Modelled run time (seconds) of one chunk from its plan.
  *
- * Counts every level of the chunk's own grid, so it sees what a wider chunk
- * costs: an accel (jerk) grid designed at the chunk's highest frequency
- * oversamples the low end, and the trial count grows with the width.
+ * Counts the levels the sweep stores and the final one on the chunk's own
+ * grid, so it sees what a wider chunk costs: an accel (jerk) grid designed at
+ * the chunk's highest frequency oversamples the low end, and the trial count
+ * grows with the width. @p windows: the columns of each level that are
+ * computed; null: all.
  */
 template <SupportedFoldType FoldType>
-[[nodiscard]] double estimate_chunk_cost(const plans::FFAPlan<FoldType>& plan,
-                                         const ChunkCostModel& model,
-                                         bool use_gpu = false) {
+[[nodiscard]] double
+estimate_chunk_cost(const plans::FFAPlan<FoldType>& plan,
+                    const ChunkCostModel& model,
+                    const LevelWindows* windows = nullptr) {
     const std::span<const SizeType> nsegments = plan.get_nsegments();
     const std::span<const SizeType> ncoords   = plan.get_ncoords();
-    const SizeType n_levels                   = plan.get_n_levels();
-    const SizeType nbins_u                    = plan.get_config().get_nbins();
-    const auto nbins                          = static_cast<double>(nbins_u);
-    const auto units                          = [&](SizeType level) {
+    const auto& counts                        = plan.get_param_counts();
+    const SizeType last                       = plan.get_n_levels() - 1;
+    const SizeType nbins                      = plan.get_config().get_nbins();
+    // Units of a level with `width` of its columns (0: all).
+    const auto units = [&](SizeType level, SizeType width) {
+        const SizeType cols = counts[level].back();
         return static_cast<double>(nsegments[level]) *
-               static_cast<double>(ncoords[level]) * 2.0 * nbins;
+               static_cast<double>(ncoords[level] / cols) *
+               static_cast<double>(width == 0 ? cols : width) * 2.0 *
+               static_cast<double>(nbins);
     };
-    const bool fused_prev = !use_gpu && (cpu_scored_fused_levels(plan) == 2);
-    double cost           = model.per_chunk_s + (model.brute_s * units(0));
-    for (SizeType level = 1; level + 1 < n_levels; ++level) {
-        const bool prev = fused_prev && level + 2 == n_levels;
-        cost += (prev ? model.prev_s : model.merge_s) * units(level);
-    }
     constexpr bool kFourier = std::is_same_v<FoldType, ComplexType>;
-    const double final_s    = (kFourier && !is_direct_fft(nbins_u))
-                                  ? (2.0 * model.final_s)
-                                  : model.final_s;
-    cost += final_s * units(n_levels - 1);
+    const double fft        = kFourier && !is_direct_fft(nbins) ? 2.0 : 1.0;
+    double cost = model.per_chunk_s + (model.brute_s * units(0, 0)) +
+                  (fft * model.final_s *
+                   units(last, windows != nullptr ? windows->final.count : 0));
+    const auto levels = sweep_levels(plan);
+    for (SizeType i = 2; i + 1 < levels.size(); ++i) {
+        cost +=
+            model.merge_s *
+            units(levels[i],
+                  windows != nullptr ? windows->levels[levels[i]].width : 0);
+    }
     return cost;
 }
 

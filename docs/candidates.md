@@ -20,7 +20,9 @@ search. FFA writes a flat detection file `<prefix>_ffa_results.h5` with one
 root row per passing trial (`snr`, `param_sets`, `width`, `nbins`,
 `detection_id`), `/regions`, and the search attributes at the root. This flat
 file is also the spool candidate processing starts from, so `loki publish`
-(or `FFAFreqSweep.publish_candidates`) can publish it later. EP writes its
+(or `FFAFreqSweep.publish_candidates`) can publish it later. It holds every
+passing trial; the spool of a search with processing on and `max_per_cell` only
+the strongest of each frequency cell. EP writes its
 run groups; Taylor runs still save their winning `width`. A Taylor EP search
 reduces each run as it writes it, as with processing on (below), and reserves
 `memory_gb` for that on the CPU: `loki publish` of the result then gives the
@@ -31,7 +33,7 @@ options with processing off.
 ## EP candidates
 
 Taylor EP sweeps can publish the same common candidate tables after every
-independent run has finished and the run files have been merged. CPU runs
+independent run has finished. CPU runs
 remain independent and may execute concurrently. Postprocessing reads their
 final leaves across all runs/chunks, applies `snr_min`, reduces each run's
 leaves (by default; see [Keeping the strongest trials per frequency
@@ -159,9 +161,8 @@ leaves (see [performance.md](performance.md)).
 
 This increment supports full-observation Taylor searches (acceleration, jerk,
 snap, and the five-parameter circular-orbit search through crackle), with or
-without `[ep.rfi]`. Common-product construction rejects Chebyshev requests, and
-CUDA EP rejects `impulsive_veto`. The existing diagnostic constructor remains
-available for other supported searches.
+without `[ep.rfi]`. Common-product construction rejects Chebyshev requests. The
+existing diagnostic constructor remains available for other supported searches.
 
 A circular search reports each leaf's derivatives at the observation midpoint
 under the leaf's own model (an orbit, or a polynomial where its terms are not
@@ -276,12 +277,10 @@ still rejected by PulsarX export.
 
 The EP pruning can mask frequency windows, harvest leaves far above the
 pruning threshold (a bright source or an RFI line) and veto leaves whose last
-segment adds an implausible share of their S/N. The mask and the harvest run
-on both backends; the veto runs on the CPU only (with `backend = "cuda"`,
-`impulsive_veto = true` fails before any data is read). On both CPU and CUDA a
-harvested leaf and newly masked leaves in its batch are dropped immediately at
-the level where the source is harvested, including at the final pruning level. A
-CUDA plan counts the device memory of the mask (and, when
+segment adds an implausible share of their S/N. All three run on both
+backends. A harvested leaf and newly masked leaves in its batch are dropped
+immediately at the level where the source is harvested, including at the final
+pruning level. A CUDA plan counts the device memory of the mask (and, when
 harvesting, of the harvest staging), and its plan cache records whether the
 table is active and the harvest settings: turning either on or off needs a
 new plan, whose chunk edges can differ, and so can the search grid of
@@ -626,8 +625,10 @@ kept. Set exactly one cell width with `max_per_cell` (EP sets `cell_bins`):
 - `cell_log_width`: a trial is in cell `floor(ln(f) / cell_log_width)`, a
   constant fractional width.
 
-The cap is applied as the spool is read, before the external sort, so the
-sort and the grouping see at most `max_per_cell` trials per cell. EP runs are
+An FFA search applies the cap to its detections before it writes them, so its
+spool holds only what the cap keeps. Publication applies it again as the spool
+is read, before the external sort, so the sort and the grouping see at most
+`max_per_cell` trials per cell. EP runs are
 capped one at a time, so the cap holds the kept trials of a single run. Dropped
 trials are not detections of the product: they are not in `/detections`, and
 the root attribute `n_cell_dropped` counts them (`n_detections` counts the
@@ -753,7 +754,9 @@ rethrown. Publish them without searching again with
 `loki publish out/run_ffa_spool.h5 --memory-gb 8` (see
 [Publishing a kept spool](#publishing-a-kept-spool)), or in Python, with
 larger budgets if needed, passing the same observation metadata as the
-search:
+search. After a search with `max_per_cell`, the spool holds only the
+detections the cap keeps: publish it with the same cells and no larger
+`max_per_cell` (`loki publish` takes both from the spool).
 
 ```python
 options = libloki.configs.CandidateOptions()

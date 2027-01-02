@@ -2,6 +2,7 @@
 
 #include <concepts>
 #include <cstddef>
+#include <functional>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -52,17 +53,6 @@ check_equal(const T& actual,
             std::string_view msg            = "",
             const std::source_location& loc = std::source_location::current()) {
     check_with_comparator(actual, expected, std::equal_to<>(), "==", msg, loc);
-}
-
-// Check if actual is not equal to expected
-template <typename T, typename U>
-inline void check_not_equal(
-    const T& actual,
-    const U& expected,
-    std::string_view msg            = "",
-    const std::source_location& loc = std::source_location::current()) {
-    check_with_comparator(actual, expected, std::not_equal_to<>(), "!=", msg,
-                          loc);
 }
 
 // Check if actual is greater than expected
@@ -117,16 +107,6 @@ check(bool condition,
     }
 }
 
-// Null pointer check
-inline void check_not_null(
-    const void* ptr,
-    std::string_view msg            = "Pointer must not be null",
-    const std::source_location& loc = std::source_location::current()) {
-    if (ptr == nullptr) {
-        throw DetailedException(msg, loc);
-    }
-}
-
 // Check power of 2
 template <std::integral Size>
 inline void check_power_of_2(
@@ -138,34 +118,6 @@ inline void check_power_of_2(
             msg.empty()
                 ? fmt::format("Check failed: {} is not a power of 2", value)
                 : fmt::format("{} must be power of 2 (got {})", msg, value);
-        throw DetailedException(composed, loc);
-    }
-}
-
-// Check if value is even
-template <std::unsigned_integral Size>
-inline void
-check_even(Size value,
-           std::string_view msg            = "",
-           const std::source_location& loc = std::source_location::current()) {
-    if ((value & 1U) != 0U) {
-        throw DetailedException(msg, loc);
-    }
-}
-
-// Check if index is within range [0, size)
-template <std::integral Index, std::integral Size>
-inline void
-check_range(Index index,
-            Size size,
-            std::string_view msg            = "",
-            const std::source_location& loc = std::source_location::current()) {
-    if (index < 0 || static_cast<std::make_unsigned_t<Index>>(index) >=
-                         static_cast<std::make_unsigned_t<Size>>(size)) {
-        const std::string composed =
-            msg.empty()
-                ? fmt::format("Index {} out of range [0, {})", index, size)
-                : fmt::format("{} (index {} >= size {})", msg, index, size);
         throw DetailedException(composed, loc);
     }
 }

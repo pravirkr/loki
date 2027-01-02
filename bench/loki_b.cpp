@@ -1,119 +1,66 @@
-#include <algorithm>
 #include <cstddef>
+#include <numeric>
 #include <random>
+#include <span>
 #include <vector>
 
 #include <benchmark/benchmark.h>
-#include <omp.h>
 
+#include "loki/common/backend.hpp"
 #include "loki/detection/score.hpp"
 
-namespace loki::detection {
+namespace {
 
-class ScoresFixture : public benchmark::Fixture {
-public:
-    void SetUp(const ::benchmark::State& state) override {
-        nwidths = 15;
-        nsamps  = state.range(0);
+constexpr std::size_t kNwidths   = 15;
+constexpr std::size_t kNbins2d   = 4096;
+constexpr std::size_t kMinLength = 1 << 12;
+constexpr std::size_t kMaxLength = 1 << 17;
+constexpr unsigned kSeed         = 42;
+
+std::vector<float> uniform_samples(std::size_t size) {
+    std::mt19937 gen(kSeed);
+    std::uniform_real_distribution<float> dis(0.0F, 1.0F);
+    std::vector<float> vec(size);
+    for (auto& v : vec) {
+        v = dis(gen);
     }
+    return vec;
+}
 
-    void TearDown(const ::benchmark::State& /*unused*/) override {}
-
-    template <typename T>
-    std::vector<T> generate_vector(size_t size, std::mt19937& gen) {
-        std::vector<T> vec(size);
-        std::uniform_real_distribution<T> dis(0.0, 1.0);
-        std::generate(vec.begin(), vec.end(), [&]() { return dis(gen); });
-        return vec;
-    }
-
-    size_t nwidths{};
-    size_t nsamps{};
-};
-
-class ScoresFixture2D : public benchmark::Fixture {
-public:
-    void SetUp(const ::benchmark::State& state) override {
-        nwidths   = 15;
-        nprofiles = state.range(0);
-        nsamps    = 4096;
-    }
-
-    void TearDown(const ::benchmark::State& /*unused*/) override {}
-
-    template <typename T>
-    std::vector<T> generate_vector(size_t size, std::mt19937& gen) {
-        std::vector<T> vec(size);
-        std::uniform_real_distribution<T> dis(0.0, 1.0);
-        std::generate(vec.begin(), vec.end(), [&]() { return dis(gen); });
-        return vec;
-    }
-
-    size_t nwidths{};
-    size_t nprofiles{};
-    size_t nsamps{};
-};
-
-BENCHMARK_DEFINE_F(ScoresFixture, BM_loki_snr_1d)(benchmark::State& state) {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    const auto arr = generate_vector<float>(nsamps, gen);
-    std::vector<size_t> widths(nwidths);
+std::vector<std::size_t> boxcar_widths() {
+    std::vector<std::size_t> widths(kNwidths);
     std::iota(widths.begin(), widths.end(), 1);
+    return widths;
+}
+
+void snr_1d(benchmark::State& state) {
+    const auto arr    = uniform_samples(state.range(0));
+    const auto widths = boxcar_widths();
     std::vector<float> out(widths.size());
     for (auto _ : state) {
-        detection::snr_boxcar_1d(std::span(arr), std::span(widths),
-                                 std::span(out), 1.0F);
+        loki::detection::snr_boxcar_1d(arr, widths, out, 1.0F);
+        benchmark::DoNotOptimize(out.data());
     }
 }
 
-BENCHMARK_DEFINE_F(ScoresFixture2D,
-                   BM_loki_snr_2d_seq)(benchmark::State& state) {
-    omp_set_num_threads(1);
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    const auto arr = generate_vector<float>(nprofiles * nsamps, gen);
-    std::vector<size_t> widths(nwidths);
-    std::iota(widths.begin(), widths.end(), 1);
+/// Args: number of profiles, threads.
+void snr_2d(benchmark::State& state) {
+    const auto nprofiles = static_cast<std::size_t>(state.range(0));
+    const auto arr       = uniform_samples(nprofiles * kNbins2d);
+    const auto widths    = boxcar_widths();
     std::vector<float> out(nprofiles * widths.size());
+    const auto exec = loki::Exec::cpu(static_cast<int>(state.range(1)));
     for (auto _ : state) {
-        detection::snr_boxcar_2d(std::span(arr), std::span(widths),
-                                 std::span(out), nprofiles, nsamps, 1.0F,
-                                 loki::Exec::cpu(1));
+        loki::detection::snr_boxcar_2d(arr, widths, out, nprofiles, kNbins2d,
+                                       1.0F, exec);
+        benchmark::DoNotOptimize(out.data());
     }
 }
 
-BENCHMARK_DEFINE_F(ScoresFixture2D,
-                   BM_loki_snr_2d_par)(benchmark::State& state) {
-    omp_set_num_threads(8);
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    const auto arr = generate_vector<float>(nprofiles * nsamps, gen);
-    std::vector<size_t> widths(nwidths);
-    std::iota(widths.begin(), widths.end(), 1);
-    std::vector<float> out(nprofiles * widths.size());
-    for (auto _ : state) {
-        detection::snr_boxcar_2d(std::span(arr), std::span(widths),
-                                 std::span(out), nprofiles, nsamps, 1.0F,
-                                 loki::Exec::cpu(8));
-    }
-}
+BENCHMARK(snr_1d)->RangeMultiplier(2)->Range(kMinLength, kMaxLength);
+BENCHMARK(snr_2d)
+    ->ArgNames({"profiles", "threads"})
+    ->ArgsProduct({benchmark::CreateRange(kMinLength, kMaxLength, 8), {1, 8}})
+    ->UseRealTime();
 
-constexpr size_t kMinNsamps = 1 << 12;
-constexpr size_t kMaxNsamps = 1 << 17;
-
-BENCHMARK_REGISTER_F(ScoresFixture, BM_loki_snr_1d)
-    ->RangeMultiplier(2)
-    ->Range(kMinNsamps, kMaxNsamps);
-
-BENCHMARK_REGISTER_F(ScoresFixture2D, BM_loki_snr_2d_seq)
-    ->RangeMultiplier(2)
-    ->Range(kMinNsamps, kMaxNsamps);
-
-BENCHMARK_REGISTER_F(ScoresFixture2D, BM_loki_snr_2d_par)
-    ->RangeMultiplier(2)
-    ->Range(kMinNsamps, kMaxNsamps);
-
-// BENCHMARK_MAIN();
-
-} // namespace loki::detection
+} // namespace

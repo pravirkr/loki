@@ -103,6 +103,13 @@ public:
         }
     }
 
+    /// Write every run into the group @p group of the existing @p file, with
+    /// no result or log file per chunk. The CPU engine of a sweep only.
+    virtual void set_result_target(std::filesystem::path /*file*/,
+                                   std::string /*group*/) {
+        throw std::logic_error("EP engine has no result target");
+    }
+
     /**
      * @brief Prune each run's seeds in sequential frequency slices over the
      * same FFA output (see search::SeedSlice), writing one merged result per

@@ -14,6 +14,7 @@
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
 
+#include "lib/cuda/ffa_mixed_fft.cuh"
 #include "lib/cuda/types_cuda.cuh"
 #include "lib/detection/kadane_score.hpp"
 
@@ -53,9 +54,8 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct EPScoreArgs {
     uint32_t physical_start_idx{0};
     uint32_t capacity{0};
     uint32_t nbins{0};
-    // Fourier folds: ffa_fourier_bluestein_table(nbins) on the device when
-    // ffa_fourier_needs_bluestein(nbins).
-    const ComplexTypeCUDA* bluestein{nullptr};
+    // Fourier folds: make_mixed_fft(nbins), its table on the device.
+    detail::MixedFFT fft{};
     // Direct mode (tree_folds != nullptr): the passing leaves go straight
     // into the world tree's write region, in leaf order (the order of a
     // stable compaction of filtered_mask): leaf r gets physical slot
@@ -116,7 +116,7 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA>
 /**
  * @brief Shift-add, (Fourier: on-chip inverse real FFT,) and boxcar or Kadane
  * score of the branched leaves of one pruning batch. Equivalent to the
- * shift-add kernel, (a normalized C2R,) and score_and_filter_max_cuda_d; bit
+ * shift-add kernel, (a normalized C2R,) and snr_boxcar_3d_max_cuda_d; bit
  * for bit in the time domain, up to the rounding of the inverse FFT in the
  * Fourier domain. With EPScoreArgs::kadane the score is that of
  * kadane_glrt_device.cuh. Does not synchronize.
@@ -130,8 +130,7 @@ void ep_shift_add_score_cuda(const EPScoreArgs<FoldTypeCUDA>& args,
  * row), inverted on chip: snr_boxcar_3d_max_cuda_d of their C2R, up to the
  * rounding of the inverse FFT (the seeds and the ascend of the EP). Needs
  * ep_shift_add_score_supported<ComplexTypeCUDA>(nbins, nwidths), and
- * @p bluestein when ffa_fourier_needs_bluestein(nbins). Does not
- * synchronize.
+ * @p fft as in EPScoreArgs. Does not synchronize.
  */
 void ep_score_rows_fourier_cuda(
     const ComplexTypeCUDA* folds,
@@ -140,7 +139,7 @@ void ep_score_rows_fourier_cuda(
     const uint32_t* widths,
     SizeType nwidths,
     float* scores,
-    const ComplexTypeCUDA* bluestein,
+    const detail::MixedFFT& fft,
     cudaStream_t stream,
     uint32_t* winning_widths        = nullptr,
     detection::ScoreMode score_mode = detection::ScoreMode::kBoxcarGlrt,

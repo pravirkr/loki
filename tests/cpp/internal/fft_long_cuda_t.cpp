@@ -87,7 +87,6 @@ TEST_CASE("LongRealFFT matches pocketfft and round-trips",
     REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
     {
         LongRealFFT fft(n, 0, stream);
-        REQUIRE(fft.size() == n);
         thrust::device_vector<float> d_x(x.begin(), x.end());
         thrust::device_vector<ComplexTypeCUDA> d_spec(nf);
         fft.rfft(thrust::raw_pointer_cast(d_x.data()),

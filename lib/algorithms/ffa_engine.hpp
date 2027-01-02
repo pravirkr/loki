@@ -64,14 +64,18 @@ public:
      * collecting them, so they never take more than a batch of memory
      * (`cpu_hit_buffer_bytes`). @p scratch is the caller's second ping-pong
      * buffer, at least `cpu_scored_buffer_size` elements; this overload
-     * allocates no fold-sized memory (the CPU sweep).
+     * allocates no fold-sized memory (the CPU sweep). With @p band, accel
+     * plans do what the sweep does: score only the final profiles with a
+     * frequency in it, on the tree of sweep_levels; both buffers then need
+     * `sweep_buffer_size` elements.
      */
     virtual void execute_scored(std::span<const float> /*ts_e*/,
                                 std::span<const float> /*ts_v*/,
                                 float /*threshold*/,
                                 std::span<const SizeType> /*widths*/,
                                 const HitSink& /*sink*/,
-                                std::span<FoldType> /*scratch*/) {
+                                std::span<FoldType> /*scratch*/,
+                                std::optional<ParamLimit> /*band*/) {
         loki::detail::throw_unimplemented("FFA::execute_scored", m_backend);
     }
 
@@ -113,8 +117,8 @@ make_ffa_cpu(memory::FFAWorkspaceCPU<FoldType>& workspace,
              bool show_progress);
 
 template <SupportedFoldType FoldType>
-std::unique_ptr<FFAEngine<FoldType>>
-make_ffa_gpu(const search::FFASearchConfig& cfg, int device_id);
+std::unique_ptr<FFAEngine<FoldType>> make_ffa_gpu(
+    const search::FFASearchConfig& cfg, int device_id, bool show_progress);
 
 /// Shares the caller's GPU workspace and FFT manager (both handles must
 /// be GPU handles on @p device_id; the facade checks).
@@ -123,7 +127,8 @@ std::unique_ptr<FFAEngine<FoldType>>
 make_ffa_gpu(memory::FFAWorkspace<FoldType>& workspace,
              math::FFTManager& fft_manager,
              const search::FFASearchConfig& cfg,
-             int device_id);
+             int device_id,
+             bool show_progress);
 
 /// compute_ffa_scores on the GPU: the time series is copied in once, folded
 /// and scored on @p device_id, and only the scores are copied back.
@@ -131,6 +136,7 @@ std::tuple<std::vector<float>, plans::FFAPlan<float>>
 compute_ffa_scores_gpu(std::span<const float> ts_e,
                        std::span<const float> ts_v,
                        const search::FFASearchConfig& cfg,
-                       int device_id);
+                       int device_id,
+                       bool show_progress);
 
 } // namespace loki::algorithms::detail

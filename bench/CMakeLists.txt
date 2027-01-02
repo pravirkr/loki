@@ -6,7 +6,8 @@ else()
   CPMAddPackage(
     NAME benchmark
     VERSION 1.9.2
-    GITHUB_REPOSITORY google/benchmark
+    URL https://github.com/google/benchmark/archive/refs/tags/v1.9.2.tar.gz
+    URL_HASH SHA256=409075176168dc46bbb81b74c1b4b6900385b5d16bfc181d678afb060d928bd3
     OPTIONS "BENCHMARK_ENABLE_WERROR OFF" "BENCHMARK_FORCE_WERROR OFF"
             "BENCHMARK_ENABLE_TESTING OFF"
   )
@@ -37,7 +38,7 @@ add_executable(${LOKI_BENCH_TARGET} ${LOKI_BENCH_SOURCES})
 target_link_libraries(
   ${LOKI_BENCH_TARGET} PRIVATE loki_fmt loki_spdlog ${PROJECT_NAME}::${LOKI_LIBRARY_NAME}
                                ${PROJECT_NAME}::internal ${LOKI_COMPILE_OPTIONS}
-                               benchmark::benchmark_main
+                               Boost::math benchmark::benchmark_main
 )
 
 if(NOT TARGET loki_app)

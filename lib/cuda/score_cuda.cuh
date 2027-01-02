@@ -60,24 +60,4 @@ SizeType score_and_filter_cuda_d(cuda::std::span<const float> folds,
                                  ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
                                  float double_c2      = 0.0F);
 
-/**
- * Max boxcar S/N per profile, thresholded into @p filtered_mask; returns the
- * number passing. Every e and v value is multiplied by @p fold_scale as it is
- * loaded (the deferred 1/nbins of an unnormalized IRFFT).
- */
-SizeType
-score_and_filter_max_cuda_d(cuda::std::span<const float> folds,
-                            cuda::std::span<const uint32_t> widths,
-                            cuda::std::span<float> scores,
-                            cuda::std::span<const uint8_t> validation_mask,
-                            cuda::std::span<uint8_t> filtered_mask,
-                            float threshold,
-                            SizeType nprofiles,
-                            SizeType nbins,
-                            memory::CUBScratchArena& scratch_ws,
-                            cudaStream_t stream,
-                            float fold_scale     = 1.0F,
-                            ScoreMode score_mode = ScoreMode::kBoxcarGlrt,
-                            float double_c2      = 0.0F);
-
 } // namespace loki::detection

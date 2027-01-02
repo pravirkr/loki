@@ -16,7 +16,7 @@ then rescores both schedules at the true nbins with fresh samples (Pd on
 Reported per case: Pd of each schedule at the true nbins, L = C / Pd of each,
 and L(proxy) / L(native). Gate: L ratio <= 1.10 and proxy Pd >= 0.9 pd_min.
 
-    PYTHONPATH=src python nbins_proxy_study.py --out study.json
+    PYTHONPATH=src python bench/scripts/schemes/nbins_proxy_study.py --out study.json
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ def nbins_sim(nbins: int, ref_ducy: float) -> int:
     return min(nbins, sim)
 
 
-def make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, seed):
+def make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, nthreads, seed):
     return lt.DynamicThresholdScheme(
         np.asarray(bp, dtype=np.float32),
         ref_ducy,
@@ -54,19 +54,19 @@ def make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, seed):
         min_pd=pd_min,
         seed=seed,
         backend=backend,
-        nthreads=16,
+        nthreads=nthreads,
     )
 
 
-def rescore(bp, thresholds, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend):
+def rescore(bp, thresholds, nbins, *design):
     """Pd and L of a schedule at the true nbins, on fresh samples."""
-    s = make(bp, nbins, ref_ducy, ducy_max, wtsp, snr, pd_min, backend, 1)
+    s = make(bp, nbins, *design, 1)
     pd_states = s.evaluate(thresholds, 1 << 18, 0xA11CE)
     pd = float(pd_states[-1]["success_h1_cumul"])
     cs = s.evaluate(thresholds, 1 << 17, 0xB0B)
     last = cs[-1]
     c = float(last["complexity_cumul"]) + float(last["complexity"])
-    return pd, c, c / pd
+    return pd, c, c / pd if pd > 0 else float("inf")
 
 
 PATTERNS = {
@@ -84,8 +84,9 @@ PATTERNS = {
 @click.option("--pd-min", "pd_mins", default="0.1,0.5")
 @click.option("--snr", default=8.0)
 @click.option("--seed", default=1)
+@click.option("--nthreads", default=8, help="CPU backend only")
 @click.option("--out", type=click.Path(path_type=pathlib.Path), default=None)
-def main(backend, patterns, ref_ducys, wtsps, pd_mins, snr, seed, out):
+def main(backend, patterns, ref_ducys, wtsps, pd_mins, snr, seed, nthreads, out):
     rows = []
     for name in patterns.split(","):
         bp, nbins_list = PATTERNS[name]
@@ -97,11 +98,20 @@ def main(backend, patterns, ref_ducys, wtsps, pd_mins, snr, seed, out):
                         if sim == nbins:
                             continue  # the proxy is the native design
                         ducy_max = 0.2
-                        design = (ref_ducy, ducy_max, wtsp, snr, pd_min, backend)
+                        design = (
+                            ref_ducy,
+                            ducy_max,
+                            wtsp,
+                            snr,
+                            pd_min,
+                            backend,
+                            nthreads,
+                        )
                         nat = make(bp, nbins, *design, seed).solve()
                         prx = make(bp, sim, *design, seed).solve()
                         pd_n, c_n, l_n = rescore(bp, nat["thresholds"], nbins, *design)
                         pd_p, c_p, l_p = rescore(bp, prx["thresholds"], nbins, *design)
+                        ratio = l_p / l_n if pd_n > 0 else float("nan")
                         row = {
                             "pattern": name,
                             "ref_ducy": ref_ducy,
@@ -115,8 +125,8 @@ def main(backend, patterns, ref_ducys, wtsps, pd_mins, snr, seed, out):
                             "c_proxy": c_p,
                             "L_native": l_n,
                             "L_proxy": l_p,
-                            "L_ratio": l_p / l_n,
-                            "pass": bool(l_p / l_n <= 1.10 and pd_p >= 0.9 * pd_min),
+                            "L_ratio": ratio,
+                            "pass": bool(ratio <= 1.10 and pd_p >= 0.9 * pd_min),
                         }
                         rows.append(row)
                         click.echo(

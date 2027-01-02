@@ -20,7 +20,6 @@
 
 #include "loki/algorithms/ffa.hpp"
 #include "loki/algorithms/prune.hpp"
-#include "loki/algorithms/prune_rfi.hpp"
 #include "loki/common/backend.hpp"
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
@@ -40,7 +39,6 @@ using loki::ParamLimit;
 using loki::SizeType;
 using loki::algorithms::EPMultiPass;
 using loki::algorithms::FFA;
-using loki::algorithms::PruneRFIConfig;
 using loki::math::FFTManager;
 using loki::memory::EPWorkspace;
 using loki::memory::FFAWorkspace;
@@ -511,21 +509,5 @@ TEST_CASE("EPMultiPass rejects unsupported GPU workspace setups",
                                std::nullopt, in.ref_segs, {}, kEPMaxSugg,
                                kEPBatchSize, "taylor", false, {}, gpu),
             std::invalid_argument);
-    }
-    SECTION("the impulsive veto") {
-        PruneRFIConfig rfi;
-        rfi.impulsive_veto = true;
-        std::vector<EPWorkspace<float>> workspaces;
-        workspaces.push_back(make_ep_workspace<float>(cfg, gpu));
-        REQUIRE_THROWS_AS(
-            EPMultiPass<float>(std::span(workspaces), cfg, in.thresholds,
-                               std::nullopt, in.ref_segs, {}, kEPMaxSugg,
-                               kEPBatchSize, "taylor", false, rfi, gpu),
-            std::invalid_argument);
-        REQUIRE_THROWS_AS(EPMultiPass<float>(cfg, in.thresholds, std::nullopt,
-                                             in.ref_segs, {}, kEPMaxSugg,
-                                             kEPBatchSize, "taylor", false, rfi,
-                                             gpu),
-                          std::invalid_argument);
     }
 }

@@ -49,6 +49,7 @@ def _make_injected() -> tuple[np.ndarray, np.ndarray]:
 
 def _search_config(
     param_limits: np.ndarray | None = None,
+    use_fourier: bool = False,
     **orbit: float,
 ) -> libloki.configs.PulsarSearchConfig:
     if param_limits is None:
@@ -60,7 +61,7 @@ def _search_config(
         eta=1.0,
         param_limits=param_limits,
         ducy_max=0.3,
-        use_fourier=False,
+        use_fourier=use_fourier,
         nthreads=1,
         max_process_memory_gb=4.0,
         bseg_brute=1024,
@@ -87,13 +88,16 @@ def _best_score_near_truth(result_h5: Path, nparams: int = 2) -> float:
     return best
 
 
+@pytest.mark.parametrize("use_fourier", [False, True])
 @pytest.mark.parametrize("backend", ["cpu", "cuda"])
-def test_ep_freq_sweep_recovers_injected_pulsar(tmp_path: Path, backend: str) -> None:
+def test_ep_freq_sweep_recovers_injected_pulsar(
+    tmp_path: Path, backend: str, use_fourier: bool
+) -> None:
     """The plan's own thresholds keep a pulsar above target_snr to the end."""
     if backend == "cuda" and not _cuda_built():
         pytest.skip("CUDA backend not built")
     ts_e, ts_v = _make_injected()
-    cfg = _search_config()
+    cfg = _search_config(use_fourier=use_fourier)
     cache = tmp_path / "plan.h5"
     sweep = libloki.prune.EPFreqSweep(
         cfg,

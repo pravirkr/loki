@@ -4,17 +4,25 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import h5py
 import numpy as np
 import pytest
 
 from loki import libloki
-from pyloki.config import ParamLimits
 
 if "cuda" not in libloki.available_backends():
     pytest.skip("CUDA backend not built", allow_module_level=True)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
+
+# Jerk, acceleration and frequency around 143.5 Hz over 2^23 samples.
+JERK_LIMITS = [
+    (-1.0, 1.0),
+    (-318.435456, 218.435456),
+    (143.47632976887957, 143.52367023112043),
+]
 
 
 @pytest.mark.parametrize(
@@ -210,17 +218,12 @@ def test_ffa_jerk_cuda(
     use_fourier: bool,
 ) -> None:
     ts_e, ts_v = mock_data
-    param_limits = ParamLimits.from_upper(
-        143.5,
-        [-0.5, -50.0],
-        (-1, 1),
-        default_params["nsamps"] * default_params["tsamp"],
-    )
+    param_limits = JERK_LIMITS
     # eta 2 covers the same paths as eta 1 with an 8x smaller grid; at eta 1
     # comparing the 0.7G-element folds dominated the suite's runtime.
     cfg = libloki.configs.PulsarSearchConfig(
         eta=2,
-        param_limits=param_limits.limits,
+        param_limits=param_limits,
         use_fourier=use_fourier,
         nthreads=1,
         **default_params,
@@ -254,15 +257,10 @@ def test_ffa_jerk_fourier_return_to_time_cuda(
     default_params: dict[str, Any],
 ) -> None:
     ts_e, ts_v = mock_data
-    param_limits = ParamLimits.from_upper(
-        143.5,
-        [-0.5, -50.0],
-        (-1, 1),
-        default_params["nsamps"] * default_params["tsamp"],
-    )
+    param_limits = JERK_LIMITS
     cfg = libloki.configs.PulsarSearchConfig(
         eta=4,
-        param_limits=param_limits.limits,
+        param_limits=param_limits,
         use_fourier=True,
         nthreads=1,
         **default_params,
@@ -387,3 +385,55 @@ def test_snr_boxcar_3d_max_score_mode_cuda_vs_cpu() -> None:
         folds, widths, score_mode="double_boxcar_glrt", double_c2=1e6, backend="cpu"
     )
     np.testing.assert_allclose(big, single, atol=1e-5)
+
+
+def test_snr_boxcar_more_bins_than_shared_memory() -> None:
+    """Profiles too long for the shared memory of a block score as on the CPU."""
+    rng = np.random.default_rng(11)
+    nbins = 1 << 15
+    signal = rng.standard_normal((5, nbins)).astype(np.float32)
+    variance = rng.uniform(0.5, 1.5, (5, nbins)).astype(np.float32)
+    folds = np.stack([signal, variance], axis=1)
+    widths = np.array([1, 100, 20000], dtype=np.uint64)
+    calls = (
+        lambda b: libloki.scores.snr_boxcar_2d(signal, widths, backend=b),
+        lambda b: libloki.scores.snr_boxcar_3d(folds, widths, backend=b),
+        lambda b: libloki.scores.snr_boxcar_3d_max(
+            folds, widths, score_mode="double_boxcar_glrt", backend=b
+        ),
+    )
+    for call in calls:
+        np.testing.assert_allclose(call("cuda"), call("cpu"), rtol=1e-3)
+
+
+@pytest.mark.parametrize("use_fourier", [False, True])
+def test_ffa_accel_sweep_cuda_vs_cpu(tmp_path: Path, *, use_fourier: bool) -> None:
+    """Both backends keep the same hits of a chunk: those of its own band."""
+    rng = np.random.default_rng(3)
+    ts_e = rng.normal(size=2**19).astype(np.float32)
+    ts_v = np.ones_like(ts_e)
+    cfg = libloki.configs.PulsarSearchConfig(
+        nsamps=ts_e.size,
+        tsamp=64e-6,
+        nbins=54,
+        eta=0.5,
+        param_limits=np.array([[-9000.0, 9000.0], [99.0, 101.0]]),
+        ducy_max=0.2,
+        wtsp=1.2,
+        use_fourier=use_fourier,
+        nthreads=1,
+        max_process_memory_gb=4.0,
+        snr_min=4.5,
+    )
+    found = {}
+    for backend in ("cpu", "cuda"):
+        sweep = libloki.ffa.FFAFreqSweep(cfg, show_progress=False, backend=backend)
+        sweep.execute(ts_e, ts_v, str(tmp_path), backend)
+        with h5py.File(tmp_path / f"{backend}_ffa_results.h5", "r") as handle:
+            hits = handle["detections"]
+            keys = np.column_stack([hits["param_sets"][:], hits["width"][:]])
+            order = np.lexsort(keys.T)
+            found[backend] = (keys[order], hits["snr"][:][order])
+    assert len(found["cpu"][1]) > 0
+    np.testing.assert_array_equal(found["cuda"][0], found["cpu"][0])
+    np.testing.assert_allclose(found["cuda"][1], found["cpu"][1], rtol=1e-5)

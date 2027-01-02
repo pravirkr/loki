@@ -24,17 +24,6 @@
 namespace loki::io::detail {
 
 /**
- * @brief Linear interpolation of block values to the samples of block @p b.
- *
- * Values sit at block centres; samples outside the first and last centre
- * take the end values. Writes `grid.end(b) - grid.begin(b)` values to @p out.
- */
-void interpolate_block(const BlockGrid& grid,
-                       std::span<const float> values,
-                       SizeType b,
-                       float* out) noexcept;
-
-/**
  * @brief Median of the valid samples (`mask != 0`) of every block.
  *
  * @p usable is 1 where the block has at least `min_valid(min_good, len,

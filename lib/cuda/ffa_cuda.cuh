@@ -34,18 +34,15 @@ public:
 
     explicit FFACudaCore(const search::FFASearchConfig& cfg, int device_id = 0);
 
-    explicit FFACudaCore(memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
-                         const search::FFASearchConfig& cfg,
-                         int device_id = 0);
-
-    /// @p sweep_buffers: the workspace (and the work buffer passed to
-    /// execute_score) only hold the levels execute_score stores, sized by
-    /// detail::gpu_sweep_buffer_size; execute() is then unavailable.
+    /// @p band: the final profiles execute_score scores, by frequency. The
+    /// workspace (and the work buffer passed to execute_score) then only hold
+    /// what those need, sweep_buffer_size() elements, and execute() is
+    /// unavailable.
     explicit FFACudaCore(memory::FFAWorkspaceCUDA<FoldTypeCUDA>& workspace,
                          math::GpuFFTManager& fft_manager,
                          const search::FFASearchConfig& cfg,
-                         int device_id      = 0,
-                         bool sweep_buffers = false);
+                         int device_id                  = 0,
+                         std::optional<ParamLimit> band = std::nullopt);
 
     ~FFACudaCore();
     FFACudaCore(FFACudaCore&&) noexcept;
@@ -56,9 +53,9 @@ public:
     const plans::FFAPlan<HostFoldT>& get_plan() const noexcept;
     [[nodiscard]] plans::FFAPlan<HostFoldT> extract_plan() && noexcept;
 
-    void execute(std::span<const float> ts_e,
-                 std::span<const float> ts_v,
-                 std::span<HostFoldT> fold);
+    /// Draws a bar over the merge levels of execute(), which then waits for
+    /// the device after every level.
+    void set_show_progress(bool show) noexcept;
 
     void execute(std::span<const float> ts_e,
                  std::span<const float> ts_v,
@@ -68,11 +65,6 @@ public:
                  cuda::std::span<const float> ts_v,
                  cuda::std::span<DeviceFoldT> fold,
                  cudaStream_t stream);
-
-    void execute(std::span<const float> ts_e,
-                 std::span<const float> ts_v,
-                 std::span<float> fold)
-        requires(std::is_same_v<FoldTypeCUDA, ComplexTypeCUDA>);
 
     void execute(cuda::std::span<const float> ts_e,
                  cuda::std::span<const float> ts_v,
@@ -85,16 +77,24 @@ public:
      * @brief Run the FFA and score the final level without storing it.
      *
      * Every level but the last ping-pongs between the workspace and
-     * @p work (buffer_size elements). The last level is merged in shared
-     * memory and scored; passing (profile, width) pairs are appended to
-     * args.scores / args.indices through args.counter, which the caller
-     * resets. Requires a final level with one segment.
+     * @p work (sweep_buffer_size() elements). The last level is merged in
+     * shared memory and scored; passing (profile, width) pairs are appended
+     * to args.scores / args.indices through args.counter, which the caller
+     * resets. Requires a final level with one segment. Accel searches only
+     * compute and score what the band of the constructor needs.
      */
     void execute_score(cuda::std::span<const float> ts_e,
                        cuda::std::span<const float> ts_v,
                        cuda::std::span<DeviceFoldT> work,
                        const core::FFAFinalScoreArgs& args,
                        cudaStream_t stream);
+
+    /// Elements of each of the two fold buffers of execute_score.
+    [[nodiscard]] SizeType sweep_buffer_size() const noexcept;
+
+    /// Final profiles the last execute_score looked at: the range that
+    /// args.profile_begin and args.profile_end count in.
+    [[nodiscard]] SizeType get_n_scored() const noexcept;
 
     /// Score the final level again (e.g. a profile range after a scratch
     /// overflow) from the parent level the last execute_score left behind.
@@ -110,27 +110,11 @@ private:
 };
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-std::tuple<std::vector<HostFoldType<FoldTypeCUDA>>,
-           plans::FFAPlan<HostFoldType<FoldTypeCUDA>>>
-compute_ffa_cuda(std::span<const float> ts_e,
-                 std::span<const float> ts_v,
-                 const search::FFASearchConfig& cfg,
-                 int device_id,
-                 bool quiet = false);
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
 std::tuple<thrust::device_vector<FoldTypeCUDA>,
            plans::FFAPlan<HostFoldType<FoldTypeCUDA>>>
 compute_ffa_cuda_device(std::span<const float> ts_e,
                         std::span<const float> ts_v,
                         const search::FFASearchConfig& cfg,
                         int device_id);
-
-std::tuple<std::vector<float>, plans::FFAPlan<float>>
-compute_ffa_fourier_return_to_time_cuda(std::span<const float> ts_e,
-                                        std::span<const float> ts_v,
-                                        const search::FFASearchConfig& cfg,
-                                        int device_id,
-                                        bool quiet = false);
 
 } // namespace loki::algorithms

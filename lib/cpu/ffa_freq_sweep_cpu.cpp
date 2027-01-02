@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -11,7 +12,6 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include <omp.h>
 #include <spdlog/spdlog.h>
 
 #include "loki/algorithms/regions.hpp"
@@ -19,6 +19,7 @@
 #include "loki/common/plans.hpp"
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
+#include "loki/search/candidates.hpp"
 #include "loki/search/configs.hpp"
 
 #include "lib/algorithms/ffa_engine.hpp"
@@ -101,7 +102,8 @@ public:
     void execute(const detail::SweepInput& input,
                  const std::filesystem::path& outdir,
                  std::string_view file_prefix,
-                 std::string_view config_toml) override {
+                 std::string_view config_toml,
+                 const search::CandidateOptions& candidates) override {
         std::span<const float> ts_e;
         std::span<const float> ts_v;
         std::tie(ts_e, ts_v) = input.host_spans("FFAFreqSweep::execute");
@@ -112,6 +114,10 @@ public:
         m_ffa_stats = search::FFAStatsCollection();
         m_cands.clear();
         m_total_passing_scores = 0;
+        m_cap.reset();
+        if (candidates.enabled && candidates.max_per_cell != 0) {
+            m_cap.emplace(candidates, m_base_cfg.get_tobs());
+        }
 
         // Write metadata to result file
         const std::string filebase = fmt::format("{}_ffa", file_prefix);
@@ -151,9 +157,7 @@ public:
 
         // Drain whatever is still in RAM
         timer.start();
-        search::flush_candidates(m_cands, m_region_decode, writer,
-                                 m_write_param_sets_batch, m_width_batch,
-                                 m_nbins_batch, m_base_cfg.get_nparams());
+        flush(writer, /*last=*/true);
         ffa_timer_stats_pipeline["io"] += timer.stop();
         m_ffa_stats.update_stats(ffa_timer_stats_pipeline,
                                  static_cast<float>(accumulated_flops));
@@ -174,6 +178,7 @@ private:
     std::vector<search::RegionDecode> m_region_decode;
     // Fixed-capacity accumulator; drained to disk whenever it fills up.
     search::CandidateBuffer m_cands;
+    std::optional<search::SweepCellCap> m_cap;
     bool m_show_progress;
 
     memory::FFAWorkspaceCPU<FoldType> m_ffa_workspace;
@@ -185,6 +190,15 @@ private:
     search::FFAStatsCollection m_ffa_stats;
     // Persistent input/output buffers
     utils::UninitVector<float> m_fold_time;
+
+    /// Applies the cell cap, if any, and writes the buffered candidates out;
+    /// with a cap, only if many remain or @p last.
+    void flush(search::FFAResultWriter& writer, bool last = false) {
+        search::flush_candidates(m_cands, m_region_decode, writer,
+                                 m_write_param_sets_batch, m_width_batch,
+                                 m_nbins_batch, m_base_cfg.get_nparams(),
+                                 m_cap ? &*m_cap : nullptr, last);
+    }
 
     void execute_ffa_region(std::span<const float> ts_e,
                             std::span<const float> ts_v,
@@ -226,10 +240,7 @@ private:
                 if (m_cands.is_full()) {
                     push_s += push_timer.stop();
                     push_timer.start();
-                    search::flush_candidates(m_cands, m_region_decode, writer,
-                                             m_write_param_sets_batch,
-                                             m_width_batch, m_nbins_batch,
-                                             m_base_cfg.get_nparams());
+                    flush(writer);
                     io_s += push_timer.stop();
                     push_timer.start();
                 }
@@ -239,11 +250,14 @@ private:
             n_passing += batch.size();
             push_s += push_timer.stop();
         };
+        const auto& chunk = m_region_planner.get_chunk_stats()[region_id];
         the_ffa.execute_scored(
             ts_e, ts_v, snr_min, dec.widths, push_hits,
             std::span<FoldType>(reinterpret_cast<FoldType*>(m_fold_time.data()),
                                 (m_fold_time.size() * sizeof(float)) /
-                                    sizeof(FoldType)));
+                                    sizeof(FoldType)),
+            ParamLimit{.min = chunk.nominal_f_start,
+                       .max = chunk.nominal_f_end});
         const auto brutefold_time = the_ffa.get_brute_fold_timing();
         const auto score_in_band  = the_ffa.get_last_score_timing();
         const auto wall           = timer.stop();

@@ -54,12 +54,6 @@ impulsive_veto = true
     again = libloki.configs.EPTomlConfig.from_string(cfg.to_toml_string())
     assert again.to_toml_string() == cfg.to_toml_string()
 
-    cfg.backend = "cuda"
-    with pytest.raises(ValueError, match="CPU only"):
-        cfg.check_rfi_backend()
-    cfg.rfi.impulsive_veto = False
-    cfg.check_rfi_backend()
-
 
 def test_ep_rfi_table_is_strict():
     with pytest.raises(ValueError, match="ep.rfi.harvst"):

@@ -97,71 +97,6 @@ TEST_CASE("circular_prefix_sum", "[utils]") {
     }
 }
 
-TEST_CASE("find_nearest_sorted_idx", "[utils]") {
-    const std::vector<double> values = {0.0, 1.0, 2.0, 4.0, 8.0};
-
-    SECTION("Exact match") {
-        REQUIRE(loki::utils::find_nearest_sorted_idx(values, 4.0) == 3);
-    }
-
-    SECTION("Between values picks closer neighbour") {
-        REQUIRE(loki::utils::find_nearest_sorted_idx(values, 3.0) == 2);
-        REQUIRE(loki::utils::find_nearest_sorted_idx(values, 3.9) == 3);
-    }
-
-    SECTION("Tie breaks toward lower index") {
-        REQUIRE(loki::utils::find_nearest_sorted_idx(values, 1.5) == 1);
-    }
-
-    SECTION("Below range clamps to first element") {
-        REQUIRE(loki::utils::find_nearest_sorted_idx(values, -100.0) == 0);
-    }
-
-    SECTION("Above range clamps to last element") {
-        REQUIRE(loki::utils::find_nearest_sorted_idx(values, 100.0) ==
-                values.size() - 1);
-    }
-
-    SECTION("Empty array throws") {
-        REQUIRE_THROWS_AS(loki::utils::find_nearest_sorted_idx({}, 1.0),
-                          std::invalid_argument);
-    }
-}
-
-TEST_CASE("find_nearest_sorted_idx_scan", "[utils]") {
-    const std::vector<double> values = {0.0, 1.0, 2.0, 4.0, 8.0};
-
-    SECTION("Matches binary search on scattered queries") {
-        loki::SizeType hint = 0;
-        REQUIRE(loki::utils::find_nearest_sorted_idx_scan(values, 0.0, hint) ==
-                0);
-        REQUIRE(hint == 0);
-
-        REQUIRE(loki::utils::find_nearest_sorted_idx_scan(values, 4.0, hint) ==
-                3);
-        REQUIRE(hint == 3);
-
-        REQUIRE(loki::utils::find_nearest_sorted_idx_scan(values, 7.9, hint) ==
-                4);
-        REQUIRE(hint == 4);
-    }
-
-    SECTION("Hint is clamped when out of range") {
-        loki::SizeType hint = values.size() + 10;
-        REQUIRE(loki::utils::find_nearest_sorted_idx_scan(values, 1.0, hint) ==
-                1);
-        REQUIRE(hint == 1);
-    }
-}
-
-TEST_CASE("find_nearest_index", "[utils]") {
-    const std::vector<float> values = {1.0F, 4.0F, 7.0F, 10.0F};
-
-    REQUIRE(loki::utils::find_nearest_index(values, 4.1F) == 1);
-    REQUIRE(loki::utils::find_nearest_index(values, 5.5F) == 1);
-    REQUIRE(loki::utils::find_nearest_index(values, 1.0F) == 0);
-}
-
 TEST_CASE("linspace", "[utils]") {
     SECTION("Endpoint included") {
         const auto values = loki::utils::linspace(0.0, 1.0, 5, true);
@@ -223,8 +158,6 @@ TEST_CASE("determine_ref_segs", "[utils]") {
         const std::vector<loki::SizeType> custom = {1, 3};
         REQUIRE_THROWS_AS(loki::utils::determine_ref_segs(10, 2, custom),
                           std::invalid_argument);
-        REQUIRE_THROWS_AS(loki::utils::determine_ref_segs_pareto(10, 2, custom),
-                          std::invalid_argument);
     }
 
     SECTION("Out-of-range or duplicate ref_segs throws") {
@@ -239,29 +172,5 @@ TEST_CASE("determine_ref_segs", "[utils]") {
         REQUIRE_THROWS_AS(loki::utils::determine_ref_segs(
                               10, std::nullopt, std::vector<loki::SizeType>{}),
                           std::invalid_argument);
-    }
-}
-
-TEST_CASE("determine_ref_segs_pareto", "[utils]") {
-    SECTION("Single run anchors at centre") {
-        REQUIRE(loki::utils::determine_ref_segs_pareto(10, 1, std::nullopt) ==
-                std::vector<loki::SizeType>{5});
-    }
-
-    SECTION("Multiple runs stay inside margins") {
-        const auto anchors =
-            loki::utils::determine_ref_segs_pareto(20, 4, std::nullopt);
-        REQUIRE(anchors.size() == 4);
-        REQUIRE(anchors.front() >= 2);
-        REQUIRE(anchors.back() <= 17);
-        for (loki::SizeType i = 1; i < anchors.size(); ++i) {
-            REQUIRE(anchors[i] >= anchors[i - 1]);
-        }
-    }
-
-    SECTION("Explicit ref_segs passthrough") {
-        const std::vector<loki::SizeType> custom = {2, 8, 14};
-        REQUIRE(loki::utils::determine_ref_segs_pareto(20, std::nullopt,
-                                                       custom) == custom);
     }
 }

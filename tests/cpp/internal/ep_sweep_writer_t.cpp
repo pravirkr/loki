@@ -46,7 +46,8 @@ loki::pipelines::detail::EPResultPayload payload(std::string name,
 
 } // namespace
 
-TEST_CASE("EP sweep writer preserves the merged run layout", "[ep_writer]") {
+TEST_CASE("EP sweep writer and direct appends write the same runs",
+          "[ep_writer]") {
     const loki::test::TempDir dir("loki-ep-writer-layout");
     const auto cfg = writer_cfg();
     const std::vector<loki::algorithms::EPChunkConfig> chunks{
@@ -54,16 +55,16 @@ TEST_CASE("EP sweep writer preserves the merged run layout", "[ep_writer]") {
          .threshold_scheme  = {1.0F},
          .branching_pattern = {2.0F},
          .nsegments         = 3}};
-    const auto old_file = dir / "chunk_0000_pruning_nstages_3_results.h5";
-    loki::search::PruneResultWriter old(old_file);
-    old.write_metadata(cfg.get_param_names(), 3, chunks[0].max_sugg,
-                       {chunks[0].threshold_scheme});
+    using loki::pipelines::detail::EPSweepFile;
+    EPSweepFile appended(dir / "appended.h5", chunks, cfg, 0.1F, "taylor", 0.1F,
+                         "cpu", {});
     loki::pipelines::detail::EPSweepWriter writer(dir / "direct.h5", chunks,
                                                   cfg, 0.1F, "taylor", 0.1F);
     for (loki::SizeType i = 0; i < 16; ++i) {
         auto run = payload(fmt::format("run_{:03d}", i), i == 0 ? 0 : 100);
         loki::search::PruneResultWriter append(
-            old_file, loki::search::PruneResultWriter::Mode::kAppend);
+            appended.path(), loki::search::PruneResultWriter::Mode::kAppend,
+            EPSweepFile::group(0));
         append.write_run_results(
             run.run_name, run.snail_scheme, {std::span<double>(run.leaves), {}},
             {std::span<float>(run.scores), {}},
@@ -72,24 +73,24 @@ TEST_CASE("EP sweep writer preserves the merged run layout", "[ep_writer]") {
         writer.submit(std::move(run));
     }
     CHECK(writer.finish(1.0F) == 32.0);
-    loki::pipelines::detail::merge_ep_sweep_results(
-        dir.path(), dir / "merged.h5", chunks, cfg, 0.1F, "taylor", 0.1F, 1.0F);
+    CHECK_FALSE(std::filesystem::exists(dir / "appended.h5"));
+    CHECK(appended.finish(1.0F) == 32.0);
     const HighFive::File direct((dir / "direct.h5").string(),
                                 HighFive::File::ReadOnly);
-    const HighFive::File merged((dir / "merged.h5").string(),
-                                HighFive::File::ReadOnly);
+    const HighFive::File reference((dir / "appended.h5").string(),
+                                   HighFive::File::ReadOnly);
     // Root-group attributes: HDF5 1.10 cannot list them on a file handle.
     CHECK(direct.getGroup("/").listAttributeNames() ==
-          merged.getGroup("/").listAttributeNames());
+          reference.getGroup("/").listAttributeNames());
     for (loki::SizeType i = 0; i < 16; ++i) {
         const auto path = fmt::format("chunks/chunk_0000/runs/run_{:03d}", i);
         CHECK(direct.getGroup(path).listObjectNames() ==
-              merged.getGroup(path).listObjectNames());
+              reference.getGroup(path).listObjectNames());
         CHECK(direct.getDataSet(path + "/param_sets").getDimensions() ==
-              merged.getDataSet(path + "/param_sets").getDimensions());
+              reference.getDataSet(path + "/param_sets").getDimensions());
         std::vector<float> a, b;
         direct.getDataSet(path + "/scores").read(a);
-        merged.getDataSet(path + "/scores").read(b);
+        reference.getDataSet(path + "/scores").read(b);
         CHECK(a == b);
     }
 }
@@ -113,4 +114,19 @@ TEST_CASE("EP sweep writer propagates asynchronous write failures",
     // one.
     CHECK_FALSE(std::filesystem::exists(path));
     CHECK_THROWS_AS(writer.finish(0.0F), std::logic_error);
+}
+
+TEST_CASE("EP sweep file leaves no product behind when it cannot be complete",
+          "[ep_writer]") {
+    const loki::test::TempDir dir("loki-ep-writer-incomplete");
+    const auto cfg = writer_cfg();
+    const std::vector<loki::algorithms::EPChunkConfig> chunks{
+        {.cfg = cfg, .threshold_scheme = {}, .branching_pattern = {}}};
+    using loki::pipelines::detail::EPSweepFile;
+    {
+        EPSweepFile file(dir / "no_runs.h5", chunks, cfg, 0.1F, "taylor", 0.1F,
+                         "cpu", {});
+        CHECK_THROWS(file.finish(1.0F)); // no run was written
+    }
+    CHECK(std::filesystem::is_empty(dir.path()));
 }

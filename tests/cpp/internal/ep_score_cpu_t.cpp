@@ -71,10 +71,9 @@ template <typename FoldType>
 std::unique_ptr<loki::core::PruneDPFuncts<FoldType>>
 make_functs(const PulsarSearchConfig& cfg) {
     const loki::plans::FFAPlan<FoldType> plan(cfg);
-    return loki::core::create_prune_dp_functs<FoldType>(
+    return std::make_unique<loki::core::PruneDPFuncts<FoldType>>(
         "taylor", plan.get_param_counts().back(),
-        plan.get_dparams_actual().back(), plan.get_nsegments().back(),
-        plan.get_tsegments().back(), cfg, /*batch_size=*/64,
+        plan.get_dparams_actual().back(), cfg,
         /*branch_max=*/16);
 }
 

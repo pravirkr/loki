@@ -43,12 +43,14 @@ void ffa_taylor_resolve_poly_batch_cuda(
 
 /// Per-(level, accel row) values of the accel resolve that do not depend
 /// on the frequency: the parent accel index (times n_freq_prev), and per
-/// half (tail, head) the factor 1 - v / c and the time t - d / c.
+/// half (tail, head) the factor 1 - v / c and the time t - d / c. Also the
+/// inverse of the frequency range, the same in every row.
 struct FFAAccelResolveRow {
     uint32_t idx_a_base;
     uint32_t pad;
     double w[2];
     double u[2];
+    double inv_range;
 };
 
 /// One level's view of the accel resolve tables (see

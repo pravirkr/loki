@@ -8,7 +8,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -91,7 +90,8 @@ public:
               .n_workers  = 1,
               .batch_size = algorithms::detail::kEPBatchSizeCuda,
               .harvest = algorithms::detail::EPHarvestBound::from(rfi_config),
-              .rfi_active = rfi_config.is_active(),
+              .rfi_active     = rfi_config.is_active(),
+              .impulsive_veto = rfi_config.impulsive_veto,
               .wlse_active =
                   detection::is_wlse_score_mode(m_base_cfg.get_score_mode()),
               .late_archive_top_k = m_base_cfg.get_late_archive_top_k(),
@@ -151,8 +151,7 @@ public:
             const auto tables =
                 algorithms::detail::ep_cuda_brute_table_sizes(plan);
             max_tables.nfreqs = std::max(max_tables.nfreqs, tables.nfreqs);
-            max_tables.phase_map_entries = std::max(
-                max_tables.phase_map_entries, tables.phase_map_entries);
+            max_tables.starts = std::max(max_tables.starts, tables.starts);
         }
 
         // Shared buffers, held for the whole sweep.
@@ -160,7 +159,7 @@ public:
             stats.get_max_buffer_size(), stats.get_max_coord_size(), max_levels,
             m_base_cfg.get_nparams(), false);
         m_ffa_workspace.reserve_brute_tables(max_tables.nfreqs,
-                                             max_tables.phase_map_entries);
+                                             max_tables.starts);
         m_fold_d.resize(stats.get_max_buffer_size(), DeviceFoldT{});
         check_shared_allocation(stats.get_max_buffer_size(),
                                 stats.get_max_coord_size());
@@ -348,7 +347,7 @@ public:
             detail::check_ep_group_budget(
                 group,
                 algorithms::detail::ep_total_gb(
-                    m_memory.n_workers, thread_bytes,
+                    thread_bytes,
                     algorithms::detail::ep_fixed_bytes<FoldType>(
                         m_memory, stats.get_max_buffer_size(),
                         stats.get_max_coord_size(), sweep_transient)),

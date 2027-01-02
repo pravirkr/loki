@@ -74,19 +74,6 @@ public:
         m_engine->execute(ts_e, ts_v, fold, stream);
     }
 
-    void execute_fused_freq(
-        std::span<const float> ts_e,
-        std::span<const float> ts_v,
-        std::span<float> fold_out,
-        std::span<const coord::FFACoordFreq* const> coords_levels,
-        std::span<const SizeType> ncoords,
-        SizeType nlevels)
-        requires(std::is_same_v<FoldType, float>)
-    {
-        m_engine->execute_fused_freq(ts_e, ts_v, fold_out, coords_levels,
-                                     ncoords, nlevels);
-    }
-
     [[nodiscard]] std::span<const coord::PhaseRun> runs() const
         requires(std::is_same_v<FoldType, float>)
     {
@@ -161,20 +148,6 @@ std::span<const SizeType> BruteFold<FoldType>::run_offsets() const
     requires(std::is_same_v<FoldType, float>)
 {
     return m_impl->run_offsets();
-}
-
-template <SupportedFoldType FoldType>
-void BruteFold<FoldType>::execute_fused_freq(
-    std::span<const float> ts_e,
-    std::span<const float> ts_v,
-    std::span<float> fold_out,
-    std::span<const coord::FFACoordFreq* const> coords_levels,
-    std::span<const SizeType> ncoords,
-    SizeType nlevels)
-    requires(std::is_same_v<FoldType, float>)
-{
-    m_impl->execute_fused_freq(ts_e, ts_v, fold_out, coords_levels, ncoords,
-                               nlevels);
 }
 
 template <SupportedFoldType FoldType>

@@ -9,13 +9,11 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <fmt/format.h>
-#include <spdlog/spdlog.h>
 
 #include "loki/common/types.hpp"
 #include "loki/detection/score.hpp"
@@ -213,37 +211,41 @@ private:
 } // namespace detail
 
 template <SupportedFoldType FoldType>
-BasePruneDPFuncts<FoldType>::BasePruneDPFuncts(
+PruneDPFuncts<FoldType>::PruneDPFuncts(
+    std::string_view poly_basis,
     std::span<const SizeType> param_grid_count_init,
     std::span<const double> dparams_init,
-    SizeType nseg_ffa,
-    double tseg_ffa,
     search::PulsarSearchConfig cfg,
-    SizeType batch_size,
     SizeType branch_max)
     : m_param_grid_count_init(param_grid_count_init.begin(),
                               param_grid_count_init.end()),
       m_dparams_init(dparams_init.begin(), dparams_init.end()),
-      m_nseg_ffa(nseg_ffa),
-      m_tseg_ffa(tseg_ffa),
       m_cfg(std::move(cfg)),
-      m_batch_size(batch_size),
       m_branch_max(branch_max),
       m_scorer(std::make_unique<detail::EPScorer<FoldType>>(m_cfg)) {
-    search::detail::check_ep_seed_grid(m_param_grid_count_init, "EP pruning");
-    SizeType n_coords_init = 1;
-    for (const auto count : m_param_grid_count_init) {
-        n_coords_init *= count;
+    const auto n_params = m_cfg.get_nparams();
+    if (poly_basis == "taylor" && n_params <= 5) {
+        m_basis = n_params == 5 ? BranchingBasis::kCircTaylor
+                                : BranchingBasis::kPolyTaylor;
+    } else if (poly_basis == "chebyshev" && n_params <= 4) {
+        m_basis = BranchingBasis::kPolyChebyshev;
+    } else {
+        throw std::runtime_error(fmt::format(
+            "Unknown poly_basis: '{}'. Valid options: 'taylor', 'chebyshev'",
+            poly_basis));
     }
-    m_n_coords_init = n_coords_init;
+    search::detail::check_ep_seed_grid(m_param_grid_count_init, "EP pruning");
+    for (const auto count : m_param_grid_count_init) {
+        m_n_coords_init *= count;
+    }
 }
 
 template <SupportedFoldType FoldType>
-BasePruneDPFuncts<FoldType>::~BasePruneDPFuncts() = default;
+PruneDPFuncts<FoldType>::~PruneDPFuncts() = default;
 
 template <SupportedFoldType FoldType>
-void BasePruneDPFuncts<FoldType>::final_widths(
-    std::span<const FoldType> folds, std::span<std::uint32_t> widths) {
+void PruneDPFuncts<FoldType>::final_widths(std::span<const FoldType> folds,
+                                           std::span<std::uint32_t> widths) {
     const auto stride = m_scorer->stride();
     error_check::check_equal(folds.size(), widths.size() * stride,
                              "final_widths: folds size mismatch");
@@ -254,14 +256,14 @@ void BasePruneDPFuncts<FoldType>::final_widths(
 }
 
 template <SupportedFoldType FoldType>
-void BasePruneDPFuncts<FoldType>::set_kadane_threshold(double threshold) {
+void PruneDPFuncts<FoldType>::set_kadane_threshold(double threshold) {
     m_scorer->set_kadane_threshold(threshold);
 }
 
 template <SupportedFoldType FoldType>
-void BasePruneDPFuncts<FoldType>::score_folds(std::span<const FoldType> folds,
-                                              std::span<float> scores,
-                                              SizeType n_leaves) {
+void PruneDPFuncts<FoldType>::score_folds(std::span<const FoldType> folds,
+                                          std::span<float> scores,
+                                          SizeType n_leaves) {
     const auto stride = m_scorer->stride();
     error_check::check_greater_equal(folds.size(), n_leaves * stride,
                                      "score_folds: folds size mismatch");
@@ -275,8 +277,8 @@ void BasePruneDPFuncts<FoldType>::score_folds(std::span<const FoldType> folds,
 
 template <SupportedFoldType FoldType>
 std::span<const FoldType>
-BasePruneDPFuncts<FoldType>::load_segment(std::span<const FoldType> ffa_fold,
-                                          SizeType seg_idx) const {
+PruneDPFuncts<FoldType>::load_segment(std::span<const FoldType> ffa_fold,
+                                      SizeType seg_idx) const {
     const auto nbins   = m_cfg.get_nbins();
     const auto nbins_f = m_cfg.get_nbins_f();
     if constexpr (std::is_same_v<FoldType, ComplexType>) {
@@ -289,34 +291,15 @@ BasePruneDPFuncts<FoldType>::load_segment(std::span<const FoldType> ffa_fold,
 }
 
 template <SupportedFoldType FoldType>
-SizeType
-BasePruneDPFuncts<FoldType>::validate(std::span<double> /*leaves_branch*/,
-                                      std::span<SizeType> /*leaves_origins*/,
-                                      std::pair<double, double> /*coord_cur*/,
-                                      SizeType n_leaves) const {
-    return n_leaves;
-}
-
-template <SupportedFoldType FoldType>
-std::tuple<std::vector<double>, std::vector<double>, double>
-BasePruneDPFuncts<FoldType>::get_validation_params(
-    std::pair<double, double> /*coord_add*/) const {
-    // Return empty validation parameters for Taylor variant
-    std::vector<double> const empty_arr(0);
-    return std::make_tuple(empty_arr, empty_arr, 0.0);
-}
-
-template <SupportedFoldType FoldType>
-void BasePruneDPFuncts<FoldType>::shift_add(
-    std::span<const FoldType> folds_tree,
-    std::span<const SizeType> indices_tree,
-    std::span<const FoldType> folds_ffa,
-    std::span<const SizeType> indices_ffa,
-    std::span<const float> phase_shift,
-    std::span<FoldType> folds_out,
-    SizeType n_leaves,
-    SizeType physical_start_idx,
-    SizeType capacity) noexcept {
+void PruneDPFuncts<FoldType>::shift_add(std::span<const FoldType> folds_tree,
+                                        std::span<const SizeType> indices_tree,
+                                        std::span<const FoldType> folds_ffa,
+                                        std::span<const SizeType> indices_ffa,
+                                        std::span<const float> phase_shift,
+                                        std::span<FoldType> folds_out,
+                                        SizeType n_leaves,
+                                        SizeType physical_start_idx,
+                                        SizeType capacity) noexcept {
     if constexpr (std::is_same_v<FoldType, float>) {
         core::shift_add_linear_batch(
             folds_tree.data(), indices_tree.data(), folds_ffa.data(),
@@ -332,11 +315,10 @@ void BasePruneDPFuncts<FoldType>::shift_add(
 }
 
 template <SupportedFoldType FoldType>
-void BasePruneDPFuncts<FoldType>::score_folds_wlse(
-    std::span<const FoldType> folds,
-    std::span<float> scores,
-    SizeType n_leaves,
-    float wlse_tau) {
+void PruneDPFuncts<FoldType>::score_folds_wlse(std::span<const FoldType> folds,
+                                               std::span<float> scores,
+                                               SizeType n_leaves,
+                                               float wlse_tau) {
     const auto stride = m_scorer->stride();
     error_check::check_greater_equal(folds.size(), n_leaves * stride,
                                      "score_folds_wlse: folds size mismatch");
@@ -350,14 +332,14 @@ void BasePruneDPFuncts<FoldType>::score_folds_wlse(
 }
 
 template <SupportedFoldType FoldType>
-SizeType BasePruneDPFuncts<FoldType>::score_and_filter(
-    std::span<const FoldType> folds_tree,
-    std::span<float> scores_tree,
-    std::span<SizeType> indices_tree,
-    float threshold,
-    SizeType n_leaves,
-    float wlse_tau,
-    std::span<float> report_scores_out) {
+SizeType
+PruneDPFuncts<FoldType>::score_and_filter(std::span<const FoldType> folds_tree,
+                                          std::span<float> scores_tree,
+                                          std::span<SizeType> indices_tree,
+                                          float threshold,
+                                          SizeType n_leaves,
+                                          float wlse_tau,
+                                          std::span<float> report_scores_out) {
     const auto stride  = m_scorer->stride();
     SizeType n_passing = 0;
     float* report_ptr =
@@ -377,20 +359,20 @@ SizeType BasePruneDPFuncts<FoldType>::score_and_filter(
 }
 
 template <SupportedFoldType FoldType>
-SizeType BasePruneDPFuncts<FoldType>::shift_add_score(
-    std::span<const FoldType> folds_tree,
-    std::span<SizeType> indices_tree,
-    std::span<const FoldType> folds_ffa,
-    std::span<const SizeType> indices_ffa,
-    std::span<const float> phase_shift,
-    PassingFolds<FoldType> folds_out,
-    std::span<float> scores_out,
-    float threshold,
-    SizeType n_leaves,
-    SizeType physical_start_idx,
-    SizeType capacity,
-    float wlse_tau,
-    std::span<float> report_scores_out) {
+SizeType
+PruneDPFuncts<FoldType>::shift_add_score(std::span<const FoldType> folds_tree,
+                                         std::span<SizeType> indices_tree,
+                                         std::span<const FoldType> folds_ffa,
+                                         std::span<const SizeType> indices_ffa,
+                                         std::span<const float> phase_shift,
+                                         PassingFolds<FoldType> folds_out,
+                                         std::span<float> scores_out,
+                                         float threshold,
+                                         SizeType n_leaves,
+                                         SizeType physical_start_idx,
+                                         SizeType capacity,
+                                         float wlse_tau,
+                                         std::span<float> report_scores_out) {
     const auto stride  = m_scorer->stride();
     FoldType* tile     = m_scorer->tile();
     SizeType n_passing = 0;
@@ -424,414 +406,134 @@ SizeType BasePruneDPFuncts<FoldType>::shift_add_score(
 }
 
 template <SupportedFoldType FoldType>
-std::vector<double> BasePruneDPFuncts<FoldType>::get_transform_matrix(
-    std::pair<double, double> /*coord_cur*/,
-    std::pair<double, double> /*coord_prev*/) const {
-    // Return identity matrix for Taylor variant
-    // Size should match parameter dimensions (typically 4x4 for poly_order=4)
-    const SizeType size = m_cfg.get_nparams() + 1;
-    std::vector<double> identity(size * size, 0.0);
-    for (SizeType i = 0; i < size; ++i) {
-        identity[(i * size) + i] = 1.0;
+void PruneDPFuncts<FoldType>::seed(std::span<const FoldType> fold_segment,
+                                   std::span<double> seed_leaves,
+                                   std::span<float> seed_scores,
+                                   std::pair<double, double> coord_init) {
+    const auto n_params = m_cfg.get_nparams();
+    const auto n_leaves = poly_taylor_seed(
+        m_param_grid_count_init, m_dparams_init, m_cfg.get_param_limits(),
+        seed_leaves, coord_init, n_params);
+    if (m_basis == BranchingBasis::kPolyChebyshev) {
+        poly_taylor_to_cheby_batch(seed_leaves, coord_init, n_leaves, n_params);
     }
-    return identity;
-}
-
-template <SupportedFoldType FoldType>
-void BasePruneDPFuncts<FoldType>::pack(std::span<const FoldType> data,
-                                       std::span<FoldType> out) const noexcept {
-    // Placeholder for future implementation
-    std::copy(data.begin(), data.end(), out.begin());
-}
-
-// Intermediate implementation for Taylor basis
-template <SupportedFoldType FoldType>
-void BaseTaylorPruneDPFuncts<FoldType>::seed(
-    std::span<const FoldType> fold_segment,
-    std::span<double> seed_leaves,
-    std::span<float> seed_scores,
-    std::pair<double, double> coord_init) {
-
-    const auto n_leaves =
-        poly_taylor_seed(this->m_param_grid_count_init, this->m_dparams_init,
-                         this->m_cfg.get_param_limits(), seed_leaves,
-                         coord_init, this->m_cfg.get_nparams());
-    // Fold segment is (n_leaves, 2, nbins)
-    const auto nbins = this->m_cfg.get_nbins();
     error_check::check_greater_equal(seed_scores.size(), n_leaves,
                                      "seed_scores size mismatch");
-
-    // Calculate scores
-    const auto stride = std::is_same_v<FoldType, ComplexType>
-                            ? 2 * this->m_cfg.get_nbins_f()
-                            : 2 * nbins;
-    error_check::check_equal(fold_segment.size(), n_leaves * stride,
+    error_check::check_equal(fold_segment.size(), n_leaves * m_scorer->stride(),
                              "fold_segment size mismatch");
-    this->score_folds(fold_segment, seed_scores, n_leaves);
-}
-
-// Intermediate implementation for Chebyshev basis
-template <SupportedFoldType FoldType>
-void BaseChebyshevPruneDPFuncts<FoldType>::seed(
-    std::span<const FoldType> fold_segment,
-    std::span<double> seed_leaves,
-    std::span<float> seed_scores,
-    std::pair<double, double> coord_init) {
-    // First seed in Taylor basis
-    const auto n_leaves =
-        poly_taylor_seed(this->m_param_grid_count_init, this->m_dparams_init,
-                         this->m_cfg.get_param_limits(), seed_leaves,
-                         coord_init, this->m_cfg.get_nparams());
-    // Then convert to Chebyshev basis
-    poly_taylor_to_cheby_batch(seed_leaves, coord_init, n_leaves,
-                               this->m_cfg.get_nparams());
-    // Fold segment is (n_leaves, 2, nbins)
-    const auto nbins = this->m_cfg.get_nbins();
-    error_check::check_greater_equal(seed_scores.size(), n_leaves,
-                                     "seed_scores size mismatch");
-
-    // Calculate scores
-    const auto stride = std::is_same_v<FoldType, ComplexType>
-                            ? 2 * this->m_cfg.get_nbins_f()
-                            : 2 * nbins;
-    error_check::check_equal(fold_segment.size(), n_leaves * stride,
-                             "fold_segment size mismatch");
-    this->score_folds(fold_segment, seed_scores, n_leaves);
-}
-
-// Specialized implementation for Polynomial searches in Taylor Basis
-template <SupportedFoldType FoldType>
-PrunePolyTaylorDPFuncts<FoldType>::PrunePolyTaylorDPFuncts(
-    std::span<const SizeType> param_grid_count_init,
-    std::span<const double> dparams,
-    SizeType nseg_ffa,
-    double tseg_ffa,
-    search::PulsarSearchConfig cfg,
-    SizeType batch_size,
-    SizeType branch_max)
-    : Base(param_grid_count_init,
-           dparams,
-           nseg_ffa,
-           tseg_ffa,
-           std::move(cfg),
-           batch_size,
-           branch_max) {}
-
-template <SupportedFoldType FoldType>
-SizeType PrunePolyTaylorDPFuncts<FoldType>::branch(
-    std::span<double> leaves_tree,
-    std::span<double> leaves_branch,
-    std::span<SizeType> leaves_origins,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> /*coord_prev*/,
-    SizeType n_leaves,
-    memory::BranchingWorkspace& branch_ws) const {
-    return poly_taylor_branch_batch(
-        leaves_tree, leaves_branch, leaves_origins, coord_cur,
-        this->m_cfg.get_nbins(), this->m_cfg.get_eta(), this->m_branch_max,
-        n_leaves, this->m_cfg.get_nparams(), branch_ws);
+    score_folds(fold_segment, seed_scores, n_leaves);
 }
 
 template <SupportedFoldType FoldType>
-void PrunePolyTaylorDPFuncts<FoldType>::resolve(
-    std::span<const double> leaves_branch,
-    std::span<SizeType> param_indices,
-    std::span<float> phase_shift,
-    std::pair<double, double> coord_add,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> coord_init,
-    SizeType n_leaves) const {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_param_grid_count_init[n_params - 2];
-    const auto n_freq_init  = this->m_param_grid_count_init[n_params - 1];
-    poly_taylor_resolve_batch(leaves_branch, param_indices, phase_shift,
-                              this->m_cfg.get_param_limits(), coord_add,
-                              coord_cur, coord_init, n_accel_init, n_freq_init,
-                              this->m_cfg.get_nbins(), n_leaves,
-                              this->m_cfg.get_nparams());
-}
-
-template <SupportedFoldType FoldType>
-void PrunePolyTaylorDPFuncts<FoldType>::transform(
-    std::span<double> leaves_tree,
-    std::span<SizeType> indices_tree,
-    std::pair<double, double> coord_next,
-    std::pair<double, double> coord_cur,
-    SizeType n_leaves) const {
-    poly_taylor_transform_batch(leaves_tree, indices_tree, coord_next,
-                                coord_cur, n_leaves, this->m_cfg.get_nparams(),
-                                this->m_cfg.get_use_conservative_tile());
-}
-
-template <SupportedFoldType FoldType>
-void PrunePolyTaylorDPFuncts<FoldType>::ascend(
-    std::span<const FoldType> folds_ffa,
-    std::span<const double> leaves_tree,
-    std::span<FoldType> folds_tree,
-    std::span<float> scores_tree,
-    std::span<float> scores_ep_tree,
-    std::span<const uint32_t> idx_segments,
-    std::span<const std::pair<double, double>> coord_segments,
-    std::pair<double, double> coord_cur,
-    std::span<SizeType> scratch_param_indices,
-    std::span<float> scratch_phase_shift,
-    SizeType n_leaves) {
-    const auto n_params      = this->m_cfg.get_nparams();
-    const auto n_accel_init  = this->m_param_grid_count_init[n_params - 2];
-    const auto n_freq_init   = this->m_param_grid_count_init[n_params - 1];
-    const auto nbins         = this->m_cfg.get_nbins();
-    const auto nbins_f       = this->m_cfg.get_nbins_f();
-    const auto n_segments    = idx_segments.size();
-    const auto n_coords_init = this->m_n_coords_init;
-
-    poly_taylor_ascend_resolve_batch(
-        leaves_tree, scratch_param_indices, scratch_phase_shift,
-        this->m_cfg.get_param_limits(), coord_segments, coord_cur, n_accel_init,
-        n_freq_init, nbins, n_leaves, n_params, n_segments);
-
-    // Copy scores to scores_ep for future backup
-    for (SizeType ileaf = 0; ileaf < n_leaves; ++ileaf) {
-        scores_ep_tree[ileaf] = scores_tree[ileaf];
+SizeType
+PruneDPFuncts<FoldType>::branch(std::span<double> leaves_tree,
+                                std::span<double> leaves_branch,
+                                std::span<SizeType> leaves_origins,
+                                std::pair<double, double> coord_cur,
+                                std::pair<double, double> coord_prev,
+                                SizeType n_leaves,
+                                memory::BranchingWorkspace& branch_ws) const {
+    const auto nbins = m_cfg.get_nbins();
+    const auto eta   = m_cfg.get_eta();
+    switch (m_basis) {
+    case BranchingBasis::kPolyChebyshev:
+        return poly_chebyshev_branch_batch(
+            leaves_tree, leaves_branch, leaves_origins, coord_cur, coord_prev,
+            nbins, eta, m_branch_max, n_leaves, m_cfg.get_nparams(), branch_ws);
+    case BranchingBasis::kCircTaylor:
+        return circ_taylor_branch_batch(
+            leaves_tree, leaves_branch, leaves_origins, coord_cur, nbins, eta,
+            m_branch_max, n_leaves, m_cfg.get_propagator_significance(),
+            branch_ws);
+    case BranchingBasis::kPolyTaylor:
+        break;
     }
+    return poly_taylor_branch_batch(leaves_tree, leaves_branch, leaves_origins,
+                                    coord_cur, nbins, eta, m_branch_max,
+                                    n_leaves, m_cfg.get_nparams(), branch_ws);
+}
 
-    // Calculate scores
-    if constexpr (std::is_same_v<FoldType, ComplexType>) {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins_f,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_complex_batch(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins_f, nbins,
-            n_coords_init, n_leaves, n_segments);
-    } else {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_batch(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins, n_coords_init,
-            n_leaves, n_segments);
+template <SupportedFoldType FoldType>
+SizeType
+PruneDPFuncts<FoldType>::validate(std::span<double> leaves_branch,
+                                  std::span<SizeType> leaves_origins,
+                                  std::pair<double, double> /*coord_cur*/,
+                                  SizeType n_leaves) const {
+    if (m_basis != BranchingBasis::kCircTaylor) {
+        return n_leaves;
     }
-    this->score_folds(folds_tree, scores_tree, n_leaves);
-}
-
-template <SupportedFoldType FoldType>
-void PrunePolyTaylorDPFuncts<FoldType>::report(
-    std::span<double> leaves_tree,
-    std::pair<double, double> coord_report,
-    SizeType n_leaves) const {
-    poly_taylor_report_batch(leaves_tree, coord_report, n_leaves,
-                             this->m_cfg.get_nparams());
-}
-
-// Specialized implementation for Polynomial searches in Chebyshev Basis
-template <SupportedFoldType FoldType>
-PrunePolyChebyshevDPFuncts<FoldType>::PrunePolyChebyshevDPFuncts(
-    std::span<const SizeType> param_grid_count_init,
-    std::span<const double> dparams,
-    SizeType nseg_ffa,
-    double tseg_ffa,
-    search::PulsarSearchConfig cfg,
-    SizeType batch_size,
-    SizeType branch_max)
-    : Base(param_grid_count_init,
-           dparams,
-           nseg_ffa,
-           tseg_ffa,
-           std::move(cfg),
-           batch_size,
-           branch_max) {}
-
-template <SupportedFoldType FoldType>
-SizeType PrunePolyChebyshevDPFuncts<FoldType>::branch(
-    std::span<double> leaves_tree,
-    std::span<double> leaves_branch,
-    std::span<SizeType> leaves_origins,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> coord_prev,
-    SizeType n_leaves,
-    memory::BranchingWorkspace& branch_ws) const {
-    return poly_chebyshev_branch_batch(
-        leaves_tree, leaves_branch, leaves_origins, coord_cur, coord_prev,
-        this->m_cfg.get_nbins(), this->m_cfg.get_eta(), this->m_branch_max,
-        n_leaves, this->m_cfg.get_nparams(), branch_ws);
-}
-
-template <SupportedFoldType FoldType>
-void PrunePolyChebyshevDPFuncts<FoldType>::resolve(
-    std::span<const double> leaves_branch,
-    std::span<SizeType> param_indices,
-    std::span<float> phase_shift,
-    std::pair<double, double> coord_add,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> coord_init,
-    SizeType n_leaves) const {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_param_grid_count_init[n_params - 2];
-    const auto n_freq_init  = this->m_param_grid_count_init[n_params - 1];
-    poly_chebyshev_resolve_batch(leaves_branch, param_indices, phase_shift,
-                                 this->m_cfg.get_param_limits(), coord_add,
-                                 coord_cur, coord_init, n_accel_init,
-                                 n_freq_init, this->m_cfg.get_nbins(), n_leaves,
-                                 this->m_cfg.get_nparams());
-}
-
-template <SupportedFoldType FoldType>
-void PrunePolyChebyshevDPFuncts<FoldType>::transform(
-    std::span<double> leaves_tree,
-    std::span<SizeType> indices_tree,
-    std::pair<double, double> coord_next,
-    std::pair<double, double> coord_cur,
-    SizeType n_leaves) const {
-    if (this->m_cfg.get_use_conservative_tile()) {
-        throw std::logic_error(
-            "Conservative tile not implemented for Chebyshev basis");
-    }
-    poly_chebyshev_transform_batch(leaves_tree, indices_tree, coord_next,
-                                   coord_cur, n_leaves,
-                                   this->m_cfg.get_nparams());
-}
-
-template <SupportedFoldType FoldType>
-void PrunePolyChebyshevDPFuncts<FoldType>::ascend(
-    std::span<const FoldType> folds_ffa,
-    std::span<const double> leaves_tree,
-    std::span<FoldType> folds_tree,
-    std::span<float> scores_tree,
-    std::span<float> scores_ep_tree,
-    std::span<const uint32_t> idx_segments,
-    std::span<const std::pair<double, double>> coord_segments,
-    std::pair<double, double> coord_cur,
-    std::span<SizeType> scratch_param_indices,
-    std::span<float> scratch_phase_shift,
-    SizeType n_leaves) {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_param_grid_count_init[n_params - 2];
-    const auto n_freq_init  = this->m_param_grid_count_init[n_params - 1];
-    const auto nbins        = this->m_cfg.get_nbins();
-    const auto nbins_f      = this->m_cfg.get_nbins_f();
-    const auto n_segments   = idx_segments.size();
-
-    poly_chebyshev_ascend_resolve_batch(
-        leaves_tree, scratch_param_indices, scratch_phase_shift,
-        this->m_cfg.get_param_limits(), coord_segments, coord_cur, n_accel_init,
-        n_freq_init, this->m_cfg.get_nbins(), n_leaves,
-        this->m_cfg.get_nparams(), n_segments);
-
-    // Copy scores to scores_ep for future backup
-    std::ranges::copy(scores_tree, scores_ep_tree.begin());
-
-    // Calculate scores
-    if constexpr (std::is_same_v<FoldType, ComplexType>) {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins_f,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_complex_batch(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins_f, nbins,
-            this->m_n_coords_init, n_leaves, n_segments);
-    } else {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_batch(
-            folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins,
-            this->m_n_coords_init, n_leaves, n_segments);
-    }
-    this->score_folds(folds_tree, scores_tree, n_leaves);
-}
-
-template <SupportedFoldType FoldType>
-void PrunePolyChebyshevDPFuncts<FoldType>::report(
-    std::span<double> leaves_tree,
-    std::pair<double, double> coord_report,
-    SizeType n_leaves) const {
-    // First convert the Chebyshev leaves to Taylor leaves
-    poly_cheby_to_taylor_batch(leaves_tree, coord_report, n_leaves,
-                               this->m_cfg.get_nparams());
-    // Now call the Taylor report batch
-    poly_taylor_report_batch(leaves_tree, coord_report, n_leaves,
-                             this->m_cfg.get_nparams());
-}
-
-// Specialized implementation for Circular orbit search in Taylor basis
-template <SupportedFoldType FoldType>
-PruneCircTaylorDPFuncts<FoldType>::PruneCircTaylorDPFuncts(
-    std::span<const SizeType> param_grid_count_init,
-    std::span<const double> dparams_init,
-    SizeType nseg_ffa,
-    double tseg_ffa,
-    search::PulsarSearchConfig cfg,
-    SizeType batch_size,
-    SizeType branch_max)
-    : Base(param_grid_count_init,
-           dparams_init,
-           nseg_ffa,
-           tseg_ffa,
-           std::move(cfg),
-           batch_size,
-           branch_max) {}
-
-template <SupportedFoldType FoldType>
-SizeType PruneCircTaylorDPFuncts<FoldType>::branch(
-    std::span<double> leaves_tree,
-    std::span<double> leaves_branch,
-    std::span<SizeType> leaves_origins,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> /*coord_prev*/,
-    SizeType n_leaves,
-    memory::BranchingWorkspace& branch_ws) const {
-    return circ_taylor_branch_batch(
-        leaves_tree, leaves_branch, leaves_origins, coord_cur,
-        this->m_cfg.get_nbins(), this->m_cfg.get_eta(), this->m_branch_max,
-        n_leaves, this->m_cfg.get_propagator_significance(), branch_ws);
-}
-
-template <SupportedFoldType FoldType>
-SizeType PruneCircTaylorDPFuncts<FoldType>::validate(
-    std::span<double> leaves_branch,
-    std::span<SizeType> leaves_origins,
-    std::pair<double, double> /*coord_cur*/,
-    SizeType n_leaves) const {
     return circ_taylor_validate_batch(
-        leaves_branch, leaves_origins, n_leaves, this->m_cfg.get_p_orb_min(),
-        circ_omega_min_sq(this->m_cfg.get_p_orb_max()),
-        this->m_cfg.get_x_mass_const(),
-        this->m_cfg.get_validation_significance(),
-        this->m_cfg.get_propagator_significance());
+        leaves_branch, leaves_origins, n_leaves, m_cfg.get_p_orb_min(),
+        circ_omega_min_sq(m_cfg.get_p_orb_max()), m_cfg.get_x_mass_const(),
+        m_cfg.get_validation_significance(),
+        m_cfg.get_propagator_significance());
 }
 
 template <SupportedFoldType FoldType>
-void PruneCircTaylorDPFuncts<FoldType>::resolve(
-    std::span<const double> leaves_branch,
-    std::span<SizeType> param_indices,
-    std::span<float> phase_shift,
-    std::pair<double, double> coord_add,
-    std::pair<double, double> coord_cur,
-    std::pair<double, double> coord_init,
-    SizeType n_leaves) const {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_param_grid_count_init[n_params - 2];
-    const auto n_freq_init  = this->m_param_grid_count_init[n_params - 1];
-    circ_taylor_resolve_batch(leaves_branch, param_indices, phase_shift,
-                              this->m_cfg.get_param_limits(), coord_add,
-                              coord_cur, coord_init, n_accel_init, n_freq_init,
-                              this->m_cfg.get_nbins(), n_leaves,
-                              this->m_cfg.get_propagator_significance());
+void PruneDPFuncts<FoldType>::resolve(std::span<const double> leaves_branch,
+                                      std::span<SizeType> param_indices,
+                                      std::span<float> phase_shift,
+                                      std::pair<double, double> coord_add,
+                                      std::pair<double, double> coord_cur,
+                                      std::pair<double, double> coord_init,
+                                      SizeType n_leaves) const {
+    const auto n_params     = m_cfg.get_nparams();
+    const auto n_accel_init = m_param_grid_count_init[n_params - 2];
+    const auto n_freq_init  = m_param_grid_count_init[n_params - 1];
+    switch (m_basis) {
+    case BranchingBasis::kPolyTaylor:
+        poly_taylor_resolve_batch(
+            leaves_branch, param_indices, phase_shift, m_cfg.get_param_limits(),
+            coord_add, coord_cur, coord_init, n_accel_init, n_freq_init,
+            m_cfg.get_nbins(), n_leaves, n_params);
+        break;
+    case BranchingBasis::kPolyChebyshev:
+        poly_chebyshev_resolve_batch(
+            leaves_branch, param_indices, phase_shift, m_cfg.get_param_limits(),
+            coord_add, coord_cur, coord_init, n_accel_init, n_freq_init,
+            m_cfg.get_nbins(), n_leaves, n_params);
+        break;
+    case BranchingBasis::kCircTaylor:
+        circ_taylor_resolve_batch(
+            leaves_branch, param_indices, phase_shift, m_cfg.get_param_limits(),
+            coord_add, coord_cur, coord_init, n_accel_init, n_freq_init,
+            m_cfg.get_nbins(), n_leaves, m_cfg.get_propagator_significance());
+        break;
+    }
 }
 
 template <SupportedFoldType FoldType>
-void PruneCircTaylorDPFuncts<FoldType>::transform(
-    std::span<double> leaves_tree,
-    std::span<SizeType> indices_tree,
-    std::pair<double, double> coord_next,
-    std::pair<double, double> coord_cur,
-    SizeType n_leaves) const {
-    circ_taylor_transform_batch(
-        leaves_tree, indices_tree, coord_next, coord_cur, n_leaves,
-        this->m_cfg.get_use_conservative_tile(),
-        this->m_cfg.get_propagator_significance(), m_basis_counts);
+void PruneDPFuncts<FoldType>::transform(std::span<double> leaves_tree,
+                                        std::span<SizeType> indices_tree,
+                                        std::pair<double, double> coord_next,
+                                        std::pair<double, double> coord_cur,
+                                        SizeType n_leaves) const {
+    const bool conservative = m_cfg.get_use_conservative_tile();
+    switch (m_basis) {
+    case BranchingBasis::kPolyTaylor:
+        poly_taylor_transform_batch(leaves_tree, indices_tree, coord_next,
+                                    coord_cur, n_leaves, m_cfg.get_nparams(),
+                                    conservative);
+        break;
+    case BranchingBasis::kPolyChebyshev:
+        if (conservative) {
+            throw std::logic_error(
+                "Conservative tile not implemented for Chebyshev basis");
+        }
+        poly_chebyshev_transform_batch(leaves_tree, indices_tree, coord_next,
+                                       coord_cur, n_leaves,
+                                       m_cfg.get_nparams());
+        break;
+    case BranchingBasis::kCircTaylor:
+        circ_taylor_transform_batch(
+            leaves_tree, indices_tree, coord_next, coord_cur, n_leaves,
+            conservative, m_cfg.get_propagator_significance(), m_basis_counts);
+        break;
+    }
 }
 
 template <SupportedFoldType FoldType>
-void PruneCircTaylorDPFuncts<FoldType>::ascend(
+void PruneDPFuncts<FoldType>::ascend(
     std::span<const FoldType> folds_ffa,
     std::span<const double> leaves_tree,
     std::span<FoldType> folds_tree,
@@ -843,118 +545,65 @@ void PruneCircTaylorDPFuncts<FoldType>::ascend(
     std::span<SizeType> scratch_param_indices,
     std::span<float> scratch_phase_shift,
     SizeType n_leaves) {
-    const auto n_params     = this->m_cfg.get_nparams();
-    const auto n_accel_init = this->m_param_grid_count_init[n_params - 2];
-    const auto n_freq_init  = this->m_param_grid_count_init[n_params - 1];
-    const auto nbins        = this->m_cfg.get_nbins();
-    const auto nbins_f      = this->m_cfg.get_nbins_f();
+    const auto n_params     = m_cfg.get_nparams();
+    const auto n_accel_init = m_param_grid_count_init[n_params - 2];
+    const auto n_freq_init  = m_param_grid_count_init[n_params - 1];
+    const auto nbins        = m_cfg.get_nbins();
     const auto n_segments   = idx_segments.size();
+    switch (m_basis) {
+    case BranchingBasis::kPolyTaylor:
+        poly_taylor_ascend_resolve_batch(
+            leaves_tree, scratch_param_indices, scratch_phase_shift,
+            m_cfg.get_param_limits(), coord_segments, coord_cur, n_accel_init,
+            n_freq_init, nbins, n_leaves, n_params, n_segments);
+        break;
+    case BranchingBasis::kPolyChebyshev:
+        poly_chebyshev_ascend_resolve_batch(
+            leaves_tree, scratch_param_indices, scratch_phase_shift,
+            m_cfg.get_param_limits(), coord_segments, coord_cur, n_accel_init,
+            n_freq_init, nbins, n_leaves, n_params, n_segments);
+        break;
+    case BranchingBasis::kCircTaylor:
+        circ_taylor_ascend_resolve_batch(
+            leaves_tree, scratch_param_indices, scratch_phase_shift,
+            m_cfg.get_param_limits(), coord_segments, coord_cur, n_accel_init,
+            n_freq_init, nbins, n_leaves, n_segments,
+            m_cfg.get_propagator_significance());
+        break;
+    }
 
-    circ_taylor_ascend_resolve_batch(
-        leaves_tree, scratch_param_indices, scratch_phase_shift,
-        this->m_cfg.get_param_limits(), coord_segments, coord_cur, n_accel_init,
-        n_freq_init, this->m_cfg.get_nbins(), n_leaves, n_segments,
-        this->m_cfg.get_propagator_significance());
+    // Keep the pruning scores; scores_tree gets those of the refolded leaves.
+    std::copy_n(scores_tree.begin(), n_leaves, scores_ep_tree.begin());
 
-    // Copy scores to scores_ep for future backup
-    std::ranges::copy(scores_tree, scores_ep_tree.begin());
-
-    // Calculate scores
+    error_check::check_equal(folds_tree.size(), n_leaves * m_scorer->stride(),
+                             "fold_segment size mismatch");
     if constexpr (std::is_same_v<FoldType, ComplexType>) {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins_f,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_complex_batch(
+        shift_add_ascend_linear_complex_batch(
             folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
-            scratch_phase_shift.data(), folds_tree.data(), nbins_f, nbins,
-            this->m_n_coords_init, n_leaves, n_segments);
+            scratch_phase_shift.data(), folds_tree.data(), m_cfg.get_nbins_f(),
+            nbins, m_n_coords_init, n_leaves, n_segments);
     } else {
-        error_check::check_equal(folds_tree.size(), n_leaves * 2 * nbins,
-                                 "fold_segment size mismatch");
-        core::shift_add_ascend_linear_batch(
+        shift_add_ascend_linear_batch(
             folds_ffa.data(), idx_segments.data(), scratch_param_indices.data(),
             scratch_phase_shift.data(), folds_tree.data(), nbins,
-            this->m_n_coords_init, n_leaves, n_segments);
+            m_n_coords_init, n_leaves, n_segments);
     }
-    this->score_folds(folds_tree, scores_tree, n_leaves);
+    score_folds(folds_tree, scores_tree, n_leaves);
 }
 
 template <SupportedFoldType FoldType>
-void PruneCircTaylorDPFuncts<FoldType>::report(
-    std::span<double> leaves_tree,
-    std::pair<double, double> coord_report,
-    SizeType n_leaves) const {
+void PruneDPFuncts<FoldType>::report(std::span<double> leaves_tree,
+                                     std::pair<double, double> coord_report,
+                                     SizeType n_leaves) const {
+    if (m_basis == BranchingBasis::kPolyChebyshev) {
+        poly_cheby_to_taylor_batch(leaves_tree, coord_report, n_leaves,
+                                   m_cfg.get_nparams());
+    }
     poly_taylor_report_batch(leaves_tree, coord_report, n_leaves,
-                             this->m_cfg.get_nparams());
+                             m_cfg.get_nparams());
 }
 
-// Factory function to create the correct implementation based on the kind
-template <SupportedFoldType FoldType>
-std::unique_ptr<PruneDPFuncts<FoldType>>
-create_prune_dp_functs(std::string_view poly_basis,
-                       std::span<const SizeType> param_grid_count_init,
-                       std::span<const double> dparams_init,
-                       SizeType nseg_ffa,
-                       double tseg_ffa,
-                       search::PulsarSearchConfig cfg,
-                       SizeType batch_size,
-                       SizeType branch_max) {
-    const auto n_params = cfg.get_nparams();
-    if (poly_basis == "taylor" && n_params <= 4) {
-        return std::make_unique<PrunePolyTaylorDPFuncts<FoldType>>(
-            param_grid_count_init, dparams_init, nseg_ffa, tseg_ffa,
-            std::move(cfg), batch_size, branch_max);
-    }
-    if (poly_basis == "taylor" && n_params == 5) {
-        return std::make_unique<PruneCircTaylorDPFuncts<FoldType>>(
-            param_grid_count_init, dparams_init, nseg_ffa, tseg_ffa,
-            std::move(cfg), batch_size, branch_max);
-    }
-    if (poly_basis == "chebyshev" && n_params <= 4) {
-        return std::make_unique<PrunePolyChebyshevDPFuncts<FoldType>>(
-            param_grid_count_init, dparams_init, nseg_ffa, tseg_ffa,
-            std::move(cfg), batch_size, branch_max);
-    }
-    throw std::runtime_error(fmt::format(
-        "Unknown poly_basis: '{}'. Valid options: 'taylor', 'chebyshev'",
-        poly_basis));
-}
-
-// Explicit template instantiations
-// Base classes need explicit instantiation for linker
-template class BasePruneDPFuncts<float>;
-template class BasePruneDPFuncts<ComplexType>;
-
-template class BaseTaylorPruneDPFuncts<float>;
-template class BaseTaylorPruneDPFuncts<ComplexType>;
-
-template class BaseChebyshevPruneDPFuncts<float>;
-template class BaseChebyshevPruneDPFuncts<ComplexType>;
-// Leaf classes
-template class PrunePolyTaylorDPFuncts<float>;
-template class PrunePolyTaylorDPFuncts<ComplexType>;
-template class PruneCircTaylorDPFuncts<float>;
-template class PruneCircTaylorDPFuncts<ComplexType>;
-template class PrunePolyChebyshevDPFuncts<float>;
-template class PrunePolyChebyshevDPFuncts<ComplexType>;
-
-// Factory function instantiations
-template std::unique_ptr<PruneDPFuncts<float>>
-create_prune_dp_functs<float>(std::string_view,
-                              std::span<const SizeType>,
-                              std::span<const double>,
-                              SizeType,
-                              double,
-                              search::PulsarSearchConfig,
-                              SizeType,
-                              SizeType);
-template std::unique_ptr<PruneDPFuncts<ComplexType>>
-create_prune_dp_functs<ComplexType>(std::string_view,
-                                    std::span<const SizeType>,
-                                    std::span<const double>,
-                                    SizeType,
-                                    double,
-                                    search::PulsarSearchConfig,
-                                    SizeType,
-                                    SizeType);
+template class PruneDPFuncts<float>;
+template class PruneDPFuncts<ComplexType>;
 
 } // namespace loki::core

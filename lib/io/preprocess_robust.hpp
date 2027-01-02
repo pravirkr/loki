@@ -64,6 +64,17 @@ struct BlockGrid {
     }
 };
 
+/**
+ * @brief Linear interpolation of block values to the samples of block @p b.
+ *
+ * Values sit at block centres; samples outside the first and last centre
+ * take the end values. Writes `grid.end(b) - grid.begin(b)` values to @p out.
+ */
+void interpolate_block(const BlockGrid& grid,
+                       std::span<const float> values,
+                       SizeType b,
+                       float* out) noexcept;
+
 /// Window length in samples for @p window_sec, clamped to [1, n].
 [[nodiscard]] SizeType
 window_in_samples(double window_sec, double tsamp, SizeType n);

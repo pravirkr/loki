@@ -3,8 +3,8 @@
 /**
  * @file ffa_portable_fft.cuh
  * @brief Block-level power-of-two complex FFT in registers and shared memory
- * (forward, natural order), the on-chip transform of the fused Fourier
- * scorers. Plain CUDA (no library), so it runs on every architecture loki
+ * (forward, natural order), the transform of the batched rows
+ * (fft_cuda.cu). Plain CUDA (no library), so it runs on every architecture loki
  * supports (sm_50+). See docs/fft.md. CUDA only.
  *
  * Layout: transform threadIdx.y of the block; thread threadIdx.x holds
@@ -90,7 +90,6 @@ template <uint32_t M, uint32_t E, uint32_t F> struct PortableFFT {
     static_assert((M & (M - 1)) == 0 && (E & (E - 1)) == 0 && E <= M,
                   "power-of-two sizes");
     static_assert(E >= 2 && E <= 16, "2 to 16 elements per thread");
-    static constexpr bool kPortable                 = true;
     using value_type                                = float2;
     static constexpr uint32_t stride                = M / E;
     static constexpr uint32_t elements_per_thread   = E;

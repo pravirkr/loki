@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <highfive/highfive.hpp>
 
@@ -108,6 +109,8 @@ bool reduced_at(const std::filesystem::path& product, const std::string& at) {
 /// which needs a bit-reproducible backend.
 void check_reduced_sweep(const Exec& exec, bool exact) {
     const TempDir outdir("loki-ep-reduced-spool");
+    const bool use_fourier = GENERATE(false, true);
+    CAPTURE(use_fourier);
     constexpr SizeType kNsamps = 1U << 16U;
     const std::vector<ParamLimit> limits{
         ParamLimit{.min = -10.0, .max = 10.0},
@@ -115,7 +118,7 @@ void check_reduced_sweep(const Exec& exec, bool exact) {
     };
     const PulsarSearchConfig cfg(
         kNsamps, 64e-6, /*nbins=*/32, /*eta=*/1.0, limits, /*ducy_max=*/0.3,
-        /*wtsp=*/1.5, /*use_fourier=*/false, /*nthreads=*/2,
+        /*wtsp=*/1.5, use_fourier, /*nthreads=*/2,
         /*max_process_memory_gb=*/4.0, /*region_growth_factor=*/2.0,
         /*nbins_max=*/1024, /*nbins_min_lossy_bf=*/64, /*bseg_brute=*/1024,
         /*nsegments=*/8, /*snr_min=*/5.0,

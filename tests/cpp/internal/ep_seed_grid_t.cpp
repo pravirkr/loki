@@ -82,10 +82,9 @@ TEST_CASE("CPU pruning refuses an FFA seed grid over jerk", "[ep][prune]") {
         const SizeType nparams = counts.size();
         CAPTURE(nparams);
         const std::vector<double> dparams(nparams, 0.1);
-        CHECK_THROWS_WITH(loki::core::create_prune_dp_functs<float>(
-                              "taylor", counts, dparams, /*nseg_ffa=*/8,
-                              /*tseg_ffa=*/1.0, make_cfg(nparams),
-                              /*batch_size=*/64, /*branch_max=*/16),
+        CHECK_THROWS_WITH(loki::core::PruneDPFuncts<float>(
+                              "taylor", counts, dparams, make_cfg(nparams),
+                              /*branch_max=*/16),
                           ContainsSubstring("use more segments"));
     }
 }

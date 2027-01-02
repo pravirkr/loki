@@ -94,6 +94,7 @@ the FFA and EP workloads and the comparison tools).
 | Removing duplicate leaves before an overflowing tree is trimmed (also on the CPU) | None in jerk trees (4 dumps of 56,000-240,000 leaves). In an overflowing circular search 0-23 % of the leaves have the same parameters as another, about 8 % on average over 12 dumps. The tree is full with or without them, so this saves no time and only adds that much room |
 | Keeping exactly the K best leaves of an overflowing tree (`overflow_keep_fraction = 1`, also 0.9) | With the pruning floor, 1 finds 4 of 280 and 1 of 240 more simulated weak pulsars next to a bright one in jerk searches than 0.5, and 0.9 finds 5 and 1, with 4-5 times more trims. On a real overflowing circular search (S/N 105) the sweep goes from 57 to 74 s at 0.9 and to 97 s at 1, with the same S/N of the pulsar |
 | Accepting a leaf from a few boxcars around its parent's best one before scanning all of them | Measured 2026-12-30 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2, 128 segments, 16 runs) with an extra launch in which 63 % of the leaves take one window of 3 widths and 32 phases: at best 5.7 and 3.3 % of a wide-band sweep at 64 and 256 bins, 5.8 and 0 % in narrow bands. The prefix sums are needed either way. It also needs the parent's best window stored per leaf, and gives only a lower bound of the score, which the pruning floor, the trim and the late archive read. `use_boxcar_kadane` saves 26 % |
+| Pruning with the plain boxcar score after the first overflow of the tree in the `boxcar_wlse_*` modes | Measured 2026-12-31 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2, 128 segments, 16 runs, 2^25 samples, a simulated pulsar of S/N 20-100): 1-7 % faster in jerk searches at 256 bins and S/N 30 or more, otherwise 2.6 % faster to 0.6 % slower. The plain score throughout is no faster (-2 to +8 %): the time goes into the number of leaves around the source, which the score does not change. The pruning floor does, and now runs in these modes too |
 | Hoisting `PruneCUDAImpl` across chunks | Constructor 0.4–1.4 ms per chunk against 90–330 ms of pruning; it also depends on the chunk's grid and steps, so a hoist needs a re-initialise API |
 | Clamping the late archive's score histogram to the level threshold | No use: the first pass already collected in all 527 histogram selections of two searches |
 | Per-chunk CUDA batch ladder (halve only the batch of a chunk whose minimum width does not fit; the planner halves one batch cap for every chunk) | Plans that fit were unchanged, and a circular search that the global ladder took to batch 8 kept 51 of 54 chunks at their default batch. But a lowered chunk stops at the first batch at which its minimum width fits, so it is barely wider than the minimum: a full-band jerk search (2^26 samples, 1.5 GB) planned 191 chunks at batches 4096-32768 against 98 at 4096, and pruned in 37.6 s against 30.0 s (wall 46.1 against 35.8 s); a tighter circular plan had 531 chunks against 110 and planned in 1297 s against 297 s. Narrow chunks repeat the per-chunk setup and the `2 · max_drift · f` overlap. A fix needs the batch and the width chosen together from the search cost (deferred) |
@@ -105,7 +106,9 @@ the FFA and EP workloads and the comparison tools).
 | Non-temporal survivor stores | No gain |
 | Software prefetch | No gain |
 | AVX-512 16-column transpose in `BoxcarScorer3D::score_group` | 1–4 % **slower** than 8×8 blocks on Zen 4 (nbins 64–256, bit-identical, repeatable). Removed. Intel AVX-512 was not measured. `simd_utils::transpose16x16` stays for the lane FFT. |
-| Reusing member index vectors in `PruneCircTaylorDPFuncts` | Not worth it |
+| Reusing the index vectors of the circular branch, resolve and transform steps between batches | Not worth it |
+| Building each child leaf in a small array and copying it out | Branching up to 1.8 times slower |
+| Threads inside one EP run | Rejected by design: one CPU per run gives the most parallelism. Workers are `min(nthreads, n_runs)`; use more runs or more jobs to fill a node |
 
 ### FFA
 
@@ -117,9 +120,29 @@ RTX 6000 Ada.
 | CPU: direct Fourier brute fold with the frequencies in the outer loop over blocks of segments | Brute fold 8-24 % slower at 64 bins and 29-44 % slower at 32 (133-200 Hz), no gain at 10-15 Hz. The planner picks segments of 32-64 samples with 1-5 frequencies, so the phasor tables (about 50 KB) already stay in cache |
 | CPU: store the parents of the fused final level once (time domain) and split the shifted add at the wrap | 4 % at 64 bins, 1 % at 256 (acceleration search, 50 m/s^2 either way). The bound arithmetic is 71-78 % of that level, the second copy 4-5 % |
 | CPU: expect gigabytes from the shared prefix sums of a cone band | They are only built below about 2^17 samples per thread (2 MiB scratch budget), so they never exceed about one budget per thread |
-| CUDA: size the brute-fold tables once from the plan | All allocations inside a sweep take under 1 ms; the GPU is 97-99 % busy |
+| CUDA: plan every acceleration chunk with its exact buffer size instead of an estimate | Same plans, but planning a search with many wide chunks takes 48 s instead of 7 s. Only the chosen chunks are sized exactly; a region is planned again if one breaks the 32-bit index limit |
 | CUDA: send an overflowed chunk straight to the scoring in ranges | No chunk overflowed in a frequency-only sweep with 97 million detections in 10 chunks |
 | CUDA: pin the host arrays that receive the detections | All copies to the host take 34 ms of a 32.5 s sweep with 97 million detections; writing them is the cost |
+| CUDA: coordinates of the final level of a jerk search from tables per row instead of stored ones | It works: 3.5-4.4 times faster at 64 bins, 1.6 at 256, a third or less of the memory, rows identical (2026-12-31, RTX 6000 Ada, `wtsp` 1.2). Not built, because jerk searches are the task of EP, not of the FFA |
+| Finer low levels (`eta_ladder`) in time-domain FFA acceleration searches, with merges of four segments | Measured 2027-01-01, CUDA, 2^24 samples, 576 injections: 403 found instead of 368, but `eta = 0.4` instead of 0.5 on all levels also finds 403 and takes 0.5-0.6 s instead of 0.8-0.9 s per search (default 0.4 s) |
+| CUDA frequency-only search with the brute fold and the first merges in one kernel (time domain) | Measured 2027-01-01, kernel time: -5 % at 64 bins, -2 % at 32, no clear gain at 256, +6 % at 1024. |
+| CPU direct Fourier brute fold inside the first cone band | Measured 2027-01-01: at most 2-4 % of a sweep at 32-64 bins. |
+| Smaller CPU fold buffers of a frequency-only search by not storing its final level | Measured 2027-01-01: no memory saved. |
+| Reading 8 samples at once in the CUDA brute fold by phase bin | Measured 2027-01-01: 457 against 462 ms at 1024 bins. |
+| A second CUDA time-domain fold, a block per segment in shared memory, at 256 bins | Measured 2027-01-01, 2^25 samples, 0.1-2 Hz: 1.05 s of kernel time against 1.43 s at 256 bins, but the search takes 12 s instead of 7.0 at 1024. Keeping both means two kernels chosen by the number of bins. |
+| `loki refold` on CUDA | Measured 2027-01-01, 2^25 samples, 8 threads: 0.96 s for one target and 9 ms for each further one; the rest is loading and preprocessing the series. |
+| Signals of `loki simulate` and `loki inject` on CUDA | Measured 2027-01-01, 2^25 samples, 8 threads: 0.64 s, of which 0.30 s is the noise, whose random stream is fixed. An injection is followed by a whole search. |
+| CUDA: z-score preprocessing on the device | Measured 2027-01-01, 2^27 samples: 0.37 s on the host (8 threads); the robust method takes 2.0 s on the device |
+| CPU: in the parent bound of Fourier searches, the allowance for shifts between grid points per range of widths instead of one for all | Measured 2027-01-01: 4 % at 256 bins, nothing at 64, for 40 more lines. At 256 bins the sums of the source profiles rule out 6 % of a sample with the single allowance and would rule out 90 % without any |
+| CUDA: one thread per row of V in the totals of the parent bound | 2.5 -> 3.4 s of a 31 s search |
+| CUDA: the measured unevenness of V in the parent bound instead of its largest value | No gain: V is nearly flat in real data |
+| CUDA: parent bound that reads only E, with the mean taken off beforehand | At most 3 %, and a pass to write those rows costs more |
+| CUDA: rotations of the parent bound from a table; all width ranges in one scan of a row | 2 % and 15 % slower in the bound |
+| CUDA: sort the hits of a chunk before they are written | 175 -> 133 s without a cell cap (1.7e8 hits), nothing with the cap applied in the sweep |
+| CUDA: twice the memory (32 instead of 16 GB) | No gain: the 32-bit score index limits the chunks |
+| CUDA: merges of four segments that visit the accel rows in tiles | No gain |
+| `eta` 0.55 with merges of four segments | Another 16-18 % faster and as many weak injections as 0.5 with merges of two, but the strongest real signals lose 3-4 % |
+| Bin counts with small prime factors only, other accel lattices, harmonic decimation in the tree | No gain at equal recovery |
 
 ### Host FFT
 
@@ -234,19 +257,34 @@ RTX 6000 Ada.
   automatic 32–128 samples, up to 2.4× the time); without it, 16384-sample
   segments give +1.3 S/N for +40 % time.
   Result files record the schedule in `eta_schedule` (`{1}` = uniform).
-- **Reproducible CUDA brute fold** (2026-12, RTX 6000 Ada): the time-domain
-  brute fold (`BruteFold`, and the FFA searches' time-domain folds and
-  Fourier chunks above `nbins_min_lossy_bf`) added samples with float
-  atomics, so repeated FFA runs differed by up to 2e-5 relative S/N. One
-  thread per frequency now adds the segment's samples in index order (in
-  global memory above 4096 bins): repeated runs are bit-identical, and the
-  sweep's kernel goes from
-  10.7 to 34.9 ms of 1149 ms of kernel time in a 2^23 acceleration sweep
-  (sweep wall 1.83 vs 1.87 s). In standalone `BruteFold`, long segments
-  with few segments are folded in parts of at least 4096 samples, summed in
-  a fixed order: one 2^22-sample segment at 4 frequencies takes 4.8 ms (8.7
-  ms with atomics, 215 ms serial), at 64 frequencies and 256 bins 29.9 ms
-  (22.7 ms with atomics).
+- **CUDA brute fold by phase bin** (2027-01-01, shared RTX 6000 Ada): one
+  thread adds the samples of one phase bin in index order, found in a table of
+  the first sample of every bin. The order is fixed, so repeated runs are
+  bit-identical (float atomics, used before 2026-12, moved S/N by up to 2e-5).
+  Until now one thread per frequency walked a whole segment, which was 90-98 %
+  of the GPU time of searches of slow pulsars. Searches of 2^25 samples at
+  0.1-2 Hz with `wtsp` 1.2 in the time domain: 0.27 -> 0.22 s at 64 bins,
+  0.79 -> 0.37 at 256, 3.65 -> 0.89 at 1024; in the Fourier domain 1.30, 2.15
+  and 4.17 times faster; unchanged at 20-480 Hz, same bits. `BruteFold` folds
+  few long segments in parts, summed in a fixed order.
+- **CPU slow pulsars, frequency-only, time domain** (2027-01-01): base segments
+  too long for a cone band are folded first and the bands start from that
+  level. 1.3-2.3 times faster from 256 bins (2^25 samples, 0.1-0.5 Hz: 0.287
+  -> 0.174 s at 256, 2.10 -> 0.91 at 1024). `FFA::execute` uses the bands in
+  the Fourier domain too, 2.2-2.6 times faster.
+- **CPU EP sweeps** (2027-01-01, 2^22 samples, 8 threads, `wtsp` 1.2, 16 runs):
+  every run goes straight into the result file, not through a file per run and
+  per chunk: 6.6 -> 3.5 s for 6 chunks on a network file system. The folds of
+  the first workers' trees lie in the idle internal FFA buffer: peak 1.08 ->
+  0.84 GB (jerk, 64 bins), 1.85 -> 1.44 GB (256 bins). Passing folds go
+  straight into the tree with `[ep.rfi]` too: 1.60 -> 1.37 s of pruning at 64
+  bins, 4.42 -> 3.93 s at 256.
+- **CUDA Fourier EP kernel with the mixed-radix FFT of the FFA** (2027-01-01,
+  shared RTX 6000 Ada): 0.67-0.99 of the kernel time in jerk searches of 2^24
+  samples (48-256 bins); with Kadane 0.59 at 144 bins, 0.95 at 256. A
+  micro-benchmark of 4000 leaves at 64 bins takes 1.15 times longer.
+- **Means out of the chirp transforms**: largest relative S/N error at 23 bins
+  5.5e-5 -> 1.7e-6, at 221, 365 and 1009 bins up to 2.1e-5 -> 7e-7.
 
 - The bound that skips final CPU FFA tiles is a true upper bound. With the
   last two levels fused, a tile is merged and scored only if a bound from its
@@ -328,15 +366,24 @@ RTX 6000 Ada.
   other cores. The peak memory of six searches at their
   limit (2^25 and 2^27 samples) is at most 0.02 GB above the plan and at least
   0.5 GB below the limit.
+- **One branching kernel for all leaf bases** (2026-12, CPU; EPYC 9654, 1 thread,
+  1024 leaves, 64 bins, 31 levels; bit-identical): `lib/cpu/branch_leaves.hpp`
+  replaced seven copies. The branch step takes 0.222, 0.333 and 0.364 ms instead of
+  0.246, 0.391 and 0.420 ms for 2, 3 and 4 Taylor parameters, 0.492 instead of
+  0.598 ms for circular orbits, and 0.260, 0.370 and 0.426 ms instead of 0.294,
+  0.418 and 0.512 ms in the Chebyshev basis. Whole searches take as long as before.
+  It computes all steps of a leaf before it stores any; storing them one by one
+  was slower.
 
 ## Deferred, with the reason
 
 | Item | Why deferred |
 |---|---|
 | Device-driven GPU batches (persistent kernel or CUDA graphs) | Large change for 0.2–0.3 s of a 1.5 s prune window; the whole GPU sweep is 0.38 s at 2^25 |
-| CPU intra-run threading | Workers are `min(nthreads, n_runs)`; with 16 runs a large node idles in the pruning stage. Medium effort, exact numerics required. Measure the pruning share of a CPU production run first. |
 | CUDA seed index list in the memory model (4 B per FFA coordinate, allocated by sliced or masked runs; counted only with RFI control) | About 100 kB per chunk at 25k coordinates, inside the 0.5 GiB unmodelled reserve. Counting it moves chunk edges wherever the limit binds (2026-11-26, 8 CUDA configs: identical at 30 GB; at 4 GB 8 and 11 of 27 chunks of two wide searches moved, edges by up to 3.7 Hz). Add it with the next memory-model version bump. |
 | S/N lost to grid snapping in the FFA tree (issue #9, issue #39, "long brute segments bias accelerated signals by about 2.5 bins") | Measured and reduced for Fourier acceleration FFA searches and Fourier multi-parameter EP searches (see EP FFA tolerance ladder below, with residual retention and grid-free DTS `P_d` measurements for issue #39). Open: period-only searches (a bright pulsar still leaks 2 % into an alias); the 2.5-bin figure has no recorded reproduction. |
+| CUDA: E and V of the stored FFA folds in half precision | Measured 2026-12-31 (RTX 6000 Ada, driver 550.54, CUDA 12.4; wtsp 1.2) with copies of the kernels that store FP16. The merges of acceleration searches are limited by the memory (670 GB/s of stored folds, measured peak 820) and take half the time. Upper limits: 23-31 % of the sweep in acceleration searches at 64 and 256 bins or in wide bands with `region_growth_factor = 2.0`, 12-17 % in wide bands with 1.5, 10-14 % in frequency-only searches, 7-14 % in jerk searches, 10-11 % at 1024 bins. The halved memory gives at most 5.5 % from a limit of 4 GB on. Reading only the last stored level in FP16 already moves the S/N by 3e-5 to 1.3e-4 (median), above the 1e-5 of the numerics contract. That is what rounding to 11 bits predicts for one level (3e-5); all levels in FP16 would give about 1e-4. With the parent bound at every bin count, jerk rows resolved from tables and the first levels fused (prototypes), halving the time of all merges saves 11-23 %. Closed: the error is above the contract |
+| CUDA: three final FFA levels merged on chip instead of two | Upper limit measured 2026-12-31 (same machine; wtsp 1.2): the merge it removes takes 6-16 % of an acceleration sweep in the Fourier domain and 25 % in the time domain (64 bins), before the parent bound reads twice as many rows. The stored folds shrink about four times, but a chunk where the bound does not pay would need the larger buffer again. Memory limits above 4 GB cost at most 5.5 %. Not built. Measured before acceleration searches merged four segments at once, which store fewer levels |
 
 ## Measured production profile (2026-11, L40, 2^25 samples, jerk, 16 runs)
 
@@ -758,8 +805,7 @@ pulsar's 3/4 harmonic (S/N 15) lay in another chunk and stayed.
 
 #### On CUDA
 
-The pulsar mask and the early harvest run on CUDA (the impulsive veto is
-CPU only). On the bright-pulsar series above (2^24 samples, 60-130 Hz,
+The harvest on the bright-pulsar series above (2^24 samples, 60-130 Hz,
 |a| <= 400 m/s^2, 16 runs per chunk, harvest floor 40):
 
 | Backend | Overloads | Runs (of 16) keeping each injection | Harvests | Harvested sources | Search |
@@ -776,6 +822,17 @@ whose highest score reaches the harvest threshold does harvest work.
 Rejected: a post-score pass on every batch from the first harvest level
 (the CPU's structure) disables the direct write and cost 10 % of a
 full-band jerk search (10.9 to 12.0 s) with nothing to harvest.
+
+The impulsive veto on CUDA reads the parents' scores in the tree and needs no
+buffer. From its first level on, the folds of the survivors are recomputed, since
+the direct write does not keep the parents. A jerk search of 4 chunks (2^24
+samples, 60-240 Hz, |a| <= 200 m/s^2, `wtsp` 1.2, 128 segments, 16 runs, one CPU
+core, RTX 6000 Ada, medians of 2) takes 1.73 instead of 1.56 s with the veto on,
+1.58 instead of 1.41 s with `use_boxcar_kadane`, and as long as before with it
+off. With the same thresholds, CPU and CUDA veto the same leaves at every level
+and keep the same final leaves, S/N within 6e-6 (acceleration, 16 segments, a
+burst in one of them; boxcars, Kadane and `boxcar_wlse_oup4`, with and without a
+harvest and an ascend in mid-run).
 
 #### A pulsar mask over a zapped line
 
@@ -877,8 +934,9 @@ in the 3 x 3 cells of frequency and acceleration around them are dropped
 so far. Only peaks of at least 10 and 1.5 times the threshold count. The same is
 done within a level when a batch does not fit, before the tree is trimmed. The
 floor has no setting. It applies to acceleration and jerk searches in the Taylor
-basis, on the CPU and CUDA; circular searches, the Chebyshev basis and the
-`boxcar_wlse_*` modes prune as before. On CUDA it uses the buffers of the trim, so
+basis, with every score mode, on the CPU and CUDA; circular searches and the
+Chebyshev basis prune as before. In the `boxcar_wlse_*` modes it compares the
+pruning scores. On CUDA it uses the buffers of the trim, so
 it needs no memory.
 
 Measured 2026-12-30 (RTX 6000 Ada, EPYC 9654, driver 550.54, CUDA 12.4; wtsp
@@ -914,6 +972,30 @@ of another field take as long as before (12.9, 4.5, 8.5 and 28.3 s, all within
 1 %). In a search of 0.37 s with a pulsar of S/N 12, the floor costs about 10 ms.
 Overloaded chunks took 27-35 % of the sweep time on these cluster fields. Not
 tested: the Chebyshev basis, and weak pulsars in circular searches.
+
+In the `boxcar_wlse_*` modes (measured 2026-12-31 on the same machine; wtsp 1.2,
+128 segments, 16 runs, 2^23 samples, 98-103 Hz, |a| <= 500 m/s^2, |jerk| <= 1 m/s^3,
+one CPU core, medians of 3, `boxcar_wlse_oup4`), next to a simulated pulsar of S/N 100
+an acceleration search takes 0.50 instead of 1.53 s and a jerk search 0.65 instead of
+3.04 s. Searches of noise take as long as before. Of 20 weak pulsars (S/N 7.5-15) in
+each of 10 series per case, `boxcar_wlse_oup4` finds:
+
+| Bright pulsar | Search | Without | With the floor | Lost | Overloads |
+|---|---|---|---|---|---|
+| none | accel | 137 | 137 | 0 | 0 to 0 |
+| | jerk | 114 | 120 | 1 | 129 to 0 |
+| S/N 30 | accel | 88 | 97 | 1 | 0 to 0 |
+| | jerk | 51 | 77 | 1 | 782 to 0 |
+| S/N 100 | accel | 80 | 80 | 3 | 90 to 0 |
+| | jerk | 0 | 70 | 0 | 1536 to 0 |
+
+`boxcar_wlse_ush6` finds 585 instead of 478 of the same 1200. All lost pulsars lie within
+50 turns of a brighter one. The bright pulsar keeps its S/N and its runs. On the CPU, six
+such series next to S/N 100 give 45 instead of 1 of 120. With the same thresholds and tree
+size, CPU and CUDA keep the same leaves to 4 per level and the same final leaves, S/N
+within 6e-7. In three real searches of a cluster field (S/N 72, 178 and 19) the known pulsars
+keep their S/N and runs in 0.80, 0.56 and 0.78 instead of 2.68, 3.29 and 1.46 s, and one more
+is found next to the one of S/N 178.
 
 | Variant | Result |
 |---|---|
@@ -1954,14 +2036,15 @@ Measured 2026-12-07 on an RTX 6000 Ada (sm_89, driver 550.54, CUDA
 
 ### Circular branching forecast and tree capacity
 
-`generate_bp_circ_taylor()` (`lib/cpu/circular_cpu.cpp`) previously multiplied
-`n_branches[i]` by `0.5` on each frequency's first `snap` split (`L = 11–12`),
-assuming `circ_taylor_validate_batch` immediately rejects half the leaves.
-Because validation only kills unphysical `snap` once `|snap| > k * dsnap`
-(`k = 5`, roughly 9–10 levels later), the forecast underestimated the live tree
-by `~2x` across the tree's peak (`L = 11–20`), causing pure-noise trims in
-circular searches. Removing the premature `0.5x` makes the forecast conservative
-through the peak and absorbs the early crackle-hole bump as well.
+The circular branching forecast (`simulate_branching_cells()` in
+`lib/core/branching.cpp`) previously multiplied `n_branches[i]` by `0.5` on each
+frequency's first `snap` split (`L = 11–12`), assuming
+`circ_taylor_validate_batch` immediately rejects half the leaves. Because
+validation only kills unphysical `snap` once `|snap| > k * dsnap` (`k = 5`,
+roughly 9–10 levels later), the forecast underestimated the live tree by `~2x`
+across the tree's peak (`L = 11–20`), causing pure-noise trims in circular
+searches. Removing the premature `0.5x` makes the forecast conservative through
+the peak and absorbs the early crackle-hole bump as well.
 
 Measured 2026-12-08 on an RTX 6000 Ada (sm_89, driver 550.54, CUDA
 12.4, Release build) on `2^26`-sample white noise (`eta = 1.5`, 44 GB limit,
@@ -2287,8 +2370,8 @@ largest biased sum from below, so a profile under that bound, less a proven
 rounding margin, holds none and is dropped; the boxcars score the others. The
 output does not change by a bit, which is why there is no switch: the pass
 runs in every FFA search but those with a threshold below 1 or with the double
-boxcar. On CUDA it also needs the fused kernels (at most 64 widths and 1024
-bins).
+boxcar. On CUDA it also needs the fused kernels (at least two FFA levels; any
+number of bins and widths).
 
 CUDA, seconds of the sweep (medians of 6 interleaved rounds, 2^24 samples,
 acceleration, rows identical):
@@ -2331,12 +2414,18 @@ acceleration and jerk searches 4 to 21 final profiles share a parent.
 `FFAParentBound` (`lib/cuda/ffa_parent_bound_cuda.cuh`) gives each parent one
 float for each of three width ranges; a final profile whose two floats cannot
 reach the threshold is never merged. The others are listed and go through the
-first pass and the boxcars, so the output is unchanged. It needs no memory of
+first pass and the boxcars. The output is unchanged: bit-identical with and
+without the bound in 1835 random acceleration searches (2027-01-01, 2 to 3000 bins,
+both domains, with gaps and uneven weights). It needs no memory of
 its own (it uses the free fold buffer) and samples 4096 profiles of every
 chunk to choose its grid, or to leave the bound out where it does not pay. It
 does not run for frequency-only searches (one final profile per parent),
-two-level plans, chunks under 65,536 final profiles, thresholds below 4 or
-Fourier folds that are not a power of two of at least 16 bins.
+two-level plans, chunks under 65,536 final profiles or thresholds below 4.
+Since 2026-12-31 it also runs for bin counts that
+are not a power of two, at first with Bluestein's algorithm (now with the FFT of
+the next section): 2^25 samples, acceleration, bins from 64 up to 1024 at
+growth factor 1.5, `wtsp` 1.2, 23.5 -> 13.3 s, rows identical; worst case 2.5 %
+slower (144 bins, threshold 5).
 
 Seconds of the sweep, medians of 6 interleaved rounds, rows identical:
 
@@ -2361,6 +2450,123 @@ Seconds of the sweep, medians of 6 interleaved rounds, rows identical:
 - No loss in 4.8e8 scores of 24 cases, each against a threshold at most 0.02
   below the score.
 - The CPU has had its own, simpler bound for longer.
+
+#### Only the band of a chunk, a sharper bound, one FFT for every bin count
+
+The Fourier acceleration search on CUDA, 2027-01-01. The planner widens every
+chunk by the largest Doppler drift on both sides, so neighbours overlap; on real
+searches the grid covers the band three times.
+
+- **Band.** Only final profiles with a frequency in the chunk's own band are
+  scored (`final_columns`, both backends, the same hits). Every level
+  also computes and stores only the columns these profiles need
+  (`plan_level_windows`, both backends).
+- **Bound.** The mean of the series is taken off E, the rounding margin is split
+  by its sources, each parent is bounded from 2 or 4 profiles further down, and
+  the cost of a choice is counted in operations. The level below the final one
+  is merged on chip and not stored.
+- **FFT.** The fused scorer and the bound use one inverse FFT with a run-time
+  length (radix 2 to 16, up to three passes in place). Bluestein's algorithm
+  remains for lengths with other factors. Per profile 1.5-8 times faster in the
+  scorer. The means of E and V stay out of the transform.
+- **Cell cap.** `max_per_cell` is applied during the sweep, on both backends,
+  before detections are written.
+- **Four segments at once.** Below the two scored levels every other level has
+  no grid (`sweep_merges_four`, both backends). Trials are rounded less often,
+  and less is stored. A thread walks up to 16 neighbouring frequencies, turns
+  its phasors on by a constant step and keeps a parent that the next frequency
+  shares; without that the merges gained nothing. Injections at 2^25 samples, |a| <= 20 m/s^2, threshold 7: 608 of
+  768 weak pulsars found instead of 582, 376 of 384 at S/N 16 instead of 371;
+  S/N 2-4 % higher at a duty cycle of 0.01, equal at 0.1.
+- **Time domain.** The same merges and columns (`ffa_merge`, `ffa_merge_cuda`):
+  each of the four segments is shifted by whole bins, so it is rounded once
+  where two merges rounded twice. Injections at 2^24 samples, |a| <= 20 m/s^2,
+  threshold 7: 188 of 384 weak pulsars found instead of 157 (13 lost, 44
+  gained), 171 of 192 at S/N 16 instead of 157, and there S/N 3-5 % higher in
+  the median. Sweep times fall by 10-20 % on CUDA (shared GPU) and 7-10 % on the
+  CPU (8 threads, 2^23 samples: 3.9 -> 3.5 s at 64 bins, 12.5 -> 11.6 s at 256).
+  Search D in the time domain: 83-90 -> 59 s (shared GPU).
+- **Bounds from the level below the parents** (2027-01-01). CUDA also takes the
+  four source profiles in the time domain where a sample says so: 2.2 -> 1.8 s of
+  GPU time in search C with time-domain folds, 15 % at 64 bins, +2 % at worst
+  (256 bins, tiny chunks). The CPU sums the windows of each source profile once,
+  in the fold buffer that is free by then, and adds two such sums for a parent: a
+  tile that they rule out is not merged at all, others lose their outer
+  columns. A sample of tiles decides per chunk. 8 threads, identical output:
+
+  | CPU search | before | after |
+  |---|---|---|
+  | C, time domain | 110 s | 48 s |
+  | C, Fourier | 181 s | 144 s |
+  | simulated, 2^23 samples, 64 bins, time / Fourier | 4.0 / 7.0 s | 2.0 / 5.5 s |
+  | simulated, 2^23 samples, 256 bins, time / Fourier | 12.3 / 37.5 s | 6.2 / 37.5 s |
+- **Memory and chunks** (2027-01-01). Both backends store only the columns of a
+  level that the band needs, and the planner counts that. The CPU also resolves
+  the coordinates of the last two levels batch by batch and stores no others.
+  The cost model got weights from today's kernels (its run time was 20-40 times
+  too long on CUDA, so fixed costs hardly counted) and counts the columns too.
+  Search D, planned memory and sweep time on a shared GPU:
+
+  | limit | CUDA before | CUDA after | CPU before | CPU after |
+  |---|---|---|---|---|
+  | 40 GB | 39.5 GB, 118 s | 38.8 GB, 105 s | 38.1 GB | 26.7 GB |
+  | 15 GB | | | refused | 13.5 GB |
+  | 10 GB | refused | 9.1 GB, 118 s | | |
+
+  Search C at 12 GB: 66 chunks instead of 87, same time (4.2 s). The CPU gains
+  5-10 % on simulated searches: fewer coordinates are resolved. Planning D takes
+  1.9 instead of 0.9 s.
+- **More than 1024 bins** (2027-01-01). The Fourier domain merges four segments
+  at once there too, which changes the trials on both backends. Injections at
+  1536 and 2048 bins, 2^22 samples of 128 us (537 s), |a| <= 20 m/s^2,
+  threshold 7: 257 of 288 weak pulsars found before and after (2 lost, 2
+  gained), 144 of 144 at S/N 16, with the mean S/N equal within 0.1 %. A sweep
+  on a shared GPU takes 21 -> 6 s at 1536 bins and 23 -> 8 s at 2048, in 21 and
+  19 chunks instead of 123 and 179.
+- **Uploads.** The tables of a chunk go through pinned memory also where they
+  exceed the first 64 KiB. In B that leaves 23 uploads from pageable memory
+  instead of 510, but the 510 took 2.6 ms in all: no gain in time.
+- **Folds.** The sums of a bin stay in registers (time domain), and each
+  harmonic of a pair has a thread (Fourier). Same bits.
+
+Sweep seconds on real observations, acceleration, Fourier, one RTX 6000 Ada,
+single runs (repeats within 1-3 s; the third column is the last prototype
+before the merges of four segments). About 80 s of the 240.5 s of A were the
+writing of detections that the cell cap now drops:
+
+| search | before, `wtsp` 1.2 | without merges of four segments | with them | the same, `wtsp` 1.5 |
+|---|---|---|---|---|
+| A: 8.7e7 detections | 240.5 | 24.9 | 22.7 | 22.0 |
+| B | 224.0 | 29.2 | 27.2 | 27.3 |
+| C: 2^25 samples of D | 18.4 | 4.7 | 3.9 | 3.9 |
+| D | 675.2 | 105.1 | 85.7 | 83.3 |
+
+On the CPU (EPYC 9654, 8 threads) a simulated search of 2^23 samples takes 32.6
+instead of 37.7 s at 256 bins and 6.9 instead of 7.2 s at 64 bins.
+
+**Low levels on the CPU.** They have many segments but few blocks of
+frequencies, and only blocks were shared among the threads. Where there are
+fewer than four blocks per thread, each thread now takes a share of the
+segments: 7.5 -> 6.6 s at 64 bins, no change at 256 bins (36.5 s; same machine,
+8 threads, other cores than above), bit-identical. The sum of the last harmonic
+depends on how the compiler orders it under fast-math, which any change of the
+merge loop can move by one rounding: the shares call the same function.
+
+- **Results.** A line can lose the luckier of two grid positions, because no
+  trial is scored twice. Best S/N per line: 0.1-0.2 % lower on average, at worst
+  13.27 -> 12.14 (12.20 with four segments at once). Lines lost: 2 in A (S/N up
+  to 9.11), 26 in D (up to 7.45 at a threshold of 7). All known pulsars are
+  kept. Merging four segments at once then moves single lines by several per
+  cent either way. Of 118 lines in A, 10 are lost (S/N up to 10.74) and 20 are
+  new (up to 14.75); one of 8.04 is lost in B and one of 7.06 in C. Paired
+  injections: of 768 weak pulsars 9 are lost and 35 gained, of 384 at S/N 16
+  none and 5, with no duty cycle or acceleration at which more are lost.
+- **S/N** moves by up to 7.8e-5 (relative) at bin counts that are not a power of
+  two: Bluestein's algorithm leaked rounding of V into E. Against the CPU, one
+  chunk agrees within 1e-6 up to 256 bins and 5e-6 at 1024.
+- **Bin cap.** `nbins_max` at four times `nbins_min / eta` makes these searches
+  another 18-26 % faster, but narrow lines move by -37 to +40 %. Not a
+  default.
 
 #### Kadane as the EP pruning score (`use_boxcar_kadane`)
 

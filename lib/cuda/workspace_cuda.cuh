@@ -27,6 +27,7 @@
 #include "loki/utils/workspace.hpp"
 
 #include "lib/common/dispatch.hpp"
+#include "lib/core/ffa_merge.hpp"
 #include "lib/cuda/coord_cuda.cuh"
 #include "lib/cuda/cuda_utils.cuh"
 #include "lib/cuda/taylor_ffa_cuda.cuh"
@@ -62,14 +63,19 @@ public:
     }
     coord::FFACoordD coords_d;
     coord::FFACoordFreqD coords_freq_d;
-    // Brute-fold tables of the frequency sweep (grown on demand): the
-    // level-0 frequencies and the time-domain phase-bin map.
+    // Brute-fold tables of the frequency sweep (reserve_brute_tables): the
+    // level-0 frequencies and the first samples of the time-domain bins.
     cuda_utils::DeviceVectorNoInit<double> bf_freqs_d;
-    cuda_utils::DeviceVectorNoInit<uint32_t> bf_phase_map_d;
+    cuda_utils::DeviceVectorNoInit<uint32_t> bf_starts_d;
+    // First columns of the level windows of an accel sweep (grown on demand).
+    cuda_utils::DeviceVectorNoInit<uint32_t> windows_d;
+    // Accel trials of the merges of an accel sweep (grown on demand). Their
+    // coordinates are kept in coords_d.
+    cuda_utils::DeviceVectorNoInit<core::FFAMergeRow> merge_rows_d;
     /// Size the brute-fold tables once, to the largest chunk of a sweep: a
     /// grown table is a cudaMalloc (an implicit sync) in the chunk loop, and
     /// thrust holds the old and the new storage at once while it grows.
-    void reserve_brute_tables(SizeType nfreqs, SizeType phase_map_entries);
+    void reserve_brute_tables(SizeType nfreqs, SizeType starts);
     /// Bytes of the brute-fold tables (not part of get_buffers_bytes()).
     [[nodiscard]] SizeType get_brute_table_bytes() const noexcept;
 
@@ -83,7 +89,8 @@ public:
      */
     void select_staging_slot(int slot);
     /// Copy @p bytes into the selected slot and return the pinned copy
-    /// (nullptr when no slot is selected).
+    /// (nullptr when no slot is selected, or while the slot is too small for
+    /// what its chunk uploads; it grows when it is selected again).
     [[nodiscard]] const void* stage(const void* src, SizeType bytes);
 
     FFAWorkspaceCUDA() = default;
@@ -111,20 +118,21 @@ public:
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
     void resolve_coordinates_freq(const plans::FFAPlan<HostFoldT>& ffa_plan,
                                   cudaStream_t stream);
-    /// @p skip_final_accel: accel plans leave the final level unresolved
-    /// (the fused sweep resolves it on the fly; see accel_resolve_level).
+    /// Accel plans leave the last @p skip_accel levels unresolved (the fused
+    /// sweep resolves them on the fly; see accel_resolve_level), or all of
+    /// them: then only the tables of accel_resolve_level are made.
     void resolve_coordinates(const plans::FFAPlan<HostFoldT>& ffa_plan,
                              cudaStream_t stream,
-                             bool skip_final_accel = false);
+                             SizeType skip_accel = 0);
     /// Device view of one level's accel resolve tables, valid after
     /// resolve_coordinates of the same plan.
     [[nodiscard]] core::FFAAccelResolveLevel
     accel_resolve_level(const plans::FFAPlan<HostFoldT>& ffa_plan,
                         SizeType level) const;
-    /// Device Bluestein table of the fused Fourier scorer for @p nbins
-    /// (core::ffa_fourier_bluestein_table), built and uploaded on first use
+    /// Device FFT table of the fused Fourier scorer for @p nbins
+    /// (core::ffa_fourier_fft_table), built and uploaded on first use
     /// and kept for the workspace's lifetime (a sweep has few nbins).
-    [[nodiscard]] const ComplexTypeCUDA* bluestein_table(SizeType nbins);
+    [[nodiscard]] const ComplexTypeCUDA* fft_table(SizeType nbins);
     /// Per level, the number of resolved frequency coordinates that break
     /// the fused-merge contract (see ffa_freq_fuse_check_levels_cuda). Call
     /// after resolve_coordinates_freq(). Synchronizes @p stream.
@@ -150,7 +158,7 @@ private:
     thrust::device_vector<uint32_t> m_accel_offsets_d;
     std::vector<uint32_t> m_accel_offsets_h;
     std::map<SizeType, cuda_utils::DeviceVectorNoInit<ComplexTypeCUDA>>
-        m_bluestein_d;
+        m_fft_table_d;
 
     struct PinnedFree {
         void operator()(std::byte* ptr) const noexcept {
@@ -163,6 +171,9 @@ private:
         std::unique_ptr<std::byte, PinnedFree> ptr;
         SizeType capacity{0};
         SizeType used{0};
+        SizeType wanted{0}; ///< by the uploads of the chunk, staged or not
+        /// Replaces the buffer, which nothing may read any more.
+        void grow(SizeType bytes);
     };
     std::array<PinnedStaging, 2> m_staging{};
     int m_staging_slot{-1};
@@ -176,7 +187,7 @@ private:
     // Accel (n_params = 2) resolve through per-level row / column tables.
     void resolve_coordinates_accel(const plans::FFAPlan<HostFoldT>& ffa_plan,
                                    cudaStream_t stream,
-                                   bool skip_final);
+                                   SizeType skipped);
 };
 
 struct BranchingWorkspaceCUDAView {
@@ -209,7 +220,6 @@ struct BranchingWorkspaceCUDA {
 
     [[nodiscard]] BranchingWorkspaceCUDAView get_view() noexcept;
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
-    [[nodiscard]] float get_memory_usage_gib() const noexcept;
     void
     validate(SizeType batch_size, SizeType branch_max, SizeType nparams) const;
 };
@@ -263,10 +273,8 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct PruneWorkspaceCUDA {
 struct CUBScratchArena {
     /// Pinned host slots for the scalars the host reads back each batch.
     enum HostSlot : std::uint8_t {
-        kBranchLastOffset = 0,
-        kBranchLastCount  = 1,
-        kReduceOut        = 2,
-        kNumHostSlots     = 4,
+        kReduceOut    = 2,
+        kNumHostSlots = 4,
     };
 
     void* cub_temp_storage    = nullptr;
@@ -297,9 +305,8 @@ struct CUBScratchArena {
     CUBScratchArena(CUBScratchArena&&) noexcept;
     CUBScratchArena& operator=(CUBScratchArena&&) noexcept;
 
-    /// Returns the size of the CUB temp-storage allocation in gibibytes.
+    /// Returns the size of the CUB temp-storage allocation in bytes.
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
-    [[nodiscard]] float get_memory_usage_gib() const noexcept;
 
     void convert_mask_to_indices(cuda::std::span<const uint8_t> validation_mask,
                                  cuda::std::span<uint32_t> indices,
@@ -350,10 +357,6 @@ template <SupportedFoldTypeCUDA FoldTypeCUDA> struct EPWorkspaceCUDA {
 
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
     [[nodiscard]] float get_memory_usage_gib() const noexcept;
-
-    [[nodiscard]] float get_seed_memory_usage_gib() const noexcept;
-
-    [[nodiscard]] float get_segment_coords_memory_usage_gib() const noexcept;
 
     void validate(SizeType batch_size,
                   SizeType branch_max,

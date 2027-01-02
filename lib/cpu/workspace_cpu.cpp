@@ -189,8 +189,10 @@ EPWorkspaceCPU<FoldType>::EPWorkspaceCPU(SizeType batch_size,
                                          SizeType ncoords_ffa,
                                          SizeType nparams,
                                          SizeType nbins,
-                                         SizeType nsegments)
-    : world_tree(max_sugg, nparams, nbins, batch_size * branch_max),
+                                         SizeType nsegments,
+                                         std::span<FoldType> shared_folds)
+    : world_tree(
+          max_sugg, nparams, nbins, batch_size * branch_max, shared_folds),
       prune(batch_size, branch_max, nparams, nbins, nsegments),
       branch(batch_size, branch_max, nparams) {
     seed_leaves.resize(ncoords_ffa * world_tree.get_leaves_stride());

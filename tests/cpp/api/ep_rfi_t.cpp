@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 #include <highfive/highfive.hpp>
 
@@ -88,7 +89,8 @@ constexpr auto kFullRfi = "pulsar_mask = [[49.9, 50.1], [59.5, 60.5]]\n"
                           "impulsive_min_level = 3\n"
                           "impulsive_min_snr = 9.0\n";
 
-PulsarSearchConfig make_sweep_cfg(double f_min, double f_max) {
+PulsarSearchConfig
+make_sweep_cfg(double f_min, double f_max, bool use_fourier = false) {
     const std::vector<ParamLimit> limits{
         ParamLimit{.min = -10.0, .max = 10.0},
         ParamLimit{.min = f_min, .max = f_max},
@@ -100,7 +102,7 @@ PulsarSearchConfig make_sweep_cfg(double f_min, double f_max) {
             limits,
             /*ducy_max=*/0.3,
             /*wtsp=*/1.5,
-            /*use_fourier=*/false,
+            use_fourier,
             /*nthreads=*/2,
             /*max_process_memory_gb=*/4.0,
             /*region_growth_factor=*/2.0,
@@ -163,7 +165,6 @@ TEST_CASE("[ep.rfi] is absent by default and writes nothing",
     CHECK_FALSE(cfg.rfi.has_value());
     CHECK_FALSE(cfg.prune_rfi_config().is_active());
     CHECK(cfg.to_toml_string().find("rfi") == std::string::npos);
-    CHECK_NOTHROW(cfg.check_rfi_backend());
 }
 
 TEST_CASE("[ep.rfi] round-trips every key", "[config][ep][rfi]") {
@@ -276,29 +277,6 @@ TEST_CASE("[ep.rfi] is checked again after command-line overrides",
     CHECK_THROWS_AS(cfg.to_ep_search_config(), std::invalid_argument);
 }
 
-TEST_CASE("The impulsive veto of [ep.rfi] needs the CPU backend",
-          "[config][ep][rfi]") {
-    auto cfg = EPTomlConfig::from_string(
-        make_doc("harvest = true\nimpulsive_veto = true\n",
-                 "nthreads = 2\nbackend = \"cuda\"\n"));
-    try {
-        cfg.check_rfi_backend();
-        FAIL("the impulsive veto with backend cuda must be rejected");
-    } catch (const std::invalid_argument& err) {
-        CHECK(std::string(err.what()).find("backend") != std::string::npos);
-    }
-    CHECK_THROWS_AS(cfg.to_ep_search_config(), std::invalid_argument);
-    // The command line can switch the backend back; the mask and harvest run
-    // on CUDA too.
-    cfg.backend = loki::Backend::kCPU;
-    CHECK_NOTHROW(cfg.check_rfi_backend());
-    cfg.backend             = loki::Backend::kCUDA;
-    cfg.rfi->impulsive_veto = false;
-    CHECK_NOTHROW(cfg.check_rfi_backend());
-    cfg.rfi->harvest = false;
-    CHECK_NOTHROW(cfg.check_rfi_backend());
-}
-
 TEST_CASE("PruneRFIConfig expands harvest defaults from a threshold scheme",
           "[rfi]") {
     PruneRFIConfig rfi;
@@ -380,7 +358,9 @@ TEST_CASE("EPFreqSweep masks, harvests and vetoes on the CPU",
     // A bright source at 141 Hz is harvested; one at 143.5 Hz is masked.
     constexpr double kHarvested = 141.0;
     constexpr double kMasked    = 143.5;
-    const auto cfg              = make_sweep_cfg(140.0, 145.0);
+    const bool use_fourier      = GENERATE(false, true);
+    CAPTURE(use_fourier);
+    const auto cfg = make_sweep_cfg(140.0, 145.0, use_fourier);
     const auto [ts_e, ts_v] =
         make_series(cfg.get_nsamps(), cfg.get_tsamp(),
                     {{kHarvested, 1.0F}, {kMasked, 1.0F}});
@@ -564,7 +544,9 @@ TEST_CASE("EPFreqSweep masks and harvests on CUDA as on the CPU",
     }
     constexpr double kHarvested = 141.0;
     constexpr double kMasked    = 143.5;
-    const auto cfg              = make_sweep_cfg(140.0, 145.0);
+    const bool use_fourier      = GENERATE(false, true);
+    CAPTURE(use_fourier);
+    const auto cfg = make_sweep_cfg(140.0, 145.0, use_fourier);
     const auto [ts_e, ts_v] =
         make_series(cfg.get_nsamps(), cfg.get_tsamp(),
                     {{kHarvested, 1.0F}, {kMasked, 1.0F}});
@@ -600,7 +582,9 @@ TEST_CASE("EPFreqSweep masks and harvests on CUDA as on the CPU",
 TEST_CASE("EPFreqSweep removes harvested leaves at the final pruning level",
           "[ep_freq_sweep][rfi]") {
     constexpr double kHarvested = 141.0;
-    const auto cfg              = make_sweep_cfg(140.0, 145.0);
+    const bool use_fourier      = GENERATE(false, true);
+    CAPTURE(use_fourier);
+    const auto cfg = make_sweep_cfg(140.0, 145.0, use_fourier);
     const auto [ts_e, ts_v] =
         make_series(cfg.get_nsamps(), cfg.get_tsamp(), {{kHarvested, 1.0F}});
     PruneRFIConfig rfi;
@@ -632,19 +616,6 @@ TEST_CASE("EPFreqSweep removes harvested leaves at the final pruning level",
         CHECK(gpu.n_harvested == gpu.harvested_f.size());
         CHECK(gpu.harvested_f.size() == cpu.harvested_f.size());
     }
-}
-
-TEST_CASE("EPFreqSweep rejects the impulsive veto on CUDA",
-          "[ep_freq_sweep][rfi][cuda]") {
-    if (!loki::is_available(loki::Backend::kCUDA)) {
-        SKIP("needs a CUDA build");
-    }
-    const auto cfg = make_sweep_cfg(140.0, 142.0);
-    PruneRFIConfig rfi;
-    rfi.impulsive_veto = true;
-    CHECK_THROWS(EPFreqSweep(cfg, false, 0.1F, "taylor", 0.1F, rfi,
-                             std::nullopt, std::nullopt,
-                             std::vector<SizeType>{4U}, loki::Exec::cuda(0)));
 }
 
 TEST_CASE("RFI control needs at least two segments", "[ep][rfi]") {

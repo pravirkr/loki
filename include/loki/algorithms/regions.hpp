@@ -46,6 +46,11 @@ generate_ffa_regions(double p_min,
                      double region_growth_factor = 1.5,
                      SizeType nbins_max          = 1024);
 
+/// Host bytes that a CUDA FFA sweep collects detections in, at most: one
+/// chunk's output and the buffer of up to @p max_passing_candidates. A chunk
+/// of a double-boxcar search with more than 64 widths may take more.
+[[nodiscard]] SizeType ffa_cuda_host_bytes(SizeType max_passing_candidates);
+
 /**
  * @brief A class to store the size stats for FFA regions (Time or Fourier
  * domain).

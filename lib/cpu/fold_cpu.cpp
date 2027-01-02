@@ -3,7 +3,6 @@
 #include <limits>
 #include <memory>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 #include <omp.h>
@@ -32,8 +31,7 @@ public:
                        double tsamp,
                        double t_ref,
                        int nthreads)
-        : detail::BruteFoldEngine<FoldType>(Backend::kCPU),
-          m_freq_arr(freq_arr.begin(), freq_arr.end()),
+        : m_freq_arr(freq_arr.begin(), freq_arr.end()),
           m_segment_len(segment_len),
           m_nbins(nbins),
           m_nsamps(nsamps),
@@ -46,6 +44,11 @@ public:
                                    "BruteFold::Impl: nsamps must be > 0");
         error_check::check_greater(m_segment_len, 0,
                                    "BruteFold::Impl: segment_len must be > 0");
+        error_check::check_greater(m_nbins, 0,
+                                   "BruteFold::Impl: nbins must be > 0");
+        error_check::check_greater_equal(
+            std::ranges::min(m_freq_arr), 0.0,
+            "BruteFold::Impl: frequencies must be >= 0");
         m_nthreads  = std::max(m_nthreads, 1);
         m_nfreqs    = m_freq_arr.size();
         m_nsegments = (m_nsamps + m_segment_len - 1) / m_segment_len;
@@ -101,55 +104,6 @@ public:
                  DeviceSpan<FoldType> /*fold*/,
                  Stream /*stream*/) override {
         loki::detail::throw_no_device_memory("BruteFold", Backend::kCPU);
-    }
-
-    void execute_fused_freq(
-        std::span<const float> ts_e,
-        std::span<const float> ts_v,
-        std::span<float> fold_out,
-        std::span<const coord::FFACoordFreq* const> coords_levels,
-        std::span<const SizeType> ncoords,
-        SizeType nlevels) override {
-        if constexpr (std::is_same_v<FoldType, float>) {
-            error_check::check_equal(ts_e.size(), m_nsamps,
-                                     "BruteFoldCpuEngine::execute_fused_freq: "
-                                     "ts_e must have size nsamps");
-            error_check::check_equal(
-                ts_v.size(), ts_e.size(),
-                "BruteFoldCpuEngine::execute_fused_freq: ts_v "
-                "must have size nsamps");
-            const SizeType nsegments_padded = std::bit_ceil(m_nsegments);
-            error_check::check_greater_equal(
-                nlevels, 1,
-                "BruteFoldCpuEngine::execute_fused_freq: nlevels must be >= 1");
-            error_check::check_equal(
-                nsegments_padded % (SizeType{1} << nlevels), 0,
-                "BruteFoldCpuEngine::execute_fused_freq: nsegments must be a "
-                "multiple of 2^nlevels");
-            error_check::check_greater_equal(
-                coords_levels.size(), nlevels + 1,
-                "BruteFoldCpuEngine::execute_fused_freq: coords_levels too "
-                "short");
-            error_check::check_greater_equal(
-                ncoords.size(), nlevels + 1,
-                "BruteFoldCpuEngine::execute_fused_freq: ncoords too short");
-            error_check::check_equal(ncoords[0], m_nfreqs,
-                                     "BruteFoldCpuEngine::execute_fused_freq: "
-                                     "ncoords[0] must equal nfreqs");
-            error_check::check_equal(fold_out.size(),
-                                     (nsegments_padded >> nlevels) *
-                                         ncoords[nlevels] * 2 * m_nbins,
-                                     "BruteFoldCpuEngine::execute_fused_freq: "
-                                     "fold_out has wrong size");
-            core::brute_fold_ffa_fused_freq(
-                ts_e.data(), ts_v.data(), fold_out.data(), m_runs.data(),
-                m_run_offsets.data(), coords_levels.data(), ncoords.data(),
-                nsegments_padded, m_nfreqs, m_segment_len, m_nbins, nlevels,
-                m_nthreads, m_nsamps);
-        } else {
-            throw std::logic_error(
-                "execute_fused_freq only supported on float engine");
-        }
     }
 
     [[nodiscard]] std::span<const coord::PhaseRun> runs() const override {
@@ -235,10 +189,6 @@ private:
     /// Append phase runs of one frequency over a segment to `runs`.
     void append_phase_runs(double freq,
                            std::vector<coord::PhaseRun>& runs) const {
-        error_check::check_greater_equal(freq, 0.0,
-                                         "Frequency must be positive");
-        error_check::check_greater_equal(m_nbins, 1,
-                                         "Number of bins must be positive");
         if (m_segment_len == 0) {
             return;
         }

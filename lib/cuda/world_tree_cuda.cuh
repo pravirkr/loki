@@ -6,7 +6,6 @@
  */
 
 #include <cstdint>
-#include <tuple>
 
 #include <cuda/std/span>
 #include <cuda_runtime.h>
@@ -74,12 +73,11 @@ public:
     [[nodiscard]] cuda::std::span<const FoldTypeCUDA>
     get_folds_span() const noexcept;
     [[nodiscard]] cuda::std::span<const float> get_scores_span() const noexcept;
+    [[nodiscard]] cuda::std::span<const float>
+    get_scores_ep_span() const noexcept;
     [[nodiscard]] SizeType get_capacity() const noexcept { return m_capacity; }
     [[nodiscard]] SizeType get_nparams() const noexcept { return m_nparams; }
     [[nodiscard]] SizeType get_nbins() const noexcept { return m_nbins; }
-    [[nodiscard]] SizeType get_max_batch_size() const noexcept {
-        return m_max_batch_size;
-    }
     [[nodiscard]] SizeType get_leaves_stride() const noexcept {
         return m_leaves_stride;
     }
@@ -99,19 +97,6 @@ public:
     /// estimated peak temporary allocations.
     [[nodiscard]] SizeType get_memory_usage_bytes() const noexcept;
     [[nodiscard]] float get_memory_usage_gib() const noexcept;
-
-    /**
-     * @brief Get span over leaves for processing
-     *
-     * During updates, returns span over readable (old) region.
-     * The span may be truncated at buffer wrap point.
-     *
-     * @param n_leaves Number of leaves to access
-     * @return Pair of (span, actual_size), where actual_size <= requested
-     * n_leaves, limited to contiguous segment before wrap.
-     */
-    [[nodiscard]] std::pair<cuda::std::span<const double>, SizeType>
-    get_leaves_span(SizeType n_leaves) const;
 
     /**
      * @brief Get mutable span over leaves for processing
@@ -145,8 +130,6 @@ public:
 
     [[nodiscard]] CircularViewCUDA<float>
     get_scores_ep_circular_view() noexcept;
-    [[nodiscard]] CircularViewCUDA<const float>
-    get_scores_ep_circular_view() const noexcept;
 
     /// @brief Get physical start index
     [[nodiscard]] SizeType get_physical_start_idx() const;
@@ -164,6 +147,13 @@ public:
     void finalize_in_place_update();
     /// @brief Advance read consumed counter
     void consume_read(SizeType n);
+
+    /// Carry each leaf's report score (get_scores_ep_circular_view()) through
+    /// add_batch_scattered() and the trims, for a pruning score that is not
+    /// the reported one. Not through direct writes.
+    void carry_report_scores(bool on) noexcept { m_carry_report = on; }
+    /// Set the report scores of the current leaves to their scores.
+    void reset_report_scores(cudaStream_t stream);
 
     /// Drops the leaves of the write region that lie far below a brighter one
     /// in the cells around them.
@@ -226,7 +216,8 @@ public:
      * top-k threshold. Makes sure all candidates fit, reclaiming space
      * from consumed old candidates.
      * leaves_batch, folds_batch and scores_batch are scattered and
-     * indices_batch is the physical indices of the leaves.
+     * indices_batch is the physical indices of the leaves. report_batch holds
+     * the report scores, if they are carried.
      */
     [[nodiscard]] float
     add_batch_scattered(cuda::std::span<const double> leaves_batch,
@@ -236,7 +227,8 @@ public:
                         float current_threshold,
                         SizeType slots_to_write,
                         double keep_fraction,
-                        cudaStream_t stream);
+                        cudaStream_t stream,
+                        cuda::std::span<const float> report_batch = {});
 
     // Validation
     void validate(SizeType capacity,
@@ -266,6 +258,7 @@ private:
 
     // Circular buffer state (host-side tracking)
     bool m_is_updating{false};
+    bool m_carry_report{false};
     SizeType m_head{0};
     SizeType m_size{0};
     SizeType m_size_old{0};
@@ -354,8 +347,5 @@ private:
 
     void validate_circular_buffer_state();
 };
-
-using WorldTreeCUDAFloat   = WorldTreeCUDA<float>;
-using WorldTreeCUDAComplex = WorldTreeCUDA<ComplexTypeCUDA>;
 
 } // namespace loki::memory

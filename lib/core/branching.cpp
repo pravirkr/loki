@@ -4,15 +4,19 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <utility>
 #include <vector>
 
+#include "lib/core/chebyshev.hpp"
+#include "lib/core/taylor.hpp"
 #include "lib/core/transforms.hpp"
 #include "lib/detail/error_check.hpp"
 #include "lib/detail/psr_utils.hpp"
 #include "lib/detail/utils.hpp"
+#include "lib/utils/workspace_impl.hpp"
 
 namespace loki::core {
 
@@ -235,6 +239,194 @@ StageTotals branch_stage(Runs& runs,
 }
 
 } // namespace
+
+plans::BranchingForecast
+simulate_branching_cells(BranchingBasis basis,
+                         std::span<const double> f0_batch,
+                         std::span<const double> dparams,
+                         double tseg_ffa,
+                         SizeType nsegments,
+                         SizeType nbins,
+                         double eta,
+                         SizeType ref_seg,
+                         bool use_conservative_tile,
+                         const BranchingStageFn& on_stage) {
+    const bool chebyshev = basis == BranchingBasis::kPolyChebyshev;
+    // The mean follows d4..d1 only: crackle splits only in the hole, a
+    // negligible share of the tree. The workspace bound needs crackle too.
+    // The kernels give every child the refined widths of all five parameters,
+    // crackle included, in the hole or not, and the transform moves widths
+    // independently of the leaf's values. So a leaf's widths depend only on
+    // its frequency and the level, the loop carries them all as the kernels
+    // do, and max_children is exact: a parent with significant jerk and
+    // insignificant snap or accel puts every child in the hole.
+    // n_branches is intentionally not halved on the first snap split:
+    // validation only removes unphysical snap once |snap| > k * dsnap
+    // (typically ~10 levels after the first split), so halving early
+    // undercounts the tree peak by ~2x on pure noise.
+    const SizeType n_uncounted = basis == BranchingBasis::kCircTaylor ? 1 : 0;
+    const auto n_params        = dparams.size();
+    const auto n_freqs         = f0_batch.size();
+    const psr_utils::MiddleOutScheme scheme(nsegments, ref_seg, tseg_ffa);
+
+    std::vector<double> dparam_cur(n_freqs * n_params);
+    for (SizeType i = 0; i < n_freqs; ++i) {
+        std::ranges::copy(dparams, dparam_cur.begin() +
+                                       static_cast<IndexType>(i * n_params));
+        // f = f0(1 - v / C) => dv = -(C/f0) * df
+        dparam_cur[(i * n_params) + n_params - 1] *= utils::kCval / f0_batch[i];
+    }
+    if (chebyshev) {
+        taylor_to_cheby_errors_batch(dparam_cur, scheme.get_coord(0).second,
+                                     n_freqs, n_params);
+    }
+
+    std::vector<double> dparam_new(n_freqs * n_params);
+    std::vector<double> shift_bins(n_freqs * n_params);
+    std::vector<double> weights(n_freqs, 1.0);
+    plans::BranchingForecast out;
+    out.mean.resize(nsegments - 1);
+    for (SizeType level = 1; level < nsegments; ++level) {
+        const auto coord_next = scheme.get_coord(level);
+        const auto coord_cur  = scheme.get_current_coord(level);
+        // Wanted widths, and the drift in bins the present ones allow
+        if (chebyshev) {
+            shift_cheb_errors_batch(dparam_cur, coord_cur.second,
+                                    scheme.get_coord(level - 1).second, n_freqs,
+                                    n_params);
+            psr_utils::poly_cheb_step_vec(n_params, nbins, eta, f0_batch,
+                                          dparam_new);
+            psr_utils::poly_cheb_shift_vec(dparam_cur, dparam_new, nbins,
+                                           f0_batch, shift_bins, n_freqs,
+                                           n_params);
+        } else {
+            psr_utils::poly_taylor_step_d_vec(n_params, coord_cur.second, nbins,
+                                              eta, f0_batch, dparam_new, 0);
+            psr_utils::poly_taylor_shift_d_vec(
+                dparam_cur, dparam_new, coord_cur.second, nbins, f0_batch, 0,
+                shift_bins, n_freqs, n_params);
+        }
+
+        double children = 0.0;
+        double parents  = 0.0;
+        for (SizeType i = 0; i < n_freqs; ++i) {
+            double n_branches    = 1.0;
+            SizeType n_expansion = 1;
+            for (SizeType j = 0; j < n_params; ++j) {
+                const auto idx = (i * n_params) + j;
+                if (shift_bins[idx] <
+                    (eta * (1.0 - utils::kBranchShiftRelTol))) {
+                    continue;
+                }
+                const auto ratio = dparam_cur[idx] / dparam_new[idx];
+                const auto n     = std::max(
+                    SizeType{1},
+                    static_cast<SizeType>(std::ceil(ratio - utils::kFloatEps)));
+                dparam_cur[idx] /= static_cast<double>(n);
+                if (j < n_uncounted) {
+                    n_expansion *= n;
+                } else {
+                    n_branches *= static_cast<double>(n);
+                }
+            }
+            const auto product =
+                static_cast<SizeType>(std::llround(n_branches));
+            constexpr auto kMax = std::numeric_limits<SizeType>::max();
+            out.max_children    = std::max(
+                out.max_children,
+                product > kMax / n_expansion ? kMax : product * n_expansion);
+            // Average branching factor of the stage, and the new weights
+            children += weights[i] * n_branches;
+            parents += weights[i];
+            weights[i] *= n_branches;
+        }
+        out.mean[level - 1] = children / parents;
+        if (on_stage) {
+            on_stage(level - 1, weights);
+        }
+
+        // Move the widths to the next segment
+        if (chebyshev) {
+            shift_cheb_errors_batch(dparam_cur, coord_next.second,
+                                    coord_cur.second, n_freqs, n_params);
+        } else {
+            dparam_cur = shift_taylor_errors_batch(
+                dparam_cur, coord_next.first - coord_cur.first,
+                use_conservative_tile, n_freqs, n_params);
+        }
+    }
+    return out;
+}
+
+std::vector<double>
+branching_pattern_of_leaf(BranchingBasis basis,
+                          std::span<const SizeType> param_grid_count_init,
+                          std::span<const double> dparams_init,
+                          std::span<const ParamLimit> param_limits,
+                          double tseg_ffa,
+                          SizeType nsegments,
+                          SizeType nbins,
+                          double eta,
+                          SizeType ref_seg,
+                          IndexType isuggest,
+                          bool use_conservative_tile) {
+    constexpr SizeType kBranchMax = 256;
+    const bool chebyshev          = basis == BranchingBasis::kPolyChebyshev;
+    const auto n_params           = param_grid_count_init.size();
+    const auto leaves_stride      = (n_params + 2) * 2;
+    const psr_utils::MiddleOutScheme scheme(nsegments, ref_seg, tseg_ffa);
+
+    const auto n_leaves =
+        std::reduce(param_grid_count_init.begin(), param_grid_count_init.end(),
+                    SizeType{1}, std::multiplies<>());
+    std::vector<double> seed_leaves(n_leaves * leaves_stride);
+    poly_taylor_seed(param_grid_count_init, dparams_init, param_limits,
+                     seed_leaves, scheme.get_coord(0), n_params);
+    if (chebyshev) {
+        poly_taylor_to_cheby_batch(seed_leaves, scheme.get_coord(0), n_leaves,
+                                   n_params);
+    }
+    if (isuggest < 0) { // counts from the end
+        isuggest += static_cast<IndexType>(n_leaves);
+    }
+    error_check::check_greater_equal(isuggest, 0,
+                                     "isuggest must be non-negative");
+    error_check::check_less(isuggest, static_cast<IndexType>(n_leaves),
+                            "isuggest must be less than n_leaves");
+    const auto seed =
+        std::span(seed_leaves).subspan(leaves_stride * isuggest, leaves_stride);
+    std::vector<double> leaf(seed.begin(), seed.end());
+
+    std::vector<double> children(kBranchMax * leaves_stride);
+    std::vector<SizeType> indices(kBranchMax);
+    memory::BranchingWorkspace branch_ws(1, kBranchMax, n_params);
+    std::vector<double> pattern(nsegments - 1);
+    for (SizeType level = 1; level < nsegments; ++level) {
+        const auto coord_next = scheme.get_coord(level);
+        const auto coord_cur  = scheme.get_current_coord(level);
+        const auto n_children =
+            chebyshev
+                ? poly_chebyshev_branch_batch(
+                      leaf, children, indices, coord_cur,
+                      scheme.get_coord(level - 1), nbins, eta, kBranchMax, 1,
+                      n_params, branch_ws)
+                : poly_taylor_branch_batch(leaf, children, indices, coord_cur,
+                                           nbins, eta, kBranchMax, 1, n_params,
+                                           branch_ws);
+        pattern[level - 1] = static_cast<double>(n_children);
+        // Follow the first child.
+        std::copy_n(children.begin(), leaves_stride, leaf.begin());
+        indices[0] = 0;
+        if (chebyshev) {
+            poly_chebyshev_transform_batch(leaf, indices, coord_next, coord_cur,
+                                           1, n_params);
+        } else {
+            poly_taylor_transform_batch(leaf, indices, coord_next, coord_cur, 1,
+                                        n_params, use_conservative_tile);
+        }
+    }
+    return pattern;
+}
 
 std::optional<plans::BranchingForecast>
 simulate_branching_runs(BranchingBasis basis,

@@ -9,7 +9,7 @@ whether the top-10 agree, and the best score.
 
 from __future__ import annotations
 
-import sys
+import argparse
 
 import h5py
 import numpy as np
@@ -80,4 +80,8 @@ def main(a: str, b: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("a")
+    parser.add_argument("b")
+    args = parser.parse_args()
+    main(args.a, args.b)

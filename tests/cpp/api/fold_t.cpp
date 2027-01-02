@@ -84,6 +84,23 @@ TEST_CASE("BruteFold CPU executes time and complex domain folding",
     }
 }
 
+TEST_CASE("BruteFold refuses what it cannot fold", "[fold]") {
+    const auto make = [](double freq, SizeType nbins, Exec exec) {
+        const std::vector<double> freqs{freq};
+        return BruteFold<float>(freqs, /*segment_len=*/256, nbins,
+                                /*nsamps=*/1024, /*tsamp=*/1.0e-3,
+                                /*t_ref=*/0.0, exec);
+    };
+    const auto check = [&](Exec exec) {
+        CHECK_THROWS(make(-5.0, 32, exec));
+        CHECK_THROWS(make(5.0, 0, exec));
+    };
+    check(Exec::cpu(1));
+    if (loki::is_available(Backend::kCUDA)) {
+        check(Exec::cuda(0));
+    }
+}
+
 TEST_CASE("BruteFold CPU Fourier: any segment length matches a double DFT",
           "[fold][cpu]") {
     // The SIMD fold reads one phasor row per frequency at stride segment_len,
@@ -262,17 +279,13 @@ TEST_CASE("BruteFold CUDA time domain is reproducible and matches the CPU",
     if (!loki::is_available(Backend::kCUDA)) {
         SKIP("needs a CUDA build");
     }
-    // 8192 bins are too large for the shared-memory profiles, so they take the
-    // global-memory path; 4096-sample segments test an unsplit partial tail,
-    // 10000-sample segments a split partial tail, and 13288 a single split
-    // segment.
+    // With 8192 bins some bins get no sample; segments of 4096 and 10000
+    // samples leave a partial one at the end, 13288 is a single one.
     constexpr double kTsamp    = 64e-6;
     constexpr SizeType kNsamps = (3 * 4096) + 1000;
     const SizeType seg_len =
         GENERATE(SizeType{4096}, SizeType{10000}, SizeType{13288});
     const SizeType nbins = GENERATE(SizeType{32}, SizeType{8192});
-    // At 32 bins, 32 KiB shared memory fits 128 frequencies per pass; 300
-    // frequencies exercise multi-pass shared-memory folding across split parts.
     const SizeType nfreqs =
         (nbins == 32) ? GENERATE(SizeType{40}, SizeType{300}) : SizeType{40};
     std::vector<double> freqs;

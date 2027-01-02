@@ -24,8 +24,8 @@
  * The model has two policies (EPMemoryKind). The CPU one counts host memory
  * with n_workers pruning threads. The CUDA one counts device memory of the one
  * serial worker EPFreqSweep runs on the GPU: the EP workspace (world tree,
- * prune and branching scratch, CUB temp storage, seeds, segment coordinates,
- * Fourier irfft scratch), the shared FFA workspace and fold buffer, the
+ * prune and branching scratch, CUB temp storage, seeds, segment
+ * coordinates), the shared FFA workspace and fold buffer, the
  * device copy of the inputs, and the transient device scratch of the FFA
  * brute fold, which is live while the EP workspace is. With RFI control
  * (pulsar mask, early harvest) it adds the device mask, the seed index list
@@ -121,9 +121,11 @@ struct EPMemoryContext {
     int n_workers{1};
     SizeType batch_size{kEPBatchSize};
     EPHarvestBound harvest;
-    /// RFI control is active (pulsar mask or harvest): the CUDA policy counts
+    /// RFI control is active (mask, harvest or veto): the CUDA policy counts
     /// its device buffers.
     bool rfi_active{false};
+    /// The impulsive veto is on.
+    bool impulsive_veto{false};
     /// Width-marginalised log-sum-exp pruning is active (counts the raw
     /// M_max report-score buffer when harvest or impulsive veto tracks it).
     bool wlse_active{false};
@@ -135,7 +137,8 @@ struct EPMemoryContext {
     int device{0};
     /// CUDA policy: sizes the CUB temporary storage. Required for kCuda.
     CubScratchBytesFn cub_scratch_bytes{nullptr};
-    /// Sweep-only: FFA internal folds and tree folds share one allocation.
+    /// Sweep-only: FFA internal folds and tree folds share one allocation (on
+    /// the CPU the folds of as many workers' trees as fit in it).
     bool share_ffa_fold{false};
     SizeType shared_fold_bytes{0};
 };
@@ -479,16 +482,15 @@ SizeType ep_cuda_ep_workspace_bytes(const EPMemoryContext& ctx,
                                 (ncoords_ffa * sizeof(float));
     const SizeType segment_bytes =
         nsegments * (sizeof(std::uint32_t) + (2 * sizeof(double)));
-    const SizeType wlse_report_bytes = (ctx.wlse_active && ctx.harvest.enabled)
-                                           ? (max_batch_size * sizeof(float))
-                                           : 0;
+    const SizeType wlse_report_bytes =
+        (ctx.wlse_active && (ctx.harvest.enabled || ctx.impulsive_veto))
+            ? (max_batch_size * sizeof(float))
+            : 0;
 
     return world_tree_bytes + prune_bytes + branch_bytes + cub_bytes +
            seed_bytes + segment_bytes + wlse_report_bytes;
 }
 
-/// Per-group device bytes of the CUDA policy: the EP workspace plus the
-/// irfft scratch the prune functors of each chunk allocate.
 /// Device bytes of CUDA RFI control for one chunk group: the mask bitset and
 /// seed index list (one cell per FFA coordinate) and, with harvesting
 /// enabled, the staging of one batch's harvest candidates (their leaves and
@@ -590,14 +592,15 @@ SizeType ep_cuda_shared_bytes(SizeType nparams,
 
 /// Entries of the brute-fold tables of one chunk's FFA (CUDA policy).
 struct EPBruteTableSizes {
-    SizeType nfreqs{0};            ///< Level-0 frequencies (double each).
-    SizeType phase_map_entries{0}; ///< uint32 phase-bin map, 0 when unused.
+    SizeType nfreqs{0}; ///< Level-0 frequencies (double each).
+    SizeType starts{0}; ///< uint32 first samples of the bins, 0 when unused.
 };
 
 /**
  * @brief Brute-fold tables of one chunk (BruteFoldCudaEngine): the frequency
  * grid and, for time-domain folds (and the lossy Fourier start of large
- * nbins), a uint32 phase map of nfreqs * segment_len entries.
+ * nbins), the first sample of every phase bin (gpu_brute_row_len entries per
+ * frequency).
  *
  * The CUDA sweep sizes the tables of its FFA workspace from these once, at
  * the maxima over its chunks, so no chunk grows them mid-sweep.
@@ -605,14 +608,17 @@ struct EPBruteTableSizes {
 template <SupportedFoldType FoldType>
 EPBruteTableSizes
 ep_cuda_brute_table_sizes(const plans::FFAPlan<FoldType>& plan) {
-    const SizeType nfreqs  = plan.get_param_counts().front().back();
-    const SizeType seg_len = plan.get_segment_lens().front();
-    const SizeType nbins   = plan.get_config().get_nbins();
-    const bool has_phase_map =
-        !std::is_same_v<FoldType, ComplexType> ||
-        nbins > plan.get_config().get_nbins_min_lossy_bf();
-    return {.nfreqs            = nfreqs,
-            .phase_map_entries = has_phase_map ? nfreqs * seg_len : 0};
+    const auto& cfg       = plan.get_config();
+    const SizeType nfreqs = plan.get_param_counts().front().back();
+    const bool time_fold  = !std::is_same_v<FoldType, ComplexType> ||
+                            cfg.get_nbins() > cfg.get_nbins_min_lossy_bf();
+    return {.nfreqs = nfreqs,
+            .starts = time_fold
+                          ? nfreqs * gpu_brute_row_len(
+                                         plan.get_segment_lens().front(),
+                                         cfg.get_nbins(), cfg.get_tsamp(),
+                                         cfg.get_param_limits().back().max)
+                          : 0};
 }
 
 /**
@@ -630,7 +636,7 @@ SizeType ep_ffa_transient_bytes(const EPMemoryContext& ctx,
     }
     const auto tables = ep_cuda_brute_table_sizes(plan);
     return (tables.nfreqs * sizeof(double)) +
-           (tables.phase_map_entries * sizeof(std::uint32_t));
+           (tables.starts * sizeof(std::uint32_t));
 }
 
 /**
@@ -713,13 +719,48 @@ SizeType ep_fixed_bytes(const EPMemoryContext& ctx,
            ep_input_bytes(ctx.nsamps) + ffa_transient_bytes;
 }
 
-[[nodiscard]] inline double ep_total_gb(int n_workers,
-                                        SizeType thread_bytes,
-                                        SizeType fixed_bytes) noexcept {
-    const auto total =
-        (static_cast<double>(n_workers) * static_cast<double>(thread_bytes)) +
-        static_cast<double>(fixed_bytes);
-    return total / utils::kBytesPerGB;
+[[nodiscard]] constexpr double ep_total_gb(SizeType workers_bytes,
+                                           SizeType fixed_bytes) noexcept {
+    return (static_cast<double>(workers_bytes) +
+            static_cast<double>(fixed_bytes)) /
+           utils::kBytesPerGB;
+}
+
+/// Bytes of the folds of one CPU worker's tree.
+template <SupportedFoldType FoldType>
+constexpr SizeType ep_tree_fold_bytes(SizeType nbins,
+                                      SizeType max_sugg) noexcept {
+    const SizeType nbins_arg =
+        std::is_same_v<FoldType, ComplexType> ? (nbins / 2) + 1 : nbins;
+    return max_sugg * 2 * nbins_arg * fold_bytes<FoldType>();
+}
+
+/// How many of the CPU workers' trees keep their folds in the internal FFA
+/// buffer, which is idle while a chunk is pruned: whole trees only.
+template <SupportedFoldType FoldType>
+SizeType ep_n_shared_trees(const EPMemoryContext& ctx,
+                           SizeType nbins,
+                           SizeType max_sugg) noexcept {
+    const SizeType tree_bytes = ep_tree_fold_bytes<FoldType>(nbins, max_sugg);
+    if (!ctx.share_ffa_fold || ctx.kind != EPMemoryKind::kCpu ||
+        tree_bytes == 0) {
+        return 0;
+    }
+    return std::min(static_cast<SizeType>(ctx.n_workers),
+                    ctx.shared_fold_bytes / tree_bytes);
+}
+
+/// Bytes of all workers of a group, each of @p thread_bytes, less the tree
+/// folds that lie in the FFA buffer. The CUDA @p thread_bytes already leave
+/// them out.
+template <SupportedFoldType FoldType>
+SizeType ep_workers_bytes(const EPMemoryContext& ctx,
+                          SizeType nbins,
+                          SizeType max_sugg,
+                          SizeType thread_bytes) noexcept {
+    return (static_cast<SizeType>(ctx.n_workers) * thread_bytes) -
+           (ep_n_shared_trees<FoldType>(ctx, nbins, max_sugg) *
+            ep_tree_fold_bytes<FoldType>(nbins, max_sugg));
 }
 
 /// A contiguous run of chunks with the same nbins and its maxima: one
@@ -775,7 +816,7 @@ SizeType ep_group_thread_bytes(const EPMemoryContext& ctx,
 /**
  * @brief Peak memory of a sweep over @p chunks, in GB.
  *
- * The largest chunk group's per-worker buffers plus the shared FFA buffers
+ * The largest chunk group's worker buffers plus the shared FFA buffers
  * (global maxima) and the inputs.
  */
 template <SupportedFoldType FoldType>
@@ -791,13 +832,15 @@ double ep_sweep_peak_gb(std::span<const EPChunkConfig> chunks,
     }
     auto memory              = ctx;
     memory.shared_fold_bytes = buffer_size * fold_bytes<FoldType>();
-    SizeType peak_thread     = 0;
+    SizeType peak_workers    = 0;
     for (const auto& g : ep_chunk_groups(chunks)) {
-        peak_thread =
-            std::max(peak_thread, ep_group_thread_bytes<FoldType>(memory, g));
+        peak_workers = std::max(
+            peak_workers, ep_workers_bytes<FoldType>(
+                              memory, g.nbins, g.max_sugg,
+                              ep_group_thread_bytes<FoldType>(memory, g)));
     }
     return ep_total_gb(
-        ctx.n_workers, peak_thread,
+        peak_workers,
         ep_fixed_bytes<FoldType>(ctx, buffer_size, coord_size, transient));
 }
 

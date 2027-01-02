@@ -80,14 +80,6 @@ std::vector<double> poly_taylor_step_d_f(SizeType nparams,
                                          double f_max,
                                          double t_ref = 0.0);
 
-// Grid for parameters {d_k,... d_2, d_1} based on the Taylor expansion.
-std::vector<double> poly_taylor_step_d(SizeType nparams,
-                                       double tobs,
-                                       SizeType fold_bins,
-                                       double tol_bins,
-                                       double f_max,
-                                       double t_ref = 0.0);
-
 void poly_taylor_step_d_vec(SizeType nparams,
                             double tobs,
                             SizeType nbins,
@@ -95,23 +87,6 @@ void poly_taylor_step_d_vec(SizeType nparams,
                             std::span<const double> f_max,
                             std::span<double> dparams_batch,
                             double t_ref = 0.0);
-
-// Check if a parameter should be split
-bool split_f(double df_old,
-             double df_new,
-             double tobs_new,
-             SizeType k,
-             double nbins,
-             double eta,
-             double t_ref = 0.0);
-
-// Compute the bin shift for parameters {d_k,... d_2, f}.
-std::vector<double> poly_taylor_shift_d(std::span<const double> dparam_old,
-                                        std::span<const double> dparam_new,
-                                        double tobs_new,
-                                        SizeType nbins,
-                                        double f_cur,
-                                        double t_ref = 0.0);
 
 void poly_taylor_shift_d_vec(std::span<const double> dparam_old,
                              std::span<const double> dparam_new,
@@ -138,35 +113,19 @@ void poly_cheb_shift_vec(std::span<const double> dparam_old,
                          SizeType nparams);
 
 /**
- * @brief Perfectly sub-divide a parent parameter cell into contiguous child
- * cells.
+ * @brief Splits a parent parameter cell into equal, contiguous child cells.
  *
- * DESIGN NOTE: Exact Contiguous Splitting
- * This physically partitions the parent cell into `num_points` equal sub-cells.
- * The outermost edges of the extreme child cells sit perfectly flush with the
- * boundaries of the parent cell, ensuring zero overlap and zero gaps between
- * adjacent branches in the hierarchical tree.
+ * The outer edges of the extreme children sit flush with the edges of the
+ * parent, so adjacent branches of the tree neither overlap nor leave gaps.
+ * Parameter limits are not enforced here (the FFA init step does that).
  *
- * The function assumes that parameter values outside the allowed search
- * domain will be handled elsewhere (e.g. in the FFA init step). Therefore
- * it does not enforce parameter limits internally.
- *
- * @param param_cur Current parameter value (centre of the parent cell).
- * @param dparam_cur Current grid spacing of the parameter dimension. Should be
- * trunctaed as per search range.
- * @param dparam_new Desired grid spacing for the refined search stage. The
- * actual spacing used may differ slightly in order to maintain symmetry.
- * @return std::tuple<std::vector<double>, double> Array of new parameter values
- * for the child cells and the actual grid spacing used for the refined search
- * stage.
+ * @param out_values Centres of the children (at least @p branch_max slots).
+ * @param param_cur Centre of the parent cell.
+ * @param dparam_cur Width of the parent cell.
+ * @param dparam_new Wanted width of the children; the actual width divides
+ * the parent evenly and may be smaller.
+ * @return The actual width and the number of children written.
  */
-std::tuple<std::vector<double>, double>
-branch_param(double param_cur, double dparam_cur, double dparam_new);
-
-// Refine a parameter range around a current value with a finer step size.
-// The output is written to a pre-allocated array in a slice to write into
-// (shape MAX_BRANCH_VALS,).
-// Returns the refined dparam and the number of params written.
 std::pair<double, SizeType> branch_param_padded(std::span<double> out_values,
                                                 double param_cur,
                                                 double dparam_cur,
@@ -362,15 +321,7 @@ public:
     }
     SizeType get_nsegments() const { return m_nsegments; }
     SizeType get_ref_idx() const { return m_ref_idx; }
-    double get_tsegment() const { return m_tsegment; }
     std::vector<SizeType> get_data() const { return m_data; }
-
-    /**
-     * @brief Returns the reference time at the middle of the reference segment.
-     */
-    [[nodiscard]] double ref_time() const {
-        return (static_cast<double>(m_ref_idx) + 0.5) * m_tsegment;
-    }
 
     /**
      * @brief Gets the segment index at the specified hierarchical level.
@@ -467,40 +418,6 @@ public:
         const auto [prev_ref, prev_scale] = get_coord(level - 1);
         const auto [cur_ref, cur_scale]   = get_coord(level);
         return {prev_ref, cur_scale};
-    }
-
-    /**
-     * @brief Gets the min and max valid segment indices up to a given pruning
-     * level.
-     * @param prune_level The hierarchical level to consider.
-     * @return A pair containing the minimum and maximum segment indices.
-     */
-    [[nodiscard]] std::pair<SizeType, SizeType>
-    get_valid(SizeType prune_level) const {
-        if (prune_level == 0) {
-            throw std::invalid_argument(
-                fmt::format("prune_level must be greater than 0."));
-        }
-        if (prune_level > m_nsegments) {
-            throw std::out_of_range(fmt::format(
-                "prune_level must be in [0, {}].", m_nsegments - 1));
-        }
-
-        const auto scheme_till_now =
-            std::views::take(m_data, static_cast<IndexType>(prune_level));
-        const auto [min_it, max_it] =
-            std::ranges::minmax_element(scheme_till_now);
-        return {*min_it, *max_it};
-    }
-
-    /**
-     * @brief Gets the shift of the current coordinate reference from the
-     * starting reference.
-     * @param level The hierarchical level.
-     * @return The difference in seconds.
-     */
-    [[nodiscard]] double get_delta(SizeType level) const {
-        return get_coord(level).first - ref_time();
     }
 
     /**

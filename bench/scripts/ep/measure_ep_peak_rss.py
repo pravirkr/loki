@@ -22,7 +22,7 @@ fixed reserve. Not part of the test suite.
 
 Usage::
 
-    python bench/scripts/measure_ep_peak_rss.py grid --nthreads 1 2 4 8
+    python bench/scripts/ep/measure_ep_peak_rss.py grid --nthreads 1 --nthreads 4
 """
 
 from __future__ import annotations

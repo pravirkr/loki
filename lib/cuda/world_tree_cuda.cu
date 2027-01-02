@@ -13,9 +13,7 @@
 #include <thrust/gather.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/reduce.h>
-#include <thrust/scan.h>
 #include <thrust/sort.h>
-#include <thrust/transform.h>
 
 #include "loki/common/types.hpp"
 
@@ -160,8 +158,57 @@ __global__ void kernel_flag_above_peaks(PeakTable table,
         table.scores[leaf] >= search::detail::PeakCells::kFraction * peak);
 }
 
-// Warp-per-row kernel (for most workloads)
-// Multi-warp per-row kernel (for large workloads)
+/// Copies the leaves, folds and scores of @p n_rows rows, each with WarpsPerRow
+/// warps. @p slots(row) gives the row's {destination, source} slots.
+template <SizeType WarpsPerRow, SupportedFoldTypeCUDA FoldTypeCUDA, typename F>
+__device__ __forceinline__ void
+copy_rows(const double* __restrict__ src_leaves,
+          double* __restrict__ dst_leaves,
+          const FoldTypeCUDA* __restrict__ src_folds,
+          FoldTypeCUDA* __restrict__ dst_folds,
+          const float* __restrict__ src_scores,
+          float* __restrict__ dst_scores,
+          uint32_t n_rows,
+          uint32_t leaves_stride,
+          uint32_t folds_stride,
+          F&& slots) {
+    constexpr uint32_t kWarpSize = 32;
+
+    const uint32_t lane            = threadIdx.x & (kWarpSize - 1);
+    const uint32_t warp_in_block   = threadIdx.x / kWarpSize;
+    const uint32_t warps_per_block = blockDim.x / kWarpSize;
+    const uint32_t global_warp = (blockIdx.x * warps_per_block) + warp_in_block;
+    const uint32_t total_warps = gridDim.x * warps_per_block;
+    const uint32_t subwarp     = global_warp % WarpsPerRow;
+    const uint32_t row_stride  = total_warps / WarpsPerRow;
+
+    for (uint32_t row = global_warp / WarpsPerRow; row < n_rows;
+         row += row_stride) {
+        const auto [dst_idx, src_idx] = slots(row);
+        // 64-bit: capacity * folds_stride can exceed 32 bits.
+        const SizeType dst_leaf =
+            static_cast<SizeType>(dst_idx) * leaves_stride;
+        const SizeType src_leaf =
+            static_cast<SizeType>(src_idx) * leaves_stride;
+        const SizeType dst_fold = static_cast<SizeType>(dst_idx) * folds_stride;
+        const SizeType src_fold = static_cast<SizeType>(src_idx) * folds_stride;
+
+        if (subwarp == 0) {
+            for (uint32_t j = lane; j < leaves_stride; j += kWarpSize) {
+                dst_leaves[dst_leaf + j] = src_leaves[src_leaf + j];
+            }
+            if (lane == 0) {
+                dst_scores[dst_idx] = src_scores[src_idx];
+            }
+        }
+        for (uint32_t j = subwarp * kWarpSize + lane; j < folds_stride;
+             j += WarpsPerRow * kWarpSize) {
+            dst_folds[dst_fold + j] = src_folds[src_fold + j];
+        }
+    }
+}
+
+/// Rows src_indices[i] of the batch to the slots from dst_start_slot on.
 template <SizeType WarpsPerRow, SupportedFoldTypeCUDA FoldTypeCUDA>
 __global__ void kernel_rowwise(const double* __restrict__ src_leaves,
                                double* __restrict__ dst_leaves,
@@ -175,66 +222,16 @@ __global__ void kernel_rowwise(const double* __restrict__ src_leaves,
                                uint32_t slots_to_write,
                                uint32_t leaves_stride,
                                uint32_t folds_stride) {
-    constexpr uint32_t kWarpSize = 32;
-    constexpr bool kMultiWarp    = (WarpsPerRow > 1);
-
-    const uint32_t lane            = threadIdx.x & (kWarpSize - 1);
-    const uint32_t warp_in_block   = threadIdx.x / kWarpSize;
-    const uint32_t warps_per_block = blockDim.x / kWarpSize;
-    const uint32_t global_warp = (blockIdx.x * warps_per_block) + warp_in_block;
-    const uint32_t total_warps = gridDim.x * warps_per_block;
-
-    uint32_t row, subwarp, row_stride;
-    if constexpr (kMultiWarp) {
-        row        = global_warp / WarpsPerRow;
-        subwarp    = global_warp % WarpsPerRow;
-        row_stride = total_warps / WarpsPerRow;
-    } else {
-        row        = global_warp;
-        subwarp    = 0;
-        row_stride = total_warps;
-    }
-
-    for (; row < slots_to_write; row += row_stride) {
-        const uint32_t dst_idx =
-            get_phys_idx_device(row, dst_start_slot, capacity);
-        const uint32_t src_idx = src_indices[row];
-        // 64-bit: capacity * folds_stride can exceed 32 bits.
-        const SizeType dst_leaf =
-            static_cast<SizeType>(dst_idx) * leaves_stride;
-        const SizeType src_leaf =
-            static_cast<SizeType>(src_idx) * leaves_stride;
-        const SizeType dst_fold = static_cast<SizeType>(dst_idx) * folds_stride;
-        const SizeType src_fold = static_cast<SizeType>(src_idx) * folds_stride;
-
-        if (!kMultiWarp || subwarp == 0) {
-            for (uint32_t j = lane; j < leaves_stride; j += kWarpSize) {
-                dst_leaves[dst_leaf + j] = src_leaves[src_leaf + j];
-            }
-            if (lane == 0) {
-                dst_scores[dst_idx] = src_scores[src_idx];
-            }
-        }
-
-        if constexpr (kMultiWarp) {
-            for (uint32_t j = subwarp * kWarpSize + lane; j < folds_stride;
-                 j += WarpsPerRow * kWarpSize) {
-                dst_folds[dst_fold + j] = src_folds[src_fold + j];
-            }
-        } else {
-            for (uint32_t j = lane; j < folds_stride; j += kWarpSize) {
-                dst_folds[dst_fold + j] = src_folds[src_fold + j];
-            }
-        }
-    }
+    copy_rows<WarpsPerRow>(
+        src_leaves, dst_leaves, src_folds, dst_folds, src_scores, dst_scores,
+        slots_to_write, leaves_stride, folds_stride, [&](uint32_t row) {
+            return cuda::std::pair{
+                get_phys_idx_device(row, dst_start_slot, capacity),
+                src_indices[row]};
+        });
 }
 
-/**
- * @brief In-place rowwise copy: same buffers for read and write (distinct
- * indices per row). Separate from kernel_rowwise so we use one __restrict__
- * pointer per buffer and avoid -Wrestrict when src/dst base addresses would
- * alias.
- */
+/// Rows survivors[i] of the tree to the slots holes[i] (never the same slot).
 template <SizeType WarpsPerRow, SupportedFoldTypeCUDA FoldTypeCUDA>
 __global__ void kernel_rowwise_inplace(const uint32_t* __restrict__ holes,
                                        const uint32_t* __restrict__ survivors,
@@ -246,57 +243,34 @@ __global__ void kernel_rowwise_inplace(const uint32_t* __restrict__ holes,
                                        uint32_t swap_count,
                                        uint32_t leaves_stride,
                                        uint32_t folds_stride) {
-    constexpr uint32_t kWarpSize = 32;
-    constexpr bool kMultiWarp    = (WarpsPerRow > 1);
+    copy_rows<WarpsPerRow>(
+        leaves, leaves, folds, folds, scores, scores, swap_count, leaves_stride,
+        folds_stride, [&](uint32_t row) {
+            return cuda::std::pair{
+                get_phys_idx_device(holes[row], start, capacity),
+                get_phys_idx_device(survivors[row], start, capacity)};
+        });
+}
 
-    const uint32_t lane            = threadIdx.x & (kWarpSize - 1);
-    const uint32_t warp_in_block   = threadIdx.x / kWarpSize;
-    const uint32_t warps_per_block = blockDim.x / kWarpSize;
-    const uint32_t global_warp = (blockIdx.x * warps_per_block) + warp_in_block;
-    const uint32_t total_warps = gridDim.x * warps_per_block;
+/// Calls @p launch.template operator()<W>(grid, block) for @p n_rows rows,
+/// with the W warps per row that suit @p folds_stride.
+template <typename F>
+void launch_rowwise(SizeType n_rows, SizeType folds_stride, F&& launch) {
+    constexpr SizeType kThreadsPerBlock = 256; // 8 warps
+    constexpr SizeType kWarpsPerBlock   = kThreadsPerBlock / 32;
 
-    uint32_t row, subwarp, row_stride;
-    if constexpr (kMultiWarp) {
-        row        = global_warp / WarpsPerRow;
-        subwarp    = global_warp % WarpsPerRow;
-        row_stride = total_warps / WarpsPerRow;
+    const SizeType warps_per_row =
+        folds_stride > 1024 ? 4 : (folds_stride > 512 ? 2 : 1);
+    const dim3 block_dim(kThreadsPerBlock);
+    const dim3 grid_dim(((n_rows * warps_per_row) + kWarpsPerBlock - 1) /
+                        kWarpsPerBlock);
+    cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
+    if (warps_per_row == 4) {
+        launch.template operator()<4>(grid_dim, block_dim);
+    } else if (warps_per_row == 2) {
+        launch.template operator()<2>(grid_dim, block_dim);
     } else {
-        row        = global_warp;
-        subwarp    = 0;
-        row_stride = total_warps;
-    }
-
-    for (; row < swap_count; row += row_stride) {
-        const uint32_t dst_idx =
-            get_phys_idx_device(holes[row], start, capacity);
-        const uint32_t src_idx =
-            get_phys_idx_device(survivors[row], start, capacity);
-        const SizeType dst_leaf =
-            static_cast<SizeType>(dst_idx) * leaves_stride;
-        const SizeType src_leaf =
-            static_cast<SizeType>(src_idx) * leaves_stride;
-        const SizeType dst_fold = static_cast<SizeType>(dst_idx) * folds_stride;
-        const SizeType src_fold = static_cast<SizeType>(src_idx) * folds_stride;
-
-        if (!kMultiWarp || subwarp == 0) {
-            for (uint32_t j = lane; j < leaves_stride; j += kWarpSize) {
-                leaves[dst_leaf + j] = leaves[src_leaf + j];
-            }
-            if (lane == 0) {
-                scores[dst_idx] = scores[src_idx];
-            }
-        }
-
-        if constexpr (kMultiWarp) {
-            for (uint32_t j = subwarp * kWarpSize + lane; j < folds_stride;
-                 j += WarpsPerRow * kWarpSize) {
-                folds[dst_fold + j] = folds[src_fold + j];
-            }
-        } else {
-            for (uint32_t j = lane; j < folds_stride; j += kWarpSize) {
-                folds[dst_fold + j] = folds[src_fold + j];
-            }
-        }
+        launch.template operator()<1>(grid_dim, block_dim);
     }
 }
 
@@ -314,39 +288,13 @@ void scatter_to_circular_copy_cuda(const double* __restrict__ src_leaves,
                                    uint32_t leaves_stride,
                                    uint32_t folds_stride,
                                    cudaStream_t stream) {
-    constexpr SizeType kThreadsPerBlock = 256; // 8 warps
-    constexpr SizeType kWarpsPerBlock   = kThreadsPerBlock / 32;
-
-    SizeType warps_per_row = 1;
-    if (folds_stride > 512) {
-        warps_per_row = 2;
-    }
-    if (folds_stride > 1024) {
-        warps_per_row = 4;
-    }
-    const SizeType work_warps = slots_to_write * warps_per_row;
-    const SizeType blocks_per_grid =
-        (work_warps + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    const dim3 block_dim(kThreadsPerBlock);
-    const dim3 grid_dim(blocks_per_grid);
-    cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-
-    if (warps_per_row == 4) {
-        kernel_rowwise<4, FoldTypeCUDA><<<grid_dim, block_dim, 0, stream>>>(
-            src_leaves, dst_leaves, src_folds, dst_folds, src_scores,
-            dst_scores, src_indices, dst_start_slot, capacity, slots_to_write,
-            leaves_stride, folds_stride);
-    } else if (warps_per_row == 2) {
-        kernel_rowwise<2, FoldTypeCUDA><<<grid_dim, block_dim, 0, stream>>>(
-            src_leaves, dst_leaves, src_folds, dst_folds, src_scores,
-            dst_scores, src_indices, dst_start_slot, capacity, slots_to_write,
-            leaves_stride, folds_stride);
-    } else {
-        kernel_rowwise<1, FoldTypeCUDA><<<grid_dim, block_dim, 0, stream>>>(
-            src_leaves, dst_leaves, src_folds, dst_folds, src_scores,
-            dst_scores, src_indices, dst_start_slot, capacity, slots_to_write,
-            leaves_stride, folds_stride);
-    }
+    launch_rowwise(
+        slots_to_write, folds_stride, [&]<SizeType W>(dim3 grid, dim3 block) {
+            kernel_rowwise<W, FoldTypeCUDA><<<grid, block, 0, stream>>>(
+                src_leaves, dst_leaves, src_folds, dst_folds, src_scores,
+                dst_scores, src_indices, dst_start_slot, capacity,
+                slots_to_write, leaves_stride, folds_stride);
+        });
     cuda_utils::check_last_cuda_error("scatter_to_circular_copy_cuda failed");
 }
 
@@ -374,41 +322,41 @@ void fused_move_pairs_cuda(const uint32_t* __restrict__ holes,
     if (swap_count == 0) {
         return;
     }
-    constexpr SizeType kThreadsPerBlock = 256; // 8 warps
-    constexpr SizeType kWarpsPerBlock   = kThreadsPerBlock / 32;
-
-    SizeType warps_per_row = 1;
-    if (folds_stride > 512) {
-        warps_per_row = 2;
-    }
-    if (folds_stride > 1024) {
-        warps_per_row = 4;
-    }
-
-    const SizeType work_warps = swap_count * warps_per_row;
-    const SizeType blocks_per_grid =
-        (work_warps + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    const dim3 block_dim(kThreadsPerBlock);
-    const dim3 grid_dim(blocks_per_grid);
-    cuda_utils::check_kernel_launch_params(grid_dim, block_dim);
-
-    if (warps_per_row == 4) {
-        kernel_rowwise_inplace<4, FoldTypeCUDA>
-            <<<grid_dim, block_dim, 0, stream>>>(
+    launch_rowwise(
+        swap_count, folds_stride, [&]<SizeType W>(dim3 grid, dim3 block) {
+            kernel_rowwise_inplace<W, FoldTypeCUDA><<<grid, block, 0, stream>>>(
                 holes, survivors, leaves, folds, scores, start, capacity,
                 swap_count, leaves_stride, folds_stride);
-    } else if (warps_per_row == 2) {
-        kernel_rowwise_inplace<2, FoldTypeCUDA>
-            <<<grid_dim, block_dim, 0, stream>>>(
-                holes, survivors, leaves, folds, scores, start, capacity,
-                swap_count, leaves_stride, folds_stride);
-    } else {
-        kernel_rowwise_inplace<1, FoldTypeCUDA>
-            <<<grid_dim, block_dim, 0, stream>>>(
-                holes, survivors, leaves, folds, scores, start, capacity,
-                swap_count, leaves_stride, folds_stride);
-    }
+        });
     cuda_utils::check_last_cuda_error("fused_move_pairs_cuda failed");
+}
+
+/// Report scores of the rows that kernel_rowwise wrote.
+__global__ void kernel_scatter_report(const float* __restrict__ src,
+                                      const uint32_t* __restrict__ src_indices,
+                                      float* __restrict__ dst,
+                                      uint32_t dst_start_slot,
+                                      uint32_t capacity,
+                                      uint32_t n) {
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (i < n) {
+        dst[get_phys_idx_device(i, dst_start_slot, capacity)] =
+            src[src_indices[i]];
+    }
+}
+
+/// Report scores of the rows that kernel_rowwise_inplace moved.
+__global__ void kernel_move_report(const uint32_t* __restrict__ holes,
+                                   const uint32_t* __restrict__ survivors,
+                                   float* __restrict__ report,
+                                   uint32_t start,
+                                   uint32_t capacity,
+                                   uint32_t n) {
+    const uint32_t i = (blockIdx.x * blockDim.x) + threadIdx.x;
+    if (i < n) {
+        report[get_phys_idx_device(holes[i], start, capacity)] =
+            report[get_phys_idx_device(survivors[i], start, capacity)];
+    }
 }
 
 } // namespace
@@ -490,6 +438,12 @@ WorldTreeCUDA<FoldTypeCUDA>::get_scores_span() const noexcept {
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
+cuda::std::span<const float>
+WorldTreeCUDA<FoldTypeCUDA>::get_scores_ep_span() const noexcept {
+    return cuda_utils::as_span(m_scores_ep);
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
 float WorldTreeCUDA<FoldTypeCUDA>::get_score_max(cudaStream_t stream) const {
     if (m_size == 0) {
         return 0.0F;
@@ -554,27 +508,6 @@ float WorldTreeCUDA<FoldTypeCUDA>::get_memory_usage_gib() const noexcept {
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
-std::pair<cuda::std::span<const double>, SizeType>
-WorldTreeCUDA<FoldTypeCUDA>::get_leaves_span(SizeType n_leaves) const {
-    const SizeType available = m_size_old - m_read_consumed;
-    error_check::check_less_equal(
-        n_leaves, available,
-        "get_leaves_span: n_leaves exceeds available space");
-
-    // Compute physical start: relative to current head of read region
-    const auto physical_start =
-        get_circular_index(m_read_consumed, m_head, m_capacity);
-    // Compute how many contiguous elements we can take before wrap
-    const auto actual_size = std::min(n_leaves, m_capacity - physical_start);
-    // Return span with correct byte size (actual_size elements, not bytes)
-    return {cuda::std::span<const double>(
-                thrust::raw_pointer_cast(m_leaves.data()) +
-                    (physical_start * m_leaves_stride),
-                actual_size * m_leaves_stride),
-            actual_size};
-}
-
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
 std::pair<cuda::std::span<double>, SizeType>
 WorldTreeCUDA<FoldTypeCUDA>::get_leaves_span(SizeType n_leaves) {
     const SizeType available = m_size_old - m_read_consumed;
@@ -632,12 +565,6 @@ CircularViewCUDA<float>
 WorldTreeCUDA<FoldTypeCUDA>::get_scores_ep_circular_view() noexcept {
     return get_active_regions(cuda_utils::as_span(m_scores_ep), SizeType{1});
 }
-template <SupportedFoldTypeCUDA FoldTypeCUDA>
-CircularViewCUDA<const float>
-WorldTreeCUDA<FoldTypeCUDA>::get_scores_ep_circular_view() const noexcept {
-    return get_active_regions(cuda_utils::as_span(m_scores_ep), SizeType{1});
-}
-
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
 SizeType WorldTreeCUDA<FoldTypeCUDA>::get_physical_start_idx() const {
     error_check::check(m_is_updating,
@@ -778,6 +705,23 @@ void WorldTreeCUDA<FoldTypeCUDA>::add_initial_scattered(
             m_leaves_stride, m_folds_stride, stream);
     }
     m_size = n_keep;
+}
+
+template <SupportedFoldTypeCUDA FoldTypeCUDA>
+void WorldTreeCUDA<FoldTypeCUDA>::reset_report_scores(cudaStream_t stream) {
+    const auto copy = [&](cuda::std::span<const float> src,
+                          cuda::std::span<float> dst) {
+        if (!src.empty()) {
+            cuda_utils::check_cuda_call(
+                cudaMemcpyAsync(dst.data(), src.data(), src.size_bytes(),
+                                cudaMemcpyDeviceToDevice, stream),
+                "WorldTreeCUDA: report score reset failed");
+        }
+    };
+    const auto scores = get_scores_circular_view();
+    const auto report = get_scores_ep_circular_view();
+    copy(scores.first, report.first);
+    copy(scores.second, report.second);
 }
 
 template <SupportedFoldTypeCUDA FoldTypeCUDA>
@@ -939,10 +883,25 @@ float WorldTreeCUDA<FoldTypeCUDA>::add_batch_scattered(
     float current_threshold,
     SizeType slots_to_write,
     double keep_fraction,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    cuda::std::span<const float> report_batch) {
     if (slots_to_write == 0) {
         return current_threshold;
     }
+    error_check::check(!m_carry_report || !report_batch.empty(),
+                       "WorldTreeCUDA: the batch has no report scores");
+    const auto scatter_report = [&](const uint32_t* indices, SizeType n) {
+        if (!m_carry_report) {
+            return;
+        }
+        kernel_scatter_report<<<static_cast<unsigned int>((n + 255) / 256), 256,
+                                0, stream>>>(
+            report_batch.data(), indices,
+            thrust::raw_pointer_cast(m_scores_ep.data()),
+            static_cast<uint32_t>(m_write_head),
+            static_cast<uint32_t>(m_capacity), static_cast<uint32_t>(n));
+        cuda_utils::check_last_cuda_error("kernel_scatter_report failed");
+    };
     double* __restrict__ m_leaves_ptr =
         thrust::raw_pointer_cast(m_leaves.data());
     FoldTypeCUDA* __restrict__ m_folds_ptr =
@@ -958,6 +917,7 @@ float WorldTreeCUDA<FoldTypeCUDA>::add_batch_scattered(
                                       m_leaves_ptr, m_folds_ptr, m_scores_ptr,
                                       m_write_head, m_capacity, slots_to_write,
                                       m_leaves_stride, m_folds_stride, stream);
+        scatter_report(indices_batch.data(), slots_to_write);
         m_write_head =
             get_circular_index(slots_to_write, m_write_head, m_capacity);
         m_size += slots_to_write;
@@ -1008,6 +968,7 @@ float WorldTreeCUDA<FoldTypeCUDA>::add_batch_scattered(
         m_scratch_pending_indices, m_leaves_ptr, m_folds_ptr, m_scores_ptr,
         m_write_head, m_capacity, n_to_add, m_leaves_stride, m_folds_stride,
         stream);
+    scatter_report(m_scratch_pending_indices, n_to_add);
     m_write_head = get_circular_index(n_to_add, m_write_head, m_capacity);
     m_size += n_to_add;
     return effective_threshold;
@@ -1309,6 +1270,14 @@ void WorldTreeCUDA<FoldTypeCUDA>::keep_from(const T* values,
             thrust::raw_pointer_cast(m_scores.data()),
             static_cast<uint32_t>(start_idx), m_capacity, swap_count,
             m_leaves_stride, m_folds_stride, stream);
+        if (m_carry_report) {
+            kernel_move_report<<<(swap_count + 255) / 256, 256, 0, stream>>>(
+                d_holes, d_survivors,
+                thrust::raw_pointer_cast(m_scores_ep.data()),
+                static_cast<uint32_t>(start_idx),
+                static_cast<uint32_t>(m_capacity), swap_count);
+            cuda_utils::check_last_cuda_error("kernel_move_report failed");
+        }
     }
     // The buffer is now perfectly packed from logical index 0 to kept-1.
     m_size       = kept;

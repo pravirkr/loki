@@ -293,54 +293,57 @@ if(LOKI_BUILD_BENCHMARKS)
   add_subdirectory(bench)
 endif()
 
-# Install / export: find_package(loki) + target loki::loki
-include(CMakePackageConfigHelpers)
+# Install / export: find_package(loki) + target loki::loki. Not under pip: a
+# wheel holds the Python module, which contains loki, and the applications.
+if(NOT SKBUILD)
+  include(CMakePackageConfigHelpers)
 
-install(
-  TARGETS ${LOKI_LIBRARY_NAME}
-  EXPORT lokiTargets
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  INCLUDES
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
+  install(
+    TARGETS ${LOKI_LIBRARY_NAME}
+    EXPORT lokiTargets
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    INCLUDES
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+  )
 
-install(
-  DIRECTORY ${PROJECT_SOURCE_DIR}/include/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-  PATTERN ".DS_Store" EXCLUDE
-)
+  install(
+    DIRECTORY ${PROJECT_SOURCE_DIR}/include/
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    PATTERN ".DS_Store" EXCLUDE
+  )
 
-install(
-  EXPORT lokiTargets
-  FILE lokiTargets.cmake
-  NAMESPACE ${PROJECT_NAME}::
-  DESTINATION ${LOKI_CMAKE_PACKAGE_DIR}
-)
+  install(
+    EXPORT lokiTargets
+    FILE lokiTargets.cmake
+    NAMESPACE ${PROJECT_NAME}::
+    DESTINATION ${LOKI_CMAKE_PACKAGE_DIR}
+  )
 
-configure_file(
-  ${PROJECT_SOURCE_DIR}/cmake/LokiCUDAConfig.cmake.in
-  ${CMAKE_CURRENT_BINARY_DIR}/lokiCUDAConfig.cmake @ONLY
-)
+  configure_file(
+    ${PROJECT_SOURCE_DIR}/cmake/LokiCUDAConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/lokiCUDAConfig.cmake @ONLY
+  )
 
-configure_package_config_file(
-  ${PROJECT_SOURCE_DIR}/cmake/LokiConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/lokiConfig.cmake
-  INSTALL_DESTINATION ${LOKI_CMAKE_PACKAGE_DIR}
-)
+  configure_package_config_file(
+    ${PROJECT_SOURCE_DIR}/cmake/LokiConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/lokiConfig.cmake
+    INSTALL_DESTINATION ${LOKI_CMAKE_PACKAGE_DIR}
+  )
 
-write_basic_package_version_file(
-  ${CMAKE_CURRENT_BINARY_DIR}/lokiConfigVersion.cmake
-  VERSION ${PROJECT_VERSION}
-  COMPATIBILITY SameMinorVersion
-)
+  write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/lokiConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMinorVersion
+  )
 
-install(
-  FILES ${CMAKE_CURRENT_BINARY_DIR}/lokiConfig.cmake
-        ${CMAKE_CURRENT_BINARY_DIR}/lokiConfigVersion.cmake
-        ${CMAKE_CURRENT_BINARY_DIR}/lokiCUDAConfig.cmake
-  DESTINATION ${LOKI_CMAKE_PACKAGE_DIR}
-)
+  install(
+    FILES ${CMAKE_CURRENT_BINARY_DIR}/lokiConfig.cmake
+          ${CMAKE_CURRENT_BINARY_DIR}/lokiConfigVersion.cmake
+          ${CMAKE_CURRENT_BINARY_DIR}/lokiCUDAConfig.cmake
+    DESTINATION ${LOKI_CMAKE_PACKAGE_DIR}
+  )
+endif()
 
 include(FeatureSummary)
 feature_summary(WHAT ALL)

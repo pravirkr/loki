@@ -28,10 +28,18 @@ namespace loki::search::detail {
 /// the kept set independent of the arrival order.
 class CellCap {
 public:
+    /// A kept trial is held by its cell, whose growth may double it, and once
+    /// more by take(); a cell adds its hash node and buckets.
+    static constexpr std::size_t kBytesPerTrial = 3 * sizeof(Candidate);
+    static constexpr std::size_t kBytesPerCell =
+        sizeof(std::vector<Candidate>) + 128;
     CellCap(const CandidateOptions& options,
             double tobs,
             std::size_t reserved_bytes = 0);
     void add(const Candidate& candidate);
+    /// add() drops a trial at @p f0 below this S/N: that of the weakest trial
+    /// of a full cell, else the lowest float.
+    [[nodiscard]] float floor_snr(std::uint32_t region, double f0) const;
     /// Moves the kept trials out, in no particular order.
     [[nodiscard]] std::vector<Candidate> take();
     [[nodiscard]] std::uint64_t dropped() const noexcept { return m_dropped; }
@@ -60,6 +68,7 @@ private:
                 k.region);
         }
     };
+    [[nodiscard]] Key key_of(std::uint32_t region, double f0) const;
     void add_to_full(std::vector<Candidate>& kept, const Candidate& c);
     std::uint64_t m_max;
     std::uint64_t m_cap; ///< Current per-cell keep, at most m_max.
@@ -97,6 +106,14 @@ private:
     bool m_bins;
     double m_reach{}; ///< Hz with cell_bins, else a fraction of frequency.
 };
+
+/// The trial of an FFA detection with native parameters @p params in Loki
+/// order [..., accel, freq]. Its identity is (region << 32) | score index.
+[[nodiscard]] Candidate ffa_candidate(std::span<const double> params,
+                                      std::uint64_t id,
+                                      float snr,
+                                      std::uint32_t width,
+                                      std::uint32_t nbins);
 
 /// The trial of an EP final leaf: @p leaf is its spool row of
 /// (nparams + 2) x 2 doubles (value, error), parameters in Loki order

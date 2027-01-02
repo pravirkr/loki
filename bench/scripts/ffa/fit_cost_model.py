@@ -18,7 +18,7 @@ and refit ``W_*`` from a 1-thread ``bseg_brute_sweep.py`` JSON. Without
 ``--tsamp`` the legacy gather-add counts are used.
 
 Usage:
-    python bench/fit_cost_model.py --nsamps 8388608 --nbins-min-lossy-bf 32 \
+    python bench/scripts/ffa/fit_cost_model.py --nsamps 8388608 --nbins-min-lossy-bf 32 \
         sweep23.json [--fourier]
 """
 
